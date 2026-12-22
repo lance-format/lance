@@ -8,7 +8,8 @@ use std::any::TypeId;
 use datafusion::sql::sqlparser::{
     ast::{Expr, SelectItem, SetExpr, Statement},
     dialect::{Dialect, GenericDialect},
-    parser::Parser,
+    keywords::Keyword,
+    parser::{Parser, ParserError},
     tokenizer::{Token, Tokenizer},
 };
 
@@ -51,6 +52,29 @@ impl Dialect for LanceDialect {
     /// anyway, so no accepted filter changes meaning. `->>` is unaffected.
     fn supports_lambda_functions(&self) -> bool {
         true
+    }
+
+    /// Parse the right operand of `IS [NOT] DISTINCT FROM` no more loosely than `IS`.
+    ///
+    /// sqlparser parses a whole expression there, so `a IS DISTINCT FROM b AND c`
+    /// would mean `a IS DISTINCT FROM (b AND c)`. sqlparser 0.63 fixes this, and this
+    /// override can go once Lance uses it.
+    fn parse_infix(
+        &self,
+        parser: &mut Parser,
+        expr: &Expr,
+        precedence: u8,
+    ) -> Option<std::result::Result<Expr, ParserError>> {
+        use Keyword::{DISTINCT, FROM, IS, NOT};
+        let distinct = if parser.parse_keywords(&[IS, DISTINCT, FROM]) {
+            Expr::IsDistinctFrom
+        } else if parser.parse_keywords(&[IS, NOT, DISTINCT, FROM]) {
+            Expr::IsNotDistinctFrom
+        } else {
+            return None;
+        };
+        let right = parser.parse_subexpr(precedence);
+        Some(right.map(|right| distinct(Box::new(expr.clone()), Box::new(right))))
     }
 }
 

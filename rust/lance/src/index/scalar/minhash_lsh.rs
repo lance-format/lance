@@ -389,6 +389,97 @@ mod tests {
         scan.explain_plan(false).await.unwrap()
     }
 
+    /// A search takes its hash parameters from the index, so it needs one that
+    /// covers no live rows as much as one that covers them all.
+    #[rstest]
+    #[tokio::test]
+    async fn test_search_with_index_that_covers_no_live_rows(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(0..0))], schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::MinHashLsh,
+                Some(INDEX_NAME.into()),
+                &params(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(search_ids(&dataset, 7, 1).await.is_empty());
+
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch(0..20))], schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_ids(&dataset, 7, 1).await, vec![7]);
+
+        // The update moves every indexed row to a fragment the index does not cover.
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("text", "concat('updated ', text)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let text = format!("updated {}", row_text(7));
+        assert_eq!(search_text_ids(&mut updated.scan(), text, 1).await, vec![7]);
+    }
+
+    /// An index that covers no live rows answers only when no other index does.
+    /// It scores every row on the fly, and `fast_search` gets nothing from it.
+    #[tokio::test]
+    async fn test_search_prefers_index_that_covers_live_rows() {
+        let mut dataset = write("memory://", 0..0, 4).await;
+        for (name, rows) in [("unused", 0..20), (INDEX_NAME, 20..24)] {
+            dataset
+                .create_index(
+                    &["text"],
+                    IndexType::MinHashLsh,
+                    Some(name.into()),
+                    &params(),
+                    true,
+                )
+                .await
+                .unwrap();
+            dataset
+                .append(
+                    RecordBatchIterator::new(vec![Ok(batch(rows))], schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let plan = explain(&dataset).await;
+        assert!(plan.contains("MinHashSearch: column=text"), "{plan}");
+        assert_eq!(search_ids(&dataset, 7, 1).await, vec![7]);
+        assert_eq!(search_ids(&dataset, 22, 1).await, vec![22]);
+        assert_eq!(
+            search_text_ids(dataset.scan().fast_search(), row_text(7), 1).await,
+            vec![7]
+        );
+    }
+
     #[tokio::test]
     async fn test_distributed_segments_commit_merge_and_query() {
         let mut dataset = write("memory://", 0..12, 4).await;

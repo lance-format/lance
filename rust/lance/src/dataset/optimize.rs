@@ -111,7 +111,7 @@ pub use runtime::{
 
 use hooks::LanceCompactionHooks;
 
-/// Compacts the files in the dataset without reordering them.
+/// Compacts the files in the dataset.
 ///
 /// By default, this does a few things:
 ///  * Removes deleted rows from fragments.
@@ -125,7 +125,8 @@ use hooks::LanceCompactionHooks;
 /// [`commit_compaction`]). [`CompactionOptions::scope`] limits a run to one
 /// kind of task.
 ///
-/// This method tries to preserve the insertion order of rows in the dataset.
+/// Each rewrite task preserves the relative order of surviving rows. Rewritten
+/// fragments receive new IDs, so compaction can change row order across the dataset.
 ///
 /// If no compaction is needed, this method will not make a new version of the table.
 pub async fn compact_files(
@@ -165,7 +166,7 @@ pub async fn compact_files_with_planner(
         &scope.stages(),
     )
     .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     let metrics = result?;
     scope.finish();
     Ok(metrics)
@@ -194,7 +195,7 @@ pub async fn execute_compaction_plan_with_output_bases(
     let result =
         runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
             .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 
@@ -241,7 +242,7 @@ pub async fn execute_repack_plan_with_output_bases(
     let result =
         runtime::execute_repack_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
             .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 
@@ -312,7 +313,7 @@ pub async fn commit_compaction_with_outcome(
     )
     .await;
     // If a later repack fails, the earlier rewrite can already be published.
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 

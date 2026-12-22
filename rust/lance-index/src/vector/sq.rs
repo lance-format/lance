@@ -9,7 +9,6 @@ use arrow_array::{Array, ArrayRef, FixedSizeListArray, UInt8Array};
 
 use arrow_schema::{DataType, Field};
 use builder::SQBuildParams;
-use itertools::Itertools;
 use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -270,15 +269,195 @@ pub(crate) fn scale_to_u8<T: ArrowFloatType>(values: &[T::Native], bounds: &Rang
         return vec![0; values.len()];
     }
 
-    let range = bounds.end - bounds.start;
+    let type_id = std::any::TypeId::of::<T::Native>();
+    if type_id == std::any::TypeId::of::<f64>() {
+        // SAFETY: `TypeId` equality proves `T::Native` is literally `f64`.
+        let values =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f64>(), values.len()) };
+        return scale_to_u8_f64(values, bounds);
+    }
+    if type_id == std::any::TypeId::of::<f32>() {
+        // SAFETY: `TypeId` equality proves `T::Native` is literally `f32`.
+        let values =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len()) };
+        return scale_to_u8_f32(values, bounds);
+    }
+
+    let start = bounds.start;
+    let range = bounds.end - start;
     values
         .iter()
         .map(|&v| {
             let v = v.to_f64().unwrap();
-            let v = (v - bounds.start) * 255.0 / range;
+            let v = (v - start) * 255.0 / range;
             v as u8 // rust `as` performs saturating cast when casting float to int, so it's safe and expected here
         })
-        .collect_vec()
+        .collect()
+}
+
+fn scale_to_u8_f64(values: &[f64], bounds: &Range<f64>) -> Vec<u8> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { scale_to_u8_f64_neon(values, bounds) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let start = bounds.start;
+        let range = bounds.end - start;
+        values
+            .iter()
+            .map(|&v| ((v - start) * 255.0 / range) as u8)
+            .collect()
+    }
+}
+
+fn scale_to_u8_f32(values: &[f32], bounds: &Range<f64>) -> Vec<u8> {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { scale_to_u8_f32_neon(values, bounds) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let start = bounds.start;
+        let range = bounds.end - start;
+        values
+            .iter()
+            .map(|&v| ((v as f64 - start) * 255.0 / range) as u8)
+            .collect()
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn scale_to_u8_f64_neon(values: &[f64], bounds: &Range<f64>) -> Vec<u8> {
+    use std::arch::aarch64::*;
+
+    let start = bounds.start;
+    let range = bounds.end - start;
+    let n = values.len();
+    let mut out = Vec::<u8>::with_capacity(n);
+
+    // Strictly non-FMA IEEE-754 arithmetic: (v - start) * 255.0 / range.
+    // `fcvtzu` (vcvtq_u64_f64) statically truncates toward zero independent of FPCR.RMode,
+    // mapping NaN and negative values to 0 and saturating values >= 2^64 to u64::MAX.
+    // Unsigned saturating narrows then clamp anything >= 255 to 255, matching `f64 as u8`.
+    let vstart = vdupq_n_f64(start);
+    let v255 = vdupq_n_f64(255.0);
+    let vrange = vdupq_n_f64(range);
+    let dst = out.as_mut_ptr();
+    let src = values.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` guarantees `src[i..i + 8]` and `dst[i..i + 8]` are in bounds
+        // of the input slice and the allocated output vector, respectively.
+        let (a0, a1, a2, a3) = unsafe {
+            let p = src.add(i);
+            (
+                vdivq_f64(vmulq_f64(vsubq_f64(vld1q_f64(p), vstart), v255), vrange),
+                vdivq_f64(
+                    vmulq_f64(vsubq_f64(vld1q_f64(p.add(2)), vstart), v255),
+                    vrange,
+                ),
+                vdivq_f64(
+                    vmulq_f64(vsubq_f64(vld1q_f64(p.add(4)), vstart), v255),
+                    vrange,
+                ),
+                vdivq_f64(
+                    vmulq_f64(vsubq_f64(vld1q_f64(p.add(6)), vstart), v255),
+                    vrange,
+                ),
+            )
+        };
+        let q0 = vqmovn_u32(vcombine_u32(
+            vqmovn_u64(vcvtq_u64_f64(a0)),
+            vqmovn_u64(vcvtq_u64_f64(a1)),
+        ));
+        let q1 = vqmovn_u32(vcombine_u32(
+            vqmovn_u64(vcvtq_u64_f64(a2)),
+            vqmovn_u64(vcvtq_u64_f64(a3)),
+        ));
+        // SAFETY: `i + 8 <= n` guarantees `dst[i..i + 8]` is in bounds and non-overlapping.
+        unsafe { vst1_u8(dst.add(i), vqmovn_u16(vcombine_u16(q0, q1))) };
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n` guarantees both `src.add(i)` and `dst.add(i)` are in bounds.
+        unsafe {
+            let v = *src.add(i);
+            dst.add(i).write(((v - start) * 255.0 / range) as u8);
+        }
+        i += 1;
+    }
+    // SAFETY: Every element in `0..n` has been initialized above, and `out` has capacity `>= n`.
+    unsafe { out.set_len(n) };
+    out
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn scale_to_u8_f32_neon(values: &[f32], bounds: &Range<f64>) -> Vec<u8> {
+    use std::arch::aarch64::*;
+
+    let start = bounds.start;
+    let range = bounds.end - start;
+    let n = values.len();
+    let mut out = Vec::<u8>::with_capacity(n);
+
+    // Widen f32 -> f64 and execute strictly non-FMA `(v - start) * 255.0 / range`
+    // so output is bit-exact with the scalar `f64` reference path.
+    let vstart = vdupq_n_f64(start);
+    let v255 = vdupq_n_f64(255.0);
+    let vrange = vdupq_n_f64(range);
+    let dst = out.as_mut_ptr();
+    let src = values.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n` guarantees `src[i..i + 8]` is in bounds of the input slice.
+        let (f0, f1) = unsafe {
+            let p = src.add(i);
+            (vld1q_f32(p), vld1q_f32(p.add(4)))
+        };
+        let a0 = vdivq_f64(
+            vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(f0)), vstart), v255),
+            vrange,
+        );
+        let a1 = vdivq_f64(
+            vmulq_f64(vsubq_f64(vcvt_high_f64_f32(f0), vstart), v255),
+            vrange,
+        );
+        let a2 = vdivq_f64(
+            vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(f1)), vstart), v255),
+            vrange,
+        );
+        let a3 = vdivq_f64(
+            vmulq_f64(vsubq_f64(vcvt_high_f64_f32(f1), vstart), v255),
+            vrange,
+        );
+        let q0 = vqmovn_u32(vcombine_u32(
+            vqmovn_u64(vcvtq_u64_f64(a0)),
+            vqmovn_u64(vcvtq_u64_f64(a1)),
+        ));
+        let q1 = vqmovn_u32(vcombine_u32(
+            vqmovn_u64(vcvtq_u64_f64(a2)),
+            vqmovn_u64(vcvtq_u64_f64(a3)),
+        ));
+        // SAFETY: `i + 8 <= n` guarantees `dst[i..i + 8]` is in bounds and non-overlapping.
+        unsafe { vst1_u8(dst.add(i), vqmovn_u16(vcombine_u16(q0, q1))) };
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n` guarantees both `src.add(i)` and `dst.add(i)` are in bounds.
+        unsafe {
+            let v = *src.add(i) as f64;
+            dst.add(i).write(((v - start) * 255.0 / range) as u8);
+        }
+        i += 1;
+    }
+    // SAFETY: Every element in `0..n` has been initialized above, and `out` has capacity `>= n`.
+    unsafe { out.set_len(n) };
+    out
 }
 
 #[cfg(test)]
@@ -382,5 +561,160 @@ mod tests {
         };
         let u8_values = scale_to_u8::<Float64Type>(&values, &bounds);
         assert_eq!(u8_values, vec![0, 85, 170, 255, 0]);
+    }
+
+    fn scale_to_u8_oracle<T: ArrowFloatType>(values: &[T::Native], bounds: &Range<f64>) -> Vec<u8> {
+        if bounds.start == bounds.end {
+            return vec![0; values.len()];
+        }
+        let range = bounds.end - bounds.start;
+        values
+            .iter()
+            .map(|&v| {
+                let v = v.to_f64().unwrap();
+                let v = (v - bounds.start) * 255.0 / range;
+                v as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_scale_to_u8_exact_matches_oracle() {
+        let lengths = [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 33, 129];
+        let bounds_list = [
+            0.0..0.0,
+            -1.0..-1.0,
+            0.0..255.0,
+            -1.234_567_89..2.345_678_91,
+            -10.0..-2.5,
+            -1e300..1e300,
+            0.0..1e-30,
+        ];
+
+        // f64 adversarial + random sweep
+        let f64_specials = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            -1e308,
+            1e308,
+            -1e-30,
+            1e-30,
+            0.5,
+            1.5,
+            84.999_999_999_999_99,
+            85.0,
+            85.000_000_000_000_01,
+            254.999_999_999_999_97,
+            255.0,
+            255.5,
+            -1000.0,
+            1000.0,
+        ];
+        for bounds in &bounds_list {
+            assert_eq!(
+                scale_to_u8::<Float64Type>(&f64_specials, bounds),
+                scale_to_u8_oracle::<Float64Type>(&f64_specials, bounds),
+                "f64 specials mismatch for bounds={bounds:?}"
+            );
+            for &len in &lengths {
+                let data: Vec<f64> = (0..len)
+                    .map(|i| {
+                        let t = ((i.wrapping_mul(2654435761) & 0xffff) as f64) / 65535.0;
+                        if bounds.start == bounds.end {
+                            bounds.start + t
+                        } else {
+                            // Span slightly outside [start, end] to exercise saturation too.
+                            let span = bounds.end - bounds.start;
+                            bounds.start + (t * 1.2 - 0.1) * span
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    scale_to_u8::<Float64Type>(&data, bounds),
+                    scale_to_u8_oracle::<Float64Type>(&data, bounds),
+                    "f64 len={len} mismatch for bounds={bounds:?}"
+                );
+            }
+        }
+
+        // f32 adversarial + random sweep
+        let f32_specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0_f32,
+            0.0_f32,
+            -1e30_f32,
+            1e30_f32,
+            -1e-30_f32,
+            1e-30_f32,
+            0.5_f32,
+            1.5_f32,
+            85.0_f32,
+            255.0_f32,
+            255.5_f32,
+            -1000.0_f32,
+            1000.0_f32,
+        ];
+        for bounds in &bounds_list {
+            assert_eq!(
+                scale_to_u8::<Float32Type>(&f32_specials, bounds),
+                scale_to_u8_oracle::<Float32Type>(&f32_specials, bounds),
+                "f32 specials mismatch for bounds={bounds:?}"
+            );
+            for &len in &lengths {
+                let data: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let t = ((i.wrapping_mul(2654435761) & 0xffff) as f64) / 65535.0;
+                        let val = if bounds.start == bounds.end {
+                            bounds.start + t
+                        } else {
+                            let span = bounds.end - bounds.start;
+                            bounds.start + (t * 1.2 - 0.1) * span
+                        };
+                        val as f32
+                    })
+                    .collect();
+                assert_eq!(
+                    scale_to_u8::<Float32Type>(&data, bounds),
+                    scale_to_u8_oracle::<Float32Type>(&data, bounds),
+                    "f32 len={len} mismatch for bounds={bounds:?}"
+                );
+            }
+        }
+
+        // f16 adversarial + random sweep
+        let f16_specials = [
+            f16::NAN,
+            f16::INFINITY,
+            f16::NEG_INFINITY,
+            f16::NEG_ZERO,
+            f16::ZERO,
+            f16::from_f32(-10.0),
+            f16::from_f32(0.5),
+            f16::from_f32(1.5),
+            f16::from_f32(255.0),
+            f16::from_f32(1000.0),
+        ];
+        for bounds in &bounds_list {
+            assert_eq!(
+                scale_to_u8::<Float16Type>(&f16_specials, bounds),
+                scale_to_u8_oracle::<Float16Type>(&f16_specials, bounds),
+                "f16 specials mismatch for bounds={bounds:?}"
+            );
+            for &len in &lengths {
+                let data: Vec<f16> = (0..len)
+                    .map(|i| f16::from_f32((i as f32) * 0.25 - 4.0))
+                    .collect();
+                assert_eq!(
+                    scale_to_u8::<Float16Type>(&data, bounds),
+                    scale_to_u8_oracle::<Float16Type>(&data, bounds),
+                    "f16 len={len} mismatch for bounds={bounds:?}"
+                );
+            }
+        }
     }
 }

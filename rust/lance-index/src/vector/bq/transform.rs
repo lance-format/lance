@@ -181,27 +181,32 @@ impl RQTransformer {
 
 #[doc(hidden)]
 pub struct RabitRawQueryFactors {
+    #[doc(hidden)]
     pub add_factors: Float32Array,
+    #[doc(hidden)]
     pub scale_factors: Float32Array,
+    #[doc(hidden)]
     pub error_factors: Float32Array,
+    #[doc(hidden)]
     pub ex_add_factors: Option<Float32Array>,
+    #[doc(hidden)]
     pub ex_scale_factors: Option<Float32Array>,
 }
 
 pub(crate) struct RabitRowFactors<'c, 'o> {
-    distance_type: DistanceType,
-    norm_square: f32,
-    centroid: &'c [f32],
-    ex_bits: u8,
-    ex_code_bias: f32,
-    binary_res_dot: f32,
-    binary_cent_dot: f32,
-    ex_cent_dot: f32,
-    residual_centroid_dot: f32,
-    add: &'o mut f32,
-    scale: &'o mut f32,
-    error: &'o mut f32,
-    extra: Option<(&'o mut f32, &'o mut f32)>,
+    pub(crate) distance_type: DistanceType,
+    pub(crate) norm_square: f32,
+    pub(crate) centroid: &'c [f32],
+    pub(crate) ex_bits: u8,
+    pub(crate) ex_code_bias: f32,
+    pub(crate) binary_res_dot: f32,
+    pub(crate) binary_cent_dot: f32,
+    pub(crate) ex_cent_dot: f32,
+    pub(crate) residual_centroid_dot: f32,
+    pub(crate) add: &'o mut f32,
+    pub(crate) scale: &'o mut f32,
+    pub(crate) error: &'o mut f32,
+    pub(crate) extra: Option<(&'o mut f32, &'o mut f32)>,
 }
 
 impl RabitRowFactors<'_, '_> {
@@ -611,13 +616,10 @@ mod tests {
     };
 
     #[rstest]
-    #[case::fast_small(RQRotationType::Fast, 8, 16)]
-    #[case::fast_parallel(RQRotationType::Fast, 768, 129)]
-    #[case::matrix(RQRotationType::Matrix, 8, 16)]
+    #[case::fast(RQRotationType::Fast)]
+    #[case::matrix(RQRotationType::Matrix)]
     fn test_fused_quantization_matches_split_pipeline(
         #[case] rotation: RQRotationType,
-        #[case] dim: usize,
-        #[case] num_rows: usize,
         #[values(1, 3, 5, 9)] bits: u8,
         #[values(DistanceType::L2, DistanceType::Dot)] distance: DistanceType,
         #[values(
@@ -625,6 +627,34 @@ mod tests {
             arrow_schema::DataType::Float32,
             arrow_schema::DataType::Float64
         )]
+        value_type: arrow_schema::DataType,
+    ) {
+        assert_fused_quantization_matches_split_pipeline(
+            rotation, 8, 16, bits, distance, value_type,
+        );
+    }
+
+    /// Enough rows that each rayon job quantizes several, reusing its rotation
+    /// and ex-code scratch across them. Value type and metric are handled per
+    /// row, so the small cases cover them.
+    #[rstest]
+    fn test_fused_quantization_matches_split_pipeline_in_parallel(#[values(1, 9)] bits: u8) {
+        assert_fused_quantization_matches_split_pipeline(
+            RQRotationType::Fast,
+            768,
+            129,
+            bits,
+            DistanceType::L2,
+            arrow_schema::DataType::Float32,
+        );
+    }
+
+    fn assert_fused_quantization_matches_split_pipeline(
+        rotation: RQRotationType,
+        dim: usize,
+        num_rows: usize,
+        bits: u8,
+        distance: DistanceType,
         value_type: arrow_schema::DataType,
     ) {
         let rq = match value_type {

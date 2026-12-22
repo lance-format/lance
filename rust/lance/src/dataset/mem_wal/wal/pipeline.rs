@@ -892,6 +892,16 @@ pub struct WalFlushLoop {
     max_observed_in_flight_puts: Option<Arc<AtomicUsize>>,
 }
 
+impl Drop for WalFlushLoop {
+    fn drop(&mut self) {
+        // Graceful shutdown drains Stage 1. If the coordinator is cancelled
+        // first, the active task can still be waiting on a Blob pack upload.
+        if let Some(handle) = &self.stage1 {
+            handle.abort();
+        }
+    }
+}
+
 impl WalFlushLoop {
     #[allow(clippy::too_many_arguments)]
     pub fn new(

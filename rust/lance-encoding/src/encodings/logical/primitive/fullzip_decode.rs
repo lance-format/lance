@@ -524,27 +524,65 @@ impl FullZipScheduler {
         data_buf_position: u64,
         data_buf_size: u64,
     ) -> Result<Vec<Range<u64>>> {
-        ranges
-            .iter()
-            .map(|r| {
-                let start_offset = (r.start * bytes_per_value) as usize;
-                let end_offset = (r.end * bytes_per_value) as usize;
+        let width = usize::try_from(bytes_per_value).map_err(|_| {
+            Error::corrupt_file_named(
+                "full_zip_layout",
+                format!("repetition index entry width {bytes_per_value} does not fit in memory"),
+            )
+        })?;
+        if width == 0 {
+            return Err(Error::corrupt_file_named(
+                "full_zip_layout",
+                "repetition index entry width is zero",
+            ));
+        }
+        // The index buffer is file content: offsets are bounds-checked before slicing so
+        // a truncated index is reported as a corrupt file instead of panicking.
+        let entry = |value: u64, label: &str| -> Result<u64> {
+            let start = value
+                .checked_mul(bytes_per_value)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!("repetition index {label} offset {value} overflows"),
+                    )
+                })?;
+            let end = start
+                .checked_add(width)
+                .filter(|end| *end <= buffer.len())
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!(
+                            "repetition index {label} offset {value} with a {width}-byte entry \
+                             exceeds the {}-byte index",
+                            buffer.len()
+                        ),
+                    )
+                })?;
+            ByteUnpacker::new(buffer[start..end].iter().copied(), width)
+                .next()
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!("repetition index {label} entry {value} is empty"),
+                    )
+                })
+        };
 
-                let start_slice = &buffer[start_offset..start_offset + bytes_per_value as usize];
-                let start_val =
-                    ByteUnpacker::new(start_slice.iter().copied(), bytes_per_value as usize)
-                        .next()
-                        .unwrap();
-
-                let end_slice = &buffer[end_offset..end_offset + bytes_per_value as usize];
-                let end_val =
-                    ByteUnpacker::new(end_slice.iter().copied(), bytes_per_value as usize)
-                        .next()
-                        .unwrap();
-
-                Self::checked_rep_byte_range(start_val, end_val, data_buf_position, data_buf_size)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let start_val = entry(r.start, "start")?;
+            let end_val = entry(r.end, "end")?;
+            out.push(Self::checked_rep_byte_range(
+                start_val,
+                end_val,
+                data_buf_position,
+                data_buf_size,
+            )?);
+        }
+        Ok(out)
     }
 
     /// Computes the ranges in the repetition index that need to be loaded
@@ -678,25 +716,54 @@ impl FullZipScheduler {
         Ok(coalesced)
     }
 
+    /// Returns the required row-group alignment for sharding this page, or
+    /// `None` if an enclosing non-list ancestor is unaccounted for or the
+    /// enclosing fixed-size-list dimension product overflowed.
+    fn shard_row_alignment(&self, context: super::PageSchedulingContext<'_>) -> Option<u64> {
+        let non_list_ancestors = self
+            .details
+            .def_meaning
+            .iter()
+            .skip(1)
+            .filter(|layer| !layer.is_list())
+            .count();
+        if non_list_ancestors != context.struct_depth.saturating_add(context.fsl_depth) {
+            return None;
+        }
+        context.row_group_size.filter(|&size| size > 0)
+    }
+
     /// Splits `ranges` into the rows each task loads.
     ///
     /// A page larger than `split_threshold_bytes` is loaded about `load_bytes`
     /// per task, so a scan holds the rows being decoded rather than the whole
     /// page. Tasks are sized by the page's mean row size: row counts are fixed
-    /// before any repetition index is read.
+    /// before any repetition index is read. When `row_alignment` is greater
+    /// than 1, each shard size is rounded down to a multiple of `row_alignment`
+    /// when a full parent fits. Larger parents span multiple loads so their
+    /// dimensions cannot inflate the read target.
     fn load_groups_with_policy(
         &self,
         ranges: &[Range<u64>],
         load_bytes: u64,
         split_threshold_bytes: u64,
+        row_alignment: Option<u64>,
     ) -> Vec<Vec<Range<u64>>> {
+        let Some(row_alignment) = row_alignment.filter(|&a| a > 0) else {
+            return vec![ranges.to_vec()];
+        };
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        let rows_per_load = u64::try_from(
+        let raw_rows_per_load = u64::try_from(
             u128::from(self.rows_in_page).saturating_mul(u128::from(load_bytes))
                 / u128::from(self.data_buf_size.max(1)),
         )
         .unwrap_or(u64::MAX)
         .max(1);
+        let rows_per_load = if raw_rows_per_load < row_alignment {
+            raw_rows_per_load
+        } else {
+            raw_rows_per_load - raw_rows_per_load % row_alignment
+        };
         if self.data_buf_size <= split_threshold_bytes || num_rows <= rows_per_load {
             return vec![ranges.to_vec()];
         }
@@ -706,7 +773,9 @@ impl FullZipScheduler {
         for range in ranges {
             let mut start = range.start;
             while start < range.end {
-                let end = range.end.min(start + rows_per_load - group_rows);
+                let end = range
+                    .end
+                    .min(start.saturating_add(rows_per_load - group_rows));
                 group.push(start..end);
                 group_rows += end - start;
                 start = end;
@@ -723,6 +792,7 @@ impl FullZipScheduler {
     }
 
     /// Schedules ranges in the presence of a repetition index
+    #[allow(clippy::too_many_arguments)]
     fn schedule_ranges_rep(
         &self,
         ranges: &[Range<u64>],
@@ -731,6 +801,7 @@ impl FullZipScheduler {
         tile_fill_budget: Option<&Arc<AtomicU64>>,
         allow_full_buffer: bool,
         allow_lazy_sharding: bool,
+        row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let memory_limit = allow_lazy_sharding
             .then(cached_cgroup_memory_limit_bytes)
@@ -743,6 +814,7 @@ impl FullZipScheduler {
             allow_full_buffer,
             allow_lazy_sharding,
             memory_limit,
+            row_alignment,
         )
     }
 
@@ -756,6 +828,7 @@ impl FullZipScheduler {
         allow_full_buffer: bool,
         allow_lazy_sharding: bool,
         memory_limit: Option<u64>,
+        row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let lazy_eligible = allow_lazy_sharding
             && self.value_tile_cache.is_none()
@@ -765,7 +838,8 @@ impl FullZipScheduler {
         } else {
             (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES)
         };
-        let groups = self.load_groups_with_policy(ranges, load_bytes, split_threshold_bytes);
+        let groups =
+            self.load_groups_with_policy(ranges, load_bytes, split_threshold_bytes, row_alignment);
         if !lazy_eligible || groups.len() <= 1 {
             return groups
                 .iter()
@@ -1021,6 +1095,7 @@ impl FullZipScheduler {
         if let Some(projection) = &self.structural_projection {
             return self.schedule_list_structure(ranges, io, projection.clone());
         }
+        let row_alignment = self.shard_row_alignment(Default::default());
         if let Some(rep_index) = self.rep_index {
             self.schedule_ranges_rep(
                 ranges,
@@ -1029,9 +1104,16 @@ impl FullZipScheduler {
                 tile_fill_budget,
                 allow_full_buffer,
                 /*allow_lazy_sharding=*/ false,
+                row_alignment,
             )
         } else {
-            self.schedule_ranges_simple(ranges, io, tile_fill_budget, allow_full_buffer)
+            self.schedule_ranges_simple(
+                ranges,
+                io,
+                tile_fill_budget,
+                allow_full_buffer,
+                row_alignment,
+            )
         }
     }
 
@@ -1104,6 +1186,7 @@ impl FullZipScheduler {
         io: &Arc<dyn EncodingsIo>,
         tile_fill_budget: Option<&Arc<AtomicU64>>,
         allow_full_buffer: bool,
+        row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let (load_bytes, split_threshold_bytes) =
             simple_page_load_policy(cached_cgroup_memory_limit_bytes());
@@ -1114,9 +1197,11 @@ impl FullZipScheduler {
             split_threshold_bytes,
             tile_fill_budget,
             allow_full_buffer,
+            row_alignment,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn schedule_ranges_simple_with_policy(
         &self,
         ranges: &[Range<u64>],
@@ -1125,6 +1210,7 @@ impl FullZipScheduler {
         split_threshold_bytes: u64,
         tile_fill_budget: Option<&Arc<AtomicU64>>,
         allow_full_buffer: bool,
+        row_alignment: Option<u64>,
     ) -> Result<Vec<PageLoadTask>> {
         let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
             unreachable!()
@@ -1159,7 +1245,7 @@ impl FullZipScheduler {
         }
 
         let groups = if self.allow_simple_sharding {
-            self.load_groups_with_policy(ranges, load_bytes, split_threshold_bytes)
+            self.load_groups_with_policy(ranges, load_bytes, split_threshold_bytes, row_alignment)
         } else {
             vec![ranges.to_vec()]
         };
@@ -1470,6 +1556,7 @@ impl StructuralPageScheduler for FullZipScheduler {
         if let Some(projection) = &self.structural_projection {
             return self.schedule_list_structure(ranges, io, projection.clone());
         }
+        let row_alignment = self.shard_row_alignment(context);
         if let Some(rep_index) = self.rep_index {
             self.schedule_ranges_rep(
                 ranges,
@@ -1478,9 +1565,10 @@ impl StructuralPageScheduler for FullZipScheduler {
                 tile_fill_budget,
                 false,
                 /*allow_lazy_sharding=*/ true,
+                row_alignment,
             )
         } else {
-            self.schedule_ranges_simple(ranges, io, tile_fill_budget, false)
+            self.schedule_ranges_simple(ranges, io, tile_fill_budget, false, row_alignment)
         }
     }
 }
@@ -4284,7 +4372,15 @@ pub(super) mod tests {
         let (io, scheduler, rep_index) = rep_indexed_page(data_size);
         let io_dyn: Arc<dyn crate::EncodingsIo> = io.clone();
         let tasks = scheduler
-            .schedule_ranges_rep(&[0..REP_PAGE_ROWS], &io_dyn, rep_index, None, false, false)
+            .schedule_ranges_rep(
+                &[0..REP_PAGE_ROWS],
+                &io_dyn,
+                rep_index,
+                None,
+                false,
+                false,
+                Some(1),
+            )
             .unwrap();
 
         let requests = io.requests();
@@ -4311,7 +4407,15 @@ pub(super) mod tests {
         let (io, scheduler, rep_index) = rep_indexed_page(data_size);
         let io_dyn: Arc<dyn crate::EncodingsIo> = io.clone();
         let tasks = scheduler
-            .schedule_ranges_rep(&[0..REP_PAGE_ROWS], &io_dyn, rep_index, None, false, false)
+            .schedule_ranges_rep(
+                &[0..REP_PAGE_ROWS],
+                &io_dyn,
+                rep_index,
+                None,
+                false,
+                false,
+                Some(1),
+            )
             .unwrap();
 
         assert_eq!(
@@ -4336,7 +4440,7 @@ pub(super) mod tests {
         let mut ranges = (0..40).map(|row| row * 2..row * 2 + 1).collect::<Vec<_>>();
         ranges.push(80..90);
         let tasks = scheduler
-            .schedule_ranges_rep(&ranges, &io_dyn, rep_index, None, false, false)
+            .schedule_ranges_rep(&ranges, &io_dyn, rep_index, None, false, false, Some(1))
             .unwrap();
 
         assert_eq!(
@@ -4458,7 +4562,15 @@ pub(super) mod tests {
         // Disabled sharding (sparse/dictionary/blob) keeps one eager non-bypass request.
         let non_sharded = make_scheduler(false);
         let tasks = non_sharded
-            .schedule_ranges_simple_with_policy(&[0..rows_in_page], &io_dyn, 16, 16, None, false)
+            .schedule_ranges_simple_with_policy(
+                &[0..rows_in_page],
+                &io_dyn,
+                16,
+                16,
+                None,
+                false,
+                Some(1),
+            )
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(events.lock().unwrap().len(), 1);
@@ -4471,7 +4583,15 @@ pub(super) mod tests {
         // and unchanged page priority when polled.
         let sharded = make_scheduler(true);
         let mut tasks = sharded
-            .schedule_ranges_simple_with_policy(&[0..rows_in_page], &io_dyn, 16, 16, None, false)
+            .schedule_ranges_simple_with_policy(
+                &[0..rows_in_page],
+                &io_dyn,
+                16,
+                16,
+                None,
+                false,
+                Some(1),
+            )
             .unwrap();
         assert_eq!(
             tasks.iter().map(|t| t.num_rows).collect::<Vec<_>>(),
@@ -5449,7 +5569,15 @@ pub(super) mod tests {
         // First point read loads Buffer 0 small page once; next 3 reads hit RAM.
         for row in [0_u64, 17, 50, 99] {
             let tasks = scheduler
-                .schedule_ranges_rep(&[row..row + 1], &io_dyn, rep_index, None, false, false)
+                .schedule_ranges_rep(
+                    &[row..row + 1],
+                    &io_dyn,
+                    rep_index,
+                    None,
+                    false,
+                    false,
+                    Some(1),
+                )
                 .unwrap();
             assert_eq!(tasks.len(), 1);
             let _ = tasks.into_iter().next().unwrap().decoder_fut.await.unwrap();
@@ -5580,6 +5708,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert_eq!(tasks.len(), 4);
@@ -5610,6 +5739,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(4 * 1024 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert!(eager_tasks.len() > 1);
@@ -5638,6 +5768,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert_eq!(tasks.len(), 1);
@@ -5664,6 +5795,7 @@ pub(super) mod tests {
                     false,
                     true,
                     Some(256 * 1024 * 1024),
+                    Some(1),
                 )
                 .is_err()
         );
@@ -5683,6 +5815,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert!(tasks.into_iter().next().unwrap().decoder_fut.await.is_err());
@@ -5702,6 +5835,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert_eq!(tiled_tasks.len(), 1, "tile-cached page must not lazy-shard");
@@ -5824,6 +5958,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert_eq!(tasks.len(), 3);
@@ -5935,6 +6070,7 @@ pub(super) mod tests {
                 false,
                 true,
                 Some(256 * 1024 * 1024),
+                Some(1),
             )
             .unwrap();
         assert!(tasks.len() > 1);
@@ -5948,5 +6084,284 @@ pub(super) mod tests {
         assert_eq!(reqs.iter().sum::<u64>(), data_size);
         // Cluster in shard 0 exceeds mean target (4 MiB) while staying strictly below whole page.
         assert!(reqs[0] > 4 * 1024 * 1024 && reqs[0] < data_size);
+    }
+
+    #[test]
+    fn test_fullzip_fsl_shard_alignment_through_scheduler_tree() {
+        use crate::decoder::{FilterExpression, SchedulerContext, StructuralFieldScheduler};
+        use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler;
+        use crate::encodings::logical::list::StructuralListScheduler;
+        use crate::encodings::logical::r#struct::StructuralStructScheduler;
+        use crate::repdef::DefinitionInterpretation::{
+            AllValidItem, NullableAndEmptyableList, NullableItem,
+        };
+        use arrow_schema::{DataType, Field as ArrowField, Fields};
+
+        #[derive(Debug)]
+        struct WideFixedDecompressor(u64);
+
+        impl FixedPerValueDecompressor for WideFixedDecompressor {
+            fn decompress(
+                &self,
+                _data: FixedWidthDataBlock,
+                _num_rows: u64,
+            ) -> crate::Result<DataBlock> {
+                unimplemented!("Scheduling-only test decompressor")
+            }
+
+            fn bits_per_value(&self) -> u64 {
+                self.0 * 8
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingRangesIo {
+            requests: std::sync::Mutex<Vec<Vec<std::ops::Range<u64>>>>,
+        }
+
+        impl crate::EncodingsIo for RecordingRangesIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<std::ops::Range<u64>>,
+                _priority: u64,
+            ) -> futures::future::BoxFuture<'static, crate::Result<Vec<bytes::Bytes>>> {
+                use futures::FutureExt;
+                self.requests.lock().unwrap().push(ranges);
+                std::future::ready(Ok(Vec::new())).boxed()
+            }
+        }
+
+        let make_fixed_page = |rows_in_page: u64,
+                               bytes_per_value: u64,
+                               def_meaning: Arc<[crate::repdef::DefinitionInterpretation]>,
+                               bits_def: u8| {
+            let cw_bytes = u64::from(bits_def > 0);
+            FullZipScheduler {
+                data_buf_position: 0,
+                data_buf_size: rows_in_page * (bytes_per_value + cw_bytes),
+                rep_index: None,
+                priority: 0,
+                rows_in_page,
+                bits_per_offset: 32,
+                details: Arc::new(FullZipDecodeDetails {
+                    value_decompressor: PerValueDecompressor::Fixed(Arc::new(
+                        WideFixedDecompressor(bytes_per_value),
+                    )),
+                    max_rep: 0,
+                    max_visible_def: crate::repdef::max_visible_level(&def_meaning),
+                    def_meaning,
+                    ctrl_word_parser: crate::repdef::ControlWordParser::new(0, bits_def),
+                    is_padded: false,
+                }),
+                cached_state: None,
+                cache_policy: super::ZippedCachePolicy::None,
+                allow_simple_sharding: true,
+                structural_projection: None,
+                structural_cache: None,
+                value_tile_cache: None,
+                in_flight_tiles: Default::default(),
+            }
+        };
+
+        let make_struct = |child: Box<dyn StructuralFieldScheduler>, name: &str| {
+            let fields = Fields::from(vec![ArrowField::new(name, DataType::Binary, false)]);
+            StructuralStructScheduler::new(vec![child], fields)
+        };
+        let drain_root = |root: &StructuralStructScheduler,
+                          ranges: &[std::ops::Range<u64>]|
+         -> (Vec<u64>, Vec<Vec<std::ops::Range<u64>>>) {
+            let io = Arc::new(RecordingRangesIo::default());
+            let mut ctx = SchedulerContext::new(io.clone(), Arc::new(LanceCache::no_cache()));
+            let mut job = root
+                .schedule_ranges(ranges, &FilterExpression::no_filter())
+                .unwrap();
+            let mut lines = Vec::new();
+            loop {
+                let next = job.schedule_next(&mut ctx).unwrap();
+                if next.is_empty() {
+                    break;
+                }
+                lines.extend(next);
+            }
+            ctx.flush_io();
+            let rows = lines.iter().map(|l| l.rows_scheduled).collect();
+            let reqs = io.requests.lock().unwrap().clone();
+            (rows, reqs)
+        };
+
+        let memory_limit = super::cached_cgroup_memory_limit_bytes();
+        let (load_bytes, _) = super::simple_page_load_policy(memory_limit);
+        // Check the first request even when the worker cannot fit a whole parent.
+        let first_children = |width: u64, dimension: u64| (load_bytes / width).clamp(1, dimension);
+        // 1) Single nullable FSL(D=3).
+        let def_single: Arc<[_]> = Arc::from([AllValidItem, AllValidItem, NullableItem]);
+        let leaf = super::super::StructuralPrimitiveFieldScheduler::from_test_pages([(
+            0..12,
+            make_fixed_page(12, 6_000_000, def_single.clone(), 1),
+        )]);
+        let inner = Box::new(make_struct(Box::new(leaf), "payload"));
+        let fsl = Box::new(StructuralFixedSizeListScheduler::new(inner, 3));
+        let root = make_struct(fsl, "fsl");
+        let (rows, reqs) = drain_root(&root, &[0..4]);
+        assert_eq!(rows, vec![1, 1, 1, 1]);
+        assert_eq!(reqs.len(), 1, "only shard 0 should submit eagerly");
+        let shard0_bytes: u64 = reqs[0].iter().map(|r| r.end - r.start).sum();
+        assert_eq!(shard0_bytes, first_children(6_000_001, 3) * 6_000_001);
+
+        // 2) A parent wider than the read target must span multiple shards.
+        let page = make_fixed_page(6, 16_000_000, def_single.clone(), 1);
+        let (target, threshold) = super::simple_page_load_policy(Some(256 * 1024 * 1024));
+        let groups = page.load_groups_with_policy(&[0..6], target, threshold, Some(3));
+        assert_eq!(groups.len(), 6);
+        assert_eq!(groups[0], vec![0..1]);
+        let leaf = super::super::StructuralPrimitiveFieldScheduler::from_test_pages([(0..6, page)]);
+        let root = make_struct(
+            Box::new(StructuralFixedSizeListScheduler::new(
+                Box::new(make_struct(Box::new(leaf), "payload")),
+                3,
+            )),
+            "fsl",
+        );
+        let (rows, reqs) = drain_root(&root, &[0..2]);
+        assert_eq!(rows, vec![1, 1]);
+        let shard0_bytes: u64 = reqs[0].iter().map(|r| r.end - r.start).sum();
+        assert_eq!(shard0_bytes, first_children(16_000_001, 3) * 16_000_001);
+
+        // 3) Disjoint take ranges [0..2, 3..6] fit one or two parents per shard.
+        let leaf = super::super::StructuralPrimitiveFieldScheduler::from_test_pages([(
+            0..18,
+            make_fixed_page(18, 4_000_000, def_single, 1),
+        )]);
+        let root = make_struct(
+            Box::new(StructuralFixedSizeListScheduler::new(
+                Box::new(make_struct(Box::new(leaf), "payload")),
+                3,
+            )),
+            "fsl",
+        );
+        let (rows, reqs) = drain_root(&root, &[0..2, 3..6]);
+        if load_bytes >= 6 * 4_000_001 {
+            assert_eq!(rows, vec![2, 2, 1]);
+            assert_eq!(reqs[0], vec![0..6 * 4_000_001]);
+        } else {
+            assert_eq!(rows, vec![1, 1, 1, 1, 1]);
+            assert_eq!(reqs[0], vec![0..first_children(4_000_001, 3) * 4_000_001]);
+        }
+
+        // 4) Nested FSL<Struct<FSL<Struct, 2>>, 3>: raw = 11 aligns down to M = 6 (1 outer row/shard).
+        let def_nested: Arc<[_]> = Arc::from([
+            AllValidItem,
+            AllValidItem,
+            NullableItem,
+            AllValidItem,
+            NullableItem,
+        ]);
+        let leaf = super::super::StructuralPrimitiveFieldScheduler::from_test_pages([(
+            0..24,
+            make_fixed_page(24, 3_000_000, def_nested, 2),
+        )]);
+        let inner_fsl = StructuralFixedSizeListScheduler::new(
+            Box::new(make_struct(Box::new(leaf), "payload")),
+            2,
+        );
+        let outer_fsl = StructuralFixedSizeListScheduler::new(
+            Box::new(make_struct(Box::new(inner_fsl), "inner")),
+            3,
+        );
+        let root = make_struct(Box::new(outer_fsl), "outer");
+        let (rows, reqs) = drain_root(&root, &[0..4]);
+        assert_eq!(rows, vec![1, 1, 1, 1]);
+        assert_eq!(reqs[0], vec![0..first_children(3_000_001, 6) * 3_000_001]);
+
+        // 5) List<FSL<Struct, 3>> with rep_index: raw = 5 aligns down to 3 child rows per request.
+        let def_list_fsl: Arc<[_]> = Arc::from([
+            AllValidItem,
+            AllValidItem,
+            NullableItem,
+            NullableAndEmptyableList,
+        ]);
+        let rep_index = FullZipRepIndexDetails {
+            buf_position: 1024,
+            bytes_per_value: 4,
+        };
+        let rep_page = FullZipScheduler {
+            data_buf_position: 0,
+            data_buf_size: 72_000_000,
+            rep_index: Some(rep_index),
+            priority: 0,
+            rows_in_page: 12,
+            bits_per_offset: 32,
+            details: Arc::new(FullZipDecodeDetails {
+                value_decompressor: PerValueDecompressor::Fixed(Arc::new(UnusedFixedDecompressor)),
+                max_rep: 1,
+                max_visible_def: crate::repdef::max_visible_level(&def_list_fsl),
+                def_meaning: def_list_fsl,
+                ctrl_word_parser: crate::repdef::ControlWordParser::new(1, 2),
+                is_padded: false,
+            }),
+            cached_state: None,
+            cache_policy: super::ZippedCachePolicy::None,
+            allow_simple_sharding: true,
+            structural_projection: None,
+            structural_cache: None,
+            value_tile_cache: None,
+            in_flight_tiles: Default::default(),
+        };
+        let leaf =
+            super::super::StructuralPrimitiveFieldScheduler::from_test_pages([(0..12, rep_page)]);
+        let list_fsl =
+            StructuralListScheduler::new(Box::new(StructuralFixedSizeListScheduler::new(
+                Box::new(make_struct(Box::new(leaf), "payload")),
+                3,
+            )));
+        let root = make_struct(Box::new(list_fsl), "items");
+        let (rows, reqs) = drain_root(&root, &[0..4]);
+        assert_eq!(rows, vec![1, 1, 1, 1]);
+        assert_eq!(reqs.len(), 1);
+        // Constrained workers submit only the first shard eagerly. Each
+        // submitted shard reads the two endpoint entries of its rep index.
+        let endpoints = [
+            1024..1028,
+            1036..1040,
+            1036..1040,
+            1048..1052,
+            1048..1052,
+            1060..1064,
+            1060..1064,
+            1072..1076,
+        ];
+        if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
+            let end = 1024 + 4 * first_children(6_000_000, 3);
+            assert_eq!(reqs[0], vec![1024..1028, end..end + 4]);
+        } else {
+            assert_eq!(reqs[0], endpoints);
+        }
+
+        // 6) Direct schedule_ranges with an unaccounted non-list ancestor falls back to 1 group.
+        let unaligned_page =
+            make_fixed_page(12, 6_000_000, Arc::from([AllValidItem, NullableItem]), 1);
+        let io_dyn: Arc<dyn crate::EncodingsIo> = Arc::new(RecordingRangesIo::default());
+        let tasks = unaligned_page.schedule_ranges(&[0..12], &io_dyn).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].num_rows, 12);
+    }
+
+    #[rstest]
+    #[case::past_buffer(3, 4)]
+    #[case::overflow(u64::MAX, 8)]
+    fn cached_rep_index_offsets_are_bounds_checked(
+        #[case] offset: u64,
+        #[case] bytes_per_value: u64,
+    ) {
+        let buffer = LanceBuffer::from(vec![0u8; 8]);
+        let error = FullZipScheduler::extract_byte_ranges_from_cached(
+            &buffer,
+            &[offset..offset],
+            bytes_per_value,
+            0,
+            64,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     }
 }

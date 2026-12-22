@@ -1441,7 +1441,7 @@ fn column_path(schema: &LanceSchema, index_name: &str, field_id: i32) -> Result<
 /// is a set the writer can open. [`InitializeMemWalBuilder::execute`] runs it
 /// before committing; it is public so a caller inferring a set can ask the same
 /// question first. A type url alone cannot decide this: a plugin also checks
-/// the column, as HNSW needs a `FixedSizeList<Float32>` one.
+/// the column. HNSW accepts `FixedSizeList<Float16>` and `FixedSizeList<Float32>`.
 ///
 /// All-or-nothing: it reports the first index it cannot maintain rather than
 /// returning a usable subset, so a caller inferring a set surfaces the error
@@ -1518,11 +1518,117 @@ mod tests {
     };
     use lance_table::format::IndexMetadata;
     use rstest::rstest;
+    use std::sync::Mutex;
     use std::time::Duration;
+    use tracing_subscriber::prelude::*;
 
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::session::Session;
+
+    mod clone;
+
+    type StatsFields = HashMap<&'static str, String>;
+
+    #[derive(Clone, Default)]
+    struct StatsEvents(Arc<Mutex<Vec<StatsFields>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatsEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let fields = event.metadata().fields();
+            if fields.field("put_throughput").is_some()
+                || fields.field("backpressure_active_count").is_some()
+            {
+                let mut values = HashMap::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        values.insert(field.name(), format!("{value:?}"));
+                    },
+                );
+                self.0.lock().unwrap().push(values);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::default(None, Some(Duration::from_secs(60)))]
+    #[case::custom(Some(Some(Duration::from_millis(25))), Some(Duration::from_millis(25)))]
+    #[case::disabled(Some(None), None)]
+    #[case::zero(Some(Some(Duration::ZERO)), None)]
+    #[case::far_future(Some(Some(Duration::MAX)), None)]
+    #[tokio::test(start_paused = true)]
+    async fn periodic_writer_stats(
+        #[case] configured: Option<Option<Duration>>,
+        #[case] expected: Option<Duration>,
+        #[values(true, false)] enable_memtable: bool,
+    ) {
+        let mut dataset = id_v_dataset("memory://", &[1]).await;
+        dataset.initialize_mem_wal().execute().await.unwrap();
+        let events = StatsEvents::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+        let shard = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer_builder(shard)
+            .with_options(WriterOptions {
+                enable_memtable: Some(enable_memtable),
+                durable_write: Some(false),
+                stats_log_interval: configured,
+                ..Default::default()
+            })
+            .open()
+            .await
+            .unwrap();
+        let writer = Arc::new(writer);
+        let shared = writer.clone();
+        shared
+            .put(vec![id_v_batch(&id_v_schema(), &[2])])
+            .await
+            .unwrap();
+        drop(shared);
+        tokio::task::yield_now().await;
+
+        let period = expected.unwrap_or(Duration::from_secs(60));
+        tokio::time::advance(period - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(events.0.lock().unwrap().is_empty(), "premature stats");
+        for step in [Duration::from_millis(1), period] {
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+            let samples = std::mem::take(&mut *events.0.lock().unwrap());
+            if expected.is_some() {
+                let [summary, pressure] = samples.as_slice() else {
+                    panic!("expected one stats sample for shard {shard}, got {samples:?}");
+                };
+                assert_eq!(summary["prefix"], format!("{:?}", shard.to_string()));
+                assert_eq!(summary["put_count"], "1");
+                assert!(summary.contains_key("wal_flush_count"));
+                assert!(summary.contains_key("memtable_flush_count"));
+                assert_eq!(pressure["prefix"], summary["prefix"]);
+                assert_eq!(pressure["backpressure_active_count"], "0");
+                assert!(pressure.contains_key("active_bytes"));
+            } else {
+                assert!(samples.is_empty());
+            }
+        }
+
+        // A stats handle can outlive both explicit close and the final writer owner.
+        let stats = writer.stats_handle();
+        if configured.is_none() || expected.is_none() {
+            Arc::into_inner(writer).unwrap().close().await.unwrap();
+        } else {
+            drop(writer);
+        }
+        let before = events.0.lock().unwrap().len();
+        tokio::time::advance(period * 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(events.0.lock().unwrap().len(), before);
+        assert_eq!(stats.snapshot().put_count, 1);
+    }
 
     #[tokio::test]
     async fn unversioned_writer_settings_require_opt_in() {
@@ -1737,7 +1843,9 @@ mod tests {
     async fn dataset_with_vector_index(uri: &str, item_type: DataType) -> Dataset {
         use crate::index::vector::VectorIndexParams;
         use arrow_array::ArrayRef;
-        use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, Float64Builder};
+        use arrow_array::builder::{
+            FixedSizeListBuilder, Float16Builder, Float32Builder, Float64Builder,
+        };
         use lance_linalg::distance::DistanceType;
 
         const ROWS: i32 = 256;
@@ -1753,6 +1861,18 @@ mod tests {
         ]));
 
         let vectors: ArrayRef = match item_type {
+            DataType::Float16 => {
+                let mut builder = FixedSizeListBuilder::new(Float16Builder::new(), DIM);
+                for row in 0..ROWS {
+                    for d in 0..DIM {
+                        builder
+                            .values()
+                            .append_value(half::f16::from_f32((row * DIM + d) as f32));
+                    }
+                    builder.append(true);
+                }
+                Arc::new(builder.finish())
+            }
             DataType::Float32 => {
                 let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
                 for row in 0..ROWS {
@@ -1883,10 +2003,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_validate_maintained_indexes_rejects_non_f32_vector_column() {
+    async fn test_validate_maintained_indexes_rejects_f64_vector_column() {
         // A `FixedSizeList<Float64>` vector index is a valid durable index whose
-        // type url resolves to `Hnsw` like any other, but the memtable HNSW needs
-        // Float32 — so committing it would leave the table unwritable.
+        // type url resolves to `Hnsw` like any other, but the memtable HNSW only
+        // accepts Float16 and Float32.
         let tmp = tempfile::tempdir().unwrap();
         let uri = format!("{}/base", tmp.path().to_str().unwrap());
         let dataset = dataset_with_vector_index(&uri, DataType::Float64).await;
@@ -1917,15 +2037,30 @@ mod tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_validate_maintained_indexes_accepts_f32_vector_column() {
-        let tmp = tempfile::tempdir().unwrap();
-        let uri = format!("{}/base", tmp.path().to_str().unwrap());
-        let dataset = dataset_with_vector_index(&uri, DataType::Float32).await;
-
+    async fn test_maintain_float_vector_index(
+        #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+        #[values(false, true)] maintain_all: bool,
+    ) {
+        let mut dataset = dataset_with_vector_index("memory://", element_type).await;
         validate_maintained_indexes(&dataset, &["vector_idx".to_string()])
             .await
-            .expect("a Float32 vector column is maintainable");
+            .unwrap();
+        let mut builder = dataset.initialize_mem_wal().unsharded();
+        if !maintain_all {
+            builder = builder.maintained_indexes(["vector_idx"]);
+        }
+        builder.execute().await.unwrap();
+        let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
+        let config = ShardWriterConfig::new_with_registry(Uuid::nil(), MemIndexRegistry::default());
+        let specs =
+            maintained_index_specs(&dataset, &details, &config, IndexResolution::Initialize)
+                .await
+                .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "vector_idx");
+        assert_eq!(specs[0].plugin.name(), "Hnsw");
     }
 
     /// An index that covers nothing is maintainable: its recorded details
@@ -3512,7 +3647,10 @@ mod tests {
     }
 
     async fn read_latest(uri: &str) -> Vec<(i32, i32)> {
-        let reader = Arc::new(Dataset::open(uri).await.unwrap());
+        read_lsm(Arc::new(Dataset::open(uri).await.unwrap())).await
+    }
+
+    async fn read_lsm(reader: Arc<Dataset>) -> Vec<(i32, i32)> {
         let batches: Vec<RecordBatch> = LsmScanner::latest(reader)
             .await
             .unwrap()

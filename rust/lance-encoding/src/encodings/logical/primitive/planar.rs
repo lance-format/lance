@@ -228,7 +228,8 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                     continue;
                 }
                 let start = (page.row_number - row_number) as usize;
-                let rows = normalized.slice_rows(start..start + page.num_rows as usize);
+                let num_top_level_rows = page.num_rows / normalized.page_rows_per_row();
+                let rows = normalized.slice_rows(start..start + num_top_level_rows as usize);
                 let num_values = page.arrays.iter().map(|array| array.len() as u64).sum();
                 page.structure = PrimitivePageStructure::Sparse {
                     plan: sparse::writer::plan(&rows, num_values)?,

@@ -131,69 +131,76 @@ async fn do_commit_detached_transaction(
     while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
-        let attempt_build_config =
-            build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
-        let (mut manifest, mut indices) = match transaction.operation {
-            Operation::Restore { version } => {
-                Transaction::restore_old_manifest(
-                    object_store,
-                    commit_handler,
-                    &dataset.state.base,
-                    version,
-                    &attempt_build_config,
-                    &transaction_file,
-                    &dataset.manifest,
-                )
-                .await?
-            }
-            _ => {
-                // Nothing is settled about a tagged fragment reuse entry
-                // on a detached commit: a tagged rewrite entry was refused
-                // above and a trim never commits detached.
-                let prepared = prepare_attempt(
-                    dataset,
-                    transaction,
-                    &attempt_build_config,
-                    FragReuseUpdate::None,
-                    hooks.index,
-                )
-                .await?;
-                let (manifest, mut indices) = transaction.build_manifest_prepared(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    &transaction_file,
-                    &attempt_build_config,
-                    None,
-                )?;
-                finish_built_manifest(dataset, transaction, &mut indices).await?;
-                (manifest, indices)
+        let staged = Box::pin(async {
+            let attempt_build_config =
+                build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
+            let (mut manifest, mut indices) = match transaction.operation {
+                Operation::Restore { version } => {
+                    Transaction::restore_old_manifest(
+                        object_store,
+                        commit_handler,
+                        &dataset.state.base,
+                        version,
+                        &attempt_build_config,
+                        &transaction_file,
+                        &dataset.manifest,
+                    )
+                    .await?
+                }
+                _ => {
+                    // Nothing is settled about a tagged fragment reuse entry
+                    // on a detached commit: a tagged rewrite entry was refused
+                    // above and a trim never commits detached.
+                    let prepared = prepare_attempt(
+                        dataset,
+                        transaction,
+                        &attempt_build_config,
+                        FragReuseUpdate::None,
+                        hooks.index,
+                    )
+                    .await?;
+                    let (manifest, mut indices) = transaction.build_manifest_prepared(
+                        Some(dataset.manifest.as_ref()),
+                        prepared,
+                        &transaction_file,
+                        &attempt_build_config,
+                        None,
+                    )?;
+                    finish_built_manifest(dataset, transaction, &mut indices).await?;
+                    (manifest, indices)
+                }
+            };
+
+            // recompute_stats is always false so far because detached manifests are newer than
+            // the old stats bug.
+            prepare_manifest_for_commit(
+                dataset,
+                &mut manifest,
+                &mut indices,
+                random_version,
+                /*recompute_stats=*/ false,
+                &transaction.operation,
+                &transaction.operation,
+                ReadSnapshot::Version {
+                    base: dataset,
+                    version: transaction.read_version,
+                },
+                hooks.index,
+            )
+            .await?;
+            dataset.view().ensure_branch_exists().await?;
+            Ok((attempt_build_config, manifest, indices))
+        })
+        .await;
+        let (attempt_build_config, mut manifest, indices) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                cleanup_if_unpublished(may_still_land).await;
+                return Err(error);
             }
         };
 
-        // recompute_stats is always false so far because detached manifests are newer than
-        // the old stats bug.
-        if let Err(err) = prepare_manifest_for_commit(
-            dataset,
-            &mut manifest,
-            &mut indices,
-            random_version,
-            /*recompute_stats=*/ false,
-            &transaction.operation,
-            &transaction.operation,
-            ReadSnapshot::Version {
-                base: dataset,
-                version: transaction.read_version,
-            },
-            hooks.index,
-        )
-        .await
-        {
-            cleanup_if_unpublished(may_still_land).await;
-            return Err(err);
-        }
-
         // Try to commit the manifest
-        dataset.view().ensure_branch_exists().await?;
         let prior_publication = *publication;
         *publication = ManifestPublication::Unknown;
         let mut submitted = false;

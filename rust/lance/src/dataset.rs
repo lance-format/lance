@@ -653,11 +653,23 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
-        // Drop any cached live index references tied to the previous snapshot.
+        self.reset_snapshot_caches();
+        self.staged_indices = None;
+    }
+
+    /// Adopt the snapshot `table` was advanced to, dropping state derived from
+    /// the previous one.
+    pub(crate) fn set_table(&mut self, table: Table) {
+        (self.table_state, self.manifest, self.refs) = table.into_parts();
+        self.reset_snapshot_caches();
+    }
+
+    /// Drop cached live index references, full-text coverage proofs and the
+    /// filter schema, which all describe a single snapshot.
+    fn reset_snapshot_caches(&mut self) {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
-        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -2252,6 +2264,7 @@ impl Dataset {
         cloned
             .table_state
             .set_object_store(object_store, store_params);
+        cloned.opened_vector_indices = Arc::default();
         cloned.refs.rebind(
             cloned.table_state.object_store.clone(),
             cloned.table_state.commit_handler.clone(),
@@ -2299,6 +2312,7 @@ impl Dataset {
                 .reconfigure_session(&ds.manifest, session.table_session.clone())
                 .await;
             ds.session = session;
+            ds.opened_vector_indices = Arc::default();
         }
 
         let mut store_params = ds.table_state.store_params.as_deref().cloned();
@@ -2361,6 +2375,7 @@ impl Dataset {
             base_store_params.extend(config.base_store_params);
             ds.table_state.base_store_params = Some(Arc::new(base_store_params));
             ds.table_state.clear_base_object_stores();
+            ds.opened_vector_indices = Arc::default();
         }
         if let Some(allow) = config.allow_external_blob_outside_bases {
             ds.table_state.allow_external_blob_outside_bases = allow;

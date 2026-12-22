@@ -14,7 +14,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
-use lance_table::feature_flags::can_write_dataset;
+use lance_table::feature_flags::ensure_supported_writer_flags;
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
@@ -28,6 +28,7 @@ use crate::commit::{
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
+use super::bases::inherit_table_bindings;
 use super::schema::{
     check_write_schema_compatible, convert_stream_to_table_representation,
     resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
@@ -630,6 +631,12 @@ impl<'a> InsertBuilder<'a> {
         }
 
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
+        // The table's bindings only resolve the target bases. The commit still
+        // sees the caller's own params.
+        let caller_params = context.params.clone();
+        if let Some(table) = context.dest.table() {
+            inherit_table_bindings(&mut context.params, table)?;
+        }
         let target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
             existing_base_paths,
@@ -638,6 +645,9 @@ impl<'a> InsertBuilder<'a> {
             &context.dest.uri(),
         )
         .await?;
+        context.params.session = caller_params.session;
+        context.params.store_params = caller_params.store_params;
+        context.params.base_store_params = caller_params.base_store_params;
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {
             return Err(Error::invalid_input(
@@ -852,16 +862,8 @@ impl<'a> InsertBuilder<'a> {
 
         validate_write_input_schema(data_schema, true)?;
 
-        // Feature flags
-        if let CommitDestination::Table(dataset) = &context.dest
-            && !can_write_dataset(dataset.manifest.writer_feature_flags)
-        {
-            let message = format!(
-                "This dataset cannot be written by this version of Lance. \
-                Please upgrade Lance to write to this dataset.\n Flags: {}",
-                dataset.manifest.writer_feature_flags
-            );
-            return Err(Error::not_supported_source(message.into()));
+        if let CommitDestination::Table(dataset) = &context.dest {
+            ensure_supported_writer_flags(dataset.manifest.writer_feature_flags)?;
         }
 
         Ok(())

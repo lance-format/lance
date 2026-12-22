@@ -380,6 +380,29 @@ An index with empty or partial fragment coverage is valid. Ordinary FTS retrieva
 
 Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
 
+### Search MemWAL tables from Java
+
+For a table with an unenforced primary key, MemWAL initialized, a maintained
+inverted index on `name`, a live writer, and a matching input reader, flush
+before opening a separate reader (in the same or another process):
+
+```java
+writer.put(inputReader);
+writer.flush();
+try (Dataset reader = Dataset.open().allocator(allocator).uri(path).build();
+    LsmScanner scan = LsmScanner.latest(reader);
+    ArrowReader hits =
+        scan.fullTextSearch(FullTextQuery.match("ocean", "name")).scanBatches()) {
+  while (hits.loadNextBatch()) {
+    consume(hits.getVectorSchemaRoot());
+  }
+}
+```
+
+Here `consume` stands for application code. To reuse discovered snapshots
+across multiple scans or planners on the same dataset version, call
+`LsmScanner.fromSnapshots(reader, ShardSnapshot.discover(reader))`.
+
 ### Export global BM25 statistics
 
 Unlike ordinary FTS retrieval, global BM25 statistics in Python and Java cover

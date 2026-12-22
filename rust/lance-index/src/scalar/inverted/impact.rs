@@ -821,6 +821,10 @@ mod tests {
         fn doc_weight_cache_key(&self) -> Option<u64> {
             Some(self.key)
         }
+
+        fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+            self.doc_weight(max_freq, min_doc_tokens)
+        }
     }
 
     #[test]
@@ -1052,6 +1056,44 @@ mod tests {
         assert!(
             high_bound > low_bound,
             "larger avgdl must recompute a larger bound: low={low_bound}, high={high_bound}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::bounded(Some(2.0), 2.0)]
+    #[case::unknown(None, f32::INFINITY)]
+    #[case::negative(Some(-1.0), f32::INFINITY)]
+    #[case::nan(Some(f32::NAN), f32::INFINITY)]
+    fn default_impact_bound_covers_non_monotone_weights(
+        #[case] global: Option<f32>,
+        #[case] expected: f32,
+    ) {
+        struct PeakAtOne(Option<f32>);
+
+        impl Scorer for PeakAtOne {
+            fn query_weight(&self, _token: &str) -> f32 {
+                1.0
+            }
+
+            fn doc_weight(&self, freq: u32, _doc_tokens: u32) -> f32 {
+                if freq == 1 { 2.0 } else { 1.0 }
+            }
+
+            fn doc_weight_upper_bound(&self) -> Option<f32> {
+                self.0
+            }
+        }
+
+        let scorer = PeakAtOne(global);
+        // Only frequency 2 survives, but frequency 1 scores higher.
+        let impacts = build_impact_skip_data(&[vec![(0, 1, 2), (1, 2, 2)]]).unwrap();
+        let mut cache = ImpactScoreCache::default();
+        let bound = impacts.global_max_doc_weight_cached(&scorer, &mut cache);
+        assert_eq!(bound, expected);
+        assert!(bound >= scorer.doc_weight(1, 2));
+        assert_eq!(
+            impacts.level0_score_cached(0, 0.0, &scorer, &mut cache),
+            0.0
         );
     }
 

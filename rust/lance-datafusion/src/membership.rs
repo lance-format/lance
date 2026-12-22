@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result};
+use datafusion::common::{Column, DFSchema, Result};
 use datafusion::logical_expr::expr::InList;
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator};
 use datafusion::scalar::ScalarValue;
 
 // Computed memberships are never merged. Bound their structural comparisons
@@ -51,6 +51,228 @@ pub fn simplify_membership_regions(
 ) -> Result<Expr> {
     rewrite(&mut expr, simplify)?;
     Ok(expr)
+}
+
+/// Keep DataFusion's set rules for `IN` lists from changing which rows match.
+///
+/// DataFusion combines `x IN (..) AND x IN (..)` and `x NOT IN (..) OR x NOT IN (..)`
+/// by comparing the list items as expressions, which goes wrong in two ways:
+///
+/// * When no item is left it returns a constant, although the predicate is NULL
+///   when `x` is NULL. `x NOT IN (1, 2) OR x NOT IN (3, 4)` then matches NULLs.
+/// * Items that are not plain values only match when spelled the same, so
+///   `x IN (a) AND x IN (b)` is never true, even in rows where `a = b`.
+///
+/// This pass combines the lists itself, so that no pair the rules mishandle is
+/// left for the simplifier.
+pub fn preserve_membership_semantics(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> Result<Expr>,
+) -> Result<Expr> {
+    let mut lists = 0;
+    expr.apply(|node| {
+        if matches!(node, Expr::InList(_)) {
+            lists += 1;
+        }
+        Ok(if lists > 1 {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if lists < 2 {
+        return Ok(expr);
+    }
+    // The simplifier pushes NOT down before it applies the set rules, so do the
+    // same here to see the pairs it would see.
+    let expr = expr.transform_down(push_down_not)?.data;
+    Ok(expr
+        .transform_up(|expr| combine_lists(expr, schema, simplify))?
+        .data)
+}
+
+fn binary(left: Expr, op: Operator, right: Expr) -> Expr {
+    Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+}
+
+fn push_down_not(mut expr: Expr) -> Result<Transformed<Expr>> {
+    while let Expr::Not(inner) = expr {
+        match *inner {
+            Expr::Not(inner) => expr = *inner,
+            Expr::InList(mut list) => {
+                list.negated = !list.negated;
+                return Ok(Transformed::yes(Expr::InList(list)));
+            }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: op @ (Operator::And | Operator::Or),
+                right,
+            }) => {
+                let op = if op == Operator::And {
+                    Operator::Or
+                } else {
+                    Operator::And
+                };
+                return Ok(Transformed::yes(binary(
+                    Expr::Not(left),
+                    op,
+                    Expr::Not(right),
+                )));
+            }
+            other => return Ok(Transformed::no(Expr::Not(Box::new(other)))),
+        }
+    }
+    Ok(Transformed::yes(expr))
+}
+
+/// Fold an expression over constants, or return it unchanged.
+fn fold_constant(expr: Expr, simplify: &impl Fn(Expr) -> Result<Expr>) -> Result<Expr> {
+    let is_region = matches!(
+        &expr,
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or)
+    );
+    // A constant AND/OR was already folded along with its operands.
+    if is_region || matches!(expr, Expr::Literal(_, _)) || has_column(&expr)? || expr.is_volatile()
+    {
+        return Ok(expr);
+    }
+    // The final simplification reports the error of an expression that fails.
+    Ok(simplify(expr.clone()).unwrap_or(expr))
+}
+
+fn is_non_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(ScalarValue::Dictionary(_, inner), _) => !inner.is_null(),
+        Expr::Literal(value, _) => !value.is_null(),
+        _ => false,
+    }
+}
+
+/// Move the items that cannot be compared as plain values out of the list.
+fn split_list(list: InList) -> Expr {
+    let InList {
+        expr,
+        list,
+        negated,
+    } = list;
+    let (comparison, join) = if negated {
+        (Operator::NotEq, Operator::And)
+    } else {
+        (Operator::Eq, Operator::Or)
+    };
+    let (literals, others): (Vec<_>, Vec<_>) = list.into_iter().partition(is_non_null_literal);
+    let mut split = if literals.is_empty() {
+        None
+    } else {
+        Some(Expr::InList(InList::new(expr.clone(), literals, negated)))
+    };
+    for value in others {
+        let term = binary(expr.as_ref().clone(), comparison, value);
+        split = Some(match split {
+            Some(split) => binary(split, join, term),
+            None => term,
+        });
+    }
+    split.unwrap_or_else(|| Expr::InList(InList::new(expr, Vec::new(), negated)))
+}
+
+#[allow(clippy::mutable_key_type)] // The items are literals, whose hash does not change.
+fn combine_lists(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> Result<Expr>,
+) -> Result<Transformed<Expr>> {
+    let (left, op, right) = match expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: op @ (Operator::And | Operator::Or),
+            right,
+        }) => (
+            fold_constant(*left, simplify)?,
+            op,
+            fold_constant(*right, simplify)?,
+        ),
+        other => return Ok(Transformed::no(other)),
+    };
+
+    // Dropping a constant operand can bring two lists together.
+    let constant = |expr: &Expr| match expr {
+        Expr::Literal(ScalarValue::Boolean(value), _) => *value,
+        _ => None,
+    };
+    let neutral = op == Operator::And;
+    if let Some(value) = constant(&left) {
+        return Ok(Transformed::yes(if value == neutral {
+            right
+        } else {
+            left
+        }));
+    }
+    if let Some(value) = constant(&right) {
+        return Ok(Transformed::yes(if value == neutral {
+            left
+        } else {
+            right
+        }));
+    }
+
+    // The other combinations are unions, which DataFusion gets right.
+    let is_set_rule = |left: &InList, right: &InList| {
+        let is_union = if op == Operator::And {
+            left.negated && right.negated
+        } else {
+            !(left.negated && right.negated)
+        };
+        !is_union
+            && left.expr == right.expr
+            && !left.list.is_empty()
+            && !right.list.is_empty()
+            && !left.expr.is_volatile()
+    };
+    let (mut left, mut right) = match (left, right) {
+        (Expr::InList(left), Expr::InList(right)) if is_set_rule(&left, &right) => (left, right),
+        (left, right) => return Ok(Transformed::yes(binary(left, op, right))),
+    };
+    for list in [&mut left, &mut right] {
+        for value in &mut list.list {
+            if !matches!(value, Expr::Literal(_, _)) {
+                *value = fold_constant(value.clone(), simplify)?;
+            }
+        }
+    }
+    if !left.list.iter().chain(&right.list).all(is_non_null_literal) {
+        return Ok(Transformed::yes(binary(
+            split_list(left),
+            op,
+            split_list(right),
+        )));
+    }
+
+    let keep_common = left.negated == right.negated;
+    let (mut kept, other) = if !keep_common && left.negated {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let value = kept.list[0].clone();
+    let other_values: HashSet<&Expr> = other.list.iter().collect();
+    kept.list
+        .retain(|value| other_values.contains(value) == keep_common);
+    if !kept.list.is_empty() {
+        return Ok(Transformed::yes(Expr::InList(kept)));
+    }
+    if !kept.expr.nullable(schema).unwrap_or(true) {
+        return Ok(Transformed::yes(Expr::Literal(
+            ScalarValue::Boolean(Some(kept.negated)),
+            None,
+        )));
+    }
+    // NULL when the tested expression is NULL and otherwise constant. Unlike a
+    // NULL literal, both comparisons can still be answered by a scalar index.
+    let equal = binary(kept.expr.as_ref().clone(), Operator::Eq, value.clone());
+    let not_equal = binary(*kept.expr, Operator::NotEq, value);
+    Ok(Transformed::yes(binary(equal, op, not_equal)))
 }
 
 fn rewrite(expr: &mut Expr, simplify: &impl Fn(Expr) -> Result<Expr>) -> Result<()> {

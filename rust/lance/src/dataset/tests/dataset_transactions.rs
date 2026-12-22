@@ -3791,6 +3791,7 @@ mod composite {
     use uuid::Uuid;
 
     mod isolation;
+    mod reserved_ids;
 
     /// A two-fragment dataset, so its two data files can stand in for the files an
     /// action set would otherwise have had to write. Its column is nullable, so

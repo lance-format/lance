@@ -10,6 +10,7 @@ mod dataset_clustering_metadata;
 mod dataset_common;
 mod dataset_concurrency_store;
 mod dataset_extension_types;
+mod dataset_fsl_fullzip;
 mod dataset_fts_combined_fields;
 mod dataset_fts_last_as_prefix;
 mod dataset_fts_phrase_without_positions;
@@ -36,6 +37,8 @@ mod dataset_scanner_rows;
 mod dataset_scanner_scalar_index;
 mod dataset_scanner_segments;
 mod dataset_schema_evolution;
+#[cfg(feature = "substrait")]
+mod dataset_substrait_map;
 mod dataset_take_deletions;
 mod dataset_transactions;
 mod dataset_versioning;

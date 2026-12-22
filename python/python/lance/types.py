@@ -9,7 +9,16 @@ import itertools
 import math
 from dataclasses import dataclass
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    Optional,
+    Union,
+)
 
 import pyarrow as pa
 import pyarrow.dataset
@@ -86,6 +95,63 @@ def _casting_recordbatch_iter(
         yield batch
 
 
+def _is_struct(dt: pa.DataType) -> bool:
+    if isinstance(dt, pa.ExtensionType):
+        dt = dt.storage_type
+    return pa.types.is_struct(dt)
+
+
+def _nests_struct(dt: pa.DataType) -> bool:
+    """Whether slicing an array of this type also slices a struct inside it.
+
+    That holds for a struct inside a struct or a fixed-size list. The offsets of
+    a list or map keep a slice from reaching its values.
+    """
+    if isinstance(dt, pa.ExtensionType):
+        return _nests_struct(dt.storage_type)
+    if pa.types.is_struct(dt):
+        children = [dt.field(i).type for i in range(dt.num_fields)]
+    elif pa.types.is_fixed_size_list(dt):
+        children = [dt.value_type]
+    else:
+        return False
+    return any(_is_struct(child) or _nests_struct(child) for child in children)
+
+
+def _rebase_array(array: pa.Array) -> pa.Array:
+    if isinstance(array, pa.ExtensionArray):
+        return pa.ExtensionArray.from_storage(array.type, _rebase_array(array.storage))
+    if pa.types.is_struct(array.type) and array.type.num_fields > 0:
+        # `field` applies the offset to the child, so no values are copied.
+        indices = range(array.type.num_fields)
+        return pa.StructArray.from_arrays(
+            [_rebase_array(array.field(i)) for i in indices],
+            fields=[array.type.field(i) for i in indices],
+            mask=array.is_null() if array.null_count else None,
+        )
+    if _nests_struct(array.type) and (array.offset or array.values.offset):
+        # Concatenating copies the values into an array without an offset.
+        return pa.concat_arrays([array, array.slice(0, 0)])
+    return array
+
+
+def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Rebuild sliced nested structs without offsets, so that Rust can import them.
+
+    Arrow Rust before version 60 applies the offset of a slice twice to the
+    children of a struct inside another struct, and panics
+    (https://github.com/apache/arrow-rs/issues/7750). ``Table.slice``,
+    ``to_batches(max_chunksize=...)`` and Parquet scans produce such slices.
+    """
+    if not any(_nests_struct(field.type) for field in batch.schema):
+        return batch
+    columns = [
+        _rebase_array(column) if _nests_struct(column.type) else column
+        for column in batch.columns
+    ]
+    return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
 @dataclass(frozen=True)
 class _WriteSource:
     """Internal adapter for Python write inputs.
@@ -136,6 +202,10 @@ class _WriteSource:
                 raise ValueError(
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
+                )
+            if any(_nests_struct(field.type) for field in schema):
+                return pa.RecordBatchReader.from_batches(
+                    schema, (_rebase_nested_structs(batch) for batch in reader)
                 )
             return reader
 
@@ -272,7 +342,7 @@ def _fill_missing_keys(rows: list[object]) -> list[object]:
     # Arrow infers columns from the first row only, dropping keys that appear later.
     if not all(isinstance(row, dict) for row in rows):
         return rows
-    keys = dict.fromkeys(key for row in rows for key in row)
+    keys = dict.fromkeys(itertools.chain.from_iterable(rows))
     if all(len(row) == len(keys) for row in rows):
         return rows
     # Arrow fills absent values with null once the first row names every column.
@@ -296,12 +366,12 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and _is_pydantic_base_model(data_obj[0]):
         model_class = type(data_obj[0])
         _validate_pydantic_list(data_obj, model_class)
-        infer_schema = schema is None
-        if infer_schema:
-            from .pydantic import pydantic_to_schema
+        from .pydantic import _use_declared_names, pydantic_to_schema
 
+        use_names = schema is None or _use_declared_names(model_class, schema)
+        if schema is None:
             schema = pydantic_to_schema(model_class)
-        dicts = [model_to_dict(item, use_field_names=infer_schema) for item in data_obj]
+        dicts = [model_to_dict(item, use_field_names=use_names) for item in data_obj]
         batch = pa.RecordBatch.from_pylist(dicts, schema=schema)
         return _WriteSource.from_reader(
             pa.RecordBatchReader.from_batches(batch.schema, [batch])
@@ -345,9 +415,13 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
         # that ``select``, ``filter``, ``shuffle`` or ``train_test_split``
         # removed or reordered through an indices mapping. Iterating in Arrow
         # format applies that mapping. The mapped tables come in one-row
-        # chunks, so combine them to avoid writing one-row batches.
+        # chunks, so combine them to avoid writing one-row batches. Combining
+        # copies the rows, so read large rows in windows of about 16 MiB.
         def hf_batches():
-            for table in data_obj.with_format("arrow").iter(batch_size=1000):
+            backing = data_obj.data
+            row_bytes = backing.nbytes // max(backing.num_rows, 1)
+            batch_size = min(1000, max(1, 16 * 1024**2 // max(row_bytes, 1)))
+            for table in data_obj.with_format("arrow").iter(batch_size=batch_size):
                 yield from table.combine_chunks().to_batches()
 
         reader = pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())
@@ -360,7 +434,7 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             "`write_dataset`. "
         )
     if isinstance(data_obj, hf_datasets.IterableDataset):
-        rows = iter(_undecoded_iterable(data_obj))
+        rows = _iterable_rows(data_obj)
 
         def batch_iter(batch_schema, inferred=False):
             # Callers can supply their own reader to control the batch size.
@@ -518,6 +592,43 @@ def _same_scalar(value, converted) -> bool:
 
 
 _NUMBERS = (int, float, decimal.Decimal)
+
+
+def _iterable_rows(data_obj) -> Iterator[dict[str, Any]]:
+    """Iterate the stored rows of a Hugging Face IterableDataset as dicts.
+
+    An output format set by ``with_format`` changes what iteration yields:
+    table formats yield one-row tables instead of dicts, and tensor formats
+    yield tensors that Arrow cannot always convert back and whose default types
+    can be narrower than the stored ones. The format does not change the data,
+    so read the rows without it, as a formatted ``Dataset`` is written.
+    """
+    formatting = data_obj._formatting
+    if formatting is None or formatting.format_type is None:
+        yield from _undecoded_iterable(data_obj)
+        return
+    # The Arrow format reads Arrow-backed examples the way every other format
+    # does, so a checkpoint taken while iterating the formatted dataset still
+    # resumes at the same row. It also leaves media features undecoded. Python
+    # examples are read as they are: a table format would convert them one by
+    # one, which skips empty rows and can change nested values.
+    use_arrow = data_obj._ex_iterable.iter_arrow is not None
+    unformatted = data_obj.with_format("arrow" if use_arrow else None)
+    unformatted.set_epoch(data_obj.epoch)
+    if data_obj._starting_state_dict is not None:
+        if not use_arrow and formatting.format_type in ("arrow", "pandas", "polars"):
+            # The checkpoint counts converted tables, not the Python examples.
+            raise ValueError(
+                "Cannot write a resumed Hugging Face IterableDataset of Python "
+                f"examples with the {formatting.format_type!r} format; call "
+                "with_format(None) before iterating and load_state_dict"
+            )
+        unformatted.load_state_dict(data_obj._starting_state_dict)
+    if not use_arrow:
+        yield from _undecoded_iterable(unformatted)
+        return
+    for table in unformatted:
+        yield from table.to_pylist()
 
 
 def _undecoded_iterable(data_obj):

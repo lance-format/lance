@@ -1008,6 +1008,24 @@ impl LazyBloomFilterData {
         Ok(())
     }
 
+    pub(super) async fn has_no_values(&self) -> Result<bool> {
+        let file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        for start in (0..self.num_zones).step_by(self.read_batch_size) {
+            let end = (start + self.read_batch_size).min(self.num_zones);
+            let mut batches = file
+                .read_range_stream(start..end, None, self.stream_batch_rows() as u64, 1)
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                for zone in BloomFilterIndex::try_from_serialized(batch, self.max_array_length)? {
+                    if zone.bloom_filter.to_bytes().iter().any(|&byte| byte != 0) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn materialize_for_maintenance(
         &self,
     ) -> Result<(Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>)> {

@@ -23,6 +23,8 @@ import pyarrow as pa
 import pytest
 from lance_namespace import (
     AlterTableBackfillColumnsRequest,
+    AlterTransactionRequest,
+    AlterTransactionResponse,
     BatchCommitTablesRequest,
     BatchCommitTablesResponse,
     BatchCreateTableVersionsRequest,
@@ -997,14 +999,27 @@ _SPEC_OPERATIONS = {
         {"results": [{"declare_table": {"location": "db/table"}}]},
         BatchCommitTablesResponse,
     ),
+    "alter_transaction": (
+        AlterTransactionRequest,
+        {
+            "id": ["db", "table", "txn-1"],
+            "actions": [
+                {"setStatusAction": {"status": "Canceled"}},
+                {"setPropertyAction": {"key": "owner", "value": "etl"}},
+                {"unsetPropertyAction": {"key": "reason"}},
+            ],
+        },
+        "/v1/transaction/db$table$txn-1/alter",
+        {"status": "Canceled", "properties": {"owner": "etl"}},
+        AlterTransactionResponse,
+    ),
 }
 
 
 @pytest.mark.parametrize("operation", sorted(_SPEC_OPERATIONS))
 def test_rest_namespace_sends_a_spec_operation(capturing_server, operation):
-    """RestNamespace reaches the two batch spec operations the Rust client
-    serves, instead of falling through to LanceNamespace's default, which
-    raises UnsupportedOperationError."""
+    """RestNamespace sends the request in the spec's wire format and returns
+    the response model."""
     request_cls, request, path, answer, response_cls = _SPEC_OPERATIONS[operation]
     capturing_server.response_body = answer
     client = connect(

@@ -879,7 +879,7 @@ where
 
 /// Hint the cache lines holding the FST node at `addr`. A node is decoded
 /// from its state byte at `addr` backwards, so fetch the preceding line too.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn prefetch_fst_node(fst_bytes: &[u8], addr: fst::raw::CompiledAddr) {
     for byte in [fst_bytes.get(addr), fst_bytes.get(addr.saturating_sub(63))]
@@ -887,16 +887,28 @@ fn prefetch_fst_node(fst_bytes: &[u8], addr: fst::raw::CompiledAddr) {
         .flatten()
     {
         // SAFETY: prefetching only hints the cache and cannot fault; the
-        // pointer is in bounds of `fst_bytes` regardless.
+        // pointer is in bounds of `fst_bytes` regardless. SSE is baseline on
+        // x86_64 and `prfm pldl1keep` is a baseline hint instruction on aarch64.
         unsafe {
-            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                (byte as *const u8).cast(),
-            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    (byte as *const u8).cast(),
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) byte,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
         }
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 fn prefetch_fst_node(_fst_bytes: &[u8], _addr: fst::raw::CompiledAddr) {}
 
@@ -1205,5 +1217,15 @@ mod tests {
         assert_eq!(TokenSet::get_many(&lookups), expected);
         assert!(expected.iter().any(Option::is_some));
         assert!(expected.iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn test_prefetch_fst_node_bounds() {
+        let empty: &[u8] = &[];
+        let buf = [0u8; 128];
+        for addr in [0, 1, 32, 62, 63, 64, 127, 128, usize::MAX] {
+            prefetch_fst_node(empty, addr);
+            prefetch_fst_node(&buf, addr);
+        }
     }
 }

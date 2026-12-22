@@ -2672,7 +2672,7 @@ async fn index_fragment_coverage(dataset: &Table, index: &IndexMetadata) -> Resu
     // Stored bitmaps are already translated by load_all_indices. The legacy
     // fallback reconstructs an old bitmap, so project it through v0 history.
     if let Some(history) = legacy_frag_reuse_index(dataset).await? {
-        history.remap_fragment_bitmap(&mut coverage)?;
+        history.remap_fragment_bitmap_for_index(&mut coverage, &index.name)?;
     }
     Ok(coverage)
 }

@@ -976,7 +976,7 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 }
 
 /// The feature-flag bits this build understands, given which unstable features
-/// are enabled. Split out from [`supported_flags`] so the policy is testable
+/// are enabled. Split out from [`unsupported_flags`] so the policy is testable
 /// without toggling the build profile or environment.
 fn supported_flags_when(overlay_enabled: bool) -> u64 {
     let mut supported = FLAG_UNKNOWN - 1;
@@ -996,16 +996,45 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     supported
 }
 
-fn supported_flags() -> u64 {
-    supported_flags_when(data_overlay_files_enabled())
+fn unsupported_flags(flags: u64) -> u64 {
+    flags & !supported_flags_when(data_overlay_files_enabled())
 }
 
 pub fn can_read_dataset(reader_flags: u64) -> bool {
-    reader_flags & !supported_flags() == 0
+    unsupported_flags(reader_flags) == 0
 }
 
 pub fn can_write_dataset(writer_flags: u64) -> bool {
-    writer_flags & !supported_flags() == 0
+    unsupported_flags(writer_flags) == 0
+}
+
+fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
+    let unsupported = unsupported_flags(flags);
+    if unsupported == 0 {
+        return Ok(());
+    }
+
+    // Use the same bit notation as the spec, even for flags newer than this build.
+    let mut details = Vec::with_capacity(unsupported.count_ones() as usize);
+    for bit in 0..u64::BITS {
+        let flag = 1_u64 << bit;
+        if unsupported & flag == 0 {
+            continue;
+        }
+        let name = match flag {
+            FLAG_UNSTABLE_DATA_OVERLAY_FILES => " (FLAG_UNSTABLE_DATA_OVERLAY_FILES)",
+            FLAG_FRAGMENT_TREE => " (FLAG_FRAGMENT_TREE)",
+            FLAG_BTREE_KEY_LAYOUT => " (FLAG_BTREE_KEY_LAYOUT)",
+            FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
+            _ => "",
+        };
+        details.push(format!("2^{bit}{name}"));
+    }
+    Err(Error::not_supported(format!(
+        "{message} Flags: {flags}. Unsupported flags: {}. \
+         See https://lance.org/format/table/versioning/#current-feature-flags",
+        details.join(", ")
+    )))
 }
 
 /// Refuse reads from manifests whose required reader features this build does
@@ -1013,17 +1042,29 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
 pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
-    if !can_read_dataset(manifest.reader_feature_flags) {
-        return Err(Error::not_supported_source(
-            format!(
-                "This dataset cannot be read by this version of Lance. Please upgrade \
-                 Lance to read this dataset. Flags: {}",
-                manifest.reader_feature_flags
-            )
-            .into(),
-        ));
-    }
+    ensure_supported_flags(
+        manifest.reader_feature_flags,
+        "This dataset cannot be read by this version of Lance. Please upgrade \
+         Lance to read this dataset.",
+    )?;
     validate_decimal32_and_decimal64_manifest(manifest)
+}
+
+/// Check only the writer requirements of an already opened table before staging data.
+/// Use [`ensure_can_write_manifest`] to also validate the manifest's consistency.
+///
+/// ```
+/// use lance_table::feature_flags::{FLAG_TABLE_CONFIG, FLAG_UNKNOWN, ensure_supported_writer_flags};
+///
+/// assert!(ensure_supported_writer_flags(FLAG_TABLE_CONFIG).is_ok());
+/// assert!(ensure_supported_writer_flags(FLAG_TABLE_CONFIG | FLAG_UNKNOWN).is_err());
+/// ```
+pub fn ensure_supported_writer_flags(writer_flags: u64) -> Result<()> {
+    ensure_supported_flags(
+        writer_flags,
+        "This dataset cannot be written by this version of Lance. Please upgrade \
+         Lance to write this dataset.",
+    )
 }
 
 /// Refuse writes to manifests whose required writer features this build does
@@ -1031,16 +1072,7 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
 pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
-    if !can_write_dataset(manifest.writer_feature_flags) {
-        return Err(Error::not_supported_source(
-            format!(
-                "This dataset cannot be written by this version of Lance. Please upgrade \
-                 Lance to write this dataset. Flags: {}",
-                manifest.writer_feature_flags
-            )
-            .into(),
-        ));
-    }
+    ensure_supported_writer_flags(manifest.writer_feature_flags)?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
@@ -1485,10 +1517,23 @@ mod tests {
         let mut manifest = empty_manifest();
         manifest.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
         manifest.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
-        let error = ensure_can_read_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        for result in [
+            ensure_can_read_manifest(&manifest),
+            ensure_can_write_manifest(&manifest),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains("2^24 (FLAG_INDEX_FEATURE_FLAGS)"),
+                "{error}"
+            );
+            assert!(
+                message
+                    .contains("https://lance.org/format/table/versioning/#current-feature-flags"),
+                "{error}"
+            );
+        }
 
         for (reader, writer) in [(FLAG_INDEX_FEATURE_FLAGS, 0), (0, FLAG_INDEX_FEATURE_FLAGS)] {
             let mut manifest = empty_manifest();

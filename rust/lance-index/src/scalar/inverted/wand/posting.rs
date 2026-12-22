@@ -26,7 +26,9 @@ use crate::scalar::inverted::encoding::{
 };
 use crate::scalar::inverted::impact::{IMPACT_LEVEL1_BLOCKS, ImpactScoreCache, ImpactSkipData};
 use crate::scalar::inverted::index::PositionStreamCodec;
-use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, idf};
+use crate::scalar::inverted::scorer::{
+    BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, finite_doc_weight_upper_bound, idf,
+};
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, RawDocInfo,
@@ -397,10 +399,9 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
     if query_weight <= 0.0 {
         return 0.0;
     }
-    match scorer.doc_weight_upper_bound() {
-        Some(bound) if bound.is_finite() && bound >= 0.0 => query_weight * bound,
-        _ => f32::INFINITY,
-    }
+    finite_doc_weight_upper_bound(scorer)
+        .map(|bound| query_weight * bound)
+        .unwrap_or(f32::INFINITY)
 }
 
 /// Per-term data retained after same-position postings are unioned.
@@ -1356,6 +1357,14 @@ impl PostingIterator {
             return members.iter().all(Self::has_impacts);
         }
         matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
+    }
+
+    #[cfg(test)]
+    pub(in crate::scalar::inverted) fn impact_block_size_for_test(&self) -> Option<usize> {
+        match &self.list {
+            PostingList::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            _ => None,
+        }
     }
 
     #[inline]

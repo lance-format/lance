@@ -1064,6 +1064,9 @@ enum WriterMode {
 
 /// Main writer for a MemWAL shard.
 ///
+/// Dropping the writer requests cancellation of its background tasks. Call
+/// [`Self::close`] to flush buffered writes and wait for the tasks to finish.
+///
 /// Transient SSTable flush failures are retried before any later generation flushes.
 /// A terminal failure, including when close cancels retries, poisons the writer:
 /// subsequent reads, writes, freezes, drains, and close report a terminal error.
@@ -1077,6 +1080,13 @@ pub struct ShardWriter {
     manifest_store: Arc<ShardManifestStore>,
     stats: SharedWriteStats,
     mode: WriterMode,
+}
+
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        // Watchers can outlive the writer and keep the notification channel open.
+        self.wal_flusher.cursors().stop();
+    }
 }
 
 impl ShardWriter {
@@ -1260,7 +1270,7 @@ impl ShardWriter {
             .await?
         };
 
-        Ok(Self {
+        let writer = Self {
             config,
             epoch,
             wal_flusher,
@@ -1268,7 +1278,20 @@ impl ShardWriter {
             manifest_store,
             stats,
             mode,
-        })
+        };
+        if let Some(every) = writer.config.stats_log_interval.filter(|d| !d.is_zero()) {
+            let stats = writer.stats_handle();
+            let backpressure = writer.backpressure().clone();
+            let memory = writer.memory();
+            let shard = shard_id.to_string();
+            writer
+                .task_executor
+                .add_periodic("stats_logger".to_string(), every, move || {
+                    stats.log_periodic_summary(&shard, backpressure.as_ref(), &memory);
+                    std::future::ready(())
+                })?;
+        }
+        Ok(writer)
     }
 
     /// Replay the WAL into memtables, then start the WAL-flush, index-apply,
@@ -2253,9 +2276,13 @@ impl ShardWriter {
     /// Snapshot of the backpressure counters. Both writer modes answer, so a
     /// caller asking "am I throttled" need not know which mode it is in.
     pub fn backpressure_stats(&self) -> BackpressureStatsSnapshot {
+        self.backpressure().stats_snapshot()
+    }
+
+    fn backpressure(&self) -> &Arc<dyn BackpressureController> {
         match &self.mode {
             WriterMode::MemTable { backpressure, .. }
-            | WriterMode::WalOnly { backpressure, .. } => backpressure.stats_snapshot(),
+            | WriterMode::WalOnly { backpressure, .. } => backpressure,
         }
     }
 

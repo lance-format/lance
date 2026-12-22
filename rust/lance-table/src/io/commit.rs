@@ -54,8 +54,10 @@ use url::Url;
 pub mod dynamodb;
 pub mod external_manifest;
 mod local_initial;
+mod manifest_target;
 #[doc(hidden)]
 pub use local_initial::InitialHistoryLock;
+use manifest_target::ManifestTarget;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{
@@ -1959,21 +1961,10 @@ impl CommitHandler for UnsafeCommitHandler {
             );
         }
 
-        let version_path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         let res =
-            manifest_writer(object_store, manifest, indices, &version_path, transaction).await?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path: version_path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+            manifest_writer(object_store, manifest, indices, &target.path, transaction).await?;
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -2083,7 +2074,7 @@ where
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         // Hold the lease in a guard so the lock is released even if this future
         // is cancelled before we reach an explicit release below. The explicit
         // releases are still preferred since they report the correct success
@@ -2091,7 +2082,7 @@ where
         let lease = LeaseGuard::new(self.lock(manifest.version).await?);
 
         // Head the location and make sure it's not already committed
-        match object_store.stat(&path).await {
+        match object_store.stat(&target.path).await {
             Ok(_) => {
                 // The path already exists, so it's already committed
                 // Release the lock
@@ -2108,24 +2099,13 @@ where
                 return Err(CommitError::OtherError(e.into()));
             }
         }
-        let res = manifest_writer(object_store, manifest, indices, &path, transaction).await;
+        let res = manifest_writer(object_store, manifest, indices, &target.path, transaction).await;
 
         // Release the lock
         lease.release(res.is_ok()).await?;
 
         let res = res?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -2213,34 +2193,26 @@ pub struct RenameCommitHandler;
 
 impl RenameCommitHandler {
     async fn publish_staged_manifest(
-        object_store: &ObjectStore,
-        base_path: &Path,
-        version: u64,
-        naming_scheme: ManifestNamingScheme,
+        target: ManifestTarget<'_>,
         tmp_path: &Path,
-        path: Path,
         size: usize,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        match object_store.rename_if_not_exists(tmp_path, &path).await {
+        let object_store = target.object_store;
+        match object_store
+            .rename_if_not_exists(tmp_path, &target.path)
+            .await
+        {
             Ok(_) => {
-                // Successfully committed
-                write_version_hint(object_store, base_path, version).await;
+                let mut location = target.finish(size, None).await;
                 // Without an atomic rename the store publishes by copying, so the
                 // staging object's token need not describe the final path.
-                let published = object_store
+                location.e_tag = object_store
                     .inner
-                    .head(&path)
+                    .head(&location.path)
                     .await
-                    .map_err(|error| CommitError::OtherError(error.into()))?;
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size: Some(size as u64),
-                    naming_scheme,
-                    e_tag: published.e_tag,
-                    identity: None,
-                    last_modified: None,
-                })
+                    .map_err(|error| CommitError::OtherError(error.into()))?
+                    .e_tag;
+                Ok(location)
             }
             Err(ObjectStoreError::AlreadyExists { .. }) => {
                 // Another transaction has already been committed
@@ -2265,7 +2237,7 @@ impl RenameCommitHandler {
                 // the original error (e.g. a post-publish delete/sync failure).
                 if is_unsupported_rename_error(&e)
                     && matches!(
-                        object_store.inner.head(&path).await,
+                        object_store.inner.head(&target.path).await,
                         Err(ObjectStoreError::NotFound { .. })
                     )
                 {
@@ -2276,7 +2248,7 @@ impl RenameCommitHandler {
                          rename/hard-link creation, configure an external manifest store or \
                          commit lock, or (in Rust for strictly single-writer workloads) \
                          explicitly configure UnsafeCommitHandler.",
-                        path
+                        target.path
                     ))));
                 }
 
@@ -2327,21 +2299,12 @@ impl CommitHandler for RenameCommitHandler {
         // Create a temporary object, then use `rename_if_not_exists` to commit.
         // If failed, clean up the temporary object.
 
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let tmp_path = make_staging_manifest_path(&path)?;
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
 
         let res = manifest_writer(object_store, manifest, indices, &tmp_path, transaction).await?;
 
-        Self::publish_staged_manifest(
-            object_store,
-            base_path,
-            manifest.version,
-            naming_scheme,
-            &tmp_path,
-            path,
-            res.size,
-        )
-        .await
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2358,8 +2321,8 @@ impl CommitHandler for RenameCommitHandler {
         _read_version: u64,
         durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let tmp_path = make_staging_manifest_path(&path)?;
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
 
         // Stage the temporary manifest concurrently with awaiting data-file
         // durability. Wait for BOTH futures so neither leaks and no atomic
@@ -2385,16 +2348,7 @@ impl CommitHandler for RenameCommitHandler {
             }
         };
 
-        Self::publish_staged_manifest(
-            object_store,
-            base_path,
-            manifest.version,
-            naming_scheme,
-            &tmp_path,
-            path,
-            res.size,
-        )
-        .await
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
     }
 }
 
@@ -2448,7 +2402,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
 
         let memory_store = ObjectStore::memory();
         let dummy_path = "dummy";
@@ -2461,10 +2415,10 @@ impl CommitHandler for ConditionalPutCommitHandler {
         )
         .await?;
         let dummy_data = memory_store.read_one_all(&dummy_path.into()).await?;
-        let size = dummy_data.len() as u64;
+        let size = dummy_data.len();
         let res = object_store
             .put_payload_opts(
-                &path,
+                &target.path,
                 dummy_data.into(),
                 PutOptions {
                     mode: object_store::PutMode::Create,
@@ -2479,17 +2433,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
                 _ => CommitError::OtherError(err.into()),
             })?;
 
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            path,
-            size: Some(size),
-            naming_scheme,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(size, res.e_tag).await)
     }
 }
 
@@ -3444,6 +3388,45 @@ mod tests {
             DataStorageFormat::new(LanceFileVersion::Stable.resolve()),
             HashMap::new(),
         )
+    }
+
+    #[rstest::rstest]
+    #[case::plain_put(UnsafeCommitHandler)]
+    #[case::locked_put(TrackingLock { released: Arc::new(AtomicBool::new(false)) })]
+    #[case::rename(RenameCommitHandler)]
+    #[case::conditional_put(ConditionalPutCommitHandler)]
+    #[tokio::test]
+    async fn object_store_commit_reports_published_manifest(
+        #[case] handler: impl CommitHandler,
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)] scheme: ManifestNamingScheme,
+    ) {
+        let store = non_lexical_memory_store();
+        let base = Path::from("test/table");
+        let mut manifest = test_manifest();
+        manifest.version = 42;
+        let location = handler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &store,
+                write_manifest_file_to_path,
+                scheme,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let path = scheme.manifest_path(&base, 42);
+        let published = store.inner.head(&path).await.unwrap();
+        assert_eq!(location.path, path);
+        assert_eq!(location.version, 42);
+        assert_eq!(location.naming_scheme, scheme);
+        assert_eq!(location.size, Some(published.size));
+        assert_eq!(location.e_tag, published.e_tag);
+        assert!(location.identity.is_none());
+        assert!(location.last_modified.is_none());
+        assert_eq!(read_version_from_hint(&store, &base).await, Some(42));
     }
 
     #[rstest::rstest]

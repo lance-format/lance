@@ -340,13 +340,13 @@ fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: i32) -
 #[derive(Clone, Debug)]
 pub(super) struct DescriptorStore(Arc<ObjectStore>);
 
-type FileSummary = Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::ManagedBlobRefSummary>>;
+type FileSummary = Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::PhysicalBlobRefSummary>>;
 pub(super) type FileSummaries = HashMap<(DescriptorStore, Path), FileSummary>;
 
-fn summary_bytes(columns: &lance_file::blob_ref_summary::ManagedBlobRefSummary) -> usize {
+fn summary_bytes(columns: &lance_file::blob_ref_summary::PhysicalBlobRefSummary) -> usize {
     columns
-        .values()
-        .map(|objects| {
+        .iter()
+        .map(|(_, objects)| {
             // A sparse BTreeMap node holds up to eleven entries plus edges.
             512 + objects
                 .keys()
@@ -943,7 +943,7 @@ impl<'a> CleanupTask<'a> {
                     Ok::<_, Error>(columns)
                 })
                 .await?;
-            let summary = columns.get(&column).cloned();
+            let summary = columns.get(column).cloned();
             {
                 let mut state = inspection.lock().unwrap();
                 // Remove a rejected cell only after initialization is visible to

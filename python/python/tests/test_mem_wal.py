@@ -12,6 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from lance.dataset import ColumnOrdering
 from lance.mem_wal import (
     CompactedSsTable,
     LsmPointLookupPlanner,
@@ -294,6 +295,57 @@ def test_lsm_scanner_with_memtables(tmp_path):
     assert len(offset_table) == 2, "Offset-only LSM scan should not require a limit"
 
 
+def test_lsm_scanner_order_by(tmp_path):
+    def rows(ids, names):
+        return pa.table({"id": ids, "name": names}, schema=_LOOKUP_SCHEMA)
+
+    ds = lance.write_dataset(
+        rows([3, 1, 5, 2, 4, 6], ["x", "z", "m", "y", "m", None]),
+        tmp_path / "base",
+        max_rows_per_file=2,
+    )
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(rows([1, 3, 7], ["n", "w", "m"]))
+        writer.delete(pa.table({"id": [2]}))
+        writer.flush()
+        writer.put(rows([1, 8], ["a", None]))
+        writer.delete(pa.table({"id": [3]}))
+
+        order = [ColumnOrdering("name", ascending=False, nulls_first=False), "id"]
+        # Published order: 3(w), 1(n), 4/5/7(m), 6(NULL).
+        published = LsmScanner.latest(lance.dataset(ds.uri))
+        page = published.order_by(order).limit(2, 1).to_table()
+        assert page["id"].to_pylist() == [1, 4]
+        # Writer order: 4/5/7(m), 1(a), 6/8(NULL).
+        scanner = writer.lsm_scanner()
+        assert scanner.order_by(iter(order)) is scanner
+        assert scanner.limit(2, 1).to_reader().read_all()["id"].to_pylist() == [5, 7]
+        scanner.filter("id IN (8, 7, 6, 5, 4, 3, 2, 1, 1)").limit(3)
+        assert scanner.to_table()["id"].to_pylist() == [4, 5, 7]
+        assert scanner.limit(2, 1).to_table()["id"].to_pylist() == [5, 7]
+        ascending = scanner.order_by(["name", "id"]).limit().to_table()
+        assert ascending["id"].to_pylist() == [1, 4, 5, 7, 6, 8]
+        first = [ColumnOrdering("name", nulls_first=True), "id"]
+        assert scanner.order_by(first).limit(2).to_table()["id"].to_pylist() == [6, 8]
+
+
+def test_lsm_scanner_order_by_validation(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
+    with pytest.raises(TypeError, match="list of column names or ColumnOrdering"):
+        scanner.order_by("name")
+    with pytest.raises(TypeError, match="must contain column names or ColumnOrdering"):
+        scanner.order_by([1])
+    scanner.order_by(["name"])
+    assert scanner.count_rows() == 3
+    with pytest.raises(OSError, match="not in the scan projection"):
+        scanner.to_table()
+    assert scanner.order_by(None).to_table().num_rows == 3
+    with pytest.raises(ValueError, match="order_by column 'missing' not found"):
+        scanner.order_by(["missing"])
+
+
 def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
     schema = pa.schema(
         [
@@ -334,6 +386,9 @@ def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
         with pytest.raises(TypeError, match="FullTextQuery.*str"):
             scanner.full_text_search("user")  # type: ignore[arg-type]
         assert scanner.full_text_search(query) is scanner
+        with pytest.raises(OSError, match="order_by with vector or full-text search"):
+            scanner.order_by(["id"]).to_table()
+        scanner.order_by([])
         hits = scanner.with_row_address().with_memtable_gen().project(["id"]).to_table()
         columns = ["id", "_rowaddr", "_memtable_gen"]
         active = hits.select(columns).sort_by("id")
@@ -785,7 +840,9 @@ def test_shard_writer_reader_byte_limit(tmp_path, operation, max_bytes):
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-@pytest.mark.parametrize("slice_kind", ["array", "buffer", "dictionary", "nested"])
+@pytest.mark.parametrize(
+    "slice_kind", ["array", "buffer", "dictionary", "nested", "list", "large_list"]
+)
 def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_kind):
     max_bytes = 64 * 1024
     dictionary_type = pa.dictionary(pa.int8(), pa.string())
@@ -794,9 +851,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
         "buffer": pa.string(),
         "dictionary": dictionary_type,
         "nested": pa.struct([("value", dictionary_type)]),
+        "list": pa.list_(pa.string()),
+        "large_list": pa.large_list(pa.string()),
     }[slice_kind]
     schema = pa.schema([_LOOKUP_SCHEMA.field("id"), pa.field("name", name_type)])
     base_name = {"value": "base"} if slice_kind == "nested" else "base"
+    if slice_kind in ("list", "large_list"):
+        base_name = ["base"]
     base = pa.table({"id": [0], "name": [base_name]}, schema=schema)
     ds = lance.write_dataset(base, tmp_path / "base")
     ds.initialize_mem_wal()
@@ -821,8 +882,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
                     ],
                 )
                 del parent
+            elif slice_kind in ("list", "large_list"):
+                names = pa.array(
+                    [["x" * parent_bytes], ["small"], ["unused"]], type=name_type
+                ).slice(1, 1)
             else:
-                names = pa.array(["small", "x" * parent_bytes]).slice(0, 1)
+                # A nonzero offset must not copy or charge the discarded prefix.
+                names = pa.array(["x" * parent_bytes, "small"]).slice(1, 1)
                 if slice_kind in ("dictionary", "nested"):
                     names = pa.DictionaryArray.from_arrays(
                         pa.array([0], pa.int8()), names
@@ -929,7 +995,8 @@ def test_shard_writer_reader_foreign_owners(tmp_path, operation, layout, reader_
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-def test_shard_writer_reader_row_limit(tmp_path, operation):
+@pytest.mark.parametrize("limit", ["max_memtable_rows", "max_memtable_batches"])
+def test_shard_writer_reader_memtable_limit(tmp_path, operation, limit):
     ds = lance.write_dataset(_lookup_table([0], "base"), tmp_path / "base")
     ds.initialize_mem_wal()
     generated = 0
@@ -941,8 +1008,8 @@ def test_shard_writer_reader_row_limit(tmp_path, operation):
             yield _lookup_table([i], "input").to_batches()[0]
 
     reader = pa.RecordBatchReader.from_batches(_LOOKUP_SCHEMA, batches())
-    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
-        with pytest.raises(OSError, match="exceeds max_memtable_rows=2"):
+    with ds.mem_wal_writer(str(uuid.uuid4()), **{limit: 2}) as writer:
+        with pytest.raises(OSError, match=f"exceeds {limit}=2"):
             getattr(writer, operation)(reader)
         assert generated == 3
         assert writer.stats()["put_count"] == 0

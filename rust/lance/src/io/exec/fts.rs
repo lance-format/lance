@@ -2479,11 +2479,40 @@ mod tests {
                 .count(),
             101
         );
-        build_snapshot
-            .commit_existing_index_segments("text_idx", "text", vec![merged])
+        // Conflict resolution now rejects a stale staged build that straddles a
+        // committed deferred rewrite group. Verify that rejection, then persist
+        // the legacy straddled metadata directly at the current manifest version
+        // so this test keeps covering read-time healing and FRI cleanup.
+        let conflict = build_snapshot
+            .commit_existing_index_segments("text_idx", "text", vec![merged.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, crate::Error::RetryableCommitConflict { .. }),
+            "unexpected error: {conflict}"
+        );
+        let old_text_indices: Vec<_> = stored
+            .iter()
+            .filter(|i| i.name == "text_idx")
+            .cloned()
+            .collect();
+        let mut legacy_merged = merged;
+        legacy_merged.name = "text_idx".to_string();
+        dataset
+            .apply_commit(
+                crate::dataset::transaction::Transaction::new(
+                    dataset.manifest.version,
+                    crate::dataset::transaction::Operation::CreateIndex {
+                        new_indices: vec![legacy_merged],
+                        removed_indices: old_text_indices,
+                    },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
             .await
             .unwrap();
-        dataset = build_snapshot;
         let raw = read_manifest_indexes(
             &dataset.table_state.object_store,
             &dataset.table_state.manifest_location,

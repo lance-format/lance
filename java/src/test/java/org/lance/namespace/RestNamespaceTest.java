@@ -15,6 +15,7 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.WriteParams;
 import org.lance.namespace.model.AddColumnsEntry;
 import org.lance.namespace.model.AlterColumnsEntry;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
@@ -22,19 +23,28 @@ import org.lance.namespace.model.AlterTableAlterColumnsRequest;
 import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableResponse;
 import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.DescribeNamespaceResponse;
+import org.lance.namespace.model.DescribeTableIndexStatsRequest;
+import org.lance.namespace.model.DescribeTableIndexStatsResponse;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.DropNamespaceRequest;
 import org.lance.namespace.model.DropNamespaceResponse;
+import org.lance.namespace.model.DropTableIndexRequest;
+import org.lance.namespace.model.DropTableIndexResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
 import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableIndicesRequest;
+import org.lance.namespace.model.ListTableIndicesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.MaterializedViewUdtfEntry;
@@ -726,5 +736,121 @@ public class RestNamespaceTest {
     // Outside the callback the namespace closes normally.
     client.close();
     assertThrows(IllegalStateException.class, client::namespaceId);
+  }
+
+  @Test
+  void testDescribeAndDropTableIndexForwardIndexNameWithoutMutation() throws Exception {
+    List<String> tableId = Arrays.asList("index_param_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+    namespace.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("id").indexType("BTREE").name("idx_a"));
+    namespace.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("age").indexType("BITMAP").name("idx_b"));
+
+    // Explicit indexName populates missing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest nullNameStatsReq =
+        new DescribeTableIndexStatsRequest().id(tableId);
+    DescribeTableIndexStatsResponse statsA =
+        namespace.describeTableIndexStats(nullNameStatsReq, "idx_a");
+    assertNotNull(statsA);
+    assertEquals(Long.valueOf(3L), statsA.getNumIndexedRows());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    DescribeTableIndexStatsResponse statsB =
+        namespace.describeTableIndexStats(nullNameStatsReq, "idx_b");
+    assertNotNull(statsB);
+    assertEquals(Long.valueOf(3L), statsB.getNumIndexedRows());
+    assertNotEquals(statsA.getIndexType(), statsB.getIndexType());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    // Explicit indexName overrides a differing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest statsReqWithIdxA =
+        new DescribeTableIndexStatsRequest().id(tableId).indexName("idx_a");
+    DescribeTableIndexStatsResponse overriddenStats =
+        namespace.describeTableIndexStats(statsReqWithIdxA, "idx_b");
+    assertEquals(statsB.getIndexType(), overriddenStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Matching indexName succeeds and leaves request unchanged.
+    DescribeTableIndexStatsResponse matchingStats =
+        namespace.describeTableIndexStats(statsReqWithIdxA, "idx_a");
+    assertEquals(statsA.getIndexType(), matchingStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Null or empty indexName falls back to request.indexName.
+    assertEquals(
+        statsA.getIndexType(),
+        namespace.describeTableIndexStats(statsReqWithIdxA, null).getIndexType());
+    assertEquals(
+        statsA.getIndexType(),
+        namespace.describeTableIndexStats(statsReqWithIdxA, "").getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Explicit indexName on dropTableIndex targets idx_b, leaving idx_a intact and request clean.
+    DropTableIndexRequest dropReqWithIdxA =
+        new DropTableIndexRequest().id(tableId).indexName("idx_a");
+    DropTableIndexResponse dropBResp = namespace.dropTableIndex(dropReqWithIdxA, "idx_b");
+    assertNotNull(dropBResp);
+    assertEquals("idx_a", dropReqWithIdxA.getIndexName());
+
+    ListTableIndicesResponse afterDropB =
+        namespace.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(1, afterDropB.getIndexes().size());
+    assertEquals("idx_a", afterDropB.getIndexes().get(0).getIndexName());
+
+    // Explicit indexName on dropTableIndex with null request.indexName drops idx_a.
+    DropTableIndexRequest nullNameDropReq = new DropTableIndexRequest().id(tableId);
+    assertNotNull(namespace.dropTableIndex(nullNameDropReq, "idx_a"));
+    assertNull(nullNameDropReq.getIndexName());
+
+    ListTableIndicesResponse afterDropA =
+        namespace.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(0, afterDropA.getIndexes().size());
+  }
+
+  @Test
+  void testWriteDatasetBuilderEmptySchemaManagedVersioning(@TempDir Path managedDir)
+      throws Exception {
+    Map<String, String> backendConfig = new HashMap<>();
+    backendConfig.put("root", managedDir.toString());
+    backendConfig.put("table_version_tracking_enabled", "true");
+    backendConfig.put("manifest_enabled", "true");
+    backendConfig.put("ops_metrics_enabled", "true");
+
+    List<String> tableId = Arrays.asList("empty_rest_managed");
+    Schema schema = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (RestAdapter managedAdapter = new RestAdapter("dir", backendConfig, "127.0.0.1", 0)) {
+      managedAdapter.start();
+      Map<String, String> clientConfig = new HashMap<>();
+      clientConfig.put("uri", "http://127.0.0.1:" + managedAdapter.getPort());
+      try (RestNamespace restNs = new RestNamespace()) {
+        restNs.initialize(clientConfig, allocator);
+
+        try (Dataset created =
+            Dataset.write()
+                .schema(schema)
+                .namespaceClient(restNs)
+                .tableId(tableId)
+                .mode(WriteParams.WriteMode.CREATE)
+                .execute()) {
+          assertEquals(1, created.version());
+          assertEquals(0, created.countRows());
+          assertEquals(schema, created.getSchema());
+        }
+
+        ListTableVersionsResponse versions =
+            restNs.listTableVersions(new ListTableVersionsRequest().id(tableId));
+        assertTrue(
+            versions.getVersions().stream().anyMatch(v -> Long.valueOf(1L).equals(v.getVersion())),
+            "Expected version 1 in listTableVersions after REST schema-only CREATE");
+
+        try (Dataset reopened = Dataset.open().namespaceClient(restNs).tableId(tableId).build()) {
+          assertEquals(1, reopened.version());
+          assertEquals(0, reopened.countRows());
+          assertEquals(schema, reopened.getSchema());
+        }
+      }
+    }
   }
 }

@@ -32,12 +32,14 @@ pub mod commit;
 #[doc(hidden)]
 pub mod execution;
 mod hooks;
+mod io_pool;
 #[doc(hidden)]
 pub mod planning;
 mod reader;
 pub mod remapping;
 #[doc(hidden)]
 pub mod repack;
+mod row_lineage;
 
 pub use column_layout::{FragmentColumnLayoutStats, column_layout_stats};
 pub use commit::{
@@ -292,3 +294,6 @@ async fn execute_tasks_with_stages(
     )
     .await
 }
+
+#[cfg(test)]
+mod pipeline_test;

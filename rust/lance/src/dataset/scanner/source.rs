@@ -63,6 +63,9 @@ use super::{
     ScalarIndexPolicy, Scanner, default_io_buffer_size, validate_batch_size,
 };
 
+/// Keep small appends quiet while flagging large scans hidden behind an index lookup.
+const UNINDEXED_ROWS_WARN_THRESHOLD: u64 = 1_000_000;
+
 // Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
 fn blob_layout_differs(expected: &arrow_schema::Field, current: &arrow_schema::Field) -> bool {
     let is_blob_v2 = |field: &arrow_schema::Field| {
@@ -551,10 +554,9 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let fragments_in_scope = read_options
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            // A split can restrict the read through physical slices alone. Scope
+            // the index and its coverage to the same fragments as the read.
+            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
             let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -574,8 +576,8 @@ impl Scanner {
                     fragments_in_scope.len()
                 )));
             }
-            // Manifest row counts are already in memory, so reporting coverage
-            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // Manifest counts cover whole selected fragments, even for partial
+            // slices, and need no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.
             let mut indexed_rows = Some(0u64);
             let mut scan_rows = Some(0u64);
@@ -589,6 +591,14 @@ impl Scanner {
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
             if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                let unindexed_rows = scan_rows - indexed_rows;
+                if !self.fast_search && unindexed_rows >= UNINDEXED_ROWS_WARN_THRESHOLD {
+                    log::warn!(
+                        "{unindexed_rows} rows are outside scalar index coverage for this scan \
+                         ({indexed_rows} of {scan_rows} rows indexed). Consider running \
+                         optimize_indices to cover newly appended data."
+                    );
+                }
                 exec = exec.with_row_coverage(indexed_rows, scan_rows);
             }
             if let Some(segment_uuids) = self
@@ -1106,6 +1116,11 @@ impl Scanner {
 
         let needs_recheck = index_expr.needs_recheck();
 
+        // The caller may ask for `_rowaddr` to identify rows for a later step even when
+        // the scan's own output does not carry it.
+        let with_row_addr =
+            projection.with_row_addr || self.projection_plan.physical_projection.with_row_addr;
+
         // Figure out which fragments are covered by ALL indices, and which rows within
         // covered fragments are stale due to data overlay files.
         let (relevant_frags, missing_frags, stale_rows) = self
@@ -1159,6 +1174,8 @@ impl Scanner {
                 let refine_cols = Planner::column_names_in_expr(refine_expr);
                 take_projection = take_projection.union_columns(refine_cols, OnMissing::Error)?;
             }
+            // `TakeExec` cannot add an identity column; `AddRowAddrExec` adds it below.
+            take_projection.with_row_addr = false;
             log::trace!("need to take additional columns for scalar_indexed_scan");
             plan = self.take(plan, take_projection)?;
         }
@@ -1177,7 +1194,7 @@ impl Scanner {
             plan = Arc::new(LanceFilterExec::try_new(optimized_filter, plan)?);
         }
 
-        if self.projection_plan.physical_projection.with_row_addr {
+        if with_row_addr {
             plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
         }
 
@@ -1224,7 +1241,7 @@ impl Scanner {
             let new_data_scan = self.scan_fragments(
                 ScanOptions {
                     with_row_id: true,
-                    with_row_address: self.projection_plan.physical_projection.with_row_addr,
+                    with_row_address: with_row_addr,
                     with_row_last_updated_at_version: self
                         .projection_plan
                         .physical_projection

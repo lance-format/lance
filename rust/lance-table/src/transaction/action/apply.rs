@@ -2185,7 +2185,7 @@ fn check_required_fields_are_stored(
     schema: &Schema,
     fragments: &[Fragment],
 ) -> ApplyResult<()> {
-    if !required_field_ids(schema).is_subset(&required_field_ids(&current_manifest.schema)) {
+    if schema_introduces_required_field(&current_manifest.schema, schema) {
         return schema_fragments_valid(Some(current_manifest), schema, fragments)
             .map_err(ApplyError::rejection);
     }
@@ -2202,18 +2202,38 @@ fn check_required_fields_are_stored(
     schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
 }
 
-/// The ids of the fields that can never be null: non-nullable, under
-/// non-nullable ancestors only.
-fn required_field_ids(schema: &Schema) -> HashSet<i32> {
-    fn collect(fields: &[Field], ids: &mut HashSet<i32>) {
-        for field in fields.iter().filter(|field| !field.nullable) {
-            ids.insert(field.id);
-            collect(&field.children, ids);
+/// Whether `next` adds or tightens a non-nullable field that an untouched
+/// fragment of `prior` could violate.
+///
+/// An existing container (nullable or not) may already have data in existing
+/// fragments, so any newly added or tightened non-nullable descendant inside it
+/// requires checking every fragment. A brand-new nullable container has a fresh
+/// field id absent from every untouched fragment, so it masks its own subtree.
+fn schema_introduces_required_field(prior: &Schema, next: &Schema) -> bool {
+    fn collect_nullability(fields: &[Field], map: &mut HashMap<i32, bool>) {
+        for field in fields {
+            map.insert(field.id, field.nullable);
+            collect_nullability(&field.children, map);
         }
     }
-    let mut ids = HashSet::new();
-    collect(&schema.fields, &mut ids);
-    ids
+    fn check(fields: &[Field], prior_nullable: &HashMap<i32, bool>) -> bool {
+        for field in fields {
+            let introduces = match prior_nullable.get(&field.id) {
+                Some(&was_nullable) => {
+                    (!field.nullable && was_nullable) || check(&field.children, prior_nullable)
+                }
+                None => !field.nullable,
+            };
+            if introduces {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut prior_nullable = HashMap::new();
+    collect_nullability(&prior.fields, &mut prior_nullable);
+    check(&next.fields, &prior_nullable)
 }
 
 /// Drop the fragments whose data no longer matches what an index recorded.
@@ -3575,6 +3595,109 @@ mod tests {
         let error = apply(&manifest_with_an_unstored_nullable_field(), actions).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains("non-nullable field"), "{error}");
+    }
+
+    #[rstest]
+    #[case::add_required_child(
+        vec![Action::AddField(
+            AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new(
+                    "c",
+                    DataType::Int32,
+                    false,
+                ))
+                .unwrap(),
+            )
+            .with_parent(FieldRef::Committed(1)),
+        )],
+        Some("c")
+    )]
+    #[case::tighten_unstored_child(
+        vec![Action::AlterField(
+            AlterField::new(FieldRef::Committed(3)).with_nullable(false),
+        )],
+        Some("b")
+    )]
+    #[case::add_new_nullable_struct_with_required_child(
+        vec![
+            Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new(
+                    "t",
+                    DataType::Struct(Fields::empty()),
+                    true,
+                ))
+                .unwrap(),
+            )),
+            Action::AddField(
+                AddField::new(
+                    1,
+                    lance_core::datatypes::Field::try_from(ArrowField::new(
+                        "c",
+                        DataType::Int32,
+                        false,
+                    ))
+                    .unwrap(),
+                )
+                .with_parent(FieldRef::Local(0)),
+            ),
+        ],
+        None
+    )]
+    fn test_composite_rejects_unstored_required_child_under_nullable_container(
+        #[case] actions: Vec<Action>,
+        #[case] expected_missing: Option<&str>,
+    ) {
+        let version = ConcreteFileVersion::V2_2;
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, true),
+                    ArrowField::new("b", DataType::Int32, true),
+                ])),
+                true,
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(schema.fields[0].id, 0);
+        assert_eq!(schema.fields[1].id, 1);
+        assert_eq!(schema.fields[1].children[0].id, 2);
+        assert_eq!(schema.fields[1].children[1].id, 3);
+
+        // Fragment 0 stores `id` (0) and `s.a` (2), omitting `s.b` (3).
+        let stored_schema = schema.project_by_ids(&[0, 2], false);
+        let (fields, column_indices) =
+            lance_file::versions::data_file_columns(version, &stored_schema);
+        let mut fragment = Fragment::new(0);
+        fragment.physical_rows = Some(4);
+        fragment.files.push(DataFile::new(
+            "data/0.lance",
+            fields,
+            column_indices,
+            version,
+            None,
+            None,
+        ));
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![fragment]),
+            crate::format::DataStorageFormat::new(version),
+            HashMap::new(),
+        );
+
+        let result = apply(&manifest, actions);
+        if let Some(missing) = expected_missing {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("non-nullable field"), "{message}");
+            assert!(message.contains(&format!("\"{missing}\"")), "{message}");
+        } else {
+            result.unwrap();
+        }
     }
 
     /// Only the fragments an operation writes are checked, so a fragment
