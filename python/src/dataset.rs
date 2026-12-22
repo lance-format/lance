@@ -563,6 +563,15 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn branch_read_error(err: Error) -> PyErr {
+    match err {
+        Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
+            PyValueError::new_err(err.to_string())
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
 fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("parent_branch", branch.parent_branch)?;
@@ -3064,13 +3073,18 @@ impl Dataset {
     fn get_branch(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyAny>> {
         let contents = rt()
             .block_on(None, self.ds.branches().get(branch))?
-            .map_err(|err| match err {
-                Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
-                    PyValueError::new_err(err.to_string())
-                }
-                _ => PyIOError::new_err(err.to_string()),
-            })?;
+            .map_err(branch_read_error)?;
         branch_to_py(py, contents)
+    }
+
+    fn branch_deletion_blockers(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let blockers = rt()
+            .block_on(None, self.ds.branches().deletion_blockers(branch))?
+            .map_err(branch_read_error)?;
+        let result = PyDict::new(py);
+        result.set_item("branches", blockers.branches)?;
+        result.set_item("tags", blockers.tags)?;
+        Ok(result.unbind())
     }
 
     /// List branches as a Python dictionary mapping name -> metadata
