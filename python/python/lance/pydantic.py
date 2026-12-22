@@ -21,7 +21,19 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from numbers import Number
-from typing import Any, Callable, Dict, Generator, List, Type, Union, _GenericAlias
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Type,
+    Union,
+    _GenericAlias,
+    get_args,
+    get_origin,
+)
 
 import pyarrow as pa
 import pydantic
@@ -299,6 +311,12 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
             return issubclass(candidate, base)
         except TypeError:
             return False
+
+    if get_origin(tp) is Annotated:
+        # Constrained types such as PositiveInt are Annotated[int, ...]. Pydantic
+        # strips that wrapper from a top-level annotation but keeps it on a type
+        # nested inside Optional or List.
+        return _pydantic_type_to_arrow_type(get_args(tp)[0], field)
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):

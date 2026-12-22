@@ -175,6 +175,26 @@ def test_optional_field_is_nullable():
     assert schema.field("count").nullable is True
 
 
+def test_constrained_type_in_optional_and_list():
+    PositiveInt = pytest.importorskip("pydantic").PositiveInt
+
+    class Constrained(BaseModel):
+        plain: PositiveInt
+        maybe: Optional[PositiveInt] = None
+        many: List[PositiveInt]
+        many_maybe: List[Optional[PositiveInt]]
+
+    schema = pydantic_to_schema(Constrained)
+    assert schema == pa.schema(
+        [
+            pa.field("plain", pa.int64(), False),
+            pa.field("maybe", pa.int64(), True),
+            pa.field("many", pa.list_(pa.int64()), False),
+            pa.field("many_maybe", pa.list_(pa.field("item", pa.int64(), True)), False),
+        ]
+    )
+
+
 def test_v1_style_field_nullable_vector_overrides_allow_none():
     """Simulates a Pydantic v1 ModelField (no `.annotation` attribute; type
     is read off `.outer_type_`, nullability off `.allow_none`) to verify a
