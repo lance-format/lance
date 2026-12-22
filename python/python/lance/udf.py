@@ -77,11 +77,12 @@ def _cast_to_declared_schema(
     """Cast the types pandas data was inferred as to the ones the user declared.
 
     They differ when a batch holds nulls, or when pandas stores strings as
-    ``large_string``. A batch with other columns or struct fields is returned as
-    it is, because a cast would drop the fields the schema lacks.
+    ``large_string``. A batch with other columns or struct fields, or with a
+    nested value of another kind of container than declared, is returned as it
+    is, because a cast could drop data the schema lacks.
     """
     if batch.schema.names != schema.names or any(
-        _has_other_struct_fields(source, target)
+        _cast_may_drop_fields(source, target)
         for source, target in zip(batch.schema.types, schema.types)
     ):
         return batch
@@ -93,27 +94,45 @@ def _cast_to_declared_schema(
     return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
-def _has_other_struct_fields(source: pa.DataType, target: pa.DataType) -> bool:
-    """Whether a struct in ``source`` has a field that ``target`` lacks."""
-    # A cast converts the storage of an extension type, so compare that.
-    if isinstance(source, pa.ExtensionType):
+def _cast_may_drop_fields(source: pa.DataType, target: pa.DataType) -> bool:
+    """Whether casting ``source`` to ``target`` could drop part of the data.
+
+    A struct field that ``target`` lacks would be dropped, and so would a
+    nested value cast to another kind of container (such as a map to a list of
+    structs), so such casts are not attempted.
+    """
+    # A cast converts the storage of an extension type, which may itself be an
+    # extension type, so compare the innermost storage.
+    while isinstance(source, pa.BaseExtensionType):
         source = source.storage_type
-    if isinstance(target, pa.ExtensionType):
+    while isinstance(target, pa.BaseExtensionType):
         target = target.storage_type
+    if not pa.types.is_nested(source):
+        return False
     if pa.types.is_struct(source) and pa.types.is_struct(target):
         targets = {field.name: field.type for field in target}
         return any(
             field.name not in targets
-            or _has_other_struct_fields(field.type, targets[field.name])
+            or _cast_may_drop_fields(field.type, targets[field.name])
             for field in source
         )
     if pa.types.is_map(source) and pa.types.is_map(target):
-        return _has_other_struct_fields(
+        return _cast_may_drop_fields(
             source.key_type, target.key_type
-        ) or _has_other_struct_fields(source.item_type, target.item_type)
-    if hasattr(source, "value_type") and hasattr(target, "value_type"):
-        return _has_other_struct_fields(source.value_type, target.value_type)
-    return False
+        ) or _cast_may_drop_fields(source.item_type, target.item_type)
+    if _is_list_like(source) and _is_list_like(target):
+        return _cast_may_drop_fields(source.value_type, target.value_type)
+    return True
+
+
+def _is_list_like(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+        or pa.types.is_list_view(data_type)
+        or pa.types.is_large_list_view(data_type)
+    )
 
 
 def batch_udf(

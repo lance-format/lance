@@ -534,6 +534,108 @@ def test_add_columns_udf_pandas_rejects_other_field_in_extension(tmp_path, in_li
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+class _WrappedPointExtension(pa.ExtensionType):
+    # An extension whose storage is another extension type.
+    def __init__(self):
+        storage = pa.opaque(
+            pa.struct([("x", pa.int64()), ("y", pa.int64())]), "point", "test"
+        )
+        super().__init__(storage, "lance.test.wrapped_point")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
+def _opaque_point_values():
+    opaque = pa.opaque(
+        pa.struct([("x", pa.int64()), ("y", pa.int64())]), "point", "test"
+    )
+    storage = pa.array([{"x": 1, "y": 2}, {"x": 3, "y": 4}], opaque.storage_type)
+    return pa.ExtensionArray.from_storage(opaque, storage)
+
+
+def _wrapped_point_values():
+    wrapped = _WrappedPointExtension()
+    return pa.ExtensionArray.from_storage(wrapped, _opaque_point_values())
+
+
+@pytest.mark.parametrize("in_list", [False, True])
+@pytest.mark.parametrize(
+    "make_values",
+    [
+        pytest.param(_opaque_point_values, id="opaque"),
+        pytest.param(_wrapped_point_values, id="extension_storage"),
+    ],
+)
+def test_add_columns_udf_pandas_rejects_other_field_in_nested_extension(
+    tmp_path, in_list, make_values
+):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    values = make_values()
+    declared = pa.struct([("x", pa.int64())])
+    if in_list:
+        values = pa.ListArray.from_arrays(pa.array([0, 1, 2], pa.int32()), values)
+        declared = pa.list_(declared)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(column.type))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+def test_add_columns_udf_pandas_rejects_other_field_for_opaque_target(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    declared = pa.opaque(pa.struct([("x", pa.int64())]), "point", "test")
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        rows = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
+        return pd.DataFrame({"b": [rows[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+@pytest.mark.parametrize("target", ["list", "large_list", "fixed_size_list"])
+@pytest.mark.parametrize("dropped", ["value_field", "value"])
+def test_add_columns_udf_pandas_rejects_map_to_list_field_loss(
+    tmp_path, target, dropped
+):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    returned = pa.map_(pa.string(), point)
+    values = pa.array([[("p", {"x": 1, "y": 2})], [("q", {"x": 3, "y": 4})]], returned)
+    if dropped == "value_field":
+        entry = pa.struct(
+            [("key", pa.string()), ("value", pa.struct([("x", pa.int64())]))]
+        )
+    else:
+        entry = pa.struct([("key", pa.string())])
+    declared = {
+        "list": pa.list_(entry),
+        "large_list": pa.large_list(entry),
+        "fixed_size_list": pa.list_(entry, 1),
+    }[target]
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(returned))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
 @pytest.mark.parametrize("decorated", [False, True])
 def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
     # The schema is inferred from the first row, which lacks `y`.
