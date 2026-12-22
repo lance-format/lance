@@ -7907,12 +7907,18 @@ def write_dataset(
             DescribeTableRequest,
         )
 
-        # Determine which namespace method to call based on mode
+        # Determine which namespace method to call based on mode. Some servers
+        # vend credentials only when asked, and the write needs them to reach
+        # the table's storage.
         if mode == "create":
-            declare_request = DeclareTableRequest(id=table_id, location=None)
+            declare_request = DeclareTableRequest(
+                id=table_id, location=None, vend_credentials=True
+            )
             response = namespace_client.declare_table(declare_request)
         elif mode in ("append", "overwrite"):
-            request = DescribeTableRequest(id=table_id, version=None)
+            request = DescribeTableRequest(
+                id=table_id, version=None, vend_credentials=True
+            )
             response = namespace_client.describe_table(request)
         else:
             raise ValueError(f"Invalid mode: {mode}")
