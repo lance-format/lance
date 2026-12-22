@@ -69,7 +69,7 @@ use prost::Message;
 
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::{
@@ -2827,6 +2827,18 @@ async fn test_deep_clone(
         ))),
         ..Default::default()
     };
+    let preview = branch
+        .explain_deep_clone(cloned_uri, "tag", Some(store_params.clone()))
+        .await
+        .unwrap();
+    assert_eq!(preview.version, original_version);
+    assert_eq!(preview.branch.as_deref(), Some("branch"));
+    assert!(!preview.may_retain_external_blobs);
+    assert!(
+        !clone_dir.exists(),
+        "preview must not create the destination"
+    );
+
     // Perform deep clone
     let cloned_dataset = branch
         .deep_clone(cloned_uri, "tag", Some(store_params.clone()))
@@ -2864,6 +2876,19 @@ async fn test_deep_clone(
     let src_del = count_files(store, &branch_root, "_deletions").await;
     let dst_del = count_files(store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_deletions"] {
+        let root = dst_root.clone().join(prefix);
+        let mut files = store.read_dir_all(&root, None);
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(
+        preview.copy_operations,
+        (dst_data + dst_idx + dst_del) as u64
+    );
+    assert_eq!(preview.source_bytes, copied_bytes);
 
     // Validate index exists in cloned dataset
     let cloned_indices = cloned_dataset.load_indices().await.unwrap();
@@ -2930,8 +2955,9 @@ async fn test_deep_clone(
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_deep_clone_copies_blob_v2_sidecars() {
+async fn test_deep_clone_copies_blob_v2_sidecars(#[values(false, true)] managed_blobs: bool) {
     let test_dir = TempStdDir::default();
     let source_dir = test_dir.join("blob_source");
     let clone_dir = test_dir.join("blob_clone");
@@ -2943,10 +2969,16 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(12).unwrap()),
     );
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, false),
-        blob_field,
-    ]));
+    let schema = Arc::new(
+        ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            blob_field,
+        ])
+        .with_metadata(HashMap::from([(
+            "lance.blob.managed".to_string(),
+            managed_blobs.to_string(),
+        )])),
+    );
     let mut blobs = BlobArrayBuilder::new(2);
     for value in expected_blobs {
         blobs.push_bytes(value).unwrap();
@@ -2990,12 +3022,32 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
     )
     .await;
 
+    let preview = source
+        .explain_deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
+        .await
+        .unwrap();
+    assert!(preview.may_retain_external_blobs);
+    assert!(!clone_dir.exists());
     let cloned = Arc::new(
         source
             .deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
             .await
             .unwrap(),
     );
+    // Managed Blob v2 tables use _blobs; the opt-out path uses
+    // sidecars under data. Neither should be omitted from the estimate.
+    let mut copied_files = 0;
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_blobs"] {
+        let root = cloned.table_state.base.clone().join(prefix);
+        let mut files = cloned.table_state.object_store.read_dir_all(&root, None);
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_files += 1;
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(preview.copy_operations, copied_files);
+    assert_eq!(preview.source_bytes, copied_bytes);
     let cloned_indices = cloned.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
     assert_eq!(cloned_indices[0].name, "id_idx");
