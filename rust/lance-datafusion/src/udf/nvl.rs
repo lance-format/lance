@@ -36,11 +36,31 @@ pub(super) fn nvl_udf() -> ScalarUDF {
     })
 }
 
-fn holds_strings(data_type: &DataType) -> bool {
+/// The type of the values, looking through a dictionary.
+fn value_type(data_type: &DataType) -> &DataType {
     match data_type {
-        DataType::Dictionary(_, values) => values.is_string(),
-        _ => data_type.is_string(),
+        DataType::Dictionary(_, values) => values,
+        _ => data_type,
     }
+}
+
+fn holds_strings(data_type: &DataType) -> bool {
+    value_type(data_type).is_string()
+}
+
+/// `coalesce` reads a float and a decimal as a decimal, which rounds small floats to
+/// the decimal's scale (apache/datafusion#14272). DataFusion's `nvl` returns a float.
+fn mixes_float_and_decimal(arg_types: &[DataType]) -> bool {
+    arg_types.iter().any(|t| value_type(t).is_floating())
+        && arg_types.iter().any(|t| {
+            matches!(
+                value_type(t),
+                DataType::Decimal32(_, _)
+                    | DataType::Decimal64(_, _)
+                    | DataType::Decimal128(_, _)
+                    | DataType::Decimal256(_, _)
+            )
+        })
 }
 
 impl ScalarUDFImpl for Nvl {
@@ -62,7 +82,9 @@ impl ScalarUDFImpl for Nvl {
         }
         // With a string argument, DataFusion returns the other argument as text, which
         // is exact. `coalesce` would parse the string instead, and fail if it cannot.
+        // With a float and a decimal, DataFusion's float keeps the float values.
         if !arg_types.iter().any(holds_strings)
+            && !mixes_float_and_decimal(arg_types)
             && let Some(common_type) = type_union_resolution(arg_types)
         {
             return Ok(vec![common_type; 2]);

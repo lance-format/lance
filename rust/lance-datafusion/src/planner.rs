@@ -1651,8 +1651,8 @@ mod tests {
 
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Int32Array,
-        Int64Array, RecordBatch, StringArray, StructArray, Time32SecondArray,
+        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
+        Int32Array, Int64Array, RecordBatch, StringArray, StructArray, Time32SecondArray,
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt64Array,
     };
@@ -4828,6 +4828,36 @@ mod tests {
             .into_array(batch.num_rows())
             .unwrap();
         assert_eq!(&result, &expected);
+    }
+
+    /// With a float and a decimal argument, `nvl` stays a float, so the float values that
+    /// are not NULL keep their value instead of being rounded to the decimal's scale.
+    #[rstest]
+    fn test_nvl_float_and_decimal_stays_float(#[values("nvl", "ifnull")] function: &str) {
+        let values = Float64Array::from(vec![Some(1e-16), Some(0.125), None]);
+        let defaults = Decimal128Array::from(vec![Some(100), Some(200), Some(456)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("v", Arc::new(values) as ArrayRef, true),
+            ("d", Arc::new(defaults) as ArrayRef, true),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_expr(&format!("{function}(v, d)")).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &Float64Array::from(vec![1e-16, 0.125, 4.56])
+        );
     }
 
     #[test]
