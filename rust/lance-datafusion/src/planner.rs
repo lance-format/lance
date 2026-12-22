@@ -1790,14 +1790,25 @@ const TYPED_STRING_MARK: &str = "\u{0}lance-typed-string\u{0}";
 /// `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`, so the mark is
 /// what tells the literal apart from an explicit cast of the same text in
 /// [`keep_timestamp_offsets`].
+///
+/// Text in any quote style, such as `$$...$$`, `N'...'` or `R'...'`, is rewritten
+/// as a single-quoted string first, as [`Planner::parse_sql_expr`] reads it
+/// outside of function calls. Byte and hex strings are left as they are.
 fn mark_typed_strings(expr: &mut SQLExpr) -> bool {
     let mut marked = false;
     let _ = visit_expressions_mut(expr, |expr| {
         if let SQLExpr::TypedString(TypedString { value, .. }) = expr
-            && let Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) =
-                &mut value.value
+            && !matches!(
+                value.value,
+                Value::SingleQuotedByteStringLiteral(_)
+                    | Value::DoubleQuotedByteStringLiteral(_)
+                    | Value::TripleSingleQuotedByteStringLiteral(_)
+                    | Value::TripleDoubleQuotedByteStringLiteral(_)
+                    | Value::HexStringLiteral(_)
+            )
+            && let Some(text) = value.value.clone().into_string()
         {
-            text.insert_str(0, TYPED_STRING_MARK);
+            value.value = Value::SingleQuotedString(format!("{TYPED_STRING_MARK}{text}"));
             marked = true;
         }
         ControlFlow::<()>::Continue(())
@@ -4921,6 +4932,50 @@ mod tests {
             format!("coalesce({cast}, ts > {precision} {text})"),
         ] {
             assert_eq!(evaluate(&sql).as_ref(), expected.as_ref(), "{sql}");
+        }
+    }
+
+    /// A timestamp literal inside a function call names the same instant whatever
+    /// quotes its text is written with. 12:00 and 17:00 UTC, so only the first row
+    /// is at `2024-01-01T12:00:00Z`.
+    #[rstest]
+    fn test_timestamp_literal_quote_styles_in_function(
+        #[values(
+            "$$2024-01-01T12:00:00Z$$",
+            "N'2024-01-01T12:00:00Z'",
+            "R'2024-01-01T12:00:00Z'"
+        )]
+        text: &str,
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let ts = TimestampMicrosecondArray::from(vec![
+            Some(1_704_110_400_000_000),
+            Some(1_704_128_400_000_000),
+        ])
+        .with_timezone_opt(column_tz);
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |sql: &str| {
+            let expr = planner.parse_expr(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        let single_quoted = evaluate("coalesce(ts = TIMESTAMP '2024-01-01T12:00:00Z', false)");
+        let sql = format!("coalesce(ts = TIMESTAMP {text}, false)");
+        assert_eq!(evaluate(&sql).as_ref(), single_quoted.as_ref(), "{sql}");
+        if column_tz.is_some() {
+            assert_eq!(
+                evaluate(&sql).as_ref(),
+                &BooleanArray::from(vec![true, false]),
+                "{sql}"
+            );
         }
     }
 
