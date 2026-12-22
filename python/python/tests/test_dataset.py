@@ -17609,6 +17609,8 @@ class TestLanceScannerTake:
 
         with pytest.raises(ValueError):
             scanner.take([-1])
+        with pytest.raises(ValueError, match="non-negative"):
+            scanner.take(np.array([1, -1], dtype=np.int32))
 
     def test_take_respects_scanner_projection(self, tmp_path):
         table = pa.table(
@@ -17671,6 +17673,7 @@ class TestLanceScannerTake:
         ds = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=4)
         scanner = ds.scanner(columns=[], filter="id % 2 = 0", limit=5)
         result = scanner.take([4, 0, 4])
+        assert scanner.take(np.array([4, 0, 4])).shape == (3, 0)
         assert result.shape == (3, 0)
         assert result.schema.equals(scanner.projected_schema, check_metadata=True)
         with pytest.raises(IndexError):
