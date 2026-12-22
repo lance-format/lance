@@ -182,8 +182,10 @@ References the IVF metadata stored in the Lance file global buffer.
 This value records the global buffer index, currently this is always "1".
 
 !!! note
-    Global buffer indices in Lance files are 1-based,
-    so you need to subtract 1 when accessing them through code.
+    The value is the index the file writer returned for the buffer, starting at 1.
+    Global buffer 0 holds the `FileDescriptor` with the file schema, in legacy
+    container `(0, 3)` and in file version 2.x alike. Pass the value to the file
+    reader unchanged. Do not subtract 1.
 
 ##### "lance:flat"
 
@@ -472,11 +474,12 @@ pa.schema([
 The following example demonstrates how to read and parse different components in the Lance index files using Python:
 
 ```python
-import pyarrow as pa
-import lance
+import json
+
+from lance.file import LanceFileReader
 
 # Open the index file
-index_reader = lance.LanceFileReader.read_file("path/to/index.idx")
+index_reader = LanceFileReader("path/to/index.idx")
 
 # Access schema metadata
 schema_metadata = index_reader.metadata().schema.metadata
@@ -486,26 +489,25 @@ ivf_ref = schema_metadata.get(b"lance:ivf")  # Returns b"1" for global buffer in
 
 # Read the global buffer containing IVF metadata
 if ivf_ref:
-    buffer_index = int(ivf_ref) - 1  # Global buffer indices are 1-based
-    ivf_buffer = index_reader.global_buffer(buffer_index)
+    # Pass the stored value unchanged. Global buffer 0 holds the file schema.
+    ivf_buffer = bytes(index_reader.read_global_buffer(int(ivf_ref)))
 
     # Parse the protobuf message (requires lance protobuf definitions)
     # ivf_metadata = parse_ivf_protobuf(ivf_buffer)
 
 # For auxiliary file with PQ codebook
-aux_reader = lance.LanceFileReader.read_file("path/to/auxiliary.idx")
+aux_reader = LanceFileReader("path/to/auxiliary.idx")
 
 # Get storage metadata
 storage_metadata = aux_reader.metadata().schema.metadata.get(b"storage_metadata")
 if storage_metadata:
-    import json
     pq_metadata = json.loads(storage_metadata.decode())[0]  # First element of the list
     pq_params = json.loads(pq_metadata)
 
     # Access the codebook from global buffer
-    codebook_position = pq_params.get("codebook_position", 1)
+    codebook_position = pq_params.get("codebook_position", 0)
     if codebook_position > 0:
-        codebook_buffer = aux_reader.global_buffer(codebook_position - 1)
+        codebook_buffer = bytes(aux_reader.read_global_buffer(codebook_position))
         # Parse the tensor protobuf
         # codebook_tensor = parse_tensor_protobuf(codebook_buffer)
 ```
