@@ -54,8 +54,8 @@ struct Exception {
 const RESET: Exception = Exception {
     name: "reset",
     reason: "a table reset preempts everything that read before it (Did::reset_table), and a \
-             pending reset declares no more than the metadata and bases it sets, so it wins over \
-             what landed since it read",
+             pending reset wins over what landed since it read; it keeps the config, table \
+             metadata and bases, so it declares those it sets",
 };
 
 const OVERLAYS_COMMUTE: Exception = Exception {
@@ -1281,7 +1281,17 @@ impl Diff<'_> {
         if self.declared(part) {
             return Ok(None);
         }
-        if self.footprint.did.reset_table {
+        let outlives_a_reset = matches!(
+            part,
+            Part::Map(ConfigMap::Config | ConfigMap::TableMetadata)
+                | Part::MapEntry {
+                    map: ConfigMap::Config | ConfigMap::TableMetadata,
+                    ..
+                }
+                | Part::BaseName(_)
+                | Part::BaseLocation(_)
+        );
+        if self.footprint.did.reset_table && !outlives_a_reset {
             return Ok(Some(&RESET));
         }
         if self.explained_by_finer_parts(part) {
@@ -1478,11 +1488,12 @@ impl Diff<'_> {
         }
         // Tombstoned in an overlay the transaction read: see
         // `NEWER_OVERLAYS_KEPT`.
-        let legacy_supersedes = matches!(
-            self.operation,
-            Operation::DataReplacement { .. } | Operation::Update { .. }
-        );
-        (legacy_supersedes
+        let keeps_newer_overlays = match self.operation {
+            Operation::DataReplacement { .. } => true,
+            Operation::Update { .. } => self.declares(&Part::Overlays(fragment)),
+            _ => false,
+        };
+        (keeps_newer_overlays
             && self.window.changed(&Part::FieldData { fragment, field })
             && overlays_over(now, field).len() < overlays_over(was, field).len())
         .then_some(&NEWER_OVERLAYS_KEPT)
@@ -1492,12 +1503,26 @@ impl Diff<'_> {
     /// of a field dropped.
     fn removal_or_drop(&self, fragment: u64, field: Option<i32>) -> Option<&'static Exception> {
         if self.latest.fragment_by_id(fragment).is_none()
+            && !self.compacts(fragment)
             && self.declares(&Part::DataFiles(fragment))
             && self.declared(&Part::Deletions(fragment))
         {
             return Some(&REMOVAL_DISCARDS);
         }
         self.drop_of(field?)
+    }
+
+    /// Whether the transaction moves `fragment`'s rows out before removing it,
+    /// carrying the overlays and row versions it read.
+    fn compacts(&self, fragment: u64) -> bool {
+        match self.operation {
+            Operation::Rewrite { .. } => true,
+            Operation::CompositeOperation(set) => set.iter_actions().any(|action| {
+                matches!(action, Action::RemoveFragment(remove)
+                    if remove.fragment() == Ref::Committed(fragment) && !remove.is_data_change())
+            }),
+            _ => false,
+        }
     }
 
     fn drop_of(&self, field: i32) -> Option<&'static Exception> {
