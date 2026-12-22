@@ -244,15 +244,16 @@ pub struct WriteParams<S> {
     /// An id of 0 requests an unused id; explicit non-zero ids must not
     /// collide with existing bases or each other. Names (when set) and paths
     /// must not repeat or match those of an existing base.
-    /// Only used in CREATE/OVERWRITE modes for manifest registration.
+    /// Only accepted in CREATE mode.
     pub initial_bases: Option<Vec<BasePath>>,
 
     /// Target base IDs for writing data files.
     /// When provided, all new data files will be written to bases with these IDs.
     /// Used in all modes (CREATE, APPEND, OVERWRITE) to specify where data should be written.
     /// The IDs must correspond to either:
-    /// - IDs in initial_bases (for CREATE/OVERWRITE modes)
-    /// - IDs already registered in the existing dataset manifest (for APPEND mode)
+    /// - IDs in initial_bases (CREATE mode)
+    /// - IDs already registered in the existing dataset manifest (APPEND and
+    ///   OVERWRITE modes)
     /// - [`crate::write::PRIMARY_BASE_ID`] (0), which targets the dataset's primary storage
     ///   and participates in the round-robin like any other entry
     pub target_bases: Option<Vec<u32>>,
@@ -418,7 +419,7 @@ impl<S> WriteParams<S> {
     /// An id of 0 requests an unused id; explicit non-zero ids must not collide
     /// with existing bases or each other. Names (when set) and paths must not
     /// repeat or match those of an existing base.
-    /// Only used in CREATE/OVERWRITE modes for manifest registration.
+    /// Only accepted in CREATE mode.
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
             initial_bases: Some(bases),
@@ -430,8 +431,9 @@ impl<S> WriteParams<S> {
     ///
     /// This specifies the base IDs where data files should be written.
     /// The IDs must correspond to either:
-    /// - IDs in initial_bases (for CREATE/OVERWRITE modes)
-    /// - IDs already registered in the existing dataset manifest (for APPEND mode)
+    /// - IDs in initial_bases (CREATE mode)
+    /// - IDs already registered in the existing dataset manifest (APPEND and
+    ///   OVERWRITE modes)
     pub fn with_target_bases(self, base_ids: Vec<u32>) -> Self {
         Self {
             target_bases: Some(base_ids),
