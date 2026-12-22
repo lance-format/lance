@@ -905,10 +905,8 @@ async fn an_undeferrable_index_rebased_over_a_committed_delete_keeps_its_coverag
         (&vector_landed & &live) == live,
         "every fragment the delete did not touch must still be covered"
     );
-    // The segment was built after the partition, so it is read directly. Its
-    // PQ codes are coarse on random vectors, so candidates are refined on
-    // exact distances and the answer is held to a recall bound against brute
-    // force over live rows.
+    // Built after the partition, so read directly. PQ on random vectors is
+    // coarse, so refine before the recall check.
     let query = query_vector(&committed, bounds[0] - 1).await;
     let mut scan = committed.scan();
     scan.nearest("vector", &query, 5).unwrap();
@@ -3444,7 +3442,7 @@ async fn an_explicit_remap_beside_an_unreadable_caught_up_delta_answers_once() {
     .await
     .expect("the delta's coverage needs no read of its index file");
 
-    // The same handle, once reads recover: nothing of the fault is cached.
+    // Once reads recover, a repeated remap on the same handle still answers exactly.
     failing.store(false, Ordering::SeqCst);
     crate::dataset::optimize::remapping::remap_column_index(
         &mut dataset,

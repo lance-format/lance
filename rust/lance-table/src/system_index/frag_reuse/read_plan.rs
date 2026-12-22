@@ -140,8 +140,8 @@ impl FragReuseLedger {
     /// Plan every segment of one logical index together: siblings decide
     /// coverage jointly, and a fragment a member covers directly is never
     /// derived for another. A segment is excluded only when it is not caught
-    /// up and this build cannot translate it, or when the history is
-    /// uninterpretable; a translated segment with no coverage left stays in
+    /// up and this build cannot translate it, when it has no stored bitmap, or
+    /// when the history is uninterpretable; a translated segment with no coverage left stays in
     /// the group.
     pub fn plan(&self, context: &ReadContext<'_>, group: &[SegmentSummary<'_>]) -> Vec<ReadPlan> {
         let caught_up: Vec<bool> = group
