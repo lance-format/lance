@@ -445,6 +445,94 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+    """Return the type to bind a column of type *t* as when PyArrow would
+    otherwise cast the column to compare it with a literal.
+
+    The result holds every value of *t*, except for ``uint64`` values above the
+    ``int64`` range. That only limits which literals PyArrow accepts, because
+    Lance evaluates the filter with the stored column types.
+    """
+    if pa.types.is_integer(t):
+        return pa.int64()
+    if pa.types.is_float32(t):
+        return pa.float64()
+    if pa.types.is_fixed_size_binary(t):
+        return pa.binary()
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+    return t
+
+
+# Substrait functions that return the same result when a column operand is bound
+# as a wider type that holds the same values.
+_WIDENING_SAFE_FUNCTIONS = frozenset(
+    {
+        "and",
+        "equal",
+        "gt",
+        "gte",
+        "is_nan",
+        "is_not_null",
+        "is_null",
+        "lt",
+        "lte",
+        "not",
+        "not_equal",
+        "or",
+    }
+)
+
+
+def _substrait_functions(message: bytes) -> set[str]:
+    """Return the names of the functions a Substrait ``ExtendedExpression`` uses.
+
+    PyArrow does not expose the functions of an expression, and Lance does not
+    depend on the Substrait protobuf classes, so read the declarations directly.
+    """
+    # ExtendedExpression.extensions -> SimpleExtensionDeclaration
+    # .extension_function -> ExtensionFunction.name
+    messages = [message]
+    for field_number in (2, 3, 3):
+        messages = [
+            value
+            for message in messages
+            for number, value in _protobuf_bytes_fields(message)
+            if number == field_number
+        ]
+    # A name may carry a signature, as in "add:fp32_fp32".
+    return {name.decode().split(":")[0] for name in messages}
+
+
+def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
+    """Yield the number and content of each length-delimited protobuf field."""
+    position = 0
+
+    def varint() -> int:
+        nonlocal position
+        value = shift = 0
+        while True:
+            byte = message[position]
+            position += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    while position < len(message):
+        tag = varint()
+        wire_type = tag & 7
+        if wire_type == 0:
+            varint()
+        elif wire_type == 2:
+            size = varint()
+            yield tag >> 3, message[position : position + size]
+            position += size
+        else:
+            position += 8 if wire_type == 1 else 4
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -462,7 +550,28 @@ def _serialize_expression(
             for i, field in enumerate(schema)
         ]
     )
-    serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    try:
+        serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    except pa.ArrowInvalid as err:
+        # Comparing a column with a literal of a wider type, such as a uint8
+        # column with a Python int, makes PyArrow cast the column, and its
+        # Substrait serializer rejects that cast. Bind such columns as the wider
+        # type so no cast is needed.
+        wide_schema = pa.schema(
+            [
+                field.with_type(_widen_for_substrait(field.type))
+                for field in scalar_schema
+            ]
+        )
+        try:
+            serialized = serialize_expressions([expression], ["my_filter"], wide_schema)
+        except pa.ArrowInvalid:
+            raise err
+        # Wider columns do not change what a comparison returns, but they do
+        # change the result of arithmetic: PyArrow would widen the other operand
+        # of `float32 + float32` as well.
+        if not _substrait_functions(bytes(serialized)) <= _WIDENING_SAFE_FUNCTIONS:
+            raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:
