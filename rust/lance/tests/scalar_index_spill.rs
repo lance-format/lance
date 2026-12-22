@@ -27,12 +27,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use datafusion::prelude::{Expr, col, lit};
 use lance::Dataset;
 use lance::dataset::{ProjectionRequest, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::JsonArray;
 use lance_core::ROW_ADDR;
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_datafusion::udf::json::json_get_string_udf;
 use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
@@ -117,20 +119,22 @@ impl Subscriber for SortStatsSubscriber {
 
 /// Sorted `_rowaddr`s of the rows matching `filter`, through the scalar index
 /// when `use_index` is set (which the plan must then show).
-async fn scan_addrs(ds: &Dataset, filter: &str, use_index: bool) -> Vec<u64> {
+///
+/// Filters are `Expr`s rather than SQL so the 1.4 MiB key literals are not
+/// re-parsed on every plan.
+async fn scan_addrs(ds: &Dataset, filter: &Expr, use_index: bool) -> Vec<u64> {
     let mut scan = ds.scan();
     scan.project::<&str>(&[])
         .unwrap()
         .with_row_address()
         .use_scalar_index(use_index)
-        .filter(filter)
-        .unwrap();
+        .filter_expr(filter.clone());
     if use_index {
         let plan = scan.explain_plan(false).await.unwrap();
         assert!(
             plan.contains("ScalarIndex") || plan.contains("IndexSearch"),
             "expected ScalarIndex in plan for {}, got:\n{plan}",
-            &filter[..filter.len().min(64)]
+            label(filter)
         );
     }
     let batch = scan.try_into_batch().await.unwrap();
@@ -150,15 +154,19 @@ async fn scan_addrs(ds: &Dataset, filter: &str, use_index: bool) -> Vec<u64> {
     addrs
 }
 
-async fn assert_index_matches_scan(ds: &Dataset, filter: &str) {
-    let indexed = scan_addrs(ds, filter, true).await;
-    let scanned = scan_addrs(ds, filter, false).await;
+fn label(filter: &Expr) -> String {
+    filter.to_string().chars().take(64).collect()
+}
+
+async fn assert_index_matches_scan(ds: &Dataset, filter: Expr) {
+    let indexed = scan_addrs(ds, &filter, true).await;
+    let scanned = scan_addrs(ds, &filter, false).await;
     assert_eq!(indexed.len(), 1);
     assert_eq!(
         indexed,
         scanned,
         "exact _rowaddr parity mismatch for {}",
-        &filter[..filter.len().min(64)]
+        label(&filter)
     );
 }
 
@@ -249,7 +257,7 @@ fn test_scalar_index_training_sort_spills_and_merges_in_passes() {
             .unwrap();
             assert_multi_pass_merge(&counters, "Bitmap");
             for key in &keys {
-                assert_index_matches_scan(&ds, &format!("col = '{key}'")).await;
+                assert_index_matches_scan(&ds, col("col").eq(lit(key.as_str()))).await;
             }
 
             // 2. JSON Bitmap (`LANCE_MEM_POOL_SIZE` directly constrains
@@ -304,8 +312,8 @@ fn test_scalar_index_training_sort_spills_and_merges_in_passes() {
             assert_eq!(stats["num_indexed_rows"].as_u64(), Some(8));
             assert_eq!(stats["num_unindexed_rows"].as_u64(), Some(0));
             for key in &keys {
-                assert_index_matches_scan(&jds, &format!("json_get_string(doc, 'tag') = '{key}'"))
-                    .await;
+                let tag = json_get_string_udf().call(vec![col("doc"), lit("tag")]);
+                assert_index_matches_scan(&jds, tag.eq(lit(key.as_str()))).await;
             }
 
             // 3. BTree on many short strings: rows rather than wide keys
@@ -348,8 +356,7 @@ fn test_scalar_index_training_sort_spills_and_merges_in_passes() {
                 .await
                 .unwrap();
             for value in probes.column(0).as_string::<i32>().iter() {
-                let literal = value.unwrap().replace('\'', "''");
-                assert_index_matches_scan(&bds, &format!("value = '{literal}'")).await;
+                assert_index_matches_scan(&bds, col("value").eq(lit(value.unwrap()))).await;
             }
         });
 }
