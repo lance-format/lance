@@ -11,10 +11,11 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::vector::VectorIndexParams;
 use crate::index::vector::ivf::{
-    inspect_vector_segment_planning_model, select_steady_state_rebalance,
-    trailing_shared_model_segments, v2::aux_file_key, vector_segment_compatibility,
+    inspect_vector_segment_planning_model, inspect_vector_segment_query_summary,
+    select_steady_state_rebalance, trailing_shared_model_segments, v2::aux_file_key,
+    vector_segment_compatibility,
 };
-use crate::session::Session;
+use crate::session::{CacheSpec, Session};
 use crate::utils::test::copy_test_data_to_tmp;
 use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
@@ -81,6 +82,35 @@ impl WrappingObjectStore for ReadLogWrapper {
         Arc::new(ReadLogStore {
             inner,
             log: self.0.clone(),
+            aux_delay: std::time::Duration::ZERO,
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _prefix: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct DelayedAuxReadLogWrapper {
+    log: Arc<ReadLog>,
+    aux_delay: std::time::Duration,
+}
+
+impl WrappingObjectStore for DelayedAuxReadLogWrapper {
+    fn wrap(
+        &self,
+        _prefix: &str,
+        inner: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(ReadLogStore {
+            inner,
+            log: self.log.clone(),
+            aux_delay: self.aux_delay,
         })
     }
 
@@ -97,6 +127,7 @@ impl WrappingObjectStore for ReadLogWrapper {
 struct ReadLogStore {
     inner: Arc<dyn object_store::ObjectStore>,
     log: Arc<ReadLog>,
+    aux_delay: std::time::Duration,
 }
 
 impl std::fmt::Display for ReadLogStore {
@@ -129,6 +160,9 @@ impl object_store::ObjectStore for ReadLogStore {
         path: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if !self.aux_delay.is_zero() && path.as_ref().ends_with(INDEX_AUXILIARY_FILE_NAME) {
+            tokio::time::sleep(self.aux_delay).await;
+        }
         let is_head = options.head;
         let res = self.inner.get_opts(path, options).await?;
         let bytes = if is_head {
@@ -145,6 +179,9 @@ impl object_store::ObjectStore for ReadLogStore {
         path: &object_store::path::Path,
         ranges: &[std::ops::Range<u64>],
     ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if !self.aux_delay.is_zero() && path.as_ref().ends_with(INDEX_AUXILIARY_FILE_NAME) {
+            tokio::time::sleep(self.aux_delay).await;
+        }
         let chunks = self.inner.get_ranges(path, ranges).await?;
         let total: u64 = chunks.iter().map(|b| b.len() as u64).sum();
         self.log.record(path, total);
@@ -2461,5 +2498,531 @@ async fn test_h1_high_dim_concurrent_planning_bounds_model_bytes_with_slow_segme
         after_rebal.len(),
         5,
         "rebalancing_append on dim=1024 must merge only the trailing compatible model-B segments"
+    );
+}
+
+#[derive(Debug, Default)]
+struct PersistentTierCacheBackend {
+    ram: Mutex<HashMap<lance_core::cache::InternalCacheKey, lance_core::cache::CacheEntry>>,
+    disk: Mutex<HashMap<lance_core::cache::InternalCacheKey, (&'static str, bytes::Bytes)>>,
+    disk_deserializations_by_type: Mutex<HashMap<&'static str, usize>>,
+    resident_lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl PersistentTierCacheBackend {
+    fn evict_ram(&self) {
+        self.ram.lock().unwrap().clear();
+    }
+
+    fn disk_entries_for_type(&self, type_id: &str) -> usize {
+        self.disk
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(ty, _)| *ty == type_id)
+            .count()
+    }
+
+    fn disk_deserializations_for_type(&self, type_id: &str) -> usize {
+        self.disk_deserializations_by_type
+            .lock()
+            .unwrap()
+            .get(type_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn total_disk_deserializations(&self) -> usize {
+        self.disk_deserializations_by_type
+            .lock()
+            .unwrap()
+            .values()
+            .sum()
+    }
+
+    fn reset_counters(&self) {
+        self.disk_deserializations_by_type.lock().unwrap().clear();
+        self.resident_lookups
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn resident_lookups(&self) -> usize {
+        self.resident_lookups
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[lance_derive::async_trait]
+impl lance_core::cache::CacheBackend for PersistentTierCacheBackend {
+    async fn get_resident(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        self.resident_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ram.lock().unwrap().get(key).cloned()
+    }
+
+    async fn peek_resident(&self, key: &lance_core::cache::InternalCacheKey) -> bool {
+        self.ram.lock().unwrap().contains_key(key)
+    }
+
+    async fn peek_tier(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+    ) -> lance_core::cache::CacheTier {
+        if self.ram.lock().unwrap().contains_key(key) {
+            lance_core::cache::CacheTier::Resident
+        } else if self.disk.lock().unwrap().contains_key(key) {
+            lance_core::cache::CacheTier::Local
+        } else {
+            lance_core::cache::CacheTier::Absent
+        }
+    }
+
+    async fn get(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        codec: Option<lance_core::cache::CacheCodec>,
+    ) -> Option<lance_core::cache::CacheEntry> {
+        if let Some(hit) = self.ram.lock().unwrap().get(key).cloned() {
+            return Some(hit);
+        }
+        let (_, disk_bytes) = self.disk.lock().unwrap().get(key).cloned()?;
+        let codec = codec?;
+        *self
+            .disk_deserializations_by_type
+            .lock()
+            .unwrap()
+            .entry(codec.type_id())
+            .or_insert(0) += 1;
+        match codec.deserialize(&disk_bytes) {
+            lance_core::cache::CacheDecode::Hit(entry) => {
+                self.ram.lock().unwrap().insert(*key, entry.clone());
+                Some(entry)
+            }
+            lance_core::cache::CacheDecode::Miss(_) => None,
+        }
+    }
+
+    async fn insert(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        entry: lance_core::cache::CacheEntry,
+        _size_bytes: usize,
+        codec: Option<lance_core::cache::CacheCodec>,
+    ) {
+        self.ram.lock().unwrap().insert(*key, entry.clone());
+        if let Some(codec) = codec {
+            let mut buf = Vec::new();
+            if codec.serialize(&entry, &mut buf).is_ok() {
+                self.disk
+                    .lock()
+                    .unwrap()
+                    .insert(*key, (codec.type_id(), bytes::Bytes::from(buf)));
+            }
+        }
+    }
+
+    async fn get_or_insert<'a>(
+        &self,
+        key: &lance_core::cache::InternalCacheKey,
+        loader: lance_core::cache::CacheLoader<'a>,
+        codec: Option<lance_core::cache::CacheCodec>,
+    ) -> Result<(lance_core::cache::CacheEntry, bool)> {
+        if let Some(hit) = self.get(key, codec).await {
+            return Ok((hit, true));
+        }
+        let (entry, size) = loader.await?;
+        self.insert(key, entry.clone(), size, codec).await;
+        Ok((entry, false))
+    }
+
+    async fn clear(&self) {
+        self.ram.lock().unwrap().clear();
+        self.disk.lock().unwrap().clear();
+    }
+
+    async fn num_entries(&self) -> usize {
+        self.ram.lock().unwrap().len()
+    }
+
+    async fn size_bytes(&self) -> usize {
+        self.ram.lock().unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_aux_reads() {
+    const DIM: usize = 1024;
+    const NUM_PARTITIONS: usize = 64;
+    const NUM_SEGS: usize = 4;
+    let schema = rq_schema(DIM);
+
+    let centroids_a = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..(NUM_PARTITIONS * DIM)).map(|i| {
+            let p = i / DIM;
+            let d = i % DIM;
+            (p as f32) * 0.5 + (d as f32) * 0.001
+        })),
+        DIM as i32,
+    )
+    .unwrap();
+    let centroids_b = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..(NUM_PARTITIONS * DIM)).map(|i| {
+            let p = i / DIM;
+            let d = i % DIM;
+            -5.0 + (p as f32) * 0.5 + (d as f32) * 0.001
+        })),
+        DIM as i32,
+    )
+    .unwrap();
+    let params_for = |centroids: &FixedSizeListArray| {
+        let ivf = IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(centroids.clone()))
+            .unwrap();
+        VectorIndexParams::with_ivf_rq_params(
+            MetricType::L2,
+            ivf,
+            RQBuildParams::with_rotation_type(1, RQRotationType::Fast),
+        )
+    };
+    let make_batch = |start_id: i32, shift: f32| {
+        let n = 128usize;
+        let mut values = Vec::with_capacity(n * DIM);
+        for r in 0..n {
+            let p = r % NUM_PARTITIONS;
+            for d in 0..DIM {
+                values.push(shift + (p as f32) * 0.5 + (d as f32) * 0.001 + (r as f32) * 1e-4);
+            }
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(start_id..start_id + n as i32)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Build 4-segment heterogeneous dim=1024 IVF_RQ dataset (2 model-A + 2 model-B).
+    let dir = TempStrDir::default();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, 0.0))], schema.clone()),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".to_string()),
+        &params_for(&centroids_a),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(1000, 0.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(2000, -5.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let frag2 = ds.manifest.fragments.last().unwrap().id as u32;
+    let seg_b0 = CreateIndexBuilder::new(
+        &mut ds,
+        &["vector"],
+        IndexType::Vector,
+        &params_for(&centroids_b),
+    )
+    .name("vector_idx".to_string())
+    .replace(true)
+    .fragments(vec![frag2])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let txn = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_b0],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    ds.apply_commit(txn, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(3000, -5.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    // Open dataset with a persistent tiered index cache backend and delayed auxiliary.idx reads.
+    let backend = Arc::new(PersistentTierCacheBackend::default());
+    let session = Arc::new(Session::with_cache_backends(
+        CacheSpec::Backend(backend.clone()),
+        CacheSpec::Size(0),
+        Default::default(),
+    ));
+    let log = Arc::new(ReadLog::default());
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(DelayedAuxReadLogWrapper {
+            log: log.clone(),
+            aux_delay: std::time::Duration::from_millis(40),
+        })),
+        ..Default::default()
+    };
+    let tiered_ds = Arc::new(
+        DatasetBuilder::from_uri(dir.as_str())
+            .with_read_params(ReadParams {
+                session: Some(session.clone()),
+                store_options: Some(store_params.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segs = tiered_ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segs.len(), NUM_SEGS);
+
+    let ivf_state_type_id = <IvfIndexStateCacheKey<'_> as lance_core::cache::CacheKey>::codec()
+        .expect("IvfIndexStateCacheKey must define a persistent codec")
+        .type_id();
+
+    // Seed both RAM and persistent disk tier with real serialized IvfIndexState entries.
+    for seg in &segs {
+        let _ = tiered_ds
+            .open_vector_index("vector", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        backend.disk_entries_for_type(ivf_state_type_id),
+        NUM_SEGS,
+        "persistent disk tier must contain serialized IvfIndexState for all {NUM_SEGS} segments"
+    );
+
+    // Evict RAM while keeping the persistent disk tier warm (cold RAM, warm disk).
+    backend.evict_ram();
+    backend.reset_counters();
+    log.clear();
+
+    for seg in &segs {
+        let store = tiered_ds.object_store_for_index(seg).await.unwrap();
+        let idx_path = tiered_ds
+            .indice_files_dir(seg)
+            .unwrap()
+            .join(seg.uuid.to_string())
+            .join(INDEX_FILE_NAME);
+        let state_key =
+            IvfIndexStateCacheKey::new(&seg.uuid, &store.store_prefix, idx_path.as_ref());
+        assert!(
+            !tiered_ds
+                .index_cache
+                .peek_resident_with_key(&state_key)
+                .await,
+            "RAM must be cold before planning"
+        );
+        assert_eq!(
+            tiered_ds.index_cache.peek_tier_with_key(&state_key).await,
+            lance_core::cache::CacheTier::Local,
+            "persistent disk tier must be warm before planning"
+        );
+    }
+
+    // 1. Concurrent query-summary inspection with delayed auxiliary reads must NOT
+    //    deserialize full IVF tensors from the persistent disk tier.
+    let summaries: Vec<_> =
+        stream::iter(
+            segs.iter().cloned().map(|meta| {
+                let ds = tiered_ds.clone();
+                async move {
+                    inspect_vector_segment_query_summary(ds.as_ref(), "vector", &meta, true).await
+                }
+            }),
+        )
+        .buffered(8)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), NUM_SEGS);
+    for s in &summaries {
+        assert_eq!(s.as_ref().unwrap().dimension, DIM);
+    }
+    assert_eq!(
+        backend.total_disk_deserializations(),
+        0,
+        "query-summary planning shortcut must not deserialize persistent disk cache entries"
+    );
+    assert!(
+        backend.resident_lookups() >= NUM_SEGS,
+        "query-summary planning must check RAM-resident entries via get_resident_with_key"
+    );
+
+    // 2. Concurrent planning-model inspection with delayed auxiliary reads must route
+    //    cold-RAM persistent entries through `PlanningModelByteBudget` (0 disk deserializations).
+    backend.reset_counters();
+    let tight_budget = Arc::new(PlanningModelByteBudget::new(600 * 1024));
+    let infos: Vec<_> = stream::iter(segs.iter().cloned().map(|meta| {
+        let ds = tiered_ds.clone();
+        let budget = tight_budget.clone();
+        async move {
+            inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget)
+                .await?
+                .ok_or_else(|| Error::index("expected modern planning model"))
+        }
+    }))
+    .buffered(8)
+    .try_collect()
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.total_disk_deserializations(),
+        0,
+        "planning-model inspection must not bypass PlanningModelByteBudget via persistent disk cache"
+    );
+    let peak = tight_budget.peak_in_flight_bytes();
+    assert!(
+        peak > 500 * 1024 && peak < 800 * 1024,
+        "cold-RAM persistent entries must flow through bounded inspection (~520 KiB), got {peak} bytes"
+    );
+    assert!(vector_models_match(&infos[0].model, &infos[1].model));
+    assert!(!vector_models_match(&infos[0].model, &infos[2].model));
+    assert!(vector_models_match(&infos[2].model, &infos[3].model));
+
+    // 3a. End-to-end `rebalancing_append` with 0 unindexed frags (NoOp) must deserialize
+    //     0 persistent IVF state entries across all 4 segments.
+    backend.reset_counters();
+    let seg_refs: Vec<&_> = segs.iter().collect();
+    let mut rebal_noop_opts = OptimizeOptions::append();
+    rebal_noop_opts.enable_partition_rebalancing = true;
+    let noop_res =
+        merge_indices_with_unindexed_frags(tiered_ds.clone(), &seg_refs, &[], &rebal_noop_opts)
+            .await
+            .unwrap();
+    assert!(noop_res.is_none());
+    assert_eq!(
+        backend.disk_deserializations_for_type(ivf_state_type_id),
+        0,
+        "end-to-end rebalancing_append NoOp planning must trigger 0 persistent IvfIndexState deserializations"
+    );
+
+    // 3b. End-to-end steady-state `default()` (0 unindexed frags, NoOp) must deserialize
+    //     0 persistent IVF state entries across all 4 segments.
+    backend.evict_ram();
+    backend.reset_counters();
+    let default_noop_res = merge_indices_with_unindexed_frags(
+        tiered_ds.clone(),
+        &seg_refs,
+        &[],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(default_noop_res.is_none());
+    assert_eq!(
+        backend.disk_deserializations_for_type(ivf_state_type_id),
+        0,
+        "end-to-end steady-state default() NoOp planning must trigger 0 persistent IvfIndexState deserializations"
+    );
+
+    // 4. End-to-end `append()` with 1 new unindexed fragment must only open the selected target
+    //    segment (at most 1 IvfIndexState disk deserialization, never the unselected prefix segments).
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(4000, -5.0))], schema),
+        None,
+    )
+    .await
+    .unwrap();
+    let tiered_ds_v2 = Arc::new(
+        DatasetBuilder::from_uri(dir.as_str())
+            .with_read_params(ReadParams {
+                session: Some(session),
+                store_options: Some(store_params),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segs_v2 = tiered_ds_v2
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap();
+    let seg_refs_v2: Vec<&_> = segs_v2.iter().collect();
+    let unindexed_frag = tiered_ds_v2.manifest.fragments.last().unwrap().clone();
+    backend.evict_ram();
+    backend.reset_counters();
+    let _ = merge_indices_with_unindexed_frags(
+        tiered_ds_v2.clone(),
+        &seg_refs_v2,
+        &[unindexed_frag],
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.disk_deserializations_for_type(ivf_state_type_id),
+        1,
+        "end-to-end append() must deserialize only the 1 selected target IvfIndexState, never unselected prefix segments"
+    );
+
+    // 5. Contrast check: true RAM-resident entries STILL use the fast planning shortcut with
+    //    0 persistent disk deserializations and 0 index.idx object-store reads.
+    for seg in &segs_v2 {
+        let _ = tiered_ds_v2
+            .open_vector_index("vector", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    }
+    backend.reset_counters();
+    log.clear();
+    for seg in &segs_v2 {
+        let summary =
+            inspect_vector_segment_query_summary(tiered_ds_v2.as_ref(), "vector", seg, true)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(summary.dimension, DIM);
+        let info = inspect_vector_segment_planning_model(
+            tiered_ds_v2.as_ref(),
+            "vector",
+            seg,
+            &tight_budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(info.model.query.dimension, DIM);
+        let (idx_reads, _) = log.segment_reads(&seg.uuid, INDEX_FILE_NAME);
+        assert_eq!(
+            idx_reads, 0,
+            "RAM-resident planning shortcut must incur 0 index.idx store reads for {}",
+            seg.uuid
+        );
+    }
+    assert_eq!(
+        backend.total_disk_deserializations(),
+        0,
+        "RAM-resident shortcut must not hit persistent disk deserialization"
     );
 }

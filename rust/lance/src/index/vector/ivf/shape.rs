@@ -493,7 +493,7 @@ async fn validate_cached_or_read_aux_identity_domain(
         .table_state
         .metadata_cache
         .with_key_prefix(aux_path.as_ref())
-        .get_with_key(&v2::FileMetadataCacheKey)
+        .get_resident_with_key(&v2::FileMetadataCacheKey)
         .await
     {
         return check_vector_identity_domain(cached_meta.file_schema.as_ref(), segment);
@@ -546,19 +546,21 @@ pub async fn inspect_vector_segment_query_summary(
         .join(INDEX_AUXILIARY_FILE_NAME);
     let state_key =
         IvfIndexStateCacheKey::new(&segment.uuid, &store.store_prefix, index_path.as_ref());
-    if let Some(entry) = dataset.index_cache.get_with_key(&state_key).await {
+    // Use RAM-resident lookup only so persistent/tiered caches never deserialize
+    // full IVF tensors into memory during unselected planning shortcuts.
+    if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
+        let summary = entry.state.query_summary()?;
+        drop(entry);
         if check_aux_domain {
             validate_cached_or_read_aux_identity_domain(dataset, &store, &aux_path, segment)
                 .await?;
         }
-        let summary = entry.state.query_summary()?;
         return Ok((summary.dimension != 0).then_some(summary));
     }
     if dataset
         .index_cache
-        .get_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
+        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
         .await
-        .is_some()
     {
         return Ok(None);
     }
@@ -848,15 +850,18 @@ pub async fn inspect_vector_segment_planning_model(
     let aux_path = seg_dir.join(INDEX_AUXILIARY_FILE_NAME);
     let state_key =
         IvfIndexStateCacheKey::new(&segment.uuid, &store.store_prefix, index_path.as_ref());
-    if let Some(entry) = dataset.index_cache.get_with_key(&state_key).await {
+    // Use RAM-resident lookup only so persistent/tiered caches never deserialize
+    // full IVF tensors outside `PlanningModelByteBudget` across auxiliary I/O.
+    if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
+        let info = entry.state.planning_info(segment.index_version)?;
+        drop(entry);
         validate_cached_or_read_aux_identity_domain(dataset, &store, &aux_path, segment).await?;
-        return Ok(Some(entry.state.planning_info(segment.index_version)?));
+        return Ok(Some(info));
     }
     if dataset
         .index_cache
-        .get_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
+        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
         .await
-        .is_some()
     {
         return Ok(None);
     }
