@@ -4638,7 +4638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bitmap_12mib_key_constrained_e2e() {
+    async fn test_bitmap_12mib_key_constrained_e2e_single_and_multi_fragment_spill_merge() {
         use crate::dataset::WriteParams;
         use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
         use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -4646,6 +4646,8 @@ mod tests {
 
         const LIMIT_256M: u64 = 256 * 1024 * 1024;
         const KEY_12M: usize = 12 * 1024 * 1024;
+        const LIMIT_40M: u64 = 40 * 1024 * 1024;
+        const KEY_1400K: usize = 1400 * 1024;
 
         async fn scan_addrs_expr(
             ds: &Dataset,
@@ -4683,7 +4685,7 @@ mod tests {
             addrs
         }
 
-        // 12 MiB key (with duplicate!) + smaller keys + NULLs,
+        // 1. Small E2E fixture: 12 MiB key (with duplicate!) + smaller keys + NULLs,
         // verifying indexed execution and exact _rowaddr parity for EVERY key and IS NULL.
         let mut big_key = String::with_capacity(KEY_12M);
         big_key.push_str("huge_12m_");
@@ -4749,31 +4751,28 @@ mod tests {
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
 
-        // A 40 MiB cgroup takes the constrained scan bounds (1 MiB batches, 4 MiB
-        // I/O buffer, one fragment at a time) with an 8 MiB sort pool, which can
-        // seat only a few of these 1.4 MiB keys per merge pass.
-        const LIMIT_40M: u64 = 40 * 1024 * 1024;
-        const KEY_1400K: usize = 1400 * 1024;
-        let keys: Vec<String> = (0..8u8)
-            .rev()
-            .map(|i| {
-                let mut k = format!("k{i:02}_");
-                k.extend(std::iter::repeat_n((b'a' + i) as char, KEY_1400K - k.len()));
-                k
-            })
-            .collect();
-        let batches: Vec<_> = keys
-            .iter()
-            .map(|k| {
-                RecordBatch::try_new(
-                    schema.clone(),
-                    vec![Arc::new(StringArray::from(vec![Some(k.as_str())]))],
-                )
-            })
-            .collect();
-        let mut ds = Dataset::write(
-            RecordBatchIterator::new(batches, schema.clone()),
-            "memory://bitmap_constrained_multi_pass",
+        // 2. Multi-fragment: a 40 MiB cgroup takes the constrained scan bounds (1 MiB
+        // batches, 4 MiB I/O buffer, one fragment at a time) with an 8 MiB sort pool,
+        // which can seat only a few of these 1.4 MiB keys per merge pass.
+        let mut keys_8 = Vec::with_capacity(8);
+        let mut batches_8 = Vec::with_capacity(8);
+        for i in (0..8usize).rev() {
+            let mut k = format!("k{i:02}_");
+            k.extend(std::iter::repeat_n(
+                (b'a' + i as u8) as char,
+                KEY_1400K - k.len(),
+            ));
+            let b = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(k.as_str())]))],
+            )
+            .unwrap();
+            keys_8.push(k);
+            batches_8.push(Ok(b));
+        }
+        let mut ds8 = Dataset::write(
+            RecordBatchIterator::new(batches_8, schema.clone()),
+            "memory://bitmap_8x_spill_merge",
             Some(WriteParams {
                 max_rows_per_file: 2,
                 ..Default::default()
@@ -4781,10 +4780,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ds.get_fragments().len(), 4);
+        assert_eq!(ds8.get_fragments().len(), 4);
+
         super::TEST_TRAINING_MEMORY_LIMIT
             .scope(LIMIT_40M, async {
-                ds.create_index(
+                ds8.create_index(
                     &["col"],
                     IndexType::Bitmap,
                     Some("col_idx".into()),
@@ -4795,11 +4795,12 @@ mod tests {
             })
             .await
             .unwrap();
-        for key in &keys {
-            let idx = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), true, true).await;
-            let raw = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), false, false).await;
+
+        for key in &keys_8 {
+            let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
+            let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
             assert_eq!(idx.len(), 1);
-            assert_eq!(idx, raw, "exact _rowaddr mismatch for key {}", &key[..4]);
+            assert_eq!(idx, raw, "8x1.4MiB exact _rowaddr mismatch");
         }
     }
 }
