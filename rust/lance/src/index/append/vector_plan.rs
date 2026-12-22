@@ -16,7 +16,9 @@ use uuid::Uuid;
 use crate::{
     Dataset,
     index::{
-        frag_reuse::{OpenPurpose, fri_cache_id, open_row_id_remapping_with_plan},
+        frag_reuse::{
+            CompatibilityFriSession, OpenPurpose, fri_cache_id, open_row_id_remapping_with_session,
+        },
         loading::LegacyVectorIndexCacheKey,
         vector::ivf::{
             IVFIndex, PlanningModelByteBudget, SteadyStateRebalance,
@@ -47,9 +49,14 @@ pub(super) fn fallback_inspection_opens_for_uuid(uuid: &Uuid) -> usize {
 /// fragment aliases and valid FRI maintenance remapping plan) without opening
 /// any physical vector index files, returning the resolved v0 FRI cache ID
 /// (if any) so legacy cache probes use the exact FRI-scoped key.
+///
+/// Callers inspecting multiple segments on the same snapshot should pass a
+/// shared [`CompatibilityFriSession`] so a cold v1 FRI snapshot builds its
+/// snapshot-wide plan once without admitting into `dataset.index_cache`.
 pub(super) async fn validate_maintenance_segment_metadata(
     dataset: &Dataset,
     segment: &IndexMetadata,
+    fri_session: Option<&CompatibilityFriSession>,
 ) -> Result<Option<Uuid>> {
     if !segment.local_fragment_aliases.is_empty() {
         return Err(Error::not_supported(format!(
@@ -59,12 +66,13 @@ pub(super) async fn validate_maintenance_segment_metadata(
     }
     let resolved = dataset
         .index_cache
-        .without_admission(open_row_id_remapping_with_plan(
+        .without_admission(open_row_id_remapping_with_session(
             dataset,
             segment,
             None,
             OpenPurpose::Maintenance,
             &NoOpMetricsCollector,
+            fri_session,
         ))
         .await?;
     Ok(fri_cache_id(&resolved).copied())
@@ -76,12 +84,14 @@ pub(super) async fn validate_maintenance_segment_metadata(
 ///
 /// Reuses an already RAM-resident legacy index entry (exact FRI-scoped key) to
 /// avoid redundant store reads when warm, and delegates all cold or modern
-/// fallback opens to [`Dataset::open_vector_index_from_metadata_for_inspection`].
+/// fallback opens to
+/// [`Dataset::open_vector_index_from_metadata_for_inspection_in_session`].
 pub(super) async fn open_vector_segment_for_fallback_inspection(
     dataset: &Dataset,
     field_path: &str,
     metadata: &IndexMetadata,
     frag_reuse_uuid: Option<&Uuid>,
+    fri_session: Option<&CompatibilityFriSession>,
 ) -> Result<Arc<dyn VectorIndex>> {
     #[cfg(test)]
     {
@@ -102,11 +112,12 @@ pub(super) async fn open_vector_segment_for_fallback_inspection(
         return Ok(cached.0.clone());
     }
     dataset
-        .open_vector_index_from_metadata_for_inspection(
+        .open_vector_index_from_metadata_for_inspection_in_session(
             field_path,
             metadata,
             None,
             OpenPurpose::Maintenance,
+            fri_session,
         )
         .await
 }
@@ -178,14 +189,20 @@ pub(super) async fn plan_vector_index_write(
 
         {
             let model_budget = Arc::new(PlanningModelByteBudget::default());
+            let fri_session = Arc::new(CompatibilityFriSession::default());
             let mut prefix_stream = stream::iter((0..prefix_len).map(|idx| {
                 let ds = dataset.clone();
                 let fp = field_path.to_string();
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
+                let fri_session = fri_session.clone();
                 async move {
-                    let frag_reuse_uuid =
-                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid = validate_maintenance_segment_metadata(
+                        ds.as_ref(),
+                        &metadata,
+                        Some(fri_session.as_ref()),
+                    )
+                    .await?;
                     let summary = inspect_vector_segment_query_summary(
                         ds.as_ref(),
                         &fp,
@@ -216,6 +233,7 @@ pub(super) async fn plan_vector_index_write(
                         field_path,
                         &metadata,
                         frag_reuse_uuid.as_ref(),
+                        Some(fri_session.as_ref()),
                     )
                     .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
@@ -295,14 +313,20 @@ pub(super) async fn plan_vector_index_write(
 
         {
             let model_budget = Arc::new(PlanningModelByteBudget::default());
+            let fri_session = Arc::new(CompatibilityFriSession::default());
             let mut prefix_stream = stream::iter((0..merge_start).map(|idx| {
                 let ds = dataset.clone();
                 let fp = field_path.to_string();
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
+                let fri_session = fri_session.clone();
                 async move {
-                    let frag_reuse_uuid =
-                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid = validate_maintenance_segment_metadata(
+                        ds.as_ref(),
+                        &metadata,
+                        Some(fri_session.as_ref()),
+                    )
+                    .await?;
                     let summary = inspect_vector_segment_query_summary(
                         ds.as_ref(),
                         &fp,
@@ -333,6 +357,7 @@ pub(super) async fn plan_vector_index_write(
                         field_path,
                         &metadata,
                         frag_reuse_uuid.as_ref(),
+                        Some(fri_session.as_ref()),
                     )
                     .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
@@ -404,14 +429,20 @@ pub(super) async fn plan_vector_index_write(
 
         {
             let model_budget = Arc::new(PlanningModelByteBudget::default());
+            let fri_session = Arc::new(CompatibilityFriSession::default());
             let mut plan_stream = stream::iter((0..num_selected).map(|idx| {
                 let ds = dataset.clone();
                 let fp = field_path.to_string();
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
+                let fri_session = fri_session.clone();
                 async move {
-                    let frag_reuse_uuid =
-                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid = validate_maintenance_segment_metadata(
+                        ds.as_ref(),
+                        &metadata,
+                        Some(fri_session.as_ref()),
+                    )
+                    .await?;
                     let info = inspect_vector_segment_planning_model(
                         ds.as_ref(),
                         &fp,
@@ -435,6 +466,7 @@ pub(super) async fn plan_vector_index_write(
                         field_path,
                         &metadata,
                         frag_reuse_uuid.as_ref(),
+                        Some(fri_session.as_ref()),
                     )
                     .await?;
                     record_legacy_readability(
@@ -509,14 +541,20 @@ pub(super) async fn plan_vector_index_write(
 
         {
             let model_budget = Arc::new(PlanningModelByteBudget::default());
+            let fri_session = Arc::new(CompatibilityFriSession::default());
             let mut plan_stream = stream::iter((0..num_selected).map(|idx| {
                 let ds = dataset.clone();
                 let fp = field_path.to_string();
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
+                let fri_session = fri_session.clone();
                 async move {
-                    let frag_reuse_uuid =
-                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid = validate_maintenance_segment_metadata(
+                        ds.as_ref(),
+                        &metadata,
+                        Some(fri_session.as_ref()),
+                    )
+                    .await?;
                     let info = inspect_vector_segment_planning_model(
                         ds.as_ref(),
                         &fp,
@@ -548,6 +586,7 @@ pub(super) async fn plan_vector_index_write(
                         field_path,
                         &metadata,
                         frag_reuse_uuid.as_ref(),
+                        Some(fri_session.as_ref()),
                     )
                     .await?;
                     record_legacy_readability(

@@ -45,7 +45,9 @@ use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
-use crate::index::frag_reuse::{MergeClaim, OpenPurpose, tagged_merge_claim};
+use crate::index::frag_reuse::{
+    CompatibilityFriSession, MergeClaim, OpenPurpose, tagged_merge_claim,
+};
 
 mod vector_plan;
 use crate::index::scalar::zonemap;
@@ -2213,8 +2215,16 @@ async fn merge_indices_impl<'a>(
                 // Preserve provisional-alias and FRI maintenance validation
                 // (`Unsupported`/`Unverifiable`/`Corrupt`) on dormant segments
                 // being superseded, without opening their physical index files.
-                for dormant in &dormant_segments {
-                    validate_maintenance_segment_metadata(dataset.as_ref(), dormant).await?;
+                {
+                    let fri_session = CompatibilityFriSession::default();
+                    for dormant in &dormant_segments {
+                        validate_maintenance_segment_metadata(
+                            dataset.as_ref(),
+                            dormant,
+                            Some(&fri_session),
+                        )
+                        .await?;
+                    }
                 }
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
@@ -2286,18 +2296,23 @@ async fn merge_indices_impl<'a>(
                 // segment before replacing them from source rows (metadata-only;
                 // superseded physical payloads and auxiliary files are skipped
                 // on the reference fast path because raw rows replace them).
-                let mut last_frag_reuse_uuid = None;
-                for metadata in &selected_metadatas {
-                    last_frag_reuse_uuid =
-                        validate_maintenance_segment_metadata(dataset.as_ref(), metadata).await?;
-                }
-                let reference_metadata = selected_metadatas.last().ok_or_else(|| {
-                    Error::index(format!(
-                        "Optimize vector index: logical index '{}' has no physical segments",
-                        logical_index_name
-                    ))
-                })?;
                 let params = {
+                    let fri_session = CompatibilityFriSession::default();
+                    let mut last_frag_reuse_uuid = None;
+                    for metadata in &selected_metadatas {
+                        last_frag_reuse_uuid = validate_maintenance_segment_metadata(
+                            dataset.as_ref(),
+                            metadata,
+                            Some(&fri_session),
+                        )
+                        .await?;
+                    }
+                    let reference_metadata = selected_metadatas.last().ok_or_else(|| {
+                        Error::index(format!(
+                            "Optimize vector index: logical index '{}' has no physical segments",
+                            logical_index_name
+                        ))
+                    })?;
                     let fast_path_params = if let Some(details_params) = reference_metadata
                         .index_details
                         .as_deref()
@@ -2333,6 +2348,7 @@ async fn merge_indices_impl<'a>(
                                     &field_path,
                                     reference_metadata,
                                     last_frag_reuse_uuid.as_ref(),
+                                    Some(&fri_session),
                                 )
                                 .await?;
                             let params = fresh_vector_segment_params(

@@ -4064,7 +4064,7 @@ async fn test_h1_warm_legacy_v0_fri_reuses_scoped_cache_without_store_reads() {
     let legacy_segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
     assert!(legacy_segs.len() >= 2);
     let seg0 = &legacy_segs[0];
-    let fri_uuid = validate_maintenance_segment_metadata(warm_ds.as_ref(), seg0)
+    let fri_uuid = validate_maintenance_segment_metadata(warm_ds.as_ref(), seg0, None)
         .await
         .unwrap()
         .expect("legacy dataset compacted with defer_index_remap must resolve a nonempty v0 FRI cache ID");
@@ -4158,5 +4158,226 @@ async fn test_h1_warm_legacy_v0_fri_reuses_scoped_cache_without_store_reads() {
         log.any_segment_reads(&seg0.uuid),
         0,
         "end-to-end default() must incur 0 physical reads on warm legacy v0-FRI segment"
+    );
+}
+
+/// Regression test verifying that vector maintenance planning on a cold FRI v1
+/// (tagged) snapshot shares a single per-pass `CompatibilityFriSession`
+/// across all segments (both Tier-1 concurrent metadata validation and Tier-2
+/// fallback inspection), building the snapshot-wide `FriQueryPlan` at most once
+/// per planning pass instead of O(N) times and admitting nothing into
+/// `dataset.index_cache`.
+#[tokio::test]
+async fn test_h1_cold_v1_tagged_fri_planning_shares_single_fri_session() {
+    let dir = TempStrDir::default();
+    let uri = format!("{}/cold_v1_tagged_fri", dir.as_str());
+    let (mut ds, live_uuids, _dormant, _unindexed) =
+        build_multi_segment_rq_dataset(&uri, 8, 64, 4, 0, 1, None).await;
+    assert_eq!(live_uuids.len(), 4);
+
+    // Commit a real v1 tagged-FRI rewrite over indexed fragments 0 and 1.
+    ds.apply_commit(
+        Transaction::new(
+            ds.manifest.version,
+            Operation::ReserveFragments { num_fragments: 20 },
+            None,
+        ),
+        &Default::default(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let old_fragments: Vec<Fragment> = ds
+        .fragments()
+        .iter()
+        .filter(|f| f.id == 0 || f.id == 1)
+        .cloned()
+        .collect();
+    assert_eq!(old_fragments.len(), 2);
+    let (transition, new_fragments) =
+        crate::index::frag_reuse_reader::tests::prepare_partition(&ds, &[0, 1], 10).await;
+    let frag_reuse_index = Some(
+        crate::index::frag_reuse::frag_reuse_entry_appending(&ds, vec![transition])
+            .await
+            .unwrap(),
+    );
+    ds.apply_commit(
+        Transaction::new(
+            ds.manifest.version,
+            Operation::Rewrite {
+                groups: vec![crate::dataset::transaction::RewriteGroup {
+                    old_fragments,
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index,
+            },
+            None,
+        ),
+        &Default::default(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let fri_meta = ds
+        .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .await
+        .unwrap()
+        .expect("v1 tagged FRI must exist after rewrite");
+    assert_eq!(fri_meta.index_version, 1);
+
+    // Load with a zero-cap cold Session so `dataset.index_cache` can never
+    // cache `FriQueryPlan`; every planning pass genuinely runs cold.
+    let cold_zero_ds = Arc::new(
+        DatasetBuilder::from_uri(&uri)
+            .with_session(Arc::new(Session::new(0, 0, Default::default())))
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segs = cold_zero_ds
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap();
+    assert_eq!(segs.len(), 4);
+
+    let mut rebal_opts = OptimizeOptions::append();
+    rebal_opts.enable_partition_rebalancing = true;
+
+    // 1. All four planning branches in `plan_vector_index_write` must build the
+    //    snapshot-wide `FriQueryPlan` once across all inspected segments.
+    //    (`merge(1)` also opens 1 selected write-source suffix segment outside
+    //    the planning session, so on a zero-cap cache its total uncached builds
+    //    equal 1 planning + 1 selected write-source open = 2, strictly below N=4.)
+    for (label, opts, expected_total_builds) in [
+        ("append", OptimizeOptions::append(), 1usize),
+        ("merge(1)", OptimizeOptions::merge(1), 2usize),
+        ("rebalancing_append", rebal_opts.clone(), 1usize),
+        ("default", OptimizeOptions::default(), 1usize),
+    ] {
+        let ((plan_res, session_builds), total_builds) =
+            crate::index::frag_reuse::with_fri_query_plan_builds(
+                crate::index::frag_reuse::with_compatibility_fri_plan_builds(
+                    plan_vector_index_write(
+                        &cold_zero_ds,
+                        "vector_idx",
+                        "vector",
+                        &segs,
+                        false,
+                        &opts,
+                    ),
+                ),
+            )
+            .await;
+        plan_res.unwrap();
+        assert_eq!(
+            session_builds, 1,
+            "{label} planning on cold v1 FRI must initialize CompatibilityFriSession once, got {session_builds}"
+        );
+        assert_eq!(
+            total_builds, expected_total_builds,
+            "{label} planning on cold v1 FRI built {total_builds} uncached FriQueryPlans, expected {expected_total_builds}"
+        );
+    }
+
+    // 2. Forced Tier-2 fallback on multiple segments must share the same
+    //    `CompatibilityFriSession` as Tier-1 validation (still exactly 1 total
+    //    uncached `fri_query_plan` build across 4 Tier-1 + 2 Tier-2 calls).
+    let oversized_hint = std::num::NonZeroU64::new(9 * 1024 * 1024);
+    let mut fallback_segs = segs.clone();
+    for seg in fallback_segs.iter_mut().take(2) {
+        if let Some(files) = seg.files.as_mut() {
+            for f in files {
+                if f.path == INDEX_AUXILIARY_FILE_NAME {
+                    f.file_metadata_size_bytes = oversized_hint;
+                }
+            }
+        }
+    }
+    let fb0_before = vector_plan::fallback_inspection_opens_for_uuid(&fallback_segs[0].uuid);
+    let fb1_before = vector_plan::fallback_inspection_opens_for_uuid(&fallback_segs[1].uuid);
+    let ((fb_res, fb_session_builds), fb_total_builds) =
+        crate::index::frag_reuse::with_fri_query_plan_builds(
+            crate::index::frag_reuse::with_compatibility_fri_plan_builds(plan_vector_index_write(
+                &cold_zero_ds,
+                "vector_idx",
+                "vector",
+                &fallback_segs,
+                false,
+                &OptimizeOptions::append(),
+            )),
+        )
+        .await;
+    fb_res.unwrap();
+    assert_eq!(
+        vector_plan::fallback_inspection_opens_for_uuid(&fallback_segs[0].uuid) - fb0_before,
+        1
+    );
+    assert_eq!(
+        vector_plan::fallback_inspection_opens_for_uuid(&fallback_segs[1].uuid) - fb1_before,
+        1
+    );
+    assert_eq!(fb_session_builds, 1);
+    assert_eq!(
+        fb_total_builds, 1,
+        "Tier-1 validation + Tier-2 fallback opens must build only 1 uncached FriQueryPlan total, got {fb_total_builds}"
+    );
+
+    // 3. End-to-end `merge_indices_with_unindexed_frags` on cold v1 FRI must
+    //    likewise build the uncached plan once across all 4 segments.
+    let seg_refs: Vec<&_> = segs.iter().collect();
+    let ((e2e_res, e2e_session_builds), e2e_total_builds) =
+        crate::index::frag_reuse::with_fri_query_plan_builds(
+            crate::index::frag_reuse::with_compatibility_fri_plan_builds(
+                merge_indices_with_unindexed_frags(
+                    cold_zero_ds.clone(),
+                    &seg_refs,
+                    &[],
+                    &OptimizeOptions::append(),
+                ),
+            ),
+        )
+        .await;
+    assert!(e2e_res.unwrap().is_none());
+    assert_eq!(e2e_session_builds, 1);
+    assert_eq!(
+        e2e_total_builds, 1,
+        "end-to-end append planning on cold v1 FRI must build only 1 uncached FriQueryPlan total, got {e2e_total_builds}"
+    );
+
+    // 4. On a nonzero cold Session, `plan_vector_index_write` must still build
+    //    the plan once without admitting anything into `dataset.index_cache`.
+    let cold_nonzero_ds = Arc::new(
+        DatasetBuilder::from_uri(&uri)
+            .with_session(Arc::new(Session::new(
+                16 * 1024 * 1024,
+                16 * 1024 * 1024,
+                Default::default(),
+            )))
+            .load()
+            .await
+            .unwrap(),
+    );
+    let cache_before = cold_nonzero_ds.index_cache.size_bytes().await;
+    let ((nz_res, nz_session_builds), nz_total_builds) =
+        crate::index::frag_reuse::with_fri_query_plan_builds(
+            crate::index::frag_reuse::with_compatibility_fri_plan_builds(plan_vector_index_write(
+                &cold_nonzero_ds,
+                "vector_idx",
+                "vector",
+                &segs,
+                false,
+                &OptimizeOptions::append(),
+            )),
+        )
+        .await;
+    nz_res.unwrap();
+    assert_eq!(nz_session_builds, 1);
+    assert_eq!(nz_total_builds, 1);
+    assert_eq!(
+        cold_nonzero_ds.index_cache.size_bytes().await,
+        cache_before,
+        "shared CompatibilityFriSession planning must not admit into dataset.index_cache"
     );
 }

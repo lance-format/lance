@@ -1810,6 +1810,24 @@ impl Dataset {
         staged: Option<&frag_reuse::SegmentRemappingPlan>,
         purpose: frag_reuse::OpenPurpose,
     ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_for_inspection_in_session(
+            column, index_meta, staged, purpose, None,
+        )
+        .await
+    }
+
+    /// Like [`Self::open_vector_index_from_metadata_for_inspection`], reusing a
+    /// per-decision [`frag_reuse::CompatibilityFriSession`] so Tier-2 fallback
+    /// opens on a cold v1 FRI snapshot share the snapshot-wide `FriQueryPlan`
+    /// without admitting into `Session.index_cache`.
+    pub(crate) async fn open_vector_index_from_metadata_for_inspection_in_session(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        fri_session: Option<&frag_reuse::CompatibilityFriSession>,
+    ) -> Result<Arc<dyn VectorIndex>> {
         if !index_meta.local_fragment_aliases.is_empty() {
             return Err(Error::not_supported(format!(
                 "Vector segment {} stores provisional fragment ids",
@@ -1830,7 +1848,7 @@ impl Dataset {
             live_key,
             None,
             false,
-            None,
+            fri_session,
             false,
             true,
         ))
