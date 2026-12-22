@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.2) `src/lib.rs`.
 
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
@@ -121,6 +123,13 @@ pub enum Error {
         /// The wrapped error
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
+
+    /// Error originating outside the storage backend (for example, Lance callbacks or readers)
+    #[error("External error: {source}")]
+    External {
+        /// The wrapped error
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 }
 
 impl From<Error> for std::io::Error {
@@ -143,9 +152,47 @@ impl From<path::Error> for Error {
 
 impl From<crate::Error> for Error {
     fn from(source: crate::Error) -> Self {
-        Self::Generic {
-            store: "lance",
-            source: Box::new(source),
+        match source {
+            crate::Error::NotFound { ref uri, .. } => Self::NotFound {
+                path: uri.clone(),
+                source: Box::new(source),
+            },
+            other => Self::External {
+                source: Box::new(other),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lance_not_found_preserves_not_found_category_and_io_kind() {
+        let storage_err = Error::from(crate::Error::not_found("dataset/missing.lance"));
+        assert!(
+            matches!(&storage_err, Error::NotFound { path, .. } if path == "dataset/missing.lance"),
+            "expected NotFound, got {storage_err:?}"
+        );
+        let io_err = std::io::Error::from(storage_err);
+        assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn other_lance_errors_convert_to_external() {
+        for err in [
+            crate::Error::not_supported("unsupported"),
+            crate::Error::invalid_input("bad input"),
+            crate::Error::io("boom"),
+        ] {
+            let storage_err = Error::from(err);
+            assert!(
+                matches!(&storage_err, Error::External { .. }),
+                "expected External, got {storage_err:?}"
+            );
+            let io_err = std::io::Error::from(storage_err);
+            assert_eq!(io_err.kind(), std::io::ErrorKind::Other);
         }
     }
 }

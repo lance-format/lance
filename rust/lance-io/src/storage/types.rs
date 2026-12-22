@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.2) `src/lib.rs`.
 
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
@@ -39,9 +41,9 @@ pub use read::{GetResult, GetResultPayload};
 /// Completion future for one multipart upload part.
 pub type UploadPart = futures::future::BoxFuture<'static, Result<()>>;
 
-/// Result of a list call that includes objects, prefixes (directories) and a
-/// token for the next set of results. Individual result sets may be limited to
-/// 1,000 objects based on the underlying object storage's limitations.
+/// Result of a list call that includes objects and common prefixes (directories).
+///
+/// Backends may limit the number of entries returned in a single paginated result set.
 #[derive(Debug)]
 pub struct ListResult {
     /// Prefixes that are common (like directories)
@@ -51,8 +53,7 @@ pub struct ListResult {
     /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to return context-specific information (like cache status) from trait methods.
     ///
-    /// HTTP-backed stores in this crate populate this with the extensions of the HTTP
-    /// response, allowing custom HTTP middleware to propagate information to callers.
+    /// Backends and middleware may populate this with transport or request context.
     /// Where a result is assembled from multiple paginated requests, the extensions of
     /// each response are merged, with those of later responses taking precedence.
     pub extensions: Extensions,
@@ -175,8 +176,7 @@ pub struct PutResult {
     /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to return context-specific information (like cache status) from trait methods.
     ///
-    /// HTTP-backed stores in this crate populate this with the extensions of the HTTP
-    /// response, allowing custom HTTP middleware to propagate information to callers.
+    /// Backends and middleware may populate this with transport or request context.
     pub extensions: Extensions,
 }
 

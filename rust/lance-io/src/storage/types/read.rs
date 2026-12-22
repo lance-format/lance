@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.3) `src/lib.rs`.
 
 use super::{Attributes, ObjectMeta};
 use crate::storage::{Error, Result};
@@ -80,12 +82,8 @@ impl std::fmt::Debug for GetResultPayload {
 impl GetResult {
     /// Consume and collect this response, propagating errors from the body.
     /// Local files read the entire response range in a single blocking task.
+    /// Stream payloads verify that the collected byte length matches `self.range`.
     pub async fn bytes(self) -> Result<Bytes> {
-        let size_hint = self
-            .range
-            .end
-            .checked_sub(self.range.start)
-            .and_then(|size| usize::try_from(size).ok());
         let mut stream = match self.payload {
             GetResultPayload::File(mut file, path) => {
                 let read = move || read_file_range(&mut file, &path, self.range);
@@ -104,20 +102,40 @@ impl GetResult {
             }
             GetResultPayload::Stream(stream) => stream,
         };
+        let expected = self
+            .range
+            .end
+            .checked_sub(self.range.start)
+            .ok_or_else(|| Error::Generic {
+                store: "GetResult",
+                source: format!("Invalid response range {:?}", self.range).into(),
+            })?;
+        let size_hint = usize::try_from(expected).ok();
         let first = stream.try_next().await?.unwrap_or_default();
-        let Some(second) = stream.try_next().await? else {
-            return Ok(first);
+        let bytes = match stream.try_next().await? {
+            None => first,
+            Some(second) => {
+                let mut buffer = BytesMut::with_capacity(
+                    size_hint.unwrap_or_else(|| first.len() + second.len()),
+                );
+                buffer.extend_from_slice(&first);
+                buffer.extend_from_slice(&second);
+                // Release consumed chunks instead of retaining a second complete body.
+                drop((first, second));
+                while let Some(chunk) = stream.try_next().await? {
+                    buffer.extend_from_slice(&chunk);
+                }
+                buffer.freeze()
+            }
         };
-        let mut buffer =
-            BytesMut::with_capacity(size_hint.unwrap_or_else(|| first.len() + second.len()));
-        buffer.extend_from_slice(&first);
-        buffer.extend_from_slice(&second);
-        // Release consumed chunks instead of retaining a second complete body.
-        drop((first, second));
-        while let Some(chunk) = stream.try_next().await? {
-            buffer.extend_from_slice(&chunk);
+        let actual = bytes.len() as u64;
+        if actual != expected {
+            return Err(Error::Generic {
+                store: "GetResult",
+                source: format!("expected {expected} bytes, got {actual}").into(),
+            });
         }
-        Ok(buffer.freeze())
+        Ok(bytes)
     }
 
     /// Consume the body as a stream without buffering the entire object.
@@ -310,5 +328,38 @@ mod tests {
                 .as_ref(),
             b"234"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::single_chunk_short(vec![Bytes::from_static(b"abc")], 0..5, true)]
+    #[case::multi_chunk_short(vec![Bytes::from_static(b"ab"), Bytes::from_static(b"c")], 0..5, true)]
+    #[case::multi_chunk_long(vec![Bytes::from_static(b"abc"), Bytes::from_static(b"def")], 0..5, true)]
+    #[case::empty_stream_for_non_empty_range(vec![], 0..4, true)]
+    #[case::empty_stream_for_empty_range(vec![], 5..5, false)]
+    #[case::inverted_range(vec![Bytes::from_static(b"abc")], Range { start: 5, end: 2 }, true)]
+    #[tokio::test]
+    async fn stream_bytes_checks_length_against_range(
+        #[case] chunks: Vec<Bytes>,
+        #[case] range: Range<u64>,
+        #[case] should_err: bool,
+    ) {
+        let stream = futures::stream::iter(chunks.into_iter().map(Ok)).boxed();
+        let result = response(GetResultPayload::Stream(stream), range, 10)
+            .bytes()
+            .await;
+        if should_err {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Generic {
+                        store: "GetResult",
+                        ..
+                    })
+                ),
+                "expected GetResult generic error, got {result:?}"
+            );
+        } else {
+            assert!(result.unwrap().is_empty());
+        }
     }
 }
