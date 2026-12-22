@@ -823,6 +823,14 @@ class _Dataset:
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
+    def deep_clone(
+        self,
+        target_path: str,
+        reference: Optional[int | str | Tuple[Optional[str], Optional[int]]],
+        storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
+    ) -> _Dataset: ...
     def restore(self, *, commit_message: Optional[str] = None) -> None: ...
     def restore_from(
         self, expected_latest_version: int, *, commit_message: Optional[str] = None
@@ -1125,14 +1133,31 @@ class _Scanner:
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
     def plan_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> list[list[tuple[int, int, int]]]: ...
     def plan_aggregate_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> _AggregateSplitPlan: ...
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_with_total_hits(
+        self, up_to: int | None = None
+    ) -> tuple[pa.RecordBatchReader, int, Literal["eq", "gte"]]: ...
     def _read_page(
         self, page_size: int, page_token: str | None = None
     ) -> tuple[pa.RecordBatchReader, str | None]: ...
@@ -1217,6 +1242,7 @@ class _Fragment:
     def schema(self) -> pa.Schema: ...
     def data_files(self) -> List[DataFile]: ...
     def deletion_file(self) -> Optional[str]: ...
+    def deletion_vector(self) -> Optional[Bitmap]: ...
     @property
     def physical_rows(self) -> int: ...
     @property

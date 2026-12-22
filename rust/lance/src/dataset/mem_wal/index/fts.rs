@@ -749,9 +749,18 @@ struct QueryPositionGroup {
 }
 
 fn query_position_groups(tokens: &Tokens, is_phrase_query: bool) -> Vec<QueryPositionGroup> {
+    // Overlapping tokens can be emitted out of phrase-position order.
+    let phrase_order = (is_phrase_query
+        && (1..tokens.len()).any(|idx| tokens.position(idx) < tokens.position(idx - 1)))
+    .then(|| {
+        let mut order: Vec<_> = (0..tokens.len()).collect();
+        order.sort_unstable_by_key(|&idx| (tokens.position(idx), idx));
+        order
+    });
     let mut groups = Vec::with_capacity(tokens.len());
     let mut current_position = None;
-    for idx in 0..tokens.len() {
+    for slot in 0..tokens.len() {
+        let idx = phrase_order.as_ref().map_or(slot, |order| order[slot]);
         let position = if is_phrase_query {
             tokens.position(idx)
         } else {
@@ -2162,10 +2171,13 @@ impl FtsMemIndex {
         let preserve_zero_token_documents =
             self.params.get_document_granularity().is_list_element();
 
-        // Blocking on results is only safe off the rayon pool, and only worth
-        // it with more than one run and more than one worker.
-        let parallel = runs.len() > 1 && threads > 1 && rayon::current_thread_index().is_none();
-        let published = if parallel {
+        // Only worth parallelizing with more than one run and more than one
+        // worker. Off the rayon pool we pipeline via `in_place_scope` + channel
+        // so publication overlaps later tokenization; on a rayon worker (e.g.,
+        // called from `IndexStore::index_rows`) blocking on a channel can
+        // starve the pool, so fork-join with `into_par_iter` instead.
+        let parallel = runs.len() > 1 && threads > 1;
+        let published = if parallel && rayon::current_thread_index().is_none() {
             // Tokenize every run as its own pool task (injected FIFO, so runs
             // finish roughly in order) while this thread publishes finished
             // batches in order — publication overlaps later tokenization.
@@ -2197,6 +2209,24 @@ impl FtsMemIndex {
                     }
                     pending[run_idx].take().expect("received above")
                 })
+            })
+        } else if parallel {
+            let pool = self.tokenizer_pool.as_ref();
+            let mut tokenized = runs
+                .into_par_iter()
+                .map(|(_, row_offset, docs)| {
+                    let mut tokenizer = PooledTokenizer::new(pool);
+                    tokenize_run(
+                        docs,
+                        row_offset,
+                        tokenizer.get_mut().as_mut(),
+                        preserve_zero_token_documents,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+            self.publish_in_order(&run_batches, |_| {
+                tokenized.next().expect("one tokenized run per index")
             })
         } else {
             let mut tok_guard = self
@@ -3495,14 +3525,24 @@ impl BatchTermBuilder {
     /// same contract as the on-disk format and Lucene's
     /// `DOCS_AND_FREQS_AND_POSITIONS` vs `DOCS_AND_FREQS`. Without positions,
     /// term/BM25 search works but phrase search is unsupported.
-    fn build(self, batch_position: usize, with_position: bool) -> Arc<TermChunk> {
+    fn build(mut self, batch_position: usize, with_position: bool) -> Arc<TermChunk> {
         let positions = with_position.then(|| {
             // CSR offsets are the frequency prefix sum.
             let mut offsets = Vec::with_capacity(self.frequencies.len() + 1);
             offsets.push(0u32);
             let mut acc = 0u32;
             for &f in &self.frequencies {
-                acc += f;
+                let end = acc + f;
+                if f > 1 {
+                    // Normalization can merge tokens an analyzer emitted out of
+                    // order. Phrase cursors and partition deltas require sorted
+                    // positions, with every occurrence still counted.
+                    let positions = &mut self.pos_data[acc as usize..end as usize];
+                    if !positions.is_sorted() {
+                        positions.sort_unstable();
+                    }
+                }
+                acc = end;
                 offsets.push(acc);
             }
             Positions {
@@ -4078,6 +4118,7 @@ fn tail_phrase_group_docs(
     docs
 }
 
+/// Check sorted document positions against ordered phrase groups.
 fn phrase_matches<T: AsRef<[u32]>>(
     positions: &[T],
     query_groups: &[QueryPositionGroup],
@@ -4088,45 +4129,85 @@ fn phrase_matches<T: AsRef<[u32]>>(
         query_groups.len(),
         "each query group must have one document position list"
     );
-    if positions.is_empty() {
-        return false;
+    if positions.len() <= 1 {
+        return positions
+            .first()
+            .is_some_and(|group| !group.as_ref().is_empty());
     }
-    for &first_pos in positions[0].as_ref() {
-        if phrase_from_position(positions, query_groups, first_pos, slop) {
-            return true;
-        }
-    }
-    false
-}
 
-fn phrase_from_position<T: AsRef<[u32]>>(
-    positions: &[T],
-    query_groups: &[QueryPositionGroup],
-    first_pos: u32,
-    slop: u32,
-) -> bool {
-    let mut expected = first_pos;
-    for (idx, token_positions) in positions.iter().enumerate().skip(1) {
-        // Query filters remove tokens without collapsing their positions.
-        let Some(query_delta) = query_groups[idx]
-            .position
-            .checked_sub(query_groups[idx - 1].position)
-        else {
+    const INLINE_GROUPS: usize = 8;
+    let mut inline = [0; INLINE_GROUPS];
+    let mut overflow;
+    let cursors = if let Some(cursors) = inline.get_mut(..positions.len()) {
+        cursors
+    } else {
+        overflow = vec![0; positions.len()];
+        &mut overflow
+    };
+    let slop = i64::from(slop);
+    let mut left = 0;
+    while left + 1 < positions.len() {
+        let right = left + 1;
+        let left_positions = positions[left].as_ref();
+        let right_positions = positions[right].as_ref();
+        let (Some(&left_pos), Some(&right_pos)) = (
+            left_positions.get(cursors[left]),
+            right_positions.get(cursors[right]),
+        ) else {
             return false;
         };
-        let min = u64::from(expected) + u64::from(query_delta);
-        let max = min + u64::from(slop);
-        match token_positions
-            .as_ref()
-            .iter()
-            .filter(|&&p| u64::from(p) >= min && u64::from(p) <= max)
-            .min()
-        {
-            Some(&p) => expected = p,
-            None => return false,
+        let left_offset = i64::from(query_groups[left].position);
+        let right_offset = i64::from(query_groups[right].position);
+        let left_relative = i64::from(left_pos) - left_offset;
+        let right_relative = i64::from(right_pos) - right_offset;
+
+        // For a valid pair, left <= right <= left + slop in relative
+        // coordinates. A position below the required bound cannot work with
+        // the other cursor's current or later positions.
+        if right_relative < left_relative {
+            advance_phrase_cursor(
+                right_positions,
+                &mut cursors[right],
+                left_relative + right_offset,
+            );
+        } else if right_relative > left_relative + slop {
+            advance_phrase_cursor(
+                left_positions,
+                &mut cursors[left],
+                right_relative - slop + left_offset,
+            );
+            // Advancing the left cursor may invalidate the preceding pair.
+            left = left.saturating_sub(1);
+        } else {
+            left = right;
         }
     }
     true
+}
+
+fn advance_phrase_cursor(positions: &[u32], cursor: &mut usize, minimum: i64) {
+    *cursor += 1;
+    let remaining = &positions[*cursor..];
+    if remaining
+        .first()
+        .is_none_or(|&position| i64::from(position) >= minimum)
+    {
+        return;
+    }
+
+    // Bound the binary search from the current cursor, so nearby matches and
+    // long runs of positions below the bound both stay cheap.
+    let mut bound = 1;
+    while remaining
+        .get(bound)
+        .is_some_and(|&position| i64::from(position) < minimum)
+    {
+        bound *= 2;
+    }
+    let start = bound / 2;
+    let end = (bound + 1).min(remaining.len());
+    *cursor +=
+        start + remaining[start..end].partition_point(|&position| i64::from(position) < minimum);
 }
 
 /// Loosen `anchor` by `factor`, in the direction that admits *more* results
@@ -6677,6 +6758,70 @@ mod tests {
             rows(index.search_with_options(&query, partition_only)),
             vec![0, 1]
         );
+    }
+
+    #[test]
+    fn memwal_phrase_positions_group_unordered_alternatives() {
+        let index = position_index(0, "description");
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            ["alpha beta", "gamma beta", "beta alpha", "gamma delta beta"]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+
+        // Some analyzers emit a whole token after subwords that start later.
+        let query = Tokens::with_positions(
+            vec!["alpha".into(), "beta".into(), "gamma".into()],
+            vec![0, 1, 0],
+            lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+        );
+        for include_tail in [true, false] {
+            if !include_tail {
+                index.flush();
+            }
+            let state = index.state.load_full();
+            assert_eq!(
+                rows(index.search_phrase_tokens(&state.snapshot(), &query, 0, include_tail)),
+                vec![0, 1],
+            );
+        }
+    }
+
+    #[test]
+    fn memwal_phrase_positions_order_each_document_before_freeze() {
+        let mut builder = BatchTermBuilder::with_first(0, 7);
+        builder.observe(0, 2);
+        builder.observe(0, 2);
+        builder.observe(1, 1);
+        builder.observe(1, 3);
+
+        let chunk = builder.build(0, true);
+        let positions = chunk.positions.as_ref().unwrap();
+        assert_eq!(positions.doc_positions(0), &[2, 2, 7]);
+        assert_eq!(positions.doc_positions(1), &[1, 3]);
+        assert_eq!(chunk.frequencies, vec![3, 2]);
+
+        let mut docs = DocSet::default();
+        assert_eq!(docs.append(0, 3), 0);
+        assert_eq!(docs.append(1, 2), 1);
+        let partition = build_partition(
+            vec![(
+                Arc::from("ad"),
+                vec![
+                    (0, chunk.frequencies[0], positions.doc_positions(0).to_vec()),
+                    (1, chunk.frequencies[1], positions.doc_positions(1).to_vec()),
+                ],
+            )],
+            docs,
+        );
+        let mut cursor = PostingCursor::new(&partition, 0);
+        assert_eq!(cursor.positions(), &[2, 2, 7]);
+        assert_eq!(cursor.freq(), 3);
+        cursor.advance();
+        assert_eq!(cursor.positions(), &[1, 3]);
+        assert_eq!(cursor.freq(), 2);
     }
 
     #[rstest]
@@ -9429,10 +9574,15 @@ mod parallel_insert_tests {
     /// several freezes. `min_run_bytes` 1 forces many runs per batch; the
     /// large value keeps one run per batch so parallelism is across batches.
     #[rstest]
-    #[case::positions_many_runs(true, 1)]
-    #[case::positions_batch_runs(true, usize::MAX / 2)]
-    #[case::no_positions_many_runs(false, 1)]
-    fn parallel_insert_matches_serial(#[case] with_position: bool, #[case] min_run_bytes: usize) {
+    #[case::positions_many_runs(true, 1, false)]
+    #[case::positions_batch_runs(true, usize::MAX / 2, false)]
+    #[case::no_positions_many_runs(false, 1, false)]
+    #[case::positions_on_rayon_worker(true, 1, true)]
+    fn parallel_insert_matches_serial(
+        #[case] with_position: bool,
+        #[case] min_run_bytes: usize,
+        #[case] on_rayon: bool,
+    ) {
         let mut corpus = Corpus::new(7, 3_000);
         let batches = row_batches(&mut corpus, 60);
         let total_docs: usize = batches.iter().map(|(b, _)| b.num_rows()).sum();
@@ -9456,25 +9606,39 @@ mod parallel_insert_tests {
         // Feed the parallel index in uneven multi-batch writes.
         let parallel = new_index();
         let refs: Vec<(&RecordBatch, u64)> = batches.iter().map(|(b, o)| (b, *o)).collect();
-        let mut start = 0;
-        for (i, len) in [1usize, 7, 3, 20, 2, 27].into_iter().enumerate() {
-            let end = (start + len).min(refs.len());
-            if i % 2 == 0 {
-                parallel
-                    .insert_rows(&refs[start..end], min_run_bytes)
-                    .unwrap();
-            } else {
-                let stored: Vec<StoredBatch> = refs[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, (b, o))| StoredBatch::new((*b).clone(), *o, start + j))
-                    .collect();
-                // Through the `MemIndex` trait, as the WAL applier calls it.
-                MemIndex::insert_batches(&parallel, &stored).unwrap();
+        let feed = || {
+            let mut start = 0;
+            for (i, len) in [1usize, 7, 3, 20, 2, 27].into_iter().enumerate() {
+                let end = (start + len).min(refs.len());
+                if i % 2 == 0 {
+                    parallel
+                        .insert_rows(&refs[start..end], min_run_bytes)
+                        .unwrap();
+                } else {
+                    let stored: Vec<StoredBatch> = refs[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, (b, o))| StoredBatch::new((*b).clone(), *o, start + j))
+                        .collect();
+                    // Through the `MemIndex` trait, as the WAL applier calls it.
+                    MemIndex::insert_batches(&parallel, &stored).unwrap();
+                }
+                start = end;
             }
-            start = end;
+            assert_eq!(start, refs.len());
+        };
+        if on_rayon {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap()
+                .install(|| {
+                    assert!(rayon::current_thread_index().is_some());
+                    feed();
+                });
+        } else {
+            feed();
         }
-        assert_eq!(start, refs.len());
 
         let serial_dump = dump(&serial);
         assert!(serial_dump.partitions.len() >= 3);
@@ -9526,8 +9690,10 @@ mod parallel_insert_tests {
 
     /// A failing batch stops the write after publishing every earlier batch,
     /// exactly as the serial one-at-a-time loop does.
-    #[test]
-    fn parallel_insert_publishes_batches_before_a_failure() {
+    #[rstest]
+    #[case::off_rayon(false)]
+    #[case::on_rayon_worker(true)]
+    fn parallel_insert_publishes_batches_before_a_failure(#[case] on_rayon: bool) {
         let mut corpus = Corpus::new(3, 200);
         let good = corpus.text_batch(100, 20);
         let other_schema = RecordBatch::try_new(
@@ -9544,9 +9710,24 @@ mod parallel_insert_tests {
         serial.insert_batch(&other_schema, 100).unwrap_err();
 
         let parallel = FtsMemIndex::new(1, "text".to_string());
-        parallel
-            .insert_rows(&[(&good, 0), (&other_schema, 100), (&good, 180)], 1)
-            .unwrap_err();
+        let pool = on_rayon.then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap()
+        });
+        let run = |f: &(dyn Fn() + Sync)| match &pool {
+            Some(pool) => pool.install(|| {
+                assert!(rayon::current_thread_index().is_some());
+                f();
+            }),
+            None => f(),
+        };
+        run(&|| {
+            parallel
+                .insert_rows(&[(&good, 0), (&other_schema, 100), (&good, 180)], 1)
+                .unwrap_err();
+        });
         assert_eq!(dump(&serial), dump(&parallel));
         assert_eq!(parallel.doc_count(), serial.doc_count());
 
@@ -9554,9 +9735,11 @@ mod parallel_insert_tests {
         let near_max = u64::MAX - 10;
         serial.insert_batch(&good, 200).unwrap();
         serial.insert_batch(&good, near_max).unwrap_err();
-        parallel
-            .insert_rows(&[(&good, 200), (&good, near_max), (&good, 300)], 1)
-            .unwrap_err();
+        run(&|| {
+            parallel
+                .insert_rows(&[(&good, 200), (&good, near_max), (&good, 300)], 1)
+                .unwrap_err();
+        });
         assert_eq!(dump(&serial), dump(&parallel));
     }
 

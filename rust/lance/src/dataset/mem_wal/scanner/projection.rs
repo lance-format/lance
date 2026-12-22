@@ -24,14 +24,51 @@ use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::scalar::ScalarValue;
+use lance_arrow::SchemaExt;
 use lance_core::datatypes::{Schema as LanceSchema, parse_field_path};
-use lance_core::{ROW_ADDR, ROW_ID, Result, is_system_column};
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, Result, is_system_column};
 
-use super::exec::SchemaRelabelExec;
+use super::data_source::LsmGeneration;
+use super::exec::{MEMTABLE_GEN_COLUMN, MemtableGenTagExec, SchemaRelabelExec};
 use crate::dataset::mem_wal::TOMBSTONE;
 
 /// Column name for distance in vector search results.
 pub const DISTANCE_COLUMN: &str = "_distance";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SystemColumns {
+    pub row_address: bool,
+    pub memtable_gen: bool,
+}
+
+impl SystemColumns {
+    pub fn append_row_address(self, schema: SchemaRef) -> Result<SchemaRef> {
+        if self.row_address && schema.column_with_name(ROW_ADDR).is_none() {
+            Ok(Arc::new(schema.try_with_column(ROW_ADDR_FIELD.clone())?))
+        } else {
+            Ok(schema)
+        }
+    }
+
+    /// Only tag canonical output: a projected stored field of this name wins,
+    /// but one read only for a filter must not hide the source generation.
+    pub fn tag_generation(
+        self,
+        plan: Arc<dyn ExecutionPlan>,
+        generation: LsmGeneration,
+    ) -> Arc<dyn ExecutionPlan> {
+        if self.memtable_gen
+            && plan
+                .schema()
+                .column_with_name(MEMTABLE_GEN_COLUMN)
+                .is_none()
+        {
+            Arc::new(MemtableGenTagExec::new(plan, generation))
+        } else {
+            plan
+        }
+    }
+}
 
 /// Did the caller list `_rowid` in their projection?
 pub fn wants_row_id(projection: Option<&[String]>) -> bool {

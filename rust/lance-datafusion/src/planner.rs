@@ -14,7 +14,7 @@ use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
-use crate::membership::simplify_membership_regions;
+use crate::membership::{preserve_membership_semantics, simplify_membership_regions};
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
@@ -38,11 +38,12 @@ use datafusion::execution::context::{SessionContext, SessionState};
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     AggregateUDF, ColumnarValue, ExprSchemable, GetFieldAccess, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, WindowUDF,
 };
-use datafusion::optimizer::simplify_expressions::SimplifyContext;
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::sql::planner::{
     ContextProvider, NullOrdering, ParserOptions, PlannerContext, SqlToRel,
 };
@@ -621,10 +622,32 @@ impl Planner {
         }
     }
 
+    /// Whether DataFusion compares `expr`, such as `price * 2` on a decimal
+    /// column, with `literal` as decimals. Only the coerced expression tells: a
+    /// `CASE` whose first branch is a decimal can still compute a float, and
+    /// the widest decimals share no decimal type with every literal.
+    fn compares_as_decimal(&self, expr: &Expr, literal: &ScalarValue) -> bool {
+        let coerced_type = || {
+            let schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
+            let context = SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build();
+            ExprSimplifier::new(context)
+                .coerce(expr.clone(), &schema)?
+                .get_type(&schema)
+        };
+        coerced_type().is_ok_and(|data_type: ArrowDataType| {
+            data_type.is_decimal()
+                && comparison_coercion(&data_type, &literal.data_type())
+                    .is_some_and(|common| common.is_decimal())
+        })
+    }
+
     /// `operand` as an exact decimal literal when it is a fractional number
-    /// such as `0.05` and `column` is a decimal column. Parsed as a float, its
-    /// digits would no longer be known, so a comparison with the column could
-    /// neither be exact nor use an index on it.
+    /// such as `0.05` and `column` is a decimal column, or an expression that
+    /// computes a decimal. Parsed as a float, its digits would no longer be
+    /// known, so a comparison with the column could neither be exact nor use an
+    /// index on it.
     fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Result<Option<Expr>> {
         let (number, negative) = match operand {
             SQLExpr::Value(ValueWithSpan {
@@ -652,15 +675,16 @@ impl Planner {
         if is_integer {
             return Ok(None);
         }
-        if !matches!(
-            self.column_type(column),
-            Some(
-                ArrowDataType::Decimal32(..)
-                    | ArrowDataType::Decimal64(..)
-                    | ArrowDataType::Decimal128(..)
-                    | ArrowDataType::Decimal256(..)
-            )
-        ) {
+        let Some(column_type) = self.column_type(column) else {
+            // DataFusion coerces this comparison, without the lowering that lets
+            // a column be compared with a number of any size. Numbers it may not
+            // convert to a common decimal type stay floats.
+            let decimal = parse_decimal(number, negative)
+                .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
+                .filter(|decimal| self.compares_as_decimal(column, decimal));
+            return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
+        };
+        if !column_type.is_decimal() {
             return Ok(None);
         }
         // Parsed as a float, such a number would round, and the lowering would
@@ -1553,6 +1577,11 @@ impl Planner {
         // Group compatible memberships before DataFusion shortens small IN lists
         // to equality/OR expressions and loses their set structure.
         let expr = simplify_membership_regions(expr, &|group| simplifier.simplify(group))?;
+        // DataFusion's rules for memberships left side by side lose NULLs and
+        // compare list items that are columns by name.
+        let expr = preserve_membership_semantics(expr, &df_schema, &|operand| {
+            simplifier.simplify(operand)
+        })?;
         let expr = simplifier.simplify(expr)?;
 
         // Again after simplify, which is what expands `BETWEEN` into two
@@ -1716,6 +1745,48 @@ mod tests {
             );
         }
         optimized
+    }
+
+    #[rstest]
+    #[case::disjoint_in("i IN (1,2) AND i IN (3,4)")]
+    #[case::disjoint_not_in("i NOT IN (1,2) OR i NOT IN (3,4)")]
+    #[case::excluded("i IN (1,2) AND i NOT IN (2,1,3)")]
+    #[case::excluded_reversed("i NOT IN (2,1,3) AND i IN (1,2)")]
+    #[case::overlapping("i IN (1,2,3) AND i IN (2,3,4)")]
+    #[case::three_lists("i IN (1,2) AND i IN (2,3) AND i IN (3,4)")]
+    #[case::constant_between("i IN (1,2) AND TRUE AND i IN (3,4)")]
+    #[case::constant_comparison("i IN (1,2) AND (1 = 1 AND i IN (3,4))")]
+    #[case::negated_region("NOT (i NOT IN (1,2) OR i IN (1,2,3))")]
+    #[case::string("s NOT IN ('a','b') OR s NOT IN ('c','d')")]
+    #[case::float("f NOT IN (1.0,2.0) OR f NOT IN (3.0,4.0)")]
+    #[case::computed("i + 1 IN (1,2) AND i + 1 IN (3,4)")]
+    #[case::null_item("s IN ('a',NULL) AND s IN ('a','b','c')")]
+    #[case::null_item_negated("s NOT IN ('a',NULL) OR s NOT IN ('a','b','c')")]
+    #[case::column_items("i IN (j,100) AND i IN (k,200)")]
+    #[case::column_items_excluded("i IN (j,100) AND i NOT IN (k,200)")]
+    #[case::column_items_negated("i NOT IN (j,100) OR i NOT IN (k,200)")]
+    fn test_adjacent_memberships_preserve_values(#[case] filter: &str) {
+        let batch = arrow_array::record_batch!(
+            ("i", Int64, [Some(1), Some(2), Some(3), Some(9), None]),
+            ("j", Int64, [Some(1), Some(7), Some(3), None, Some(1)]),
+            ("k", Int64, [Some(1), Some(2), Some(8), Some(9), None]),
+            (
+                "s",
+                Utf8,
+                [Some("a"), Some("c"), Some("z"), Some("b"), None]
+            ),
+            (
+                "f",
+                Float64,
+                [Some(1.0), Some(3.0), Some(9.0), Some(2.0), None]
+            )
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        for original in [expr.clone(), !expr.clone(), expr.is_null()] {
+            assert_optimization_preserves_values(&planner, &batch, original);
+        }
     }
 
     #[rstest]
@@ -2106,7 +2177,7 @@ mod tests {
         let evaluate = |expr: &Expr| planner.create_physical_expr(expr).unwrap().evaluate(&batch);
         // The unsimplified filter, only coerced so that it can be planned.
         let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
-        let coerced = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(
+        let coerced = ExprSimplifier::new(
             SimplifyContext::builder().with_schema(schema.clone()).build(),
         )
         .coerce(expr.clone(), &schema)

@@ -234,14 +234,15 @@ pub fn remap_graph_batch(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result
 
 struct LevelRows {
     rows: Vec<GraphRow>,
+    edges: Vec<(Option<u32>, f32)>,
 }
 
 struct GraphRow {
     /// New id when this node survives. `None` when it was deleted.
     node: Option<u32>,
     is_entry: bool,
-    /// Each edge's new id, when that neighbor survives, and its stored distance.
-    edges: Vec<(Option<u32>, f32)>,
+    /// Slice bounds into `LevelRows::edges`.
+    edges: std::ops::Range<usize>,
 }
 
 struct ParsedGraph {
@@ -267,6 +268,10 @@ fn parse_graph(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result<ParsedGra
     } = decoded;
     let new_id = |old_id: u32| new_ids.get(old_id as usize).copied().flatten();
     let num_rows = graph.num_rows();
+    let id_values = ids.values();
+    let n_offsets = neighbors.value_offsets();
+    let d_offsets = distances.value_offsets();
+    let has_nulls = neighbors.null_count() > 0;
     let mut levels = Vec::with_capacity(metadata.level_offsets.len().saturating_sub(1));
     for (&start, &end) in metadata.level_offsets.iter().tuple_windows() {
         if start > end || end > num_rows {
@@ -274,15 +279,30 @@ fn parse_graph(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result<ParsedGra
                 "HNSW level range {start}..{end} is invalid for a batch of {num_rows} rows"
             )));
         }
+        let edge_cap = if !has_nulls {
+            (n_offsets[end] - n_offsets[start]) as usize
+        } else {
+            let mut cap = 0usize;
+            for row in start..end {
+                if !neighbors.is_null(row) {
+                    cap += (n_offsets[row + 1] - n_offsets[row]) as usize;
+                }
+            }
+            cap
+        };
         let mut rows = Vec::with_capacity(end - start);
+        let mut edges = Vec::new();
+        edges.try_reserve_exact(edge_cap).map_err(|e| {
+            Error::index(format!(
+                "Failed to allocate {edge_cap} HNSW edges for level range {start}..{end}: {e}"
+            ))
+        })?;
         for row in start..end {
-            let old = ids.value(row);
-            let mut edges = Vec::new();
-            if !neighbors.is_null(row) {
-                let edge_range = neighbors.value_offsets()[row] as usize
-                    ..neighbors.value_offsets()[row + 1] as usize;
-                let dist_range = distances.value_offsets()[row] as usize
-                    ..distances.value_offsets()[row + 1] as usize;
+            let old = id_values[row];
+            let edge_start = edges.len();
+            if !has_nulls || !neighbors.is_null(row) {
+                let edge_range = n_offsets[row] as usize..n_offsets[row + 1] as usize;
+                let dist_range = d_offsets[row] as usize..d_offsets[row + 1] as usize;
                 if edge_range.len() != dist_range.len() {
                     return Err(Error::index(format!(
                         "HNSW row {row} has {} neighbors but {} distances",
@@ -297,13 +317,14 @@ fn parse_graph(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result<ParsedGra
                         .map(|(&neighbor, &dist)| (new_id(neighbor), dist)),
                 );
             }
+            let edge_end = edges.len();
             rows.push(GraphRow {
                 node: new_id(old),
                 is_entry: old == metadata.entry_point,
-                edges,
+                edges: edge_start..edge_end,
             });
         }
-        levels.push(LevelRows { rows });
+        levels.push(LevelRows { rows, edges });
     }
     Ok(ParsedGraph {
         identity,
@@ -534,7 +555,7 @@ fn add_reciprocals<S: VectorStore>(level: &mut LevelAdj, storage: &S) {
 }
 
 fn level_from_rows<S: VectorStore>(
-    rows: &[GraphRow],
+    level_rows: &LevelRows,
     kept: usize,
     storage: &S,
     entry_replacement: &mut Option<(u32, f32)>,
@@ -544,15 +565,15 @@ fn level_from_rows<S: VectorStore>(
         search_ids: vec![Vec::new(); kept],
         target: vec![0; kept],
         on_level: vec![false; kept],
-        order: Vec::with_capacity(rows.len()),
+        order: Vec::with_capacity(level_rows.rows.len()),
         damaged: Vec::new(),
     };
     let mut holes = Vec::new();
-    for row in rows {
+    for row in &level_rows.rows {
+        let row_edges = &level_rows.edges[row.edges.clone()];
         let Some(node) = row.node else {
             if row.is_entry
-                && let Some(best) = row
-                    .edges
+                && let Some(best) = row_edges
                     .iter()
                     .filter_map(|(neighbor, dist)| neighbor.map(|id| (id, *dist)))
                     .min_by(|left, right| left.1.total_cmp(&right.1))
@@ -562,8 +583,7 @@ fn level_from_rows<S: VectorStore>(
                 // that still has one.
                 *entry_replacement = Some(best);
             }
-            let survivors = row
-                .edges
+            let survivors = row_edges
                 .iter()
                 .filter_map(|(neighbor, _)| *neighbor)
                 .collect::<Vec<_>>();
@@ -574,13 +594,12 @@ fn level_from_rows<S: VectorStore>(
         };
         level.on_level[node as usize] = true;
         level.order.push(node);
-        level.target[node as usize] = row.edges.len();
-        let surviving = row
-            .edges
+        level.target[node as usize] = row_edges.len();
+        let surviving = row_edges
             .iter()
             .filter_map(|(neighbor, dist)| neighbor.map(|id| (id, *dist)))
             .collect::<Vec<_>>();
-        if surviving.len() < row.edges.len() {
+        if surviving.len() < row_edges.len() {
             level.damaged.push(node);
         }
         level.neighbors[node as usize] = surviving;
@@ -631,7 +650,7 @@ pub fn remap_graph_repair<S: VectorStore + Sync>(
     let mut highest_first: Option<u32> = None;
     let mut levels = Vec::with_capacity(parsed.levels.len());
     for level in &parsed.levels {
-        let adj = level_from_rows(&level.rows, kept, storage, &mut entry_replacement);
+        let adj = level_from_rows(level, kept, storage, &mut entry_replacement);
         if let Some(&node) = adj.order.first() {
             highest_first = Some(node);
         }
@@ -1314,5 +1333,350 @@ mod tests {
             .0
             .len();
         assert_eq!(hits, 300);
+    }
+
+    /// Reference oracle reproducing the pre-refactor `parse_graph` semantics.
+    #[allow(clippy::type_complexity)]
+    fn parse_graph_oracle(
+        graph: &RecordBatch,
+        new_ids: &[Option<u32>],
+    ) -> lance_core::Result<(
+        bool,
+        usize,
+        usize,
+        Option<u32>,
+        Vec<Vec<(Option<u32>, bool, Vec<(Option<u32>, f32)>)>>,
+    )> {
+        let decoded = super::decode_graph(graph, new_ids)?;
+        let new_id = |old_id: u32| new_ids.get(old_id as usize).copied().flatten();
+        let num_rows = graph.num_rows();
+        let mut levels = Vec::new();
+        for (&start, &end) in decoded.metadata.level_offsets.iter().tuple_windows() {
+            if start > end || end > num_rows {
+                return Err(Error::index(format!(
+                    "HNSW level range {start}..{end} is invalid for a batch of {num_rows} rows"
+                )));
+            }
+            let mut rows = Vec::with_capacity(end - start);
+            for row in start..end {
+                let old = decoded.ids.value(row);
+                let mut edges = Vec::new();
+                if !decoded.neighbors.is_null(row) {
+                    let edge_range = decoded.neighbors.value_offsets()[row] as usize
+                        ..decoded.neighbors.value_offsets()[row + 1] as usize;
+                    let dist_range = decoded.distances.value_offsets()[row] as usize
+                        ..decoded.distances.value_offsets()[row + 1] as usize;
+                    if edge_range.len() != dist_range.len() {
+                        return Err(Error::index(format!(
+                            "HNSW row {row} has {} neighbors but {} distances",
+                            edge_range.len(),
+                            dist_range.len()
+                        )));
+                    }
+                    edges.extend(
+                        decoded.neighbor_values[edge_range]
+                            .iter()
+                            .zip(&decoded.distance_values[dist_range])
+                            .map(|(&neighbor, &dist)| (new_id(neighbor), dist)),
+                    );
+                }
+                rows.push((new_id(old), old == decoded.metadata.entry_point, edges));
+            }
+            levels.push(rows);
+        }
+        Ok((
+            decoded.identity,
+            num_rows,
+            decoded.neighbor_values.len(),
+            new_id(decoded.metadata.entry_point),
+            levels,
+        ))
+    }
+
+    fn assert_parsed_matches_oracle(batch: &RecordBatch, new_ids: &[Option<u32>]) {
+        let got = super::parse_graph(batch, new_ids).unwrap();
+        let (identity, num_rows, neighbor_count, new_entry, levels) =
+            parse_graph_oracle(batch, new_ids).unwrap();
+        assert_eq!(got.identity, identity);
+        assert_eq!(got.num_rows, num_rows);
+        assert_eq!(got.neighbor_count, neighbor_count);
+        assert_eq!(got.new_entry, new_entry);
+        assert_eq!(got.levels.len(), levels.len());
+        for (got_lvl, exp_lvl) in got.levels.iter().zip(&levels) {
+            assert_eq!(got_lvl.rows.len(), exp_lvl.len());
+            for (got_row, (exp_node, exp_entry, exp_edges)) in got_lvl.rows.iter().zip(exp_lvl) {
+                assert_eq!(got_row.node, *exp_node);
+                assert_eq!(got_row.is_entry, *exp_entry);
+                let got_edges = &got_lvl.edges[got_row.edges.clone()];
+                assert_eq!(got_edges, exp_edges.as_slice());
+            }
+        }
+    }
+
+    fn make_synthetic_graph_batch(
+        ids: Vec<u32>,
+        neighbor_lists: Vec<Option<Vec<u32>>>,
+        dist_lists: Vec<Option<Vec<f32>>>,
+        null_payload: Option<Vec<(u32, f32)>>,
+        level_offsets: Vec<usize>,
+        entry_point: u32,
+    ) -> RecordBatch {
+        use std::sync::Arc;
+
+        use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow_array::{Float32Array, ListArray};
+
+        let mut n_vals = Vec::new();
+        let mut d_vals = Vec::new();
+        let mut n_offsets = vec![0i32];
+        let mut d_offsets = vec![0i32];
+        let mut n_valid = Vec::with_capacity(neighbor_lists.len());
+        let mut d_valid = Vec::with_capacity(dist_lists.len());
+
+        for (n_row, d_row) in neighbor_lists.into_iter().zip(dist_lists) {
+            match n_row {
+                Some(ns) => {
+                    n_vals.extend(ns);
+                    n_valid.push(true);
+                }
+                None => {
+                    // Populate non-empty child offset range for null rows when requested.
+                    if let Some(payload) = &null_payload {
+                        n_vals.extend(payload.iter().map(|(id, _)| *id));
+                    }
+                    n_valid.push(false);
+                }
+            }
+            n_offsets.push(n_vals.len() as i32);
+
+            match d_row {
+                Some(ds) => {
+                    d_vals.extend(ds);
+                    d_valid.push(true);
+                }
+                None => {
+                    if let Some(payload) = &null_payload {
+                        d_vals.extend(payload.iter().map(|(_, dist)| *dist));
+                    }
+                    d_valid.push(false);
+                }
+            }
+            d_offsets.push(d_vals.len() as i32);
+        }
+
+        let n_nulls = n_valid
+            .iter()
+            .any(|&v| !v)
+            .then(|| NullBuffer::from(n_valid));
+        let d_nulls = d_valid
+            .iter()
+            .any(|&v| !v)
+            .then(|| NullBuffer::from(d_valid));
+
+        let n_field = Arc::new(arrow_schema::Field::new_list_field(
+            arrow_schema::DataType::UInt32,
+            true,
+        ));
+        let d_field = Arc::new(arrow_schema::Field::new_list_field(
+            arrow_schema::DataType::Float32,
+            true,
+        ));
+        let neighbors = Arc::new(ListArray::new(
+            n_field,
+            OffsetBuffer::new(ScalarBuffer::from(n_offsets)),
+            Arc::new(UInt32Array::from(n_vals)),
+            n_nulls,
+        ));
+        let distances = Arc::new(ListArray::new(
+            d_field,
+            OffsetBuffer::new(ScalarBuffer::from(d_offsets)),
+            Arc::new(Float32Array::from(d_vals)),
+            d_nulls,
+        ));
+
+        let metadata = HnswMetadata {
+            entry_point,
+            params: HnswBuildParams::default(),
+            level_offsets,
+        };
+        let mut schema_meta = std::collections::HashMap::new();
+        schema_meta.insert(
+            HNSW_METADATA_KEY.to_string(),
+            serde_json::to_string(&metadata).unwrap(),
+        );
+        let schema = Arc::new(HNSW::schema().as_ref().clone().with_metadata(schema_meta));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(UInt32Array::from(ids)), neighbors, distances],
+        )
+        .unwrap()
+    }
+
+    fn make_remap(n: usize, delete_pct: usize) -> Vec<Option<u32>> {
+        let mut next = 0u32;
+        (0..n)
+            .map(|i| {
+                let deleted = match delete_pct {
+                    0 => false,
+                    100 => true,
+                    10 => i == 2,
+                    30 => i % 3 == 1,
+                    p => (i * 37) % 100 < p,
+                };
+                if deleted {
+                    None
+                } else {
+                    let id = next;
+                    next += 1;
+                    Some(id)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_graph_matches_oracle_across_nulls_slices_and_deletions() {
+        // 1. Non-null, multi-level batch with varying deletion ratios.
+        let ids = vec![0, 1, 2, 3, 4, 5, 1, 4];
+        let neighbors = vec![
+            Some(vec![1, 2, 3]),
+            Some(vec![0, 2]),
+            Some(vec![]),
+            Some(vec![0, 4, 5]),
+            Some(vec![3, 5]),
+            Some(vec![1, 4]),
+            Some(vec![4]),
+            Some(vec![1]),
+        ];
+        let dists = vec![
+            Some(vec![1.0, 2.0, 3.0]),
+            Some(vec![1.0, 1.5]),
+            Some(vec![]),
+            Some(vec![3.0, 2.5, 4.0]),
+            Some(vec![2.5, 1.2]),
+            Some(vec![5.0, 1.2]),
+            Some(vec![0.8]),
+            Some(vec![0.8]),
+        ];
+        let batch =
+            make_synthetic_graph_batch(ids.clone(), neighbors, dists, None, vec![0, 6, 8], 4);
+        // Ensure mixed remaps actually keep and drop edges within the same row.
+        let mixed = make_remap(6, 30);
+        let parsed_mixed = super::parse_graph(&batch, &mixed).unwrap();
+        let first_row_edges =
+            &parsed_mixed.levels[0].edges[parsed_mixed.levels[0].rows[0].edges.clone()];
+        assert!(first_row_edges.iter().any(|(id, _)| id.is_some()));
+        assert!(first_row_edges.iter().any(|(id, _)| id.is_none()));
+        for &del_pct in &[0, 10, 30, 100] {
+            assert_parsed_matches_oracle(&batch, &make_remap(6, del_pct));
+        }
+
+        // 2. Nullable ListArray where null rows span non-empty child offset ranges.
+        let nullable_neighbors = vec![
+            Some(vec![1, 2]),
+            None,
+            Some(vec![0, 3]),
+            None,
+            Some(vec![2, 5]),
+            Some(vec![4]),
+            Some(vec![4]),
+            None,
+        ];
+        let nullable_dists = vec![
+            Some(vec![1.0, 2.0]),
+            None,
+            Some(vec![2.0, 3.0]),
+            None,
+            Some(vec![4.0, 5.0]),
+            Some(vec![5.0]),
+            Some(vec![0.7]),
+            None,
+        ];
+        let nullable_batch = make_synthetic_graph_batch(
+            ids,
+            nullable_neighbors,
+            nullable_dists,
+            Some(vec![(999, 99.0), (888, 88.0), (777, 77.0)]),
+            vec![0, 6, 8],
+            1,
+        );
+        for &del_pct in &[0, 10, 30, 100] {
+            assert_parsed_matches_oracle(&nullable_batch, &make_remap(6, del_pct));
+        }
+
+        // 3. Sliced ListArrays (non-zero array offset) with both non-null and null rows.
+        let sliced_base = nullable_batch.slice(2, 4);
+        let sliced_meta = HnswMetadata {
+            entry_point: 3,
+            params: HnswBuildParams::default(),
+            level_offsets: vec![0, 4],
+        };
+        let mut sliced_schema_meta = sliced_base.schema_ref().metadata().clone();
+        sliced_schema_meta.insert(
+            HNSW_METADATA_KEY.to_string(),
+            serde_json::to_string(&sliced_meta).unwrap(),
+        );
+        let sliced_schema = std::sync::Arc::new(
+            HNSW::schema()
+                .as_ref()
+                .clone()
+                .with_metadata(sliced_schema_meta),
+        );
+        let sliced_batch =
+            RecordBatch::try_new(sliced_schema, sliced_base.columns().to_vec()).unwrap();
+        assert!(sliced_batch.column(1).as_list::<i32>().value_offsets()[0] > 0);
+        for &del_pct in &[0, 10, 30, 100] {
+            assert_parsed_matches_oracle(&sliced_batch, &make_remap(4, del_pct));
+        }
+
+        // 4. Empty batch.
+        let empty_batch = make_synthetic_graph_batch(vec![], vec![], vec![], None, vec![0, 0], 0);
+        assert_parsed_matches_oracle(&empty_batch, &[]);
+    }
+
+    #[test]
+    fn test_parse_graph_length_mismatch_error() {
+        let batch = make_synthetic_graph_batch(
+            vec![0, 1],
+            vec![Some(vec![1, 2]), Some(vec![0])],
+            vec![Some(vec![1.0]), Some(vec![1.0])],
+            None,
+            vec![0, 2],
+            0,
+        );
+        let Err(err) = super::parse_graph(&batch, &[Some(0), Some(1)]) else {
+            panic!("expected length mismatch error");
+        };
+        assert!(
+            matches!(err, Error::Index { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("HNSW row 0 has 2 neighbors but 1 distances"),
+            "unexpected error: {err}"
+        );
+
+        // Same mismatch check when null_count() > 0 on a non-null row.
+        let nullable_err_batch = make_synthetic_graph_batch(
+            vec![0, 1],
+            vec![None, Some(vec![0, 1])],
+            vec![None, Some(vec![1.0])],
+            Some(vec![(42, 1.0), (43, 2.0)]),
+            vec![0, 2],
+            0,
+        );
+        let Err(err) = super::parse_graph(&nullable_err_batch, &[Some(0), Some(1)]) else {
+            panic!("expected length mismatch error");
+        };
+        assert!(
+            matches!(err, Error::Index { .. }),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("HNSW row 1 has 2 neighbors but 1 distances"),
+            "unexpected error: {err}"
+        );
     }
 }

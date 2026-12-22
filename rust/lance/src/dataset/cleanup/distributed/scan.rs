@@ -155,14 +155,15 @@ impl Output<'_> {
                 inspect,
             } => {
                 let inspection = Mutex::new(state);
-                task.process_branch_referenced_manifests(
-                    &root,
-                    location,
-                    version,
-                    inspect,
-                    &inspection,
-                )
-                .await?;
+                let _ = task
+                    .process_branch_referenced_manifests(
+                        &root,
+                        location,
+                        version,
+                        inspect,
+                        &inspection,
+                    )
+                    .await?;
                 if task.fast_path {
                     task.scan_branch_lineage(&inspection).await?;
                     task.scan_partition_columns(&inspection).await?;

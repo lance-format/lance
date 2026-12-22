@@ -190,7 +190,7 @@ impl ReadBatchParams {
                 Ok(Self::Range((r.start + start)..(r.start + start + length)))
             }
             Self::Ranges(ranges) => {
-                let mut new_ranges = Vec::with_capacity(ranges.len());
+                let mut new_ranges = Vec::with_capacity(ranges.len().min(length));
                 let mut to_skip = start as u64;
                 let mut to_take = length as u64;
                 let mut total_num_rows = 0;

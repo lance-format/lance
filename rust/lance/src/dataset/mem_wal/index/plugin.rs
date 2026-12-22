@@ -405,6 +405,26 @@ pub trait MemIndex: Send + Sync + std::fmt::Debug + Any {
     fn as_primary_key(self: Arc<Self>) -> Option<Arc<dyn PrimaryKeyIndex>> {
         None
     }
+
+    /// Whether this MemWAL vector index natively filters superseded row
+    /// positions during PK-dedup vector scans.
+    #[doc(hidden)]
+    fn supports_superseded_filtering(&self) -> bool {
+        false
+    }
+
+    /// Vector search entry point called by `VectorIndexExec`: passes `Some(log)`
+    /// when PK deduplication is active (`dedup_pk == true`) and `None` for raw
+    /// (non-deduplicated) scans so raw scans always retain superseded rows.
+    #[doc(hidden)]
+    fn search_with_superseded_opt(
+        &self,
+        query: &dyn MemQuery,
+        ctx: &SearchContext,
+        _superseded: Option<&super::SupersededLog>,
+    ) -> Result<Option<MemMatches>> {
+        self.search(query, ctx)
+    }
 }
 
 /// An index that can also serve as the memtable's primary-key index.

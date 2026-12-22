@@ -554,6 +554,34 @@ impl DirectoryNamespace {
             return Ok(ListTableVersionsResponse::default());
         }
         let table_path = self.object_store_path_from_uri(table_uri)?;
+        // Only use seeks on ordered backends with native offset support. Some
+        // stores implement list_with_offset by streaming from the beginning.
+        if self.object_store.list_is_lexically_ordered
+            && matches!(self.object_store.scheme(), "s3" | "s3+ddb")
+            && let (Some(before), Some(limit)) = (before, limit)
+            && let Ok(limit_i64) = i64::try_from(limit)
+            && let Some(high) = before.checked_sub(1)
+            && let Some(low) = high.checked_sub(limit_i64)
+            && low >= 1
+            && let Some(mut versions) = self
+                .dense_version_window(&table_path, low as u64, high as u64)
+                .await
+                .map_err(|err| {
+                    let versions_dir = table_path.clone().join(VERSIONS_DIR);
+                    NamespaceError::Internal {
+                        message: format!(
+                            "Failed to list manifest files under '{versions_dir}': {err}"
+                        ),
+                    }
+                })?
+        {
+            versions.truncate(limit);
+            return Ok(ListTableVersionsResponse {
+                page_token: versions.last().map(|v| v.version.to_string()),
+                versions,
+                ..Default::default()
+            });
+        }
         // One extra row tells whether another page follows.
         let mut versions = self
             .list_versions_below(

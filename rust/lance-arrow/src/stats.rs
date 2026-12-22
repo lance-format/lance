@@ -66,7 +66,7 @@ use crate::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use crate::scalar::ArrowScalar;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray};
 use arrow_schema::{ArrowError, DataType, Field};
 use half::bf16;
 
@@ -612,19 +612,44 @@ fn bfloat16_scalar_value(scalar: &ArrowScalar) -> bf16 {
     bfloat16_from_bytes(array.value(0))
 }
 
+#[inline]
+fn bf16_is_nan(bits: u16) -> bool {
+    (bits & 0x7fff) > 0x7f80
+}
+
+#[inline]
+fn bf16_total_order_key(bits: u16) -> i16 {
+    let signed = bits as i16;
+    let mask = ((signed >> 15) as u16) >> 1;
+    signed ^ (mask as i16)
+}
+
+#[inline]
+fn bfloat16_raw_bytes(typed: &FixedSizeBinaryArray) -> &[u8] {
+    debug_assert_eq!(typed.value_length(), 2);
+    let start = typed.offset() * 2;
+    let end = start + typed.len() * 2;
+    &typed.value_data()[start..end]
+}
+
 fn count_bfloat16_nans(array: &ArrayRef) -> NanCounts {
     let typed = array.as_fixed_size_binary();
+    let raw = bfloat16_raw_bytes(typed);
     let mut counts = NanCounts::default();
-    for i in 0..typed.len() {
-        if typed.is_null(i) {
-            continue;
-        }
-        let value = bfloat16_from_bytes(typed.value(i));
-        if value.is_nan() {
-            counts.total += 1;
-            if value.is_sign_negative() {
-                counts.negative += 1;
+    let mut scan = |bytes: &[u8]| {
+        for &chunk in bytes.as_chunks::<2>().0 {
+            let bits = u16::from_le_bytes(chunk);
+            if bf16_is_nan(bits) {
+                counts.total += 1;
+                counts.negative += (bits >> 15) as u64;
             }
+        }
+    };
+    if typed.null_count() == 0 {
+        scan(raw);
+    } else if let Some(nulls) = typed.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            scan(&raw[start * 2..end * 2]);
         }
     }
     counts
@@ -632,29 +657,38 @@ fn count_bfloat16_nans(array: &ArrayRef) -> NanCounts {
 
 fn find_bfloat16_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Option<ArrowScalar>)> {
     let typed = array.as_fixed_size_binary();
+    let raw = bfloat16_raw_bytes(typed);
     let mut min_idx: Option<usize> = None;
     let mut max_idx: Option<usize> = None;
-    let mut min_val: Option<bf16> = None;
-    let mut max_val: Option<bf16> = None;
-    for i in 0..typed.len() {
-        if typed.is_null(i) {
-            continue;
-        }
-        let value = bfloat16_from_bytes(typed.value(i));
-        if value.is_nan() {
-            continue;
-        }
-        if min_val.is_none()
-            || value.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
+    let mut min_key = i16::MAX;
+    let mut max_key = i16::MIN;
+    let mut scan = |start: usize, end: usize| {
+        for (offset, &chunk) in raw[start * 2..end * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
         {
-            min_val = Some(value);
-            min_idx = Some(i);
+            let bits = u16::from_le_bytes(chunk);
+            if bf16_is_nan(bits) {
+                continue;
+            }
+            let key = bf16_total_order_key(bits);
+            if min_idx.is_none() || key < min_key {
+                min_key = key;
+                min_idx = Some(start + offset);
+            }
+            if max_idx.is_none() || key > max_key {
+                max_key = key;
+                max_idx = Some(start + offset);
+            }
         }
-        if max_val.is_none()
-            || value.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
-        {
-            max_val = Some(value);
-            max_idx = Some(i);
+    };
+    if typed.null_count() == 0 {
+        scan(0, typed.len());
+    } else if let Some(nulls) = typed.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            scan(start, end);
         }
     }
 
@@ -1204,6 +1238,173 @@ mod tests {
             bfloat16_scalar_value(stats.max.as_ref().unwrap()),
             bf16::from_f32(2.0)
         );
+    }
+
+    fn oracle_count_bfloat16_nans(array: &ArrayRef) -> NanCounts {
+        let typed = array.as_fixed_size_binary();
+        let mut counts = NanCounts::default();
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let value = bfloat16_from_bytes(typed.value(i));
+            if value.is_nan() {
+                counts.total += 1;
+                if value.is_sign_negative() {
+                    counts.negative += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn oracle_find_bfloat16_min_max(array: &ArrayRef) -> (Option<u16>, Option<u16>) {
+        let typed = array.as_fixed_size_binary();
+        let mut min_val: Option<bf16> = None;
+        let mut max_val: Option<bf16> = None;
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let value = bfloat16_from_bytes(typed.value(i));
+            if value.is_nan() {
+                continue;
+            }
+            if min_val.is_none()
+                || value.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
+            {
+                min_val = Some(value);
+            }
+            if max_val.is_none()
+                || value.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
+            {
+                max_val = Some(value);
+            }
+        }
+        (min_val.map(bf16::to_bits), max_val.map(bf16::to_bits))
+    }
+
+    #[test]
+    fn test_bfloat16_raw_bit_helpers_match_half_oracle() {
+        for bits in 0u16..=u16::MAX {
+            let value = bf16::from_bits(bits);
+            assert_eq!(
+                bf16_is_nan(bits),
+                value.is_nan(),
+                "NaN mismatch for {bits:#06x}"
+            );
+            assert_eq!(
+                (bits >> 15) == 1,
+                value.is_sign_negative(),
+                "sign mismatch for {bits:#06x}"
+            );
+        }
+
+        let mut samples: Vec<u16> = vec![
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // smallest positive subnormal
+            0x8001, // smallest negative subnormal
+            0x007f, // largest positive subnormal
+            0x807f, // largest negative subnormal
+            0x0080, // smallest positive normal
+            0x8080, // smallest negative normal
+            0x7f7f, // max finite
+            0xff7f, // min finite
+            0x7f80, // +inf
+            0xff80, // -inf
+        ];
+        samples.extend((0u16..=u16::MAX).step_by(257).filter(|&b| !bf16_is_nan(b)));
+        for &a in &samples {
+            for &b in &samples {
+                assert_eq!(
+                    bf16_total_order_key(a).cmp(&bf16_total_order_key(b)),
+                    bf16::from_bits(a).total_cmp(&bf16::from_bits(b)),
+                    "total_cmp mismatch for {a:#06x} vs {b:#06x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bfloat16_raw_scan_edge_cases_and_slices() {
+        let cases: Vec<ArrayRef> = vec![
+            // Empty
+            bfloat16_storage(&[]),
+            // All null
+            bfloat16_storage(&[None, None, None]),
+            // All NaN (positive/negative, quiet/signaling)
+            bfloat16_storage(&[
+                Some(bf16::from_bits(0x7fc0)), // +qNaN
+                Some(bf16::from_bits(0xffc0)), // -qNaN
+                Some(bf16::from_bits(0x7f81)), // +sNaN
+                Some(bf16::from_bits(0xff81)), // -sNaN
+            ]),
+            // Signed zeros only (-0.0 < +0.0 under total_cmp)
+            bfloat16_storage(&[Some(bf16::from_bits(0x0000)), Some(bf16::from_bits(0x8000))]),
+            // Subnormals, infinities, mixed NaNs and nulls
+            bfloat16_storage(&[
+                Some(bf16::from_bits(0xff80)), // -inf (sliced out below)
+                None,
+                Some(bf16::from_bits(0x7f81)), // +sNaN (sliced out below)
+                Some(bf16::from_bits(0x8001)), // -subnormal
+                Some(bf16::from_bits(0xffc1)), // -qNaN
+                None,
+                Some(bf16::from_bits(0x0000)), // +0.0
+                Some(bf16::from_bits(0x8000)), // -0.0
+                Some(bf16::from_bits(0x0001)), // +subnormal
+                Some(bf16::from_bits(0x7fc0)), // +qNaN
+                None,
+                Some(bf16::from_bits(0xff81)), // -sNaN
+                Some(bf16::from_bits(0x7f80)), // +inf (sliced out below)
+            ]),
+        ];
+
+        for array in &cases {
+            let expected_nans = oracle_count_bfloat16_nans(array);
+            assert_eq!(count_bfloat16_nans(array), expected_nans);
+
+            let (min_s, max_s) = find_bfloat16_min_max(array).unwrap();
+            let got = (
+                min_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                max_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+            );
+            assert_eq!(got, oracle_find_bfloat16_min_max(array));
+        }
+
+        // Verify signed zero bits specifically.
+        let (min_z, max_z) = find_bfloat16_min_max(&cases[3]).unwrap();
+        assert_eq!(
+            bfloat16_scalar_value(min_z.as_ref().unwrap()).to_bits(),
+            0x8000
+        );
+        assert_eq!(
+            bfloat16_scalar_value(max_z.as_ref().unwrap()).to_bits(),
+            0x0000
+        );
+
+        // Non-zero offset slices covering both null and non-null sub-ranges.
+        let base = &cases[4];
+        for offset in 0..base.len() {
+            for len in 0..=(base.len() - offset) {
+                let sliced = base.slice(offset, len);
+                assert_eq!(
+                    count_bfloat16_nans(&sliced),
+                    oracle_count_bfloat16_nans(&sliced),
+                    "nan mismatch for slice({offset}, {len})"
+                );
+                let (min_s, max_s) = find_bfloat16_min_max(&sliced).unwrap();
+                let got = (
+                    min_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                    max_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                );
+                assert_eq!(
+                    got,
+                    oracle_find_bfloat16_min_max(&sliced),
+                    "minmax mismatch for slice({offset}, {len})"
+                );
+            }
+        }
     }
 
     fn bfloat16_item_field() -> Arc<Field> {

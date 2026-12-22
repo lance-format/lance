@@ -339,7 +339,19 @@ impl TryFrom<&pb::Tensor> for FixedSizeListArray {
                 tensor.shape
             ))
         })?;
-        let data_type = DataType::from(pb::tensor::DataType::try_from(tensor.data_type).unwrap());
+        let pb_data_type = pb::tensor::DataType::try_from(tensor.data_type).map_err(|_| {
+            Error::index(format!(
+                "Unsupported tensor data type: {}",
+                tensor.data_type
+            ))
+        })?;
+        if pb_data_type == pb::tensor::DataType::Bfloat16 {
+            return Err(Error::index(format!(
+                "Unsupported tensor data type: {:?}",
+                pb_data_type
+            )));
+        }
+        let data_type = DataType::from(pb_data_type);
         let expected_data_len =
             num_values
                 .checked_mul(data_type.byte_width())
@@ -606,6 +618,23 @@ mod tests {
 
         let error = FixedSizeListArray::try_from(&tensor).unwrap_err();
         assert!(error.to_string().contains("requires 8 bytes"));
+    }
+
+    #[rstest]
+    #[case::unknown_data_type(999)]
+    #[case::bfloat16(pb::tensor::DataType::Bfloat16 as i32)]
+    fn test_tensor_to_fsl_rejects_unsupported_data_type_without_panic(#[case] data_type: i32) {
+        let tensor = pb::Tensor {
+            data_type,
+            shape: vec![1, 2],
+            data: vec![0; 4],
+        };
+
+        let error = FixedSizeListArray::try_from(&tensor).unwrap_err();
+        assert!(
+            matches!(error, Error::Index { .. }),
+            "expected Error::Index, got {error:?}"
+        );
     }
 
     /// Every shape the AMX-FP16 GEMM cannot serve must keep the centroid index,

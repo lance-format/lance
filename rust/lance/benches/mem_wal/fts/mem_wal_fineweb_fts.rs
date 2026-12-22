@@ -150,7 +150,7 @@ struct Args {
     read_rows: usize,
     max_memtable_rows: Option<usize>,
     max_memtable_size: usize,
-    max_unflushed_memtable_bytes: usize,
+    max_unflushed_memtable_bytes: Option<usize>,
     max_wal_flush_interval_ms: u64,
     /// Paced ingest target for the write phase. `None` = unpaced (puts
     /// issued as fast as possible). Used for the backpressure sweep.
@@ -176,7 +176,7 @@ impl Default for Args {
             read_rows: 100_000,
             max_memtable_rows: None,
             max_memtable_size: 16 * 1024 * 1024 * 1024,
-            max_unflushed_memtable_bytes: 8 * 1024 * 1024 * 1024,
+            max_unflushed_memtable_bytes: None,
             max_wal_flush_interval_ms: 100,
             target_rows_per_sec: None,
             cache_dir: std::env::temp_dir().join("mem_wal_fineweb_fts_cache"),
@@ -413,7 +413,21 @@ fn shard_writer_builder<'a>(
     args: &Args,
     shard_id: Uuid,
     disable_auto_flush: bool,
-) -> MemWalWriterBuilder<'a> {
+) -> Result<MemWalWriterBuilder<'a>> {
+    // Keep the 8 GiB allowance for indexes and outstanding flushes in addition
+    // to the active table's row bytes. A supplied ceiling is authoritative.
+    let unflushed_bytes = match args.max_unflushed_memtable_bytes {
+        Some(bytes) => bytes,
+        None => args
+            .max_memtable_size
+            .checked_add(8 * 1024 * 1024 * 1024)
+            .ok_or_else(|| {
+                lance_core::Error::invalid_input(format!(
+                    "max-memtable-size={} plus 8 GiB of headroom exceeds usize",
+                    args.max_memtable_size
+                ))
+            })?,
+    };
     let max_rows = if disable_auto_flush {
         args.read_rows.saturating_mul(4).max(4_000_000)
     } else {
@@ -425,14 +439,14 @@ fn shard_writer_builder<'a>(
             (args.max_memtable_size / 2048).clamp(args.batch_rows.max(1), 16_000_000)
         })
     };
-    dataset
+    Ok(dataset
         .mem_wal_writer_builder(shard_id)
         .with_durable_write(args.mode.durable_write())
         .with_max_memtable_size(args.max_memtable_size)
-        .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
+        .with_max_unflushed_memtable_bytes(unflushed_bytes)
         .with_max_memtable_rows(max_rows)
         .with_max_memtable_batches(max_rows.div_ceil(args.batch_rows).saturating_add(64))
-        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms))
+        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms)))
 }
 
 fn percentile(values: &[f64], pct: f64) -> f64 {
@@ -525,7 +539,7 @@ async fn run_write(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_js
 
     let dataset = Dataset::open(uri).await?;
     let shard_id = Uuid::new_v4();
-    let writer = shard_writer_builder(&dataset, args, shard_id, false)
+    let writer = shard_writer_builder(&dataset, args, shard_id, false)?
         .open()
         .await?;
 
@@ -640,7 +654,7 @@ async fn run_read(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_jso
     // would query a partially-visible MemTable and report garbage. Both
     // are properties of ingestion, not of the read path, so forcing them
     // does not bias the latency/consistency measurement.
-    let writer = shard_writer_builder(&dataset, args, shard_id, true)
+    let writer = shard_writer_builder(&dataset, args, shard_id, true)?
         .with_durable_write(true)
         .open()
         .await?;
@@ -684,6 +698,7 @@ async fn run_read(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_jso
     // The scanner returns RecordBatches projected to `id`, so there is no
     // need to map FtsMemIndex row positions back to ids by hand.
     let active = writer.active_memtable_ref().await?;
+    let active_rows = active.batch_store.total_rows();
     let mt_batch_store = active.batch_store.clone();
     let mt_index_store = active.index_store.clone();
     let mt_schema = active.schema.clone();
@@ -770,6 +785,7 @@ async fn run_read(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_jso
         "mode": args.mode.as_str(),
         "uri": uri,
         "read_rows": n,
+        "active_rows": active_rows,
         "max_memtable_rows": args.max_memtable_rows,
         "setup_seconds": setup_s,
         "ingest_seconds": ingest_s,
@@ -887,7 +903,7 @@ fn parse_args() -> Result<Args> {
             }
             "--max-memtable-size" => args.max_memtable_size = parse(&flag, &value)?,
             "--max-unflushed-memtable-bytes" => {
-                args.max_unflushed_memtable_bytes = parse(&flag, &value)?
+                args.max_unflushed_memtable_bytes = Some(parse(&flag, &value)?)
             }
             "--max-wal-flush-interval-ms" => args.max_wal_flush_interval_ms = parse(&flag, &value)?,
             "--target-rows-per-sec" => {

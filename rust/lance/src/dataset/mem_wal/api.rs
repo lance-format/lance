@@ -1518,13 +1518,117 @@ mod tests {
     };
     use lance_table::format::IndexMetadata;
     use rstest::rstest;
+    use std::sync::Mutex;
     use std::time::Duration;
+    use tracing_subscriber::prelude::*;
 
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::session::Session;
 
     mod clone;
+
+    type StatsFields = HashMap<&'static str, String>;
+
+    #[derive(Clone, Default)]
+    struct StatsEvents(Arc<Mutex<Vec<StatsFields>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatsEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let fields = event.metadata().fields();
+            if fields.field("put_throughput").is_some()
+                || fields.field("backpressure_active_count").is_some()
+            {
+                let mut values = HashMap::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        values.insert(field.name(), format!("{value:?}"));
+                    },
+                );
+                self.0.lock().unwrap().push(values);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::default(None, Some(Duration::from_secs(60)))]
+    #[case::custom(Some(Some(Duration::from_millis(25))), Some(Duration::from_millis(25)))]
+    #[case::disabled(Some(None), None)]
+    #[case::zero(Some(Some(Duration::ZERO)), None)]
+    #[case::far_future(Some(Some(Duration::MAX)), None)]
+    #[tokio::test(start_paused = true)]
+    async fn periodic_writer_stats(
+        #[case] configured: Option<Option<Duration>>,
+        #[case] expected: Option<Duration>,
+        #[values(true, false)] enable_memtable: bool,
+    ) {
+        let mut dataset = id_v_dataset("memory://", &[1]).await;
+        dataset.initialize_mem_wal().execute().await.unwrap();
+        let events = StatsEvents::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+        let shard = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer_builder(shard)
+            .with_options(WriterOptions {
+                enable_memtable: Some(enable_memtable),
+                durable_write: Some(false),
+                stats_log_interval: configured,
+                ..Default::default()
+            })
+            .open()
+            .await
+            .unwrap();
+        let writer = Arc::new(writer);
+        let shared = writer.clone();
+        shared
+            .put(vec![id_v_batch(&id_v_schema(), &[2])])
+            .await
+            .unwrap();
+        drop(shared);
+        tokio::task::yield_now().await;
+
+        let period = expected.unwrap_or(Duration::from_secs(60));
+        tokio::time::advance(period - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(events.0.lock().unwrap().is_empty(), "premature stats");
+        for step in [Duration::from_millis(1), period] {
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+            let samples = std::mem::take(&mut *events.0.lock().unwrap());
+            if expected.is_some() {
+                let [summary, pressure] = samples.as_slice() else {
+                    panic!("expected one stats sample for shard {shard}, got {samples:?}");
+                };
+                assert_eq!(summary["prefix"], format!("{:?}", shard.to_string()));
+                assert_eq!(summary["put_count"], "1");
+                assert!(summary.contains_key("wal_flush_count"));
+                assert!(summary.contains_key("memtable_flush_count"));
+                assert_eq!(pressure["prefix"], summary["prefix"]);
+                assert_eq!(pressure["backpressure_active_count"], "0");
+                assert!(pressure.contains_key("active_bytes"));
+            } else {
+                assert!(samples.is_empty());
+            }
+        }
+
+        // A stats handle can outlive both explicit close and the final writer owner.
+        let stats = writer.stats_handle();
+        if configured.is_none() || expected.is_none() {
+            Arc::into_inner(writer).unwrap().close().await.unwrap();
+        } else {
+            drop(writer);
+        }
+        let before = events.0.lock().unwrap().len();
+        tokio::time::advance(period * 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(events.0.lock().unwrap().len(), before);
+        assert_eq!(stats.snapshot().put_count, 1);
+    }
 
     #[tokio::test]
     async fn unversioned_writer_settings_require_opt_in() {
