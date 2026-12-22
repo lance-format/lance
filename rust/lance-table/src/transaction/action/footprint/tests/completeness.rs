@@ -347,8 +347,8 @@ impl Diff<'_> {
             maps.push(ConfigMap::Field(field));
         }
         for map in maps {
-            let mut map_keys: Vec<String> = keys(self.map(self.read, &map))
-                .chain(keys(self.map(self.latest, &map)))
+            let mut map_keys: Vec<String> = keys(window::map_of(self.read, &map))
+                .chain(keys(window::map_of(self.latest, &map)))
                 .cloned()
                 .collect();
             map_keys.sort_unstable();
@@ -370,22 +370,6 @@ impl Diff<'_> {
         parts.sort_unstable();
         parts.dedup();
         parts
-    }
-
-    fn map<'m>(
-        &self,
-        manifest: &'m Manifest,
-        map: &ConfigMap,
-    ) -> Option<&'m HashMap<String, String>> {
-        match map {
-            ConfigMap::Config => Some(&manifest.config),
-            ConfigMap::TableMetadata => Some(&manifest.table_metadata),
-            ConfigMap::SchemaMetadata => Some(&manifest.schema.metadata),
-            ConfigMap::Field(id) => manifest
-                .schema
-                .field_by_id(*id)
-                .map(|field| &field.metadata),
-        }
     }
 
     fn declares(&self, part: &Part) -> bool {
@@ -524,8 +508,8 @@ impl Diff<'_> {
             // which goes when the field does.
             Part::Map(ConfigMap::Field(id)) => {
                 changed(Part::FieldExists(*id))
-                    || keys(self.map(self.read, &ConfigMap::Field(*id)))
-                        .chain(keys(self.map(self.latest, &ConfigMap::Field(*id))))
+                    || keys(window::map_of(self.read, &ConfigMap::Field(*id)))
+                        .chain(keys(window::map_of(self.latest, &ConfigMap::Field(*id))))
                         .any(|key| {
                             changed(Part::MapEntry {
                                 map: ConfigMap::Field(*id),
@@ -533,8 +517,8 @@ impl Diff<'_> {
                             })
                         })
             }
-            Part::Map(map) => keys(self.map(self.read, map))
-                .chain(keys(self.map(self.latest, map)))
+            Part::Map(map) => keys(window::map_of(self.read, map))
+                .chain(keys(window::map_of(self.latest, map)))
                 .any(|key| {
                     changed(Part::MapEntry {
                         map: map.clone(),
