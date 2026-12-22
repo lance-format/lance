@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import inspect
 import sys
 import types
@@ -42,6 +44,26 @@ from .dependencies import _check_for_numpy, _dump_model, _enum_values
 from .dependencies import numpy as np
 
 _PYDANTIC_V2 = hasattr(pydantic, "GetCoreSchemaHandler")
+
+try:
+    import annotated_types
+    from pydantic.fields import FieldInfo
+
+    # Annotated metadata that only validates a value and never changes how it is
+    # dumped: Gt, Len, StringConstraints, Strict, Field(gt=...) and similar.
+    _CONSTRAINT_METADATA: tuple = (
+        annotated_types.BaseMetadata,
+        annotated_types.GroupedMetadata,
+        FieldInfo,
+        pydantic.AllowInfNan,
+        type(None),
+    )
+except (ImportError, AttributeError):
+    _CONSTRAINT_METADATA = ()
+
+# True while converting a field whose dumped value is produced by a
+# @field_serializer or @model_serializer.
+_CUSTOM_SERIALIZER = contextvars.ContextVar("_CUSTOM_SERIALIZER", default=False)
 
 try:
     from pydantic_core import CoreSchema, core_schema
@@ -299,10 +321,36 @@ def _model_fields(model: Type[pydantic.BaseModel]) -> dict[str, Any]:
     return model.model_fields if hasattr(model, "model_fields") else model.__fields__
 
 
+def _has_custom_serializer(model: Type[pydantic.BaseModel], name: str) -> bool:
+    decorators = getattr(model, "__pydantic_decorators__", None)
+    if decorators is None:
+        return False
+    if decorators.model_serializers:
+        return True
+    return any(
+        name in decorator.info.fields or "*" in decorator.info.fields
+        for decorator in decorators.field_serializers.values()
+    )
+
+
+@contextlib.contextmanager
+def _serializer_scope(model: Type[pydantic.BaseModel], name: str):
+    """Mark the conversion of one field, including any models nested in it."""
+    token = _CUSTOM_SERIALIZER.set(
+        _CUSTOM_SERIALIZER.get() or _has_custom_serializer(model, name)
+    )
+    try:
+        yield
+    finally:
+        _CUSTOM_SERIALIZER.reset(token)
+
+
 def _pydantic_model_to_fields(model: Type[pydantic.BaseModel]) -> List[pa.Field]:
-    return [
-        _pydantic_to_field(name, field) for name, field in _model_fields(model).items()
-    ]
+    fields = []
+    for name, field in _model_fields(model).items():
+        with _serializer_scope(model, name):
+            fields.append(_pydantic_to_field(name, field))
+    return fields
 
 
 def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
@@ -316,19 +364,19 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         # Constrained types such as PositiveInt are Annotated[int, ...]. Pydantic
         # strips that wrapper from a top-level annotation but keeps it on a type
         # nested inside Optional or List.
+        # The base type describes the written data only when nothing changes how
+        # the value is dumped, so accept constraint-only metadata and nothing else
+        # (a PlainSerializer or SerializeAsAny, for example, is rejected).
         base, *metadata = get_args(tp)
-        # A serializer can change the type of the dumped value, so the base type
-        # no longer describes the data that is written.
-        serializers = tuple(
-            getattr(pydantic, name)
-            for name in ("PlainSerializer", "WrapSerializer")
-            if hasattr(pydantic, name)
-        )
-        if any(isinstance(m, serializers) for m in metadata):
+        if not all(isinstance(m, _CONSTRAINT_METADATA) for m in metadata):
             raise TypeError(
-                f"Converting Pydantic type to Arrow Type: {tp} has a custom "
-                "serializer, so its Arrow type cannot be inferred. Pass an "
-                "explicit schema when writing."
+                f"Converting Pydantic type to Arrow Type: {tp} has metadata other "
+                "than constraints, so its Arrow type cannot be inferred."
+            )
+        if _CUSTOM_SERIALIZER.get():
+            raise TypeError(
+                f"Converting Pydantic type to Arrow Type: {tp} is in a field with "
+                "a custom serializer, so its Arrow type cannot be inferred."
             )
         return _pydantic_type_to_arrow_type(base, field)
 
@@ -645,9 +693,10 @@ def _prepare_pydantic_rows(model, rows, schema: pa.Schema) -> pa.Schema:
                 row[target.name] if row is not None and target.name in row else None
                 for row in rows
             )
-            source_type, prepared = _source_type_for_schema(
-                values, _field_annotation(field), field, target.type
-            )
+            with _serializer_scope(model, target.name):
+                source_type, prepared = _source_type_for_schema(
+                    values, _field_annotation(field), field, target.type
+                )
             if prepared is not None:
                 prepared_columns[target.name] = prepared
             source_fields.append(pa.field(target.name, source_type, is_nullable(field)))

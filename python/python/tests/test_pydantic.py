@@ -13,6 +13,7 @@ Field = pytest.importorskip("pydantic").Field
 from lance.pydantic import (  # noqa: E402
     MultiVector,
     Vector,
+    _pydantic_table_with_schema,
     is_nullable,
     pydantic_to_schema,
 )
@@ -176,13 +177,17 @@ def test_optional_field_is_nullable():
 
 
 def test_constrained_type_in_optional_and_list():
-    PositiveInt = pytest.importorskip("pydantic").PositiveInt
+    pydantic = pytest.importorskip("pydantic")
+    PositiveInt = pydantic.PositiveInt
 
     class Constrained(BaseModel):
         plain: PositiveInt
         maybe: Optional[PositiveInt] = None
         many: List[PositiveInt]
         many_maybe: List[Optional[PositiveInt]]
+        strict: Optional[pydantic.conint(gt=0, strict=True)] = None
+        from_field: List[Annotated[int, Field(gt=0)]]
+        text: Optional[Annotated[str, pydantic.StringConstraints(max_length=3)]] = None
 
     schema = pydantic_to_schema(Constrained)
     assert schema == pa.schema(
@@ -191,16 +196,23 @@ def test_constrained_type_in_optional_and_list():
             pa.field("maybe", pa.int64(), True),
             pa.field("many", pa.list_(pa.int64()), False),
             pa.field("many_maybe", pa.list_(pa.field("item", pa.int64(), True)), False),
+            pa.field("strict", pa.int64(), True),
+            pa.field("from_field", pa.list_(pa.int64()), False),
+            pa.field("text", pa.utf8(), True),
         ]
     )
 
-    row = Constrained(plain=1, maybe=2, many=[3], many_maybe=[4, None]).model_dump()
+    row = Constrained(
+        plain=1, maybe=2, many=[3], many_maybe=[4, None], strict=5, from_field=[6]
+    ).model_dump()
     assert pa.Table.from_pylist([row], schema=schema).to_pylist() == [row]
 
 
-def test_nested_type_with_serializer_is_rejected():
-    PlainSerializer = pytest.importorskip("pydantic").PlainSerializer
-    Cents = Annotated[int, PlainSerializer(lambda v: v / 100, return_type=float)]
+def test_nested_type_with_other_metadata_is_rejected():
+    pydantic = pytest.importorskip("pydantic")
+    Cents = Annotated[
+        int, pydantic.PlainSerializer(lambda v: v / 100, return_type=float)
+    ]
 
     class MaybePrice(BaseModel):
         amount: Optional[Cents] = None
@@ -208,11 +220,81 @@ def test_nested_type_with_serializer_is_rejected():
     class Prices(BaseModel):
         amounts: List[Cents]
 
+    class Validated(BaseModel):
+        amounts: List[Annotated[int, pydantic.BeforeValidator(int)]]
+
     # 175 is dumped as 1.75; an inferred int64 column would store it as 1.
     assert MaybePrice(amount=175).model_dump() == {"amount": 1.75}
-    for model in (MaybePrice, Prices):
+    for model in (MaybePrice, Prices, Validated):
+        with pytest.raises(TypeError, match="other than constraints"):
+            pydantic_to_schema(model)
+
+
+def test_constrained_type_with_decorator_serializer_is_rejected():
+    pydantic = pytest.importorskip("pydantic")
+    PositiveInt = pydantic.PositiveInt
+
+    class FieldSerializer(BaseModel):
+        amounts: List[PositiveInt]
+
+        @pydantic.field_serializer("amounts")
+        def dollars(self, values):
+            return [v / 100 for v in values]
+
+    class WildcardSerializer(BaseModel):
+        amounts: List[PositiveInt]
+
+        @pydantic.field_serializer("*")
+        def dollars(self, values):
+            return [v / 100 for v in values]
+
+    class ModelSerializer(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+        @pydantic.model_serializer
+        def dollars(self):
+            return {"amount": self.amount / 100}
+
+    class Child(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+    class ParentSerializer(BaseModel):
+        child: Child
+
+        @pydantic.field_serializer("child")
+        def dollars(self, child):
+            return {"amount": child.amount / 100}
+
+    # [175] is dumped as [1.75]; an inferred list<int64> would store it as [1].
+    assert FieldSerializer(amounts=[175]).model_dump() == {"amounts": [1.75]}
+    for model in (FieldSerializer, WildcardSerializer, ModelSerializer):
         with pytest.raises(TypeError, match="custom serializer"):
             pydantic_to_schema(model)
+    with pytest.raises(TypeError, match="custom serializer"):
+        pydantic_to_schema(ParentSerializer)
+
+    # The same holds when the caller supplies the schema.
+    floats = pa.schema([pa.field("amounts", pa.list_(pa.float64()), False)])
+    with pytest.raises(TypeError, match="custom serializer"):
+        _pydantic_table_with_schema(
+            FieldSerializer, [FieldSerializer(amounts=[175])], floats
+        )
+    ints = pydantic_to_schema(Child)
+    table = _pydantic_table_with_schema(Child, [Child(amount=175)], ints)
+    assert table.to_pylist() == [{"amount": 175}]
+
+    # The serializer on one field does not affect the others, and a model
+    # converted afterwards is not affected either.
+    class Mixed(BaseModel):
+        name: str
+        amounts: List[PositiveInt]
+
+        @pydantic.field_serializer("name")
+        def upper(self, name):
+            return name.upper()
+
+    assert pydantic_to_schema(Mixed).field("amounts").type == pa.list_(pa.int64())
+    assert pydantic_to_schema(Child).field("amount").type == pa.int64()
 
 
 def test_v1_style_field_nullable_vector_overrides_allow_none():
