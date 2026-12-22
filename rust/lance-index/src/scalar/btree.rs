@@ -9523,12 +9523,18 @@ mod tests {
         ));
         build_plain_btree(&store, 64, num_pages).await;
         let cache = LanceCache::with_capacity(64 * 1024 * 1024);
-        let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
+        let index = BTreeIndex::load(store.clone(), None, &cache, true)
+            .await
+            .unwrap();
+        let uncached_index = BTreeIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
 
         let mut subscriber =
             subscriber::mock().with_filter(|metadata| metadata.target() == TRACE_IO_EVENTS);
-        // The search loads one page, then prewarm loads all of them.
-        for _ in 0..num_pages + 1 {
+        // The equality search loads one page. Prewarm and the uncached range
+        // search, which reads only row ids, each load all of them.
+        for _ in 0..2 * num_pages + 1 {
             subscriber = subscriber.event(expect::event().at_level(tracing::Level::DEBUG));
         }
         let (subscriber, handle) = subscriber.only().run_with_handle();
@@ -9540,6 +9546,11 @@ mod tests {
         let query = SargableQuery::Equals(ScalarValue::Int32(Some(0)));
         index.search(&query, &NoOpMetricsCollector).await.unwrap();
         index.prewarm().await.unwrap();
+        let query = SargableQuery::Range(Bound::Unbounded, Bound::Unbounded);
+        uncached_index
+            .search(&query, &NoOpMetricsCollector)
+            .await
+            .unwrap();
         drop(guard);
         handle.assert_finished();
     }
