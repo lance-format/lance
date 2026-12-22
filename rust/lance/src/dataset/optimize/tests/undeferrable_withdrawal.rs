@@ -906,8 +906,8 @@ async fn an_undeferrable_index_rebased_over_a_committed_delete_keeps_its_coverag
         "every fragment the delete did not touch must still be covered"
     );
     // The segment was built after the partition, so it is read directly. Its
-    // PQ codes are approximate, so the answer is checked for coming from the
-    // index over live rows rather than against brute force.
+    // PQ codes are approximate, so the answer is held to a recall bound
+    // against brute force over live rows rather than to an exact match.
     let query = query_vector(&committed, bounds[0] - 1).await;
     let (rows, plan) = indexed_knn(&committed, &query, 5).await;
     assert!(plan_has_node(&plan, "ANNSubIndex"), "{plan}");
@@ -915,6 +915,17 @@ async fn an_undeferrable_index_rebased_over_a_committed_delete_keeps_its_coverag
     assert!(
         rows.iter().all(|row| !bounds.contains(row)),
         "a deleted row was returned: {rows:?}"
+    );
+    let truth: HashSet<i32> = brute_force_distances(&committed, &query)
+        .await
+        .into_iter()
+        .take(5)
+        .map(|(_, row)| row)
+        .collect();
+    let found = rows.iter().filter(|row| truth.contains(row)).count();
+    assert!(
+        found * 2 >= rows.len(),
+        "recall {found}/5 is below 0.5: {rows:?} vs {truth:?}\n{plan}"
     );
 }
 
