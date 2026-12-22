@@ -331,13 +331,14 @@ mod tests {
     use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_io::storage::StorageParams;
     use lance_io::storage::{
-        BackendConfig, BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult,
-        ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
         Result as StoreResult, StorageBackend,
     };
-    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_table::io::commit::ManifestNamingScheme;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
@@ -726,53 +727,43 @@ mod tests {
     #[rstest]
     #[case::limited(1, 1, false)]
     #[case::overlapping(8, 4, false)]
-    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
+    #[case::lite(1, 1, true)]
     #[tokio::test]
     async fn test_fragment_pruning_shares_index_io_budget(
         #[case] io_parallelism: usize,
         #[case] expected_peak: usize,
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
     ) {
         let uri = TempStrDir::default();
-        let dataset = write_budget_fixture(uri.as_str(), kind, WriteParams::default()).await;
-        let probe = Arc::new(IndexReadProbe::default());
-        let read_uri = if use_uring {
-            format!("file+uring://{}", uri.as_str())
+        // Shared memory keeps the lite scheduler when wrapped. A wrapped file+uring
+        // store must use the standard scheduler to avoid bypassing the probe.
+        let read_uri = if use_lite {
+            format!(
+                "shared-memory://pruning-budget/{}",
+                uri.as_str().trim_start_matches('/')
+            )
         } else {
             uri.as_str().to_owned()
         };
-        let registry = Arc::new(StorageRegistry::default());
-        if use_uring {
-            registry.insert(
-                "file+uring",
-                Arc::new(ObservedLocalProvider {
-                    scheme: "file+uring",
-                    probe: probe.clone(),
-                }),
-            );
-        }
-        let session = Arc::new(Session::new(0, 0, registry));
+        let dataset = write_budget_fixture(&read_uri, kind, WriteParams::default()).await;
+        let probe = Arc::new(IndexReadProbe::default());
         let reopened = DatasetBuilder::from_uri(&read_uri)
-            .with_session(session)
+            .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
             .with_store_params(StorageParams {
                 io_parallelism: Some(io_parallelism),
-                backend_wrappers: (!use_uring)
-                    .then(|| {
-                        Arc::new(IndexReadStoreWrapper(probe.clone())) as Arc<dyn BackendWrapper>
-                    })
-                    .into_iter()
-                    .collect(),
-                block_size: use_uring.then_some(1024 * 1024),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+                block_size: use_lite.then_some(1024 * 1024),
                 ..Default::default()
             })
             .load()
             .await
             .unwrap();
-        if use_uring {
-            assert!(reopened.table_state.storage.prefers_lite_scheduler());
-        }
+        assert_eq!(
+            reopened.table_state.storage.prefers_lite_scheduler(),
+            use_lite
+        );
         probe.peak.store(0, Ordering::Relaxed);
         let candidates = reopened
             .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
@@ -883,79 +874,48 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Debug)]
-    struct ObservedLocalProvider {
-        scheme: &'static str,
-        probe: Arc<IndexReadProbe>,
-    }
-
-    #[cfg(target_os = "linux")]
-    #[lance_derive::async_trait]
-    impl StorageProvider for ObservedLocalProvider {
-        async fn new_backend(
-            &self,
-            base_path: url::Url,
-            params: &StorageParams,
-        ) -> Result<BackendConfig> {
-            use lance_io::storage::providers::local::FileStoreProvider;
-
-            let mut physical = base_path;
-            let _ = physical.set_scheme(self.scheme);
-            let mut config = FileStoreProvider.new_backend(physical, params).await?;
-            config.backend = Arc::new(ObservedIndexStore {
-                store: config.backend,
-                probe: self.probe.clone(),
-            });
-            Ok(config)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     #[rstest]
     #[case::unresolved_lite(true, false, 1)]
     #[case::resolved_lite(true, true, 1)]
     #[case::resolved_standard(false, true, 4)]
     #[tokio::test]
     async fn test_fragment_pruning_shallow_clone_resolves_scheduler(
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[case] resolve_base: bool,
         #[case] expected_peak: usize,
     ) {
         let source_dir = TempStrDir::default();
         let clone_dir = TempStrDir::default();
+        let scheme = if use_lite { "shared-memory" } else { "file" };
+        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
         let dataset = write_budget_fixture(
-            source_dir.as_str(),
+            &physical_uri,
             BuiltinIndexType::ZoneMap,
             WriteParams::default(),
         )
         .await;
         let probe = Arc::new(IndexReadProbe::default());
         let session = Arc::new(Session::default());
-        let scheme = if use_uring { "file+uring" } else { "file" };
-        let io_parallelism = if use_uring { 1 } else { 8 };
-        session.store_registry().insert(
-            "pruning-alias",
-            Arc::new(ObservedLocalProvider {
-                scheme,
-                probe: probe.clone(),
-            }),
-        );
-
+        let registry = session.store_registry();
+        registry.insert("pruning-alias", registry.get_provider(scheme).unwrap());
+        let io_parallelism = if use_lite { 1 } else { 8 };
+        let params = StorageParams {
+            io_parallelism: Some(io_parallelism),
+            block_size: Some(1024 * 1024),
+            backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+            ..Default::default()
+        };
         let source_uri = format!("pruning-alias://{}", source_dir.as_str());
         let mut source = DatasetBuilder::from_uri(&source_uri)
             .with_session(session.clone())
             .with_version(dataset.version_id())
-            .with_store_params(StorageParams {
-                io_parallelism: Some(io_parallelism),
-                block_size: Some(1024 * 1024),
-                ..Default::default()
-            })
+            .with_store_params(params.clone())
             .load()
             .await
             .unwrap();
         assert_eq!(
             source.table_state.storage.prefers_lite_scheduler(),
-            use_uring
+            use_lite
         );
         let source_version = source.version_id();
         source
@@ -964,14 +924,7 @@ mod tests {
             .unwrap();
         let clone = DatasetBuilder::from_uri(clone_dir.as_str())
             .with_session(session)
-            .with_base_store_params(
-                &source_uri,
-                StorageParams {
-                    io_parallelism: Some(io_parallelism),
-                    block_size: Some(1024 * 1024),
-                    ..Default::default()
-                },
-            )
+            .with_base_store_params(&source_uri, params)
             .load()
             .await
             .unwrap();
@@ -983,7 +936,7 @@ mod tests {
         assert!(clone.table_view().resolved_storage(Some(base_id)).is_none());
         if resolve_base {
             let base_store = clone.storage(Some(base_id)).await.unwrap();
-            assert_eq!(base_store.prefers_lite_scheduler(), use_uring);
+            assert_eq!(base_store.prefers_lite_scheduler(), use_lite);
             assert_eq!(base_store.io_parallelism(), io_parallelism);
         }
 

@@ -548,3 +548,324 @@ async fn test_positional_fts_prewarm_multi_segment_roundtrip() {
     rev_ids.sort_unstable();
     assert_eq!(rev_ids, vec![1]);
 }
+
+mod concurrent_scoped_prewarm {
+    use super::*;
+    use std::fmt;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use futures::stream::BoxStream;
+    use lance_core::cache::QuickCacheBackend;
+    use lance_derive::async_trait;
+    use lance_io::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, Result as OSResult, StorageBackend,
+    };
+
+    fn parse_segment_uuid(location: &Path) -> Option<Uuid> {
+        let mut parts = location.as_ref().split('/');
+        while let Some(part) = parts.next() {
+            if part == "_indices" {
+                return parts.next()?.parse::<Uuid>().ok();
+            }
+        }
+        None
+    }
+
+    struct SegmentReadGuard {
+        in_flight: Arc<AtomicUsize>,
+        active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
+        uuid: Uuid,
+    }
+
+    impl Drop for SegmentReadGuard {
+        fn drop(&mut self) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let mut active = self.active_segments.lock().unwrap();
+            if let Some(count) = active.get_mut(&self.uuid) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&self.uuid);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedSegmentWrapper {
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
+        peak_distinct_segments: Arc<AtomicUsize>,
+    }
+
+    impl DelayedSegmentWrapper {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                peak_in_flight: Arc::new(AtomicUsize::new(0)),
+                active_segments: Arc::new(Mutex::new(HashMap::new())),
+                peak_distinct_segments: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.peak_in_flight.load(Ordering::SeqCst)
+        }
+
+        fn peak_distinct_segments(&self) -> usize {
+            self.peak_distinct_segments.load(Ordering::SeqCst)
+        }
+    }
+
+    impl BackendWrapper for DelayedSegmentWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(DelayedSegmentStore {
+                inner: original,
+                delay: self.delay,
+                in_flight: self.in_flight.clone(),
+                peak_in_flight: self.peak_in_flight.clone(),
+                active_segments: self.active_segments.clone(),
+                peak_distinct_segments: self.peak_distinct_segments.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedSegmentStore {
+        inner: Arc<dyn StorageBackend>,
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
+        peak_distinct_segments: Arc<AtomicUsize>,
+    }
+
+    impl DelayedSegmentStore {
+        async fn enter_segment_read(&self, location: &Path) -> Option<SegmentReadGuard> {
+            let uuid = parse_segment_uuid(location)?;
+            let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+            let distinct = {
+                let mut active = self.active_segments.lock().unwrap();
+                *active.entry(uuid).or_insert(0) += 1;
+                active.len()
+            };
+            self.peak_distinct_segments
+                .fetch_max(distinct, Ordering::SeqCst);
+            let guard = SegmentReadGuard {
+                in_flight: self.in_flight.clone(),
+                active_segments: self.active_segments.clone(),
+                uuid,
+            };
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            Some(guard)
+        }
+    }
+
+    impl fmt::Display for DelayedSegmentStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "DelayedSegmentStore")
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for DelayedSegmentStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> OSResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> OSResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+            let _guard = if options.head {
+                None
+            } else {
+                self.enter_segment_read(location).await
+            };
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> OSResult<Vec<bytes::Bytes>> {
+            let _guard = self.enter_segment_read(location).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, OSResult<Path>>,
+        ) -> BoxStream<'static, OSResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: lance_io::storage::RenameOptions,
+        ) -> OSResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    async fn build_multi_segment_ivf_dataset(uri: &str, num_segments: usize) {
+        let reader = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(16),
+                lance_datagen::BatchCount::from(num_segments as u32),
+            );
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 16,
+                max_rows_per_group: 16,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragments = dataset.fragments().as_ref().clone();
+        assert_eq!(fragments.len(), num_segments);
+        let params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        let mut segments = Vec::with_capacity(num_segments);
+        for fragment in &fragments {
+            segments.push(
+                CreateIndexBuilder::new(&mut dataset, &["vector"], IndexType::Vector, &params)
+                    .name("vector_idx".into())
+                    .fragments(vec![fragment.id as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("vector_idx", "vector", segments)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_prewarm_opens_segments_concurrently() {
+        let dir = TempStrDir::default();
+        let num_segments = 6;
+        let io_cap = 3;
+        build_multi_segment_ivf_dataset(dir.as_str(), num_segments).await;
+
+        let wrapper = Arc::new(DelayedSegmentWrapper::new(Duration::from_millis(20)));
+        let backend = Arc::new(QuickCacheBackend::with_capacity(64 * 1024 * 1024));
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_index_cache_backend(backend)
+            .with_store_params(StorageParams {
+                io_parallelism: Some(io_cap),
+                backend_wrappers: vec![wrapper.clone()],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert!(dataset.index_cache.supports_scoped_prewarm());
+        assert_eq!(dataset.table_state.storage.io_parallelism(), io_cap);
+
+        dataset
+            .prewarm_index_with_cache_budget("vector_idx")
+            .await
+            .unwrap();
+
+        let peak_segments = wrapper.peak_distinct_segments();
+        let peak_requests = wrapper.peak_in_flight();
+        assert!(
+            peak_segments > 1,
+            "expected concurrent segment opens (peak distinct segments > 1), got {peak_segments}"
+        );
+        assert!(
+            peak_segments <= io_cap,
+            "expected segment concurrency bounded by io_parallelism={io_cap}, got {peak_segments}"
+        );
+        assert!(
+            peak_requests <= io_cap,
+            "expected total in-flight requests bounded by io_parallelism={io_cap}, got {peak_requests}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_prewarm_concurrent_tight_budget_fails_cleanly() {
+        let dir = TempStrDir::default();
+        build_multi_segment_ivf_dataset(dir.as_str(), 4).await;
+
+        let backend = Arc::new(QuickCacheBackend::with_capacity(256));
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_index_cache_backend(backend)
+            .with_store_params(StorageParams {
+                io_parallelism: Some(4),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert!(dataset.index_cache.supports_scoped_prewarm());
+
+        let error = dataset
+            .prewarm_index_with_cache_budget("vector_idx")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("prewarm"), "{error}");
+    }
+}

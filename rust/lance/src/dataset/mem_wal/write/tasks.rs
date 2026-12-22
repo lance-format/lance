@@ -218,10 +218,15 @@ impl TaskExecutor {
         F: FnMut() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
+        // If the first tick is beyond the clock's range, no work is due in
+        // the lifetime of this process. Do not fail writer shutdown on overflow.
+        let Some(first_tick) = tokio::time::Instant::now().checked_add(every) else {
+            return Ok(());
+        };
         let cancellation_token = self.cancellation_token.clone();
         let task_name = name.clone();
         let handle = lance_core::utils::tokio::spawn(async move {
-            let mut interval = interval_at(tokio::time::Instant::now() + every, every);
+            let mut interval = interval_at(first_tick, every);
             // Same reason as the dispatcher: `Burst` would replay every tick
             // missed while `work` ran, which for a slow `work` means the timer
             // is permanently ready and the cancellation arm never wins.

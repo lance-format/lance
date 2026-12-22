@@ -625,6 +625,7 @@ async fn fence_error_is_never_a_payload_outcome(
         .join("_blobs")
         .join("unused.blob");
     ds.table_state.storage.put(&payload, b"abc").await?;
+    age_past_blob_upload_deadline(&f);
     let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert_eq!(ready.deletes.payloads.len(), 1);
     let deletes = base_paths::count_deletes(&f);
@@ -944,6 +945,7 @@ async fn invalid_reducer_output_precedes_every_delete(
             .join(format!("{n}.blob"));
         ds.table_state.storage.put(&extra, b"dead").await?;
     }
+    age_past_blob_upload_deadline(&f);
     let mut ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert!(
         !ready.deletes.payloads.is_empty()
@@ -1083,6 +1085,7 @@ async fn recheck_after_waiting_for_rate_limit() -> Result<()> {
             )
             .await?;
     }
+    age_past_blob_upload_deadline(&f);
     let op = ds
         .cleanup(expire_below(1, true))
         .with_delete_concurrency(1)?

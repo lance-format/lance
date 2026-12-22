@@ -1017,7 +1017,7 @@ async fn test_budgeted_reads_match_unbudgeted(
         assert_eq!(concurrent, expected);
     })
     .await;
-    assert_released(&dataset);
+    assert_released_eventually(&dataset).await;
 }
 
 /// Each read path reserves memory under a read memory limit. `TakeExec` takes its row
@@ -1243,7 +1243,8 @@ async fn test_cancelled_compaction_stops_waiting() {
     })
     .await;
     drop(held);
-    assert_released(&dataset);
+    // Aborting compaction does not join its spawned reads.
+    assert_released_eventually(&dataset).await;
 }
 
 /// Under a read memory limit, a filtered read has no I/O buffer of its own unless one is

@@ -693,6 +693,152 @@ async fn test_drop_table() {
     assert!(namespace.table_exists(exists_request).await.is_err());
 }
 
+/// Write tables without a manifest, then reopen the root with both the manifest
+/// and directory listing enabled.
+async fn reopen_with_manifest(
+    root: &str,
+    migration_enabled: bool,
+    table_names: &[&str],
+) -> DirectoryNamespace {
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    for table_name in table_names {
+        create_scalar_table(&directory_only, table_name).await;
+    }
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest(#[values(false, true)] migration_enabled: bool) {
+    let temp_dir = TempStdDir::default();
+    let namespace = reopen_with_manifest(
+        temp_dir.to_str().unwrap(),
+        migration_enabled,
+        &["users", "orders"],
+    )
+    .await;
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let response = namespace.drop_table(request.clone()).await.unwrap();
+    assert!(response.location.unwrap().ends_with("users.lance"));
+    assert!(!temp_dir.join("users.lance").exists());
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, ["orders"]);
+    let orders = open_dataset(&namespace, "orders").await;
+    assert_eq!(orders.count_rows(None).await.unwrap(), 3);
+
+    let error = namespace.drop_table(request).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::TableNotFound);
+}
+
+/// Dropping a table by its directory must not delete what a table registered
+/// under another ID reads, also when the root table's name contains a `$`, the
+/// separator of the child ID the directory is registered under.
+#[rstest]
+#[case::ordinary("users")]
+#[case::dollar("team$people")]
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
+    #[case] table_name: &str,
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::RegisterTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        reopen_with_manifest(temp_dir.to_str().unwrap(), migration_enabled, &[table_name]).await;
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["team".to_string()]);
+    namespace.create_namespace(request).await.unwrap();
+    let mut request = RegisterTableRequest::new(format!("{table_name}.lance"));
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec![table_name.to_string()]);
+    let result = namespace.drop_table(request).await;
+    assert!(
+        temp_dir.join(format!("{table_name}.lance")).exists(),
+        "registered table data was deleted; drop result: {result:?}"
+    );
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
+    let mut request = DescribeTableRequest::new();
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    let location = namespace.describe_table(request).await.unwrap().location;
+    let people = Dataset::open(&location.unwrap()).await.unwrap();
+    assert_eq!(people.count_rows(None).await.unwrap(), 3);
+}
+
+/// With a relative root, a change of directory before the first write must not
+/// make the drop check a catalog under the new directory: the directory it
+/// deletes stays under the build-time root, where a table registered under
+/// another ID still uses it.
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
+    use lance_namespace::models::RegisterTableRequest;
+
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = temp_dir.join("b");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let root = first.join("db");
+    let setup = reopen_with_manifest(root.to_str().unwrap(), false, &["users"]).await;
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["team".to_string()]);
+    setup.create_namespace(request).await.unwrap();
+    let mut request = RegisterTableRequest::new("users.lance".to_string());
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    setup.register_table(request).await.unwrap();
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    std::env::set_current_dir(&second).unwrap();
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let result = namespace.drop_table(request).await;
+    let data = root.join("users.lance");
+    assert!(
+        data.exists(),
+        "registered table data was deleted after chdir; drop result: {result:?}"
+    );
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
+    let users = Dataset::open(data.to_str().unwrap()).await.unwrap();
+    assert_eq!(users.count_rows(None).await.unwrap(), 3);
+}
+
 /// The namespace must find a table under the directory the writer created,
 /// whether the store keeps the name as written (local) or percent-encodes it
 /// (in-memory).

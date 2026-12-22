@@ -26,8 +26,28 @@ use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::storage::StorageParams;
 
+use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::{Dataset, DatasetBuilder};
 use crate::session::Session;
+
+/// Build a [`DatasetBuilder`] configured to open an SSTable at `uri`.
+///
+/// Shares the base dataset's providers and credentials with the SSTable.
+pub fn sstable_dataset_builder(
+    uri: &str,
+    session: Option<Arc<Session>>,
+    store_params: Option<StorageParams>,
+) -> DatasetBuilder {
+    let derived = store_params.as_ref().map(derived_store_params);
+    let mut builder = DatasetBuilder::from_uri(uri);
+    if let Some(session) = session {
+        builder = builder.with_session(session);
+    }
+    if let Some(params) = derived {
+        builder = builder.with_store_params(params);
+    }
+    builder
+}
 
 /// Cache of opened SSTable datasets, keyed by resolved path.
 ///
@@ -87,14 +107,10 @@ impl SsTableCache {
     ) -> Result<Arc<Dataset>> {
         self.inner
             .try_get_with(path.to_string(), async move {
-                let mut builder = DatasetBuilder::from_uri(path);
-                if let Some(session) = session {
-                    builder = builder.with_session(session);
-                }
-                if let Some(store_params) = store_params {
-                    builder = builder.with_store_params(store_params);
-                }
-                builder.load().await.map(Arc::new)
+                sstable_dataset_builder(path, session, store_params)
+                    .load()
+                    .await
+                    .map(Arc::new)
             })
             .await
             // `try_get_with` hands losing racers an `Arc<Error>`; the original
@@ -210,16 +226,11 @@ pub async fn open_sstable(
                 .get_or_open(path, session.cloned(), store_params.cloned())
                 .await?
         }
-        None => {
-            let mut builder = DatasetBuilder::from_uri(path);
-            if let Some(session) = session {
-                builder = builder.with_session(session.clone());
-            }
-            if let Some(store_params) = store_params {
-                builder = builder.with_store_params(store_params.clone());
-            }
-            Arc::new(builder.load().await?)
-        }
+        None => Arc::new(
+            sstable_dataset_builder(path, session.cloned(), store_params.cloned())
+                .load()
+                .await?,
+        ),
     };
     if let Some(warmer) = warmer {
         let warmer = Arc::clone(warmer);

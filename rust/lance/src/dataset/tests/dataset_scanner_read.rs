@@ -1384,6 +1384,191 @@ async fn automatic_byte_batches_follow_the_projected_width() {
     assert_eq!(rows, [3, 3, 2]);
 }
 
+/// Columns read after the filter are combined across fragments. When the fragments'
+/// dictionaries hold more values together than the key type addresses, the rows have
+/// to come back in several batches instead of failing the query.
+#[rstest]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[case::v2_1(LanceFileVersion::V2_1)]
+#[case::v2_2(LanceFileVersion::V2_2)]
+#[tokio::test]
+async fn late_read_splits_batches_whose_dictionaries_exceed_the_key_type(
+    #[case] version: LanceFileVersion,
+    #[values(false, true)] nested: bool,
+) {
+    const NUM_FRAGMENTS: i32 = 3;
+    const ROWS_PER_FRAGMENT: i32 = 100;
+    // An int8 key addresses 128 values: each fragment fits, two do not.
+    let tag = |id: i32| format!("tag-{id}");
+    let batches = (0..NUM_FRAGMENTS)
+        .map(|fragment| {
+            let ids = fragment * ROWS_PER_FRAGMENT..(fragment + 1) * ROWS_PER_FRAGMENT;
+            let tags = ids.clone().map(tag).collect::<Vec<_>>();
+            let tags: ArrayRef = Arc::new(
+                tags.iter()
+                    .map(|tag| Some(tag.as_str()))
+                    .collect::<DictionaryArray<arrow_array::types::Int8Type>>(),
+            );
+            let tags = if nested {
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(ArrowField::new("tag", tags.data_type().clone(), true)),
+                    tags,
+                )])) as ArrayRef
+            } else {
+                tags
+            };
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                ),
+                ("value", tags),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            max_rows_per_group: ROWS_PER_FRAGMENT as usize,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS as usize);
+
+    let mut scan = dataset.scan();
+    scan.filter("id >= 10 AND id != 150").unwrap();
+    scan.materialization_style(MaterializationStyle::AllLate);
+    let batches = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let value = if nested {
+            batch["value"].as_struct().column(0).clone()
+        } else {
+            batch["value"].clone()
+        };
+        let tags = arrow_cast::cast(&value, &DataType::Utf8).unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        for (id, tag) in ids.values().iter().zip(tags.as_string::<i32>()) {
+            actual.push((*id, tag.unwrap().to_string()));
+        }
+    }
+    let expected = (10..NUM_FRAGMENTS * ROWS_PER_FRAGMENT)
+        .filter(|id| *id != 150)
+        .map(|id| (id, tag(id)))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+/// The batches split for their dictionaries are one output for blob materialization:
+/// a readahead limit that holds one of them but not all must not stall the scan.
+#[rstest]
+#[tokio::test]
+async fn late_read_dictionary_split_materializes_blobs_under_a_readahead_limit(
+    #[values(false, true)] limited: bool,
+) {
+    const NUM_FRAGMENTS: i32 = 3;
+    const ROWS_PER_FRAGMENT: i32 = 100;
+    let batches = (0..NUM_FRAGMENTS)
+        .map(|fragment| {
+            let ids = fragment * ROWS_PER_FRAGMENT..(fragment + 1) * ROWS_PER_FRAGMENT;
+            let tags = ids
+                .clone()
+                .map(|id| Some(format!("tag-{id}")))
+                .collect::<Vec<_>>();
+            let tags = tags
+                .iter()
+                .map(|tag| tag.as_deref())
+                .collect::<DictionaryArray<arrow_array::types::Int8Type>>();
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("value", tags.data_type().clone(), true),
+                blob_field("blobs", true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from_iter_values(ids)),
+                    Arc::new(tags),
+                    v2_blob_array(
+                        ROWS_PER_FRAGMENT as usize,
+                        (fragment * ROWS_PER_FRAGMENT) as usize,
+                    ),
+                ],
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            max_rows_per_group: ROWS_PER_FRAGMENT as usize,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("id >= 10 AND id != 150").unwrap();
+    scan.materialization_style(MaterializationStyle::AllLate);
+    scan.blob_handling(lance_core::datatypes::BlobHandling::AllBinary);
+    if limited {
+        // Holds one split piece of 8 KiB payloads but not all of them.
+        scan.materialization_readahead_bytes(1024 * 1024);
+    }
+    let batches = tokio::time::timeout(Duration::from_secs(30), async {
+        scan.try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+    })
+    .await
+    .expect("the scan must finish under the readahead limit")
+    .unwrap();
+
+    // Each row's payload is rebuilt from its id, as `v2_blob_array` wrote it.
+    let mut ids = Vec::new();
+    for batch in &batches {
+        let blobs = batch["blobs"].as_binary::<i64>();
+        for (id, blob) in batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .zip(blobs.iter())
+        {
+            let seed = (*id as usize).wrapping_mul(2654435761);
+            let expected = (0usize..8 * 1024)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(seed) & 0xff) as u8)
+                .collect::<Vec<_>>();
+            assert_eq!(blob, Some(expected.as_slice()), "payload of row {id}");
+            ids.push(*id);
+        }
+    }
+    let expected = (10..NUM_FRAGMENTS * ROWS_PER_FRAGMENT)
+        .filter(|id| *id != 150)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
 #[tokio::test]
 async fn dictionary_projection_uses_the_width_of_its_other_columns() {
     let tags = structural_list_test_values("dictionary");

@@ -6580,13 +6580,17 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
     };
+    // Training may change which partition ranks first. The scoring check needs
+    // distinct offsets and a top-k cutoff, so use the nearest eligible partition.
+    let candidate_limit = 5;
     let (partition_ids, centroid_distances) = index.find_partitions(&query).unwrap();
     let partition_position = (0..partition_ids.len())
-        .find(|&position| index.partition_size(partition_ids.value(position) as usize) > 0)
-        .expect("the test index should contain a non-empty partition");
+        .find(|&position| {
+            index.partition_size(partition_ids.value(position) as usize) > candidate_limit
+        })
+        .expect("the test index should contain a partition larger than the candidate limit");
     let partition_id = partition_ids.value(partition_position) as usize;
     let partition_len = index.partition_size(partition_id);
-    assert!(partition_len >= 3);
 
     let partition_batches = index
         .partition_reader(partition_id, false, &NoOpMetricsCollector)
@@ -6613,7 +6617,6 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         &indices,
         None,
     ));
-    let candidate_limit = partition_len.min(5);
     let partition_search = index
         .search_in_partition_with_candidates(
             partition_id,
@@ -6627,6 +6630,8 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
     assert_eq!(partition_search.batch.num_rows(), candidate_limit);
     assert_eq!(partition_search.candidates.len(), candidate_limit);
     let candidate_row_ids = partition_search.batch[ROW_ID].as_primitive::<UInt64Type>();
+    let unique_candidate_row_ids = candidate_row_ids.values().iter().collect::<HashSet<_>>();
+    assert_eq!(unique_candidate_row_ids.len(), candidate_limit);
     for (position, candidate) in partition_search.candidates.iter().enumerate() {
         assert_eq!(candidate.partition_id as usize, partition_id);
         assert_eq!(

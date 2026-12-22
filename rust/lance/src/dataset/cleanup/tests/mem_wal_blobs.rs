@@ -7,6 +7,7 @@ use super::*;
 use crate::dataset::mem_wal::util::{
     manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
+use crate::dataset::mem_wal::{FENCE_SENTINEL_KEY, OLDEST_WRITE_MILLIS_KEY};
 use lance_table::format::pb;
 use lance_table::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardManifest, ShardStatus, SsTable,
@@ -46,6 +47,15 @@ async fn commit_mem_wal_index(
     dir_id: &str,
     compacted_sstables: Vec<CompactedSsTable>,
 ) -> Result<Dataset> {
+    commit_mem_wal_index_with(dataset, dir_id, compacted_sstables, HashMap::new()).await
+}
+
+async fn commit_mem_wal_index_with(
+    dataset: Dataset,
+    dir_id: &str,
+    compacted_sstables: Vec<CompactedSsTable>,
+    writer_config_defaults: HashMap<String, String>,
+) -> Result<Dataset> {
     let read_version = dataset.version().version;
     let removed_indices = crate::index::loading::load_all_indices(&dataset)
         .await?
@@ -56,6 +66,7 @@ async fn commit_mem_wal_index(
     let details = MemWalIndexDetails {
         dir_id: dir_id.to_string(),
         compacted_sstables,
+        writer_config_defaults,
         ..Default::default()
     };
     CommitBuilder::new(Arc::new(dataset))
@@ -97,11 +108,44 @@ async fn write_shard_manifest(
     Ok(())
 }
 
-async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -> Result<()> {
+#[derive(Clone, Copy)]
+enum WalEntryKind {
+    /// Stamped with the current time.
+    Stamped,
+    Unstamped,
+    Sentinel,
+}
+
+/// Write a batch-less WAL entry header of the given kind.
+async fn write_wal_entry_with(
+    ds: &Dataset,
+    dir_id: &str,
+    shard_id: Uuid,
+    pos: u64,
+    kind: WalEntryKind,
+) -> Result<()> {
+    let metadata = match kind {
+        WalEntryKind::Stamped => HashMap::from([(
+            OLDEST_WRITE_MILLIS_KEY.to_string(),
+            utc_now().timestamp_millis().to_string(),
+        )]),
+        WalEntryKind::Unstamped => HashMap::new(),
+        WalEntryKind::Sentinel => HashMap::from([(FENCE_SENTINEL_KEY.to_string(), "true".into())]),
+    };
+    let schema =
+        arrow_schema::Schema::new_with_metadata(Vec::<arrow_schema::Field>::new(), metadata);
+    let mut bytes = Vec::new();
+    arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &schema)
+        .and_then(|mut writer| writer.finish())
+        .unwrap();
     let path =
         shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(pos));
-    ds.table_state.storage.put(&path, b"wal").await?;
+    ds.table_state.storage.put(&path, &bytes).await?;
     Ok(())
+}
+
+async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -> Result<()> {
+    write_wal_entry_with(ds, dir_id, shard_id, pos, WalEntryKind::Stamped).await
 }
 
 async fn put_object(ds: &Dataset, rel: &str) -> Result<Path> {
@@ -222,9 +266,9 @@ async fn uncompacted_wal_and_sstable_blobs_survive_cleanup(
     Ok(())
 }
 
-/// Once the SSTable is compacted in the base table's MemWAL index, its old
-/// blobs become collectable while fresh in-flight uploads stay protected by
-/// the 5-minute clock-skew margin.
+/// Once the SSTable is compacted in the base table's MemWAL index and trimmed
+/// from the shard manifest, its old blobs become collectable while fresh
+/// in-flight uploads stay protected by the 5-minute upload deadline.
 #[tokio::test]
 async fn blobs_become_collectable_after_compaction() -> Result<()> {
     let dir_id = "d2";
@@ -253,9 +297,21 @@ async fn blobs_become_collectable_after_compaction() -> Result<()> {
     .await?;
     assert!(exists(&ds, &gen1_blob).await?);
 
-    // Compact gen 1 into the base table, then simulate an older orphan (10m ago,
-    // past the 5m margin) and an in-flight upload (2m ago, within the 5m margin).
+    // Compacted but still in the shard manifest, so readers still serve it.
     let ds = commit_mem_wal_index(ds, dir_id, vec![CompactedSsTable::new(shard_id, 1)]).await?;
+    set_time(10 * DAY + HOUR / 2);
+    ds.cleanup(
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .execute()
+    .await?;
+    assert!(exists(&ds, &gen1_blob).await?);
+
+    // Trim gen 1, then simulate an older orphan (10m ago, past the 5m
+    // deadline) and an in-flight upload (2m ago, within it).
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
     set_time(10 * DAY + HOUR);
     let past_margin_blob = put_object(&ds, "_blobs/past_margin.blob").await?;
     set_time(10 * DAY + HOUR + Duration::from_secs(480));
@@ -276,16 +332,23 @@ async fn blobs_become_collectable_after_compaction() -> Result<()> {
     Ok(())
 }
 
-/// Unstamped live SSTables and unreadable shard manifests fail closed:
-/// unverified `_blobs/` orphans are skipped with a warning, while verified
-/// expired `_blobs/` and unverified `data/` files are still collected.
+#[derive(Clone, Copy)]
+enum UnsafeShard {
+    UnstampedSstable,
+    UnstampedWalEntry,
+    CorruptManifest,
+}
+
+/// Unstamped live SSTables or WAL entries and unreadable shard manifests fail
+/// closed: every `_blobs/` object is kept with a warning, even one only an
+/// expired manifest references, while unverified `data/` files are still
+/// collected.
 #[rstest]
-#[case::unstamped_sstable(false)]
-#[case::corrupt_shard_manifest(true)]
+#[case::unstamped_sstable(UnsafeShard::UnstampedSstable)]
+#[case::unstamped_wal_entry(UnsafeShard::UnstampedWalEntry)]
+#[case::corrupt_shard_manifest(UnsafeShard::CorruptManifest)]
 #[tokio::test]
-async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
-    #[case] corrupt_manifest: bool,
-) -> Result<()> {
+async fn fail_closed_keeps_blobs_but_collects_data(#[case] shard: UnsafeShard) -> Result<()> {
     let dir_id = "d3";
     let shard_id = Uuid::new_v4();
     let (_fixture, mut ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
@@ -303,15 +366,22 @@ async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
         .await?;
     assert!(!v1_blobs.is_empty());
 
-    if corrupt_manifest {
-        let path =
-            shard_manifest_path(&ds.table_state.base, dir_id, &shard_id).join(manifest_filename(1));
-        ds.table_state
-            .storage
-            .put(&path, b"not-valid-protobuf")
-            .await?;
-    } else {
-        write_shard_manifest(&ds, dir_id, shard_id, 1, vec![sstable(1, None)]).await?;
+    match shard {
+        UnsafeShard::CorruptManifest => {
+            let path = shard_manifest_path(&ds.table_state.base, dir_id, &shard_id)
+                .join(manifest_filename(1));
+            ds.table_state
+                .storage
+                .put(&path, b"not-valid-protobuf")
+                .await?;
+        }
+        UnsafeShard::UnstampedSstable => {
+            write_shard_manifest(&ds, dir_id, shard_id, 1, vec![sstable(1, None)]).await?;
+        }
+        UnsafeShard::UnstampedWalEntry => {
+            write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+            write_wal_entry_with(&ds, dir_id, shard_id, 2, WalEntryKind::Unstamped).await?;
+        }
     }
 
     set_time(12 * DAY);
@@ -336,7 +406,7 @@ async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
     assert!(exists(&ds, &expired_blob).await?);
     assert!(!exists(&ds, &orphan_data).await?);
     for verified in &v1_blobs {
-        assert!(!exists(&ds, verified).await?);
+        assert!(exists(&ds, verified).await?);
     }
     Ok(())
 }
@@ -550,5 +620,216 @@ async fn inventory_and_distributed_enforce_mem_wal_watermark(
         );
         assert!(exists(&stale, &late_blob).await?);
     }
+    Ok(())
+}
+
+/// Fence sentinels at the first unflushed position are read past: an idle
+/// shard after a restart doesn't fail closed, and a data entry after the
+/// sentinel still bounds the watermark.
+#[rstest]
+#[tokio::test]
+async fn guard_reads_past_fence_sentinels(#[values(false, true)] data_after: bool) -> Result<()> {
+    let dir_id = "d6";
+    let shard_id = Uuid::new_v4();
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    let ancient_blob = put_object(&ds, "_blobs/ancient.blob").await?;
+
+    set_time(2 * DAY);
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+    write_wal_entry_with(&ds, dir_id, shard_id, 2, WalEntryKind::Sentinel).await?;
+    write_wal_entry_with(&ds, dir_id, shard_id, 3, WalEntryKind::Sentinel).await?;
+    let live_blob = put_object(&ds, "_blobs/live.blob").await?;
+    if data_after {
+        write_wal_entry(&ds, dir_id, shard_id, 4).await?;
+    }
+
+    set_time(12 * DAY);
+    let report = ds
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .delete_unverified(true)
+                .build(),
+        )
+        .execute_with_report()
+        .await?;
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(!exists(&ds, &ancient_blob).await?);
+    assert_eq!(exists(&ds, &live_blob).await?, data_after);
+    Ok(())
+}
+
+/// A pipelined writer can land a later WAL entry before the first unflushed
+/// one. The guard reads as many positions past a gap as the table lets
+/// writers keep in flight.
+#[rstest]
+#[case::serial(1, false)]
+#[case::pipelined(2, true)]
+#[tokio::test]
+async fn guard_reads_past_gaps_up_to_the_pipeline_depth(
+    #[case] max_in_flight: usize,
+    #[case] kept: bool,
+) -> Result<()> {
+    let dir_id = "d7";
+    let shard_id = Uuid::new_v4();
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    let ds = commit_mem_wal_index_with(
+        ds,
+        dir_id,
+        vec![],
+        HashMap::from([(
+            "max_in_flight_wal_puts".to_string(),
+            max_in_flight.to_string(),
+        )]),
+    )
+    .await?;
+
+    set_time(2 * DAY);
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+    let blob = put_object(&ds, "_blobs/after_gap.blob").await?;
+    write_wal_entry(&ds, dir_id, shard_id, 3).await?;
+
+    set_time(12 * DAY);
+    ds.cleanup(
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .execute()
+    .await?;
+    assert_eq!(exists(&ds, &blob).await?, kept);
+    Ok(())
+}
+
+/// A payload only an expired manifest references is kept while a MemWAL
+/// SSTable older than it is in the shard manifest, on the fast path and when
+/// listing. Once the SSTable is trimmed a listing run collects it: the first
+/// run deleted the manifest that verified it, so the fast path no longer sees it.
+#[rstest]
+#[tokio::test]
+async fn verified_blob_waits_for_the_memwal(#[values(false, true)] fast: bool) -> Result<()> {
+    let dir_id = "d8";
+    let shard_id = Uuid::new_v4();
+    let (fixture, mut ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    let blobs_dir = ds.table_state.base.clone().join("_blobs");
+    let verified: Vec<Path> = ds
+        .table_state
+        .storage
+        .read_dir_all(&blobs_dir, None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await?;
+    assert!(!verified.is_empty());
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![sstable(1, Some(0))]).await?;
+    ds.delete("id >= 0").await?;
+
+    freeze_recorded_times(&fixture);
+    set_time(12 * DAY);
+    let policy = || {
+        CleanupPolicyBuilder::default()
+            .before_timestamp(utc_now() - TimeDelta::days(1))
+            .build()
+    };
+    ds.cleanup(policy()).fast_path(fast).execute().await?;
+    for path in &verified {
+        assert!(exists(&ds, path).await?);
+    }
+
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+    ds.cleanup(policy()).execute().await?;
+    for path in &verified {
+        assert!(!exists(&ds, path).await?);
+    }
+    Ok(())
+}
+
+/// With no MemWAL index, a run still keeps `_blobs/` uploads newer than its
+/// start less the default deadline: a MemWAL enabled after the run's manifest
+/// sweep could be writing them.
+#[tokio::test]
+async fn no_memwal_index_keeps_recent_uploads() -> Result<()> {
+    set_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let ds = fixture.load().await?;
+    set_time(DAY);
+    let old = put_object(&ds, "_blobs/old.blob").await?;
+    set_time(DAY + Duration::from_secs(480));
+    let recent = put_object(&ds, "_blobs/recent.blob").await?;
+    set_time(DAY + Duration::from_secs(600));
+    ds.cleanup(
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .execute()
+    .await?;
+    assert!(!exists(&ds, &old).await?);
+    assert!(exists(&ds, &recent).await?);
+    Ok(())
+}
+
+/// The guard reads only a WAL entry's schema header, never its batches, and
+/// fails closed when the header does not fit the probe.
+#[rstest]
+#[tokio::test]
+async fn guard_reads_only_the_wal_entry_header(
+    #[values(false, true)] oversized_header: bool,
+) -> Result<()> {
+    let dir_id = "d_header";
+    let shard_id = Uuid::new_v4();
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+
+    let mut metadata = HashMap::from([(
+        OLDEST_WRITE_MILLIS_KEY.to_string(),
+        utc_now().timestamp_millis().to_string(),
+    )]);
+    if oversized_header {
+        metadata.insert("padding".into(), "x".repeat(2 * 1024 * 1024));
+    }
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        vec![arrow_schema::Field::new(
+            "text",
+            arrow_schema::DataType::Utf8,
+            false,
+        )],
+        metadata,
+    ));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow_array::StringArray::from(vec![
+            "x".repeat(8 * 1024 * 1024),
+        ]))],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &schema)?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    let path = shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(2));
+    ds.table_state.storage.put(&path, &bytes).await?;
+
+    let before = ds.table_state.storage.io_stats_snapshot().requests.len();
+    let guard =
+        super::super::mem_wal::MemWalBlobsGuard::inspect(&ds, utc_now(), TimeDelta::days(7)).await;
+    assert_eq!(guard.skip_orphan_gc, oversized_header);
+    let stats = ds.table_state.storage.io_stats_snapshot();
+    let read: u64 = stats.requests[before..]
+        .iter()
+        .filter(|request| request.path == path)
+        .filter_map(|request| request.range.as_ref())
+        .map(|range| range.end - range.start)
+        .sum();
+    assert!(
+        read < bytes.len() as u64,
+        "read {read} of a {}-byte entry",
+        bytes.len()
+    );
     Ok(())
 }

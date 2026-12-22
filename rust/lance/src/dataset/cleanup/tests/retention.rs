@@ -1014,7 +1014,8 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
 #[case::recent(false, 1, false)]
 #[case::at_threshold(false, 8, false)]
 #[case::aged(false, 9, true)]
-#[case::delete_unverified(true, 1, true)]
+// A day after the debris, past the `_blobs/` upload deadline.
+#[case::delete_unverified(true, 2, true)]
 #[tokio::test]
 async fn cleanup_local_storage_staging_files(
     #[values("file", "file-object-store")] scheme: &str,

@@ -231,6 +231,15 @@ def _sample_scan(
     for batch in batches:
         if not len(batch):
             continue
+        if batch.num_columns == 0:
+            # Rows are indistinguishable and Arrow take loses their count.
+            size = min(len(batch), n)
+            for start in range(0, size, batch_size):
+                yield batch.slice(start, min(batch_size, size - start))
+            n -= size
+            if not n:
+                return
+            continue
         keys = np.random.random(len(batch))
         if cutoff < 1.0:
             positions = np.flatnonzero(keys <= cutoff)
@@ -346,8 +355,13 @@ def maybe_sample(
     if isinstance(columns, str):
         columns = [columns]
 
-    full_scan = n >= len(dataset)
-    scoped_sample = filt is None and _has_saved_row_selection(dataset)
+    live_rows = len(dataset)
+    full_scan = n >= live_rows
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    include_deleted = defaults.get("include_deleted_rows", False)
+    scoped_sample = filt is None and (
+        include_deleted or _has_saved_row_selection(dataset)
+    )
     if full_scan or scoped_sample:
         batches = dataset.to_batches(
             columns=columns,
@@ -355,7 +369,11 @@ def maybe_sample(
             filter=filt,
             **({"with_row_id": True} if with_row_id else {}),
         )
-        if full_scan:
+        # A scan including deleted rows can exceed the live row count even
+        # when the requested sample covers every live row.
+        if full_scan and (
+            not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+        ):
             yield from batches
         else:
             # Dataset.take uses positions in the whole dataset, not the saved scan.

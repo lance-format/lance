@@ -601,6 +601,28 @@ def test_list():
         vec_to_table(vectors)
 
 
+def test_vec_to_table_rejects_invalid_names():
+    ids, vectors = _create_data()
+    dd = dict(zip(ids, vectors))
+
+    # A dict needs exactly two column names.
+    for names in (["only"], ["a", "b", "c"], "name", 123):
+        with pytest.raises(ValueError, match="names must be a list or tuple of 2"):
+            vec_to_table(dd, names=names)
+
+    # A list or ndarray needs exactly one column name.
+    for values in (vectors, np.array(vectors)):
+        for names in (["a", "b"], [], 123):
+            with pytest.raises(ValueError, match="names must"):
+                vec_to_table(values, names=names)
+
+    # Valid sequence names are normalized to lists and still accepted.
+    tbl = vec_to_table(dd, names=("left", "right"))
+    assert tbl.column_names == ["left", "right"]
+    tbl = vec_to_table(vectors, names=("embedding",))
+    assert tbl.column_names == ["embedding"]
+
+
 def test_ndarray():
     _, vectors = _create_data()
     tbl = vec_to_table(np.array(vectors))

@@ -23,6 +23,7 @@ async fn managed_directory_symlink_preserves_live_target(
     #[case] directory: &str,
     #[case] link_target: Option<&str>,
 ) -> Result<()> {
+    clock_past_blob_upload_deadline();
     let root = TempStrDir::default();
     let uri = format!("file-object-store://{}", root.as_str());
     let archive = TempStrDir::default();
@@ -231,6 +232,7 @@ async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
                 size_bytes: 1,
             },
             false,
+            false,
         )
         .await?;
     let (_, mut files) = merge.candidates().await?;
@@ -307,6 +309,7 @@ async fn payload_join_respects_storage_encoding(
                     unverified: true,
                     size_bytes: 1,
                 },
+                false,
                 false,
             )
             .await?;

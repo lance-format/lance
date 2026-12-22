@@ -88,7 +88,7 @@ from .dependencies import (
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .fragment import FragmentSlice, LanceFragment
-from .indices import IndexConfig, IndexSegment
+from .indices import IndexConfig, IndexSegment, ScalarIndexEvaluation
 from .lance import (
     CleanupExplanation,
     CleanupStats,
@@ -1435,6 +1435,103 @@ class LanceDataset(pa.dataset.Dataset):
         if not isinstance(query, FullTextQuery):
             raise TypeError("query must be a FullTextQuery")
         return self._ds.fts_global_statistics(query.inner, index_name=index_name)
+
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation:
+        """Evaluate a predicate using explicitly assigned scalar index segments.
+
+        Parameters
+        ----------
+        filter : str
+            SQL predicate resolved against this pinned dataset. Only built-in
+            immutable row-level expressions are accepted. Resolve query-local
+            values such as ``now()`` to literals before distributing the query.
+        index_name : str
+            Explicit logical index. Initially only B-tree is supported.
+        expected_snapshot_identity : str
+            Trusted immutable identity, required to match this handle. Numeric
+            version alone is insufficient; historical handles without an identity
+            are rejected.
+        scope_fragments : lance.bitmap.Bitmap or sequence of int
+            Requested output fragments, independently of segment ownership.
+        assigned_segments : sequence of str or uuid.UUID
+            Compatible committed segments of the named index. Duplicates and
+            foreign segments are errors, including with an empty fragment scope.
+
+        Returns
+        -------
+        lance.indices.ScalarIndexEvaluation
+            Immutable, snapshot-pinned native bounds and evaluation coverage.
+            Unknown membership is not an exact empty answer. Empty assignments
+            with a nonempty scope require residual evaluation.
+
+        Notes
+        -----
+        Exact evaluation requires complete contributors and coverage for the
+        entire predicate and scope. Disjoint segment UUIDs do not imply disjoint
+        output rows. The caller owns task assignment, retries, composition and
+        residual execution. A non-indexable deterministic predicate or incomplete
+        coverage returns native unknown bounds for the whole scope; no fallback
+        scan is executed here. Metadata discovery may inspect unassigned segments.
+
+        ``to_arrow()`` retains compact native TwoMask bounds. Its two rows are
+        control records, not matching data rows. Use compatible native readers;
+        request metadata is not producer authentication. ``iter_row_addresses``
+        is available only for exact bounds with complete evaluation coverage.
+        It yields physical ``_rowaddr`` even with stable row IDs enabled. Use
+        :meth:`take_row_addrs` on the same immutable snapshot, not logical-ID
+        take or the Scanner's logical row-ID mask parameters.
+
+        For unresolved membership, preserve the original predicate and evaluate
+        it with existing fragment-scoped reads, disabling scalar index reuse if
+        it could open unassigned payloads. Evaluation coverage is not an external
+        task completion ledger. SQL NOT must remain native and NULL-aware.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"value": [1, 2, None, 3]}), tmp,
+        ...         max_rows_per_file=2, enable_stable_row_ids=True,
+        ...     )
+        ...     ds.create_scalar_index("value", "BTREE", name="value_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     identity = pinned.snapshot_identity
+        ...     assert identity is not None
+        ...     description = next(
+        ...         d for d in pinned.describe_indices() if d.name == "value_idx"
+        ...     )
+        ...     scope = pinned.fragment_ids()
+        ...     result = pinned.evaluate_assigned_scalar_filter(
+        ...         "value >= 2", index_name="value_idx",
+        ...         expected_snapshot_identity=identity, scope_fragments=scope,
+        ...         assigned_segments=[s.uuid for s in description.segments],
+        ...     )
+        ...     assert not result.requires_residual
+        ...     assert result.evaluated_fragments == result.scope_fragments == scope
+        ...     assert result.to_arrow().num_rows == 2
+        ...     rows = [pinned.take_row_addrs(
+        ...         addresses, columns=["value"], missing_row_policy="error"
+        ...     ) for addresses in result.iter_row_addresses(batch_size=1)]
+        ...     assert pa.concat_tables(rows)["value"].to_pylist() == [2, 3]
+        """
+        return self._ds.evaluate_assigned_scalar_filter(
+            filter,
+            index_name=index_name,
+            expected_snapshot_identity=expected_snapshot_identity,
+            scope_fragments=scope_fragments,
+            assigned_segments=assigned_segments,
+        )
 
     def checked_indexed_bm25(
         self,
@@ -3393,10 +3490,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         commit_message : str, optional
             Message to store on the delete transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
@@ -3610,10 +3707,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         data_storage_version : str, optional
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
@@ -4107,9 +4204,13 @@ class LanceDataset(pa.dataset.Dataset):
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
 
-            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
-            belong to data not yet compacted into the table are kept regardless of
-            this flag. Compact the MemWAL and run cleanup again to reclaim them.
+            Exception: objects under ``_blobs/`` modified within the Blob v2 upload
+            deadline (five minutes by default) before cleanup starts are kept
+            regardless of this flag or ``unverified_min_age``, because a MemWAL
+            writer may not have recorded them yet. On a table with a MemWAL,
+            cleanup also keeps those that may belong to data not yet compacted
+            into the table. Compact the MemWAL and run cleanup again to reclaim
+            them.
 
         unverified_min_age: timedelta, optional
             Only remove unverified files last modified strictly more than this

@@ -199,6 +199,8 @@ async fn test_partial_projection_with_filter_on_same_column(
 #[case::disjoint_lists("x NOT IN (1, 2) OR x NOT IN (3, 4)", vec![1, 2, 3])]
 #[case::negated_disjoint_lists("NOT (x IN (1, 2) AND x IN (3, 4))", vec![1, 2, 3])]
 #[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
+#[case::wrapped_equal_true("NOT ((x IN (1, 2) AND x IN (3, 4)) = TRUE)", vec![1, 2, 3])]
+#[case::wrapped_in_true("(x NOT IN (1, 2) OR x NOT IN (3, 4)) IN (TRUE)", vec![1, 2, 3])]
 #[tokio::test]
 async fn test_filter_and_delete_with_two_in_lists(
     #[case] filter: &str,

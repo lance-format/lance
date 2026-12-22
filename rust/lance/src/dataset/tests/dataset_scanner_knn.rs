@@ -12,7 +12,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, ListArray,
     RecordBatch, RecordBatchIterator, StructArray, UInt8Array, UInt32Array, UInt64Array,
 };
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
@@ -8235,4 +8235,42 @@ async fn test_fused_ivf_rq_quantized_refine_late_search_stops_per_partition() {
         Some(&2),
         "cached repeat must also stop after 2 partitions (< 4)"
     );
+}
+
+#[tokio::test]
+async fn test_flat_search_treats_element_nulls_as_zero() {
+    let child = Float32Array::new(
+        ScalarBuffer::from(vec![
+            1.0, 0.0, 0.0, 0.0, 1.0, -50.0, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0,
+        ]),
+        Some(NullBuffer::from(vec![
+            true, false, true, true, true, false, true, true, true, false, true, true,
+        ])),
+    );
+    let item_field = Arc::new(ArrowField::new("item", DataType::Float32, true));
+    let vectors = FixedSizeListArray::try_new(item_field, 4, Arc::new(child), None).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vec", vectors.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(vectors)],
+    )
+    .unwrap();
+
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let query = Float32Array::from(vec![1.0f32, 0.0, 0.0, 0.0]);
+    let mut scanner = ds.scan();
+    scanner.nearest("vec", &query, 3).unwrap();
+    let result = scanner.try_into_batch().await.unwrap();
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    assert_eq!(distances.values().as_ref(), &[0.0, 0.0, 0.0]);
 }

@@ -4314,6 +4314,25 @@ impl PreparedFtsGlobalStatistics {
     }
 }
 
+#[doc(hidden)]
+pub use leaf_prepare::{
+    FtsGlobalStatisticsAccumulator, FtsGlobalStatisticsSegmentPlan, SegmentStatsDelta,
+};
+
+/// Validate that a query can be prepared for global FTS statistics before
+/// opening any physical index segments.
+#[doc(hidden)]
+pub fn validate_fts_global_statistics_query(query: &FtsQuery) -> Result<()> {
+    let mut leaf_queries = Vec::new();
+    collect_leaf_queries(query, &mut leaf_queries)?;
+    if leaf_queries.is_empty() {
+        return Err(Error::invalid_input(
+            "FTS query must contain at least one scoring leaf",
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare every scoring leaf and one corpus-wide BM25 scorer for a
 /// one-column FTS query.
 ///

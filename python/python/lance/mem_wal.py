@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pyarrow as pa
 
+from ._dataset.scanner import ColumnOrdering, _normalize_orderings
 from .lance import (
     _CompactedSsTable,
     _evaluate_sharding_spec,
@@ -430,14 +431,15 @@ class ShardWriter:
 class LsmScanner:
     """LSM-aware scanner covering all data levels.
 
-    Deduplicates by primary key, always returning the newest version of
-    each row across base table, SSTables, and the active MemTable.
+    Returns the newest visible version of each primary key across the base table,
+    the selected SSTables, and any attached in-memory MemTables. Deleted keys
+    are not returned.
 
     Obtain an instance from `ShardWriter.lsm_scanner` (includes
-    active MemTable), `LsmScanner.latest` (every flushed SSTable) or
+    its active and frozen MemTables), `LsmScanner.latest` (every flushed SSTable) or
     `LsmScanner.from_snapshots` (the given SSTables).
 
-    The builder methods (`project`, `filter`, `full_text_search`, `limit`)
+    The builder methods (`project`, `filter`, `full_text_search`, `order_by`, `limit`)
     return ``self`` for chaining.
 
     Examples
@@ -495,6 +497,36 @@ class LsmScanner:
     def filter(self, expr: str) -> "LsmScanner":
         """Set a SQL filter expression (e.g. ``"value > 0.5"``)."""
         self._raw = self._raw.filter(expr)
+        return self
+
+    def order_by(
+        self, orderings: Optional[Iterable[ColumnOrdering | str]]
+    ) -> "LsmScanner":
+        """Sort visible rows across this scanner's sources before offset and limit.
+
+        Keys are compared in the given order and must name whole top-level fields
+        in the output, with matching case. A column name sorts ascending with
+        nulls last. Use :class:`lance.dataset.ColumnOrdering` to override either
+        choice. Include a unique final key for deterministic ordering of ties.
+
+        This replaces any previous ordering. Pass ``None`` or an empty iterable
+        to clear it. Ordering cannot be combined with a full-text search.
+
+        Raises
+        ------
+        ValueError
+            If a key is unknown. Create a new scanner after this error.
+
+        Examples
+        --------
+        ::
+
+            from lance.dataset import ColumnOrdering
+
+            page = scanner.order_by([ColumnOrdering("score", ascending=False), "id"])
+            table = page.limit(10, offset=5).to_table()
+        """
+        self._raw = self._raw.order_by(_normalize_orderings(orderings))
         return self
 
     def full_text_search(self, query: FullTextQuery) -> "LsmScanner":

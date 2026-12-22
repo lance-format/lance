@@ -2921,3 +2921,139 @@ async fn external_handler_rejects_detached_latest_and_filters_catchup_window() {
         .unwrap();
     assert_eq!(since, vec![2]);
 }
+
+/// A delete whose count was corrected by a rebase must keep that count if the
+/// commit has to retry: the retry can find the deletion vectors already merged
+/// and report no count of its own.
+#[tokio::test]
+async fn rebased_delete_count_survives_a_commit_retry() {
+    use crate::write::apply_deletions;
+    use lance_select::RowAddrTreeMap;
+
+    let read = Arc::new(test_commit_table(10, 1).await);
+    let stage = |end: u64| {
+        let read = read.clone();
+        async move {
+            let deleted = apply_deletions((&*read).into(), &(0..end).collect::<RoaringTreemap>())
+                .await
+                .unwrap();
+            Transaction::new_from_version(
+                read.version_id(),
+                Operation::Delete {
+                    updated_fragments: deleted.updated_fragments,
+                    deleted_fragment_ids: deleted.removed_fragment_ids,
+                    predicate: format!("a < {end}"),
+                },
+            )
+        }
+    };
+
+    let theirs = stage(3).await;
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, (0..3).collect());
+    CommitBuilder::new(read.clone())
+        .with_affected_rows(affected)
+        .execute(theirs)
+        .await
+        .unwrap();
+
+    let ours = stage(5).await;
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, (0..5).collect());
+    let (committed, stats) = CommitBuilder::new(read)
+        .with_affected_rows(affected)
+        // Makes the first attempt lose publication, so the count has to survive
+        // the retry that follows it.
+        .with_commit_handler(Arc::new(ConflictHandler::default()))
+        .execute_with_stats(ours)
+        .await
+        .unwrap();
+
+    assert_eq!(committed.count_rows().await.unwrap(), 5);
+    assert_eq!(
+        stats.newly_deleted_rows,
+        Some(2),
+        "the retry cleared the count the first attempt computed"
+    );
+}
+
+/// A delete count has to exclude rows removed by concurrent deletes on every
+/// fragment it touched, even when a retry rewrites only one of them.
+#[tokio::test]
+async fn delete_count_keeps_all_fragment_adjustments() {
+    use crate::commit::conflict_resolver::TransactionRebase;
+
+    let read = Arc::new(test_commit_table(10, 2).await);
+    let stage = |table: Arc<Table>, rows: RoaringTreemap| async move {
+        let deleted = crate::write::apply_deletions((&*table).into(), &rows)
+            .await
+            .unwrap();
+        let mut affected = lance_select::RowAddrTreeMap::new();
+        for row in rows {
+            affected.insert(row);
+        }
+        (
+            Transaction::new_from_version(
+                table.version_id(),
+                Operation::Delete {
+                    updated_fragments: deleted.updated_fragments,
+                    deleted_fragment_ids: deleted.removed_fragment_ids,
+                    predicate: "gate probe".into(),
+                },
+            ),
+            affected,
+        )
+    };
+
+    let fragment_one = 1_u64 << 32;
+    let (ours, affected) = stage(
+        read.clone(),
+        RoaringTreemap::from_iter([0, 1, 2, fragment_one, fragment_one + 1, fragment_one + 2]),
+    )
+    .await;
+
+    let (first, first_rows) = stage(read.clone(), RoaringTreemap::from_iter([0, 1])).await;
+    let first_table = Arc::new(
+        CommitBuilder::new(read.clone())
+            .with_affected_rows(first_rows)
+            .execute(first.clone())
+            .await
+            .unwrap(),
+    );
+    let mut rebase = TransactionRebase::try_new(&read, ours, Some(&affected))
+        .await
+        .unwrap();
+    rebase.check_txn(&first, 2).unwrap();
+    let (ours, _, count) = rebase.finish_with_stats(&first_table, None).await.unwrap();
+    assert_eq!(count, Some(4));
+
+    let (second, second_rows) = stage(
+        first_table.clone(),
+        RoaringTreemap::from_iter([fragment_one]),
+    )
+    .await;
+    let second_table = Arc::new(
+        CommitBuilder::new(first_table.clone())
+            .with_affected_rows(second_rows)
+            .execute(second.clone())
+            .await
+            .unwrap(),
+    );
+    let mut rebase = TransactionRebase::try_new(&first_table, ours, Some(&affected))
+        .await
+        .unwrap();
+    rebase.check_txn(&second, 3).unwrap();
+    let (ours, _, count) = rebase.finish_with_stats(&second_table, None).await.unwrap();
+    let committed = CommitBuilder::new(second_table)
+        .with_affected_rows(affected)
+        .execute(ours)
+        .await
+        .unwrap();
+
+    assert_eq!(committed.count_rows().await.unwrap(), 4);
+    assert_eq!(
+        count,
+        Some(3),
+        "the retry must keep the first fragment's overlap too"
+    );
+}

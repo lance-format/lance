@@ -29,24 +29,40 @@ impl<'a> TransactionRebase<'a> {
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>)> {
-        match &self.transaction.operation {
-            Operation::Rewrite { .. } => self.finish_rewrite(dataset, index_hook).await,
-            _ => Ok((self.finish_other(dataset, index_hook).await?, None)),
+        let (transaction, assembly, _) = self.finish_with_stats(dataset, index_hook).await?;
+        Ok((transaction, assembly))
+    }
+
+    /// [`Self::finish_with_index_hook`], also returning what only the resolver
+    /// can count: for a Delete, the rows this commit removes that no earlier
+    /// version had removed.
+    pub async fn finish_with_stats(
+        self,
+        dataset: &Table,
+        index_hook: Option<&dyn CommitIndexHook>,
+    ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>, Option<u64>)> {
+        if matches!(&self.transaction.operation, Operation::Rewrite { .. }) {
+            let (transaction, assembly) = self.finish_rewrite(dataset, index_hook).await?;
+            return Ok((transaction, assembly, None));
         }
+        let (transaction, newly_deleted_rows) = self.finish_other(dataset, index_hook).await?;
+        Ok((transaction, None, newly_deleted_rows))
     }
 
     async fn finish_other(
         self,
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
-    ) -> Result<Transaction> {
+    ) -> Result<(Transaction, Option<u64>)> {
         match &self.transaction.operation {
             Operation::Delete { .. } | Operation::Update { .. } => {
                 self.finish_delete_update(dataset).await
             }
-            Operation::CreateIndex { .. } => self.finish_create_index(dataset, index_hook).await,
+            Operation::CreateIndex { .. } => {
+                Ok((self.finish_create_index(dataset, index_hook).await?, None))
+            }
             Operation::Rewrite { .. } => unreachable!("finish_with_tagged_rewrite handles Rewrite"),
-            Operation::DataOverlay { .. } => self.finish_data_overlay(dataset).await,
+            Operation::DataOverlay { .. } => Ok((self.finish_data_overlay(dataset).await?, None)),
             Operation::Append { .. }
             | Operation::Overwrite { .. }
             | Operation::DataReplacement { .. }
@@ -57,13 +73,13 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. } => Ok(self.transaction),
+            | Operation::UpdateBases { .. } => Ok((self.transaction, None)),
             // The check already left out the fields dropped since it read.
             // Otherwise an action set needs no rewriting to move to a newer
             // version: its minted ids are allocated when the actions are
             // applied, against whichever manifest they land on, and its
             // committed references name coordinates that do not move.
-            Operation::CompositeOperation(_) => Ok(self.transaction),
+            Operation::CompositeOperation(_) => Ok((self.transaction, None)),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",
@@ -72,7 +88,7 @@ impl<'a> TransactionRebase<'a> {
         }
     }
 
-    async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
+    async fn finish_delete_update(mut self, dataset: &Table) -> Result<(Transaction, Option<u64>)> {
         self.check_row_history(dataset).await?;
         if let Operation::Delete {
             updated_fragments, ..
@@ -120,7 +136,8 @@ impl<'a> TransactionRebase<'a> {
                 // Then we do the rebase
 
                 // 1. Load the deletion files that need a rewrite.
-                // 2. Validate there is no overlap with the affected rows. (if there is, return retryable conflict error)
+                // 2. For an update, validate there is no overlap with the
+                //    affected rows; for a delete, overlap unions harmlessly.
                 // 3. Write out new deletion files with existing deletes | affected rows.
                 // 4. Update the transaction with the new deletion files.
 
@@ -135,20 +152,34 @@ impl<'a> TransactionRebase<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                // We are rewriting the deletion files on the *current* dataset.
-                let files_to_rewrite = dataset
+                // A delete has to count every affected fragment, not just the ones
+                // this attempt rewrites: a retry can rewrite a different fragment
+                // than the earlier attempt did, and the count still has to exclude
+                // every row a concurrent delete removed.
+                let mut fragments_to_read = fragments_ids_to_rewrite.clone();
+                if matches!(&self.transaction.operation, Operation::Delete { .. }) {
+                    fragments_to_read.extend(
+                        affected_rows
+                            .iter()
+                            .map(|(fragment_id, _)| u64::from(*fragment_id)),
+                    );
+                    fragments_to_read.sort_unstable();
+                    fragments_to_read.dedup();
+                }
+                // We read the deletion files on the *current* dataset.
+                let files_to_read = dataset
                     .fragments()
                     .as_slice()
                     .iter()
                     .filter_map(|fragment| {
-                        if fragments_ids_to_rewrite.contains(&fragment.id) {
+                        if fragments_to_read.contains(&fragment.id) {
                             Some((fragment.id, fragment.deletion_file.clone()))
                         } else {
                             None
                         }
                     })
                     .collect::<Vec<_>>();
-                let existing_deletion_vecs = futures::stream::iter(files_to_rewrite)
+                let existing_deletion_vecs = futures::stream::iter(files_to_read)
                     .map(|(fragment_id, deletion_file)| async move {
                         let dv = match deletion_file {
                             Some(file) => {
@@ -162,26 +193,37 @@ impl<'a> TransactionRebase<'a> {
                     .try_collect::<Vec<_>>()
                     .await?;
 
-                // Check for row-level conflicts
+                // Rows the current version already deleted, by fragment.
                 let mut existing_deletions = RowAddrTreeMap::new();
                 for (fragment_id, deletion_vec) in existing_deletion_vecs {
                     existing_deletions
                         .insert_bitmap(fragment_id as u32, deletion_vec.as_ref().into());
                 }
-                let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
-                if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
-                    let sample_addressed = conflicting_rows
-                        .row_addrs()
-                        .unwrap()
-                        .take(5)
-                        .collect::<Vec<_>>();
-                    return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
-                        "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
-                        self.transaction.uuid,
-                        dataset.manifest.version,
-                        sample_addressed.as_slice()
-                    )
-                        .into()));
+
+                // Check for row-level conflicts. A delete only marks rows
+                // removed, so a row a concurrent delete already removed needs no
+                // conflict: the two deletion sets union, and deleting an
+                // already-deleted row is a no-op. A concurrent update may have
+                // moved or changed the row before this delete read it, so it
+                // keeps the check.
+                let deletion_only = matches!(&self.transaction.operation, Operation::Delete { .. })
+                    && !self.delete_row_overlap_requires_retry;
+                if !deletion_only {
+                    let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
+                    if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
+                        let sample_addressed = conflicting_rows
+                            .row_addrs()
+                            .unwrap()
+                            .take(5)
+                            .collect::<Vec<_>>();
+                        return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
+                            "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
+                            self.transaction.uuid,
+                            dataset.manifest.version,
+                            sample_addressed.as_slice()
+                        )
+                            .into()));
+                    }
                 }
 
                 let merged = existing_deletions.clone() | affected_rows.clone();
@@ -264,10 +306,27 @@ impl<'a> TransactionRebase<'a> {
                     _ => {}
                 }
 
-                Ok(Transaction {
-                    read_version: dataset.manifest.version,
-                    ..self.transaction
-                })
+                // Rows this delete removes that no earlier version had removed.
+                // Only the resolver knows this: a concurrent delete can have
+                // removed some of the rows this transaction selected.
+                let newly_deleted_rows =
+                    if matches!(&self.transaction.operation, Operation::Delete { .. }) {
+                        let already_deleted = existing_deletions.clone() & affected_rows.clone();
+                        affected_rows
+                            .len()
+                            .zip(already_deleted.len())
+                            .map(|(affected, already)| affected.saturating_sub(already))
+                    } else {
+                        None
+                    };
+
+                Ok((
+                    Transaction {
+                        read_version: dataset.manifest.version,
+                        ..self.transaction
+                    },
+                    newly_deleted_rows,
+                ))
             } else {
                 // We shouldn't hit this.
                 Err(Error::internal(
@@ -275,10 +334,13 @@ impl<'a> TransactionRebase<'a> {
                 ))
             }
         } else {
-            Ok(Transaction {
-                read_version: dataset.manifest.version,
-                ..self.transaction
-            })
+            Ok((
+                Transaction {
+                    read_version: dataset.manifest.version,
+                    ..self.transaction
+                },
+                None,
+            ))
         }
     }
 

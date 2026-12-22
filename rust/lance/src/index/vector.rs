@@ -2774,19 +2774,17 @@ pub(crate) async fn build_empty_vector_index(
 }
 
 #[instrument(level = "debug", skip_all, fields(old_uuid = old_uuid.to_string(), new_uuid = new_uuid.to_string()))]
-pub(crate) async fn remap_vector_index(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remap_vector_index_with_opened(
     dataset: Arc<Dataset>,
     column: &str,
     old_uuid: &Uuid,
     new_uuid: &Uuid,
     old_metadata: &IndexMetadata,
+    old_index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     owned_fragments: Option<&RoaringBitmap>,
 ) -> Result<Vec<IndexFile>> {
-    let old_index = dataset
-        .open_vector_index(column, old_uuid, &NoOpMetricsCollector)
-        .await?;
-
     if let Some(ivf_index) = old_index.as_any().downcast_ref::<IVFIndex>() {
         let file = remap_index_file(
             dataset.as_ref(),
