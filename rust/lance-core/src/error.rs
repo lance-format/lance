@@ -974,6 +974,16 @@ impl From<object_store::Error> for Error {
     }
 }
 
+impl From<crate::storage::Error> for Error {
+    #[track_caller]
+    fn from(error: crate::storage::Error) -> Self {
+        match error {
+            crate::storage::Error::NotFound { path, .. } => Self::not_found(path),
+            other => Self::io_source(Box::new(other)),
+        }
+    }
+}
+
 impl From<prost::DecodeError> for Error {
     #[track_caller]
     fn from(e: prost::DecodeError) -> Self {
@@ -1006,6 +1016,13 @@ impl From<object_store::path::Error> for Error {
     #[track_caller]
     fn from(e: object_store::path::Error) -> Self {
         Self::io_source(box_error(e))
+    }
+}
+
+impl From<crate::storage::path::Error> for Error {
+    #[track_caller]
+    fn from(e: crate::storage::path::Error) -> Self {
+        Self::io_source(Box::new(e))
     }
 }
 
