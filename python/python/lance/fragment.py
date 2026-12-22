@@ -1800,9 +1800,10 @@ def write_fragments(
         Runtime-only object store parameters keyed by base path URI or URI
         prefix. Each value is a dict of storage options for the bases it
         matches; the most specific match applies. These settings are not
-        persisted to the manifest. When no entry matches a base, top-level ``storage_options`` is used as a fallback. If ``dataset_uri``
-        is a LanceDataset and this is omitted, the dataset's base store params
-        are inherited.
+        persisted to the manifest. When no entry matches a base, top-level
+        ``storage_options`` is used as a fallback. If ``dataset_uri`` is a
+        LanceDataset and this is omitted, the dataset's base store params are
+        inherited.
     external_blob_mode: {"reference", "ingest"}, default "reference"
         How external blob URIs are handled on write.
 

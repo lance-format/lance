@@ -415,32 +415,60 @@ fn write_store_params_for_base<S>(
     {
         return Ok(store_params);
     }
-    let default_params = params.store_params.clone().unwrap_or_default();
-    Ok(match default_params.scoped_to_base(Some(base_path.id)) {
+    Ok(default_params_for_base(
+        params.store_params.as_ref(),
+        base_path,
+    ))
+}
+
+/// The write-level default params scoped to `base_path`.
+fn default_params_for_base(
+    store_params: Option<&ObjectStoreParams>,
+    base_path: &BasePath,
+) -> ObjectStoreParams {
+    let default_params = store_params.cloned().unwrap_or_default();
+    match default_params.scoped_to_base(Some(base_path.id)) {
         Cow::Owned(scoped_params) => scoped_params,
         Cow::Borrowed(_) => default_params,
-    })
+    }
 }
 
 /// Fill in the storage bindings a write onto an open `table` leaves out, so its
 /// target bases open with the params the table reads them with.
 ///
-/// Explicit `store_params` keep applying to every base without its own binding.
+/// Every base is matched against the bindings the commit gives the returned
+/// table: the table's own, overlaid by the caller's. Explicit `store_params`
+/// keep applying to every base that neither binds.
 pub(super) fn inherit_table_bindings(params: &mut WriteParams, table: &Table) -> Result<()> {
     if params.session.is_none() {
         params.session = Some(table.session());
     }
-    if params.store_params.is_some() {
-        return Ok(());
+    let mut effective = table
+        .state
+        .base_store_params
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(caller) = &params.base_store_params {
+        effective.extend(caller.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    // Resolve every base before adding any entry, so one base's entry never
+    // becomes a prefix match for a base nested under it.
+    let mut resolved = HashMap::new();
     for base in table.manifest.base_paths.values() {
-        let store_params = matching_base_params(&base.path, params.base_store_params.as_ref())?
-            .unwrap_or_else(|| table.store_params_for_base(Some(base)));
-        params
-            .base_store_params
-            .get_or_insert_default()
-            .insert(base.path.clone(), store_params);
+        let store_params = match matching_base_params(&base.path, Some(&effective))? {
+            Some(store_params) => store_params,
+            None if params.store_params.is_some() => {
+                default_params_for_base(params.store_params.as_ref(), base)
+            }
+            None => table.store_params_for_base(Some(base)),
+        };
+        resolved.insert(base.path.clone(), store_params);
     }
+    params
+        .base_store_params
+        .get_or_insert_default()
+        .extend(resolved);
     Ok(())
 }
 

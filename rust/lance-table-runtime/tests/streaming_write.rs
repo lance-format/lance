@@ -1394,3 +1394,99 @@ async fn target_base_write_matches_base_params_prefix(#[case] prefix: &str) {
     let rows = fragment.take(&[0, 1], table.schema()).await.unwrap();
     assert_eq!(values(&rows), &[1, 2]);
 }
+
+/// A child base nested under another base keeps its own binding, whichever
+/// base the table lists first.
+#[rstest]
+#[tokio::test]
+async fn target_base_write_keeps_nested_base_binding(#[values(1, 2)] first_base: u32) {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    let options = tenant_params(&[("tenant", "ambient"), ("base_1.tenant", "parent")]);
+    InsertBuilder::new(TENANT_TABLE)
+        .with_params(&WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(options.clone()),
+            initial_bases: Some(vec![
+                BasePath::new(1, "tenant://bucket/cold".to_string(), None, false),
+                BasePath::new(2, TENANT_BASE.to_string(), None, false),
+            ]),
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+
+    let builder = TableBuilder::from_uri(TENANT_TABLE)
+        .with_session(session.clone())
+        .with_store_params(options);
+    let mut table = None;
+    for _ in 0..256 {
+        let loaded = builder.clone().load().await.unwrap();
+        if loaded.manifest.base_paths.values().next().unwrap().id == first_base {
+            table = Some(loaded);
+            break;
+        }
+    }
+    let table = table.expect("table listing the requested base first");
+    let written = InsertBuilder::new(&table)
+        .with_params(&WriteParams {
+            mode: WriteMode::Overwrite,
+            session: Some(session),
+            target_bases: Some(vec![2]),
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files("ambient").await, 1);
+    assert_eq!(provider.base_files("parent").await, 0);
+    let last = written.get_fragments().pop().unwrap();
+    let rows = last.take(&[0, 1], written.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
+}
+
+/// A write-level prefix binding does not override the table's more specific
+/// exact binding, since the committed table keeps reading with the exact one.
+#[tokio::test]
+async fn target_base_write_prefers_table_exact_binding_over_write_prefix() {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    InsertBuilder::new(TENANT_TABLE)
+        .with_params(&WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(tenant_params(&[("tenant", "hot")])),
+            initial_bases: Some(vec![BasePath::new(1, TENANT_BASE.to_string(), None, false)]),
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+    let table = TableBuilder::from_uri(TENANT_TABLE)
+        .with_session(session.clone())
+        .with_store_params(tenant_params(&[("tenant", "hot")]))
+        .with_base_store_params(TENANT_BASE, tenant_params(&[("tenant", "old")]))
+        .load()
+        .await
+        .unwrap();
+    let write_params = WriteParams {
+        mode: WriteMode::Overwrite,
+        session: Some(session),
+        store_params: Some(tenant_params(&[("tenant", "old")])),
+        target_bases: Some(vec![1]),
+        ..Default::default()
+    }
+    .with_base_store_params("tenant://bucket/cold", tenant_params(&[("tenant", "new")]));
+    let written = InsertBuilder::new(&table)
+        .with_params(&write_params)
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files("old").await, 1);
+    assert_eq!(provider.base_files("new").await, 0);
+    let last = written.get_fragments().pop().unwrap();
+    let rows = last.take(&[0, 1], written.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
+}
