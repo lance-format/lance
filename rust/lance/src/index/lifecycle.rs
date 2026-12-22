@@ -1477,8 +1477,8 @@ pub(in crate::index) async fn decide_segment_commit(
         })
         .collect();
     // On a tagged table `replay_staged_segments` below decides instead: it
-    // prunes deleted fragments and keeps rewritten ones as provenance, which
-    // the reader leaves to a scan for a kind it cannot translate.
+    // prunes fragments deleted outright and refuses an NGram segment over a
+    // rewritten source with a request to rebuild.
     let tagged = load_all_indices(dataset)
         .await?
         .iter()

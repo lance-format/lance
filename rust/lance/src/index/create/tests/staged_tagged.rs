@@ -782,6 +782,50 @@ async fn staged_ngram_segments_needing_translation_are_refused() {
     assert!(error.to_string().contains("Rebuild"), "{error}");
 }
 
+/// On a tagged table the NGram commit goes through the same replay: a staged
+/// segment over a rewritten source is refused with a rebuild, and nothing is
+/// committed.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn staged_ngram_commit_over_a_rewritten_source_is_refused() {
+    let dir = TempStrDir::default();
+    let mut dataset = disk_fixture(dir.as_str()).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::NGram, vec![0]).await;
+    reserve_fragments(&mut dataset, 20).await;
+    let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+    let version = dataset.manifest.version;
+
+    let error = dataset
+        .commit_existing_index_segments("staged", "text", vec![s])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Rebuild"), "{error}");
+    assert_eq!(dataset.manifest.version, version);
+}
+
+/// A fragment deleted outright after an NGram segment was staged is pruned by
+/// the replay, and the segment lands over the fragments still live.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn staged_ngram_commit_prunes_a_fragment_deleted_outright() {
+    let dir = TempStrDir::default();
+    let dataset = partitioned_fixture(dir.as_str()).await;
+    let (dataset, a1) = append_live_fragment(dataset, 8).await;
+    let (mut dataset, a2) = append_live_fragment(dataset, 12).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::NGram, vec![a1, a2]).await;
+    dataset.delete("i >= 12").await.unwrap();
+    assert!(!fragment_ids(&dataset).contains(&a2));
+
+    dataset
+        .commit_existing_index_segments("staged", "text", vec![s.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_bitmaps(&dataset, "staged").await,
+        std::collections::BTreeMap::from([(s.uuid, Some(RoaringBitmap::from_iter([a1])))])
+    );
+}
+
 /// A segment that is neither staged nor listed in the manifest is an error
 /// for the coverage builder, never empty coverage; with its plan, the same
 /// segment gets the coverage the plan derives.
