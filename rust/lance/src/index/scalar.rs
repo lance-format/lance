@@ -4648,6 +4648,8 @@ mod tests {
 
         const LIMIT_256M: u64 = 256 * 1024 * 1024;
         const KEY_12M: usize = 12 * 1024 * 1024;
+        const LIMIT_40M: u64 = 40 * 1024 * 1024;
+        const KEY_1400K: usize = 1400 * 1024;
 
         async fn scan_addrs_expr(
             ds: &Dataset,
@@ -4751,15 +4753,16 @@ mod tests {
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
 
-        // 2. Multi-fragment 8 distinct 12 MiB keys under 256 MiB constrained bounds
-        // (51.2 MiB sort pool): forces spill + intermediate merge across fragments!
+        // 2. Multi-fragment: a 40 MiB cgroup takes the constrained scan bounds (1 MiB
+        // batches, 4 MiB I/O buffer, one fragment at a time) with an 8 MiB sort pool,
+        // which can seat only a few of these 1.4 MiB keys per merge pass.
         let mut keys_8 = Vec::with_capacity(8);
         let mut batches_8 = Vec::with_capacity(8);
         for i in (0..8usize).rev() {
             let mut k = format!("k{i:02}_");
             k.extend(std::iter::repeat_n(
                 (b'a' + i as u8) as char,
-                KEY_12M - k.len(),
+                KEY_1400K - k.len(),
             ));
             let b = RecordBatch::try_new(
                 schema.clone(),
@@ -4771,7 +4774,7 @@ mod tests {
         }
         let mut ds8 = Dataset::write(
             RecordBatchIterator::new(batches_8, schema.clone()),
-            "memory://bitmap_12m_8x_spill_merge",
+            "memory://bitmap_8x_spill_merge",
             Some(WriteParams {
                 max_rows_per_file: 2,
                 ..Default::default()
@@ -4782,7 +4785,7 @@ mod tests {
         assert_eq!(ds8.get_fragments().len(), 4);
 
         super::TEST_TRAINING_MEMORY_LIMIT
-            .scope(LIMIT_256M, async {
+            .scope(LIMIT_40M, async {
                 ds8.create_index(
                     &["col"],
                     IndexType::Bitmap,
@@ -4799,7 +4802,7 @@ mod tests {
             let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
             let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
             assert_eq!(idx.len(), 1);
-            assert_eq!(idx, raw, "8x12MiB exact _rowaddr mismatch");
+            assert_eq!(idx, raw, "8x1.4MiB exact _rowaddr mismatch");
         }
     }
 }
