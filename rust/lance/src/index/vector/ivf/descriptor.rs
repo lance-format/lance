@@ -3853,7 +3853,8 @@ mod tests {
         // and `state.aux_file_size()` and issue ZERO HEAD/GET I/O requests.
         let uri = format!("memory://h2_warm_zero_heads_{}", Uuid::new_v4());
         let dim = 32;
-        let mut ds = make_f32_dataset(&uri, 200, dim, [101; 32]).await;
+        // Both indexed segments must fit in one 200-row output segment.
+        let mut ds = make_f32_dataset(&uri, 100, dim, [101; 32]).await;
         ds.create_index(
             &["vector"],
             IndexType::Vector,
@@ -3871,7 +3872,7 @@ mod tests {
         )
         .await
         .unwrap();
-        append_f32(&mut ds, 200, dim, [102; 32]).await;
+        append_f32(&mut ds, 100, dim, [102; 32]).await;
         ds.optimize_indices(&OptimizeOptions::append())
             .await
             .unwrap();
@@ -3905,10 +3906,27 @@ mod tests {
             "segments must lack manifest file sizes"
         );
 
-        // Reset I/O stats after warm-up; subsequent Tier-0 probe, compatibility
-        // check, and unsplit/split/consolidate planning must issue 0 HEAD/GET IOPS.
+        // Check split planning first so earlier probes cannot hide its I/O.
         let _ = warm_ds.io_stats_incremental();
         reset_descriptor_probe_stats();
+        let split = plan_optimize_indices(
+            &warm_ds,
+            &OptimizeOptions::merge(2).max_rows_per_segment(Some(200)),
+        )
+        .await
+        .unwrap();
+        assert!(split.tasks.is_empty());
+        assert_eq!(split.merges.len(), 1);
+        let absorbed = &split.merges[0].old_segments;
+        assert_eq!(absorbed.len(), 2);
+        for segment in segs.iter() {
+            assert!(absorbed.iter().any(|s| s.uuid == segment.uuid));
+        }
+        let split_stats = warm_ds.io_stats_incremental();
+        assert_eq!(descriptor_full_opens(), 0);
+        assert_eq!(split_stats.read_iops, 0, "split planning: {split_stats:?}");
+        assert_eq!(split_stats.read_bytes, 0, "split planning: {split_stats:?}");
+
         let probed = warm_ds
             .probe_logical_vector_descriptors_for_maintenance("vector", "vec_idx")
             .await
@@ -3924,7 +3942,7 @@ mod tests {
         let _unsplit = plan_optimize_indices(&warm_ds, &OptimizeOptions::default())
             .await
             .unwrap();
-        let _split = plan_optimize_indices(&warm_ds, &OptimizeOptions::append())
+        let _append = plan_optimize_indices(&warm_ds, &OptimizeOptions::append())
             .await
             .unwrap();
         let _consolidate = plan_optimize_indices(&warm_ds, &OptimizeOptions::consolidate(10_000))
