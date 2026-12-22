@@ -127,6 +127,33 @@ pub struct FragReadConfig {
 }
 
 impl FragReadConfig {
+    pub(crate) fn scheduler_for_file(
+        &self,
+        base_id: Option<u32>,
+        object_store: &Arc<ObjectStore>,
+    ) -> (Arc<ScanScheduler>, u32) {
+        if let Some(base_id) = base_id {
+            let scheduler = match &self.base_schedulers {
+                Some(cache) => cache.get_or_create(base_id, object_store.clone()),
+                None => ScanScheduler::new(
+                    object_store.clone(),
+                    SchedulerConfig::max_bandwidth(object_store),
+                ),
+            };
+            (scheduler, self.reader_priority.unwrap_or(0))
+        } else if let Some(scheduler) = &self.scan_scheduler {
+            (scheduler.clone(), self.reader_priority.unwrap_or(0))
+        } else {
+            (
+                ScanScheduler::new(
+                    object_store.clone(),
+                    SchedulerConfig::max_bandwidth(object_store),
+                ),
+                0,
+            )
+        }
+    }
+
     pub fn with_row_id(mut self, value: bool) -> Self {
         self.with_row_id = value;
         self

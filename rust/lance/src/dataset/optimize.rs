@@ -166,7 +166,7 @@ pub async fn compact_files_with_planner(
         &scope.stages(),
     )
     .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     let metrics = result?;
     scope.finish();
     Ok(metrics)
@@ -195,7 +195,7 @@ pub async fn execute_compaction_plan_with_output_bases(
     let result =
         runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
             .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 
@@ -242,7 +242,7 @@ pub async fn execute_repack_plan_with_output_bases(
     let result =
         runtime::execute_repack_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
             .await;
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 
@@ -313,7 +313,7 @@ pub async fn commit_compaction_with_outcome(
     )
     .await;
     // If a later repack fails, the earlier rewrite can already be published.
-    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    dataset.set_table(table);
     result
 }
 

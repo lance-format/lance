@@ -26,7 +26,7 @@ use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceColl
 use super::data_source::{FreshTierWatermark, ShardSnapshot};
 use super::planner::{LsmScanPlanner, sort_top_k};
 use super::point_lookup::LsmPointLookupPlanner;
-use super::projection::validate_projection_names;
+use super::projection::{SystemColumns, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
@@ -233,8 +233,7 @@ pub struct LsmScanner {
     search: SearchState<LsmVectorQuery, FullTextSearchQuery>,
 
     // Internal columns
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
 
     // Primary key columns (required for deduplication)
     pk_columns: Vec<String>,
@@ -297,8 +296,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session,
             bounded_count_caller: None,
@@ -375,8 +373,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session: None,
             bounded_count_caller: None,
@@ -512,8 +509,8 @@ impl LsmScanner {
 
     /// Bound candidate fetches from sources shadowed by newer generations.
     /// A finite multiple may underfill the requested limit after stale hits are
-    /// removed. By default FTS limits live hits; vector search uses a multiple
-    /// of 1.0. Values below 1.0 are rejected when the plan is created.
+    /// removed. By default searches refill live hits when stale candidates
+    /// exhaust a source's budget. Values below 1.0 are rejected when planning.
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
         self.overfetch_factor = Some(factor);
         self
@@ -663,9 +660,10 @@ impl LsmScanner {
 
     /// Include `_rowaddr` column in output.
     ///
-    /// The row address is used for ordering within a generation.
+    /// Base rows carry their physical address in the scanned version.
+    /// Rows from SSTables and in-memory generations have no base address.
     pub fn with_row_address(mut self) -> Self {
-        self.with_row_address = true;
+        self.system_columns.row_address = true;
         self
     }
 
@@ -675,7 +673,7 @@ impl LsmScanner {
     /// - 0: Base table
     /// - 1, 2, ...: MemTable generations (higher = newer)
     pub fn with_memtable_gen(mut self) -> Self {
-        self.with_memtable_gen = true;
+        self.system_columns.memtable_gen = true;
         self
     }
 
@@ -748,6 +746,7 @@ impl LsmScanner {
         )
         .with_identity_schema(Arc::clone(&self.identity_schema))
         .with_filter(self.filter.clone())
+        .with_system_columns(self.system_columns)
         .with_refine_factor(nearest.refine_factor);
         if let BaseSource::Table(dataset) = &self.base {
             planner = planner.with_dataset(dataset.clone());
@@ -768,7 +767,6 @@ impl LsmScanner {
         // rows after `apply_limit_offset` skips the first `offset` (mirrors the
         // FTS arm, which folds `offset` into its `k`).
         let per_source_k = nearest.k.saturating_add(self.offset.unwrap_or(0));
-        let overfetch_factor = self.overfetch_factor.unwrap_or(1.0);
         let plan = planner
             .plan_search_with_probe_bounds(
                 &query_fsl,
@@ -776,7 +774,7 @@ impl LsmScanner {
                 nearest.probe_bounds,
                 self.projection.as_deref(),
                 false,
-                overfetch_factor,
+                self.overfetch_factor,
             )
             .await?;
         Ok(self.apply_limit_offset(plan))
@@ -813,7 +811,7 @@ impl LsmScanner {
             super::LsmFtsSearchPlanner::new(collector, self.pk_columns.clone(), base_schema)
                 .with_identity_schema(Arc::clone(&self.identity_schema))
                 .with_filter(self.filter.clone())
-                .with_system_columns(self.with_row_address, self.with_memtable_gen);
+                .with_system_columns(self.system_columns);
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -860,8 +858,8 @@ impl LsmScanner {
         if !is_prefix_count
             && self.pk_columns.len() == 1
             && self.offset.is_none()
-            && !self.with_memtable_gen
-            && !self.with_row_address
+            && !self.system_columns.memtable_gen
+            && !self.system_columns.row_address
             && !self.projection_has_system_columns()
             && let Some(filter) = &self.filter
             && let Ok(pk_field) = base_schema.field_with_name(&self.pk_columns[0])
@@ -931,8 +929,8 @@ impl LsmScanner {
                 self.limit,
                 self.offset,
                 ordering,
-                self.with_memtable_gen,
-                self.with_row_address,
+                self.system_columns.memtable_gen,
+                self.system_columns.row_address,
             )
             .await
     }
@@ -1092,27 +1090,7 @@ impl LsmScanner {
             })
             .collect::<Result<_>>()?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
-        }
-        Ok(contained)
+        super::exec::probe_blocked_keys(&keys, &memberships).await
     }
 
     fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {

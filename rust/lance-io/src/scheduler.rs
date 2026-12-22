@@ -1568,6 +1568,7 @@ impl ScanScheduler {
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
+            has_store_prefix: true,
             block_size,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1610,7 +1611,9 @@ impl ScanScheduler {
     /// ```
     pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
         let reader = self.object_store.open(path).await?;
-        Ok(self.open_reader(reader.into()).with_block_size(0))
+        let mut file = self.open_reader(reader.into()).with_block_size(0);
+        file.has_store_prefix = true;
+        Ok(file)
     }
 
     /// Open a range reader whose physical payloads receive a fallible charge.
@@ -1644,6 +1647,7 @@ impl ScanScheduler {
     pub fn open_reader(self: &Arc<Self>, reader: Arc<dyn Reader>) -> FileScheduler {
         FileScheduler {
             reader,
+            has_store_prefix: false,
             block_size: self.object_store.block_size() as u64,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1923,8 +1927,17 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
-    #[cfg(test)]
-    fn uses_lite_scheduler(&self) -> bool {
+    /// Whether this scheduler uses the lite queue, which cannot admit payload
+    /// reads against a [`PayloadReadBudget`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_io::{object_store::ObjectStore, scheduler::{ScanScheduler, SchedulerConfig}};
+    /// let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
+    /// let scheduler = ScanScheduler::new(Arc::new(ObjectStore::memory()), config);
+    /// assert!(scheduler.uses_lite_scheduler());
+    /// ```
+    pub fn uses_lite_scheduler(&self) -> bool {
         matches!(self.io_queue, IoQueueType::Lite(_))
     }
 }
@@ -1972,6 +1985,7 @@ impl AsRef<[u8]> for ReservedReadBytes {
 #[derive(Clone, Debug)]
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
+    has_store_prefix: bool,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -3129,6 +3143,13 @@ impl FileScheduler {
         &self.reader
     }
 
+    /// Store identity for a file opened by this scheduler. A caller-supplied
+    /// reader may come from a different store, so its store identity is unknown.
+    pub fn store_prefix(&self) -> Option<&str> {
+        self.has_store_prefix
+            .then_some(self.root.object_store.store_prefix.as_str())
+    }
+
     /// Largest single read this scheduler issues; larger requests are split.
     pub fn max_iop_size(&self) -> u64 {
         self.max_iop_size
@@ -3542,8 +3563,10 @@ mod tests {
 
         let obj_store = Arc::new(ObjectStore::local());
 
-        // Write 75MiB of data
-        const DATA_SIZE: u64 = 75 * 1024 * 1024;
+        // Splits depend only on the ratio of request to max IOP size, so a
+        // max IOP size 64 times under the default keeps the file small.
+        const MAX_IOP_SIZE: u64 = 256 * 1024;
+        const DATA_SIZE: u64 = 75 * MAX_IOP_SIZE / 16;
         let mut some_data = vec![0; DATA_SIZE as usize];
         rand::rng().fill_bytes(&mut some_data);
         obj_store.put(&tmp_file, &some_data).await.unwrap();
@@ -3552,10 +3575,12 @@ mod tests {
 
         let scheduler = ScanScheduler::new(obj_store, config);
 
-        let file_scheduler = scheduler
+        let mut file_scheduler = scheduler
             .open_file(&tmp_file, &CachedFileSize::unknown())
             .await
             .unwrap();
+        assert_eq!(file_scheduler.max_iop_size(), *DEFAULT_MAX_IOP_SIZE);
+        file_scheduler.max_iop_size = MAX_IOP_SIZE;
 
         // These 3 requests should be coalesced into a single I/O because they are within 4KiB
         // of each other
@@ -3580,7 +3605,7 @@ mod tests {
         // None of these requests are bigger than the max IOP size but they will be coalesced into
         // one IOP that is bigger and then split back into 2 requests that don't quite align with the original
         // ranges.
-        let chunk_size = *DEFAULT_MAX_IOP_SIZE;
+        let chunk_size = MAX_IOP_SIZE;
         let req = file_scheduler.submit_request(
             vec![
                 10..chunk_size,
@@ -3606,14 +3631,17 @@ mod tests {
         );
         assert_eq!(8, scheduler.stats().iops);
 
+        // Touching reads coalesce into one range of 2.6 max IOPs, split into 3.
+        const READ_SIZE: u64 = 1_000_000 * MAX_IOP_SIZE / (16 * 1024 * 1024);
         let reads = (0..44)
-            .map(|i| i * 1_000_000..(i + 1) * 1_000_000)
+            .map(|i| i * READ_SIZE..(i + 1) * READ_SIZE)
             .collect::<Vec<_>>();
         let req = file_scheduler.submit_request(reads, 0);
         let bytes = req.await.unwrap();
+        let read_size = READ_SIZE as usize;
         for (i, bytes) in bytes.iter().enumerate() {
             assert!(
-                bytes == &some_data[i * 1_000_000..(i + 1) * 1_000_000],
+                bytes == &some_data[i * read_size..(i + 1) * read_size],
                 "data is not the same"
             );
         }
@@ -3844,7 +3872,13 @@ mod tests {
         let store = Arc::new(ObjectStore::memory());
         let path = Path::from("test");
         let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
         let file = scheduler.open_reader(reader.clone());
         for error in [
             file.submit_single(range.clone(), 0).await.unwrap_err(),
@@ -5751,23 +5785,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_store_selects_scheduler() {
-        // A memory:// store should use the standard scheduler when config is None
-        let memory_store = Arc::new(ObjectStore::memory());
-        assert!(!memory_store.prefers_lite_scheduler());
-        let config = SchedulerConfig {
-            io_buffer_size_bytes: 256 * 1024 * 1024,
-            use_lite_scheduler: None,
-        };
-        let scheduler = ScanScheduler::new(memory_store.clone(), config);
-        assert!(!scheduler.uses_lite_scheduler());
+        // Memory reads complete when issued, so memory stores use the lite
+        // scheduler when config is None
+        for uri in ["memory://", "shared-memory://scheduler-selection"] {
+            let (memory_store, _) = ObjectStore::from_uri(uri).await.unwrap();
+            assert!(memory_store.prefers_lite_scheduler());
+            let config = SchedulerConfig {
+                io_buffer_size_bytes: 256 * 1024 * 1024,
+                use_lite_scheduler: None,
+            };
+            let scheduler = ScanScheduler::new(memory_store.clone(), config);
+            assert!(scheduler.uses_lite_scheduler());
 
-        // Explicit Some(true) overrides a memory:// store's preference
-        let config = SchedulerConfig {
-            io_buffer_size_bytes: 256 * 1024 * 1024,
-            use_lite_scheduler: Some(true),
-        };
-        let scheduler = ScanScheduler::new(memory_store, config);
-        assert!(scheduler.uses_lite_scheduler());
+            // Explicit Some(false) overrides a memory store's preference
+            let config = SchedulerConfig {
+                io_buffer_size_bytes: 256 * 1024 * 1024,
+                use_lite_scheduler: Some(false),
+            };
+            let scheduler = ScanScheduler::new(memory_store, config);
+            assert!(!scheduler.uses_lite_scheduler());
+        }
+
+        // A local file:// store keeps the standard scheduler
+        let local_store = Arc::new(ObjectStore::local());
+        assert!(!local_store.prefers_lite_scheduler());
 
         // Only the built-in file provider declares io_uring, and it registers
         // its file+uring:// scheme on Linux alone.
@@ -5808,7 +5849,7 @@ mod tests {
         // Only one request will be allowed in
         let config = SchedulerConfig {
             io_buffer_size_bytes: 1,
-            use_lite_scheduler: None,
+            use_lite_scheduler: Some(false),
         };
         let scan_scheduler = ScanScheduler::new(obj_store.clone(), config);
         let file_scheduler = scan_scheduler
@@ -6244,7 +6285,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(64 * 1024)
+            },
+        );
         let lifecycle = Arc::new(LifecycleCountingStats::default());
         let file = scheduler
             .open_reader(reader)
@@ -6290,7 +6337,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(64 * 1024)
+            },
+        );
         let lifecycle = Arc::new(LifecycleCountingStats::default());
         let file = scheduler
             .open_reader(reader)
@@ -6336,7 +6389,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(0));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(0)
+            },
+        );
         let file = scheduler.open_reader(reader).with_block_size(1);
 
         // Exactly MAX_SYNC_IOP_BYTES -> sync hit.

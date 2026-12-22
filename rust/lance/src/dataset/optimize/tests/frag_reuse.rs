@@ -3329,8 +3329,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     // How the rebase sees the compaction does not matter: an index rebasing
     // past it finds the moves recorded in the latest manifest's reuse index.
     let expected = match (index_type, index_commits_first) {
-        (IndexType::Inverted, true) => RaceOutcome::ConflictThenRejected,
-        (IndexType::Inverted, false) => RaceOutcome::Rejected,
+        (IndexType::Inverted, _) => RaceOutcome::ConflictThenRejected,
         _ => RaceOutcome::Committed,
     };
     let dir = TempStrDir::default();
@@ -3546,7 +3545,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             }
             assert_index_is_used(&latest, "i > 3", "i_idx").await;
         }
-        RaceOutcome::Rejected | RaceOutcome::ConflictThenRejected => {
+        RaceOutcome::ConflictThenRejected => {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
             assert!(error.to_string().contains("i_idx"), "{error}");

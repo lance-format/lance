@@ -7,14 +7,23 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::{Int32Array, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
+use lance_core::ROW_ADDR;
+use lance_core::utils::address::RowAddress;
+use lance_select::RowAddrTreeMap;
 use rstest::rstest;
 
 use super::invariants;
 use super::oracle;
 use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
-use crate::dataset::DeleteBuilder;
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{
+    CommitBuilder, DeleteBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched,
+    WhenNotMatchedBySource,
+};
 use crate::{Dataset, Error};
 
 /// What each ordered pair does today, observed rather than derived, stated
@@ -568,6 +577,269 @@ async fn stale_delete_must_not_remove_a_row_an_overlay_moved_out_of_its_predicat
     );
     assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
     assert_eq!(deleted.num_deleted_rows, 4);
+}
+
+async fn commit_single_cell_overlay(
+    dataset: &Arc<Dataset>,
+    fragment_id: usize,
+    offset: u32,
+    column: &str,
+    value: i32,
+) -> Dataset {
+    let fragment = dataset.get_fragment(fragment_id).unwrap();
+    let overlay_schema = dataset.schema().project(&[column]).unwrap();
+    let mut writer = fragment.write_overlay(&overlay_schema).await.unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(ROW_ADDR, DataType::UInt64, false),
+            ArrowField::new(column, DataType::Int32, column != "a"),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(vec![u64::from(
+                RowAddress::new_from_parts(fragment_id as u32, offset),
+            )])),
+            Arc::new(Int32Array::from(vec![value])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    let group = writer
+        .finish()
+        .await
+        .unwrap()
+        .expect("single-cell overlay must produce a group");
+    let txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::DataOverlay {
+            groups: vec![group],
+        },
+    );
+    CommitBuilder::new(dataset.clone())
+        .execute(txn)
+        .await
+        .unwrap()
+}
+
+fn key_only_batch(keys: Vec<i32>) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            false,
+        )])),
+        vec![Arc::new(Int32Array::from(keys))],
+    )
+    .unwrap()
+}
+
+fn full_fixture_batch(keys: Vec<i32>) -> RecordBatch {
+    let b: Vec<i32> = keys.iter().map(|a| a * 10).collect();
+    let c: Vec<i32> = keys.iter().map(|a| a + 100).collect();
+    let d: Vec<i32> = keys.iter().map(|a| a + 200).collect();
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, true),
+            ArrowField::new("c", DataType::Int32, true),
+            ArrowField::new("d", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(keys)),
+            Arc::new(Int32Array::from(b)),
+            Arc::new(Int32Array::from(c)),
+            Arc::new(Int32Array::from(d)),
+        ],
+    )
+    .unwrap()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DeleteOnlyMergeCase {
+    WhenMatchedDelete,
+    WhenNotMatchedBySourceDelete,
+    WhenMatchedDeleteWithZeroInserts,
+    WholeFragmentFullSelection,
+    WholeFragmentNoAffectedRows,
+    ControlOverlayOnKeptRow,
+}
+
+/// A stale delete-only `merge_insert` (`Operation::Update` with empty
+/// `new_fragments`) must retry when a concurrent `DataOverlay` covers a row it
+/// removes, and must stay compatible when the overlay only covers rows it keeps.
+#[rstest]
+#[case::when_matched_delete(DeleteOnlyMergeCase::WhenMatchedDelete)]
+#[case::when_not_matched_by_source_delete(DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete)]
+#[case::when_matched_delete_zero_inserts(DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts)]
+#[case::whole_fragment_full_selection(DeleteOnlyMergeCase::WholeFragmentFullSelection)]
+#[case::whole_fragment_no_affected_rows(DeleteOnlyMergeCase::WholeFragmentNoAffectedRows)]
+#[case::control_overlay_on_kept_row(DeleteOnlyMergeCase::ControlOverlayOnKeptRow)]
+#[tokio::test]
+async fn stale_delete_only_merge_insert_conflicts_with_concurrent_data_overlay(
+    #[case] kind: DeleteOnlyMergeCase,
+) {
+    let stale = fixture().await;
+
+    let build_job = |dataset: Arc<Dataset>| -> (crate::dataset::MergeInsertJob, RecordBatch) {
+        match kind {
+            DeleteOnlyMergeCase::WhenMatchedDelete => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![1, 2]))
+            }
+            DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete => {
+                let delete_if =
+                    WhenNotMatchedBySource::delete_if(dataset.as_ref(), "c >= 101").unwrap();
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::DoNothing)
+                    .when_not_matched(WhenNotMatched::DoNothing)
+                    .when_not_matched_by_source(delete_if);
+                (builder.try_build().unwrap(), key_only_batch(vec![0]))
+            }
+            DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::InsertAll);
+                (builder.try_build().unwrap(), full_fixture_batch(vec![1, 2]))
+            }
+            DeleteOnlyMergeCase::WholeFragmentFullSelection
+            | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![0, 1, 2]))
+            }
+            DeleteOnlyMergeCase::ControlOverlayOnKeptRow => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![1]))
+            }
+        }
+    };
+
+    // Stage the delete-only merge_insert at the stale read version.
+    let (staged_job, staged_source) = build_job(stale.clone());
+    let staged = staged_job
+        .execute_uncommitted_batches(vec![staged_source])
+        .await
+        .unwrap();
+    let Operation::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments,
+        ..
+    } = &staged.transaction.operation
+    else {
+        panic!(
+            "expected delete-only merge_insert to stage Operation::Update, got {:?}",
+            staged.transaction.operation
+        );
+    };
+    assert!(
+        new_fragments.is_empty(),
+        "test requires a delete-only Update with empty new_fragments"
+    );
+    if matches!(
+        kind,
+        DeleteOnlyMergeCase::WholeFragmentFullSelection
+            | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows
+    ) {
+        assert_eq!(removed_fragment_ids, &vec![0]);
+        assert!(updated_fragments.is_empty());
+    }
+
+    // Commit a concurrent DataOverlay on fragment 0, offset 2 (originally a=2, c=102).
+    match kind {
+        DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete
+        | DeleteOnlyMergeCase::ControlOverlayOnKeptRow => {
+            commit_single_cell_overlay(&stale, 0, 2, "c", OVERLAY_VALUE).await;
+        }
+        DeleteOnlyMergeCase::WhenMatchedDelete
+        | DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts
+        | DeleteOnlyMergeCase::WholeFragmentFullSelection
+        | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+            commit_single_cell_overlay(&stale, 0, 2, "a", 99).await;
+        }
+    }
+
+    // Committing the staged transaction directly must conflict on overlaid
+    // removed rows and land without conflict when the overlay only covers kept rows.
+    let mut commit_builder = CommitBuilder::new(stale.clone()).with_max_retries(0);
+    match kind {
+        DeleteOnlyMergeCase::WholeFragmentFullSelection => {
+            let mut full = RowAddrTreeMap::new();
+            full.insert_fragment(0);
+            commit_builder = commit_builder.with_affected_rows(full);
+        }
+        DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {}
+        _ => {
+            commit_builder =
+                commit_builder.with_affected_rows(staged.affected_rows.clone().unwrap());
+        }
+    }
+    let staged_commit = commit_builder.execute(staged.transaction).await;
+
+    if matches!(kind, DeleteOnlyMergeCase::ControlOverlayOnKeptRow) {
+        let committed = staged_commit
+            .expect("delete-only merge_insert must land over an overlay on a kept row");
+        let after = committed.scan().try_into_batch().await.unwrap();
+        assert_eq!(int_column(&after, "a"), vec![0, 2, 3, 4, 5]);
+        assert_eq!(
+            int_column(&after, "c"),
+            vec![100, OVERLAY_VALUE, 103, 104, 105]
+        );
+        return;
+    }
+
+    let err = staged_commit.expect_err(
+        "stale delete-only merge_insert must conflict instead of deleting an overlaid row",
+    );
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "expected RetryableCommitConflict, got {err:?}"
+    );
+    assert!(err.to_string().contains("DataOverlay"), "{err}");
+
+    // Now run the same merge_insert end to end from the stale handle: it must
+    // retry against the overlaid version and preserve the overlaid row.
+    let (retry_job, retry_source) = build_job(stale.clone());
+    let (merged, stats) = retry_job.execute_batches(vec![retry_source]).await.unwrap();
+    assert!(
+        stats.num_attempts >= 2,
+        "expected merge_insert to retry on conflict, got {} attempt(s)",
+        stats.num_attempts
+    );
+    let after = merged.scan().try_into_batch().await.unwrap();
+    let mut keys = int_column(&after, "a");
+    keys.sort_unstable();
+    match kind {
+        DeleteOnlyMergeCase::WhenMatchedDelete => {
+            assert_eq!(keys, vec![0, 3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 1);
+        }
+        DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete => {
+            assert_eq!(int_column(&after, "a"), vec![0, 2]);
+            assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
+            assert_eq!(stats.num_deleted_rows, 4);
+        }
+        DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts => {
+            assert_eq!(keys, vec![0, 2, 3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 1);
+            assert_eq!(stats.num_inserted_rows, 1);
+        }
+        DeleteOnlyMergeCase::WholeFragmentFullSelection
+        | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+            assert_eq!(keys, vec![3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 2);
+        }
+        DeleteOnlyMergeCase::ControlOverlayOnKeptRow => unreachable!(),
+    }
 }
 
 /// A `Delete` must not reinstate a data file a concurrent `Project` pruned.

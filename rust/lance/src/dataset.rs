@@ -653,11 +653,23 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
-        // Drop any cached live index references tied to the previous snapshot.
+        self.reset_snapshot_caches();
+        self.staged_indices = None;
+    }
+
+    /// Adopt the snapshot `table` was advanced to, dropping state derived from
+    /// the previous one.
+    pub(crate) fn set_table(&mut self, table: Table) {
+        (self.table_state, self.manifest, self.refs) = table.into_parts();
+        self.reset_snapshot_caches();
+    }
+
+    /// Drop cached live index references, full-text coverage proofs and the
+    /// filter schema, which all describe a single snapshot.
+    fn reset_snapshot_caches(&mut self) {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
-        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.

@@ -44,6 +44,7 @@ use dataset::cleanup::{
     ExpireVersionsPlan, ExpireVersionsStats,
 };
 use dataset::io_stats::IoStats;
+use dataset::manifest_info::{ManifestInfo, ManifestWriterVersion};
 use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
     PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyPackEvacuationMetrics,
@@ -91,6 +92,7 @@ pub(crate) mod rowids;
 pub(crate) mod scanner;
 pub(crate) mod schema;
 pub(crate) mod session;
+pub(crate) mod stats;
 pub(crate) mod storage_options;
 pub(crate) mod tracing;
 pub(crate) mod transaction;
@@ -293,8 +295,11 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scanner>()?;
     m.add_class::<scanner::PyAggregateSplitPlan>()?;
     m.add_class::<Dataset>()?;
+    m.add_class::<fts::PyCheckedIndexedBm25>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;
+    m.add_class::<ManifestWriterVersion>()?;
+    m.add_class::<ManifestInfo>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
     m.add_class::<FragmentAddColumnsCleanup>()?;
@@ -320,6 +325,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LancePageMetadata>()?;
     m.add_class::<LanceBufferDescriptor>()?;
     m.add_class::<BFloat16>()?;
+    m.add_class::<stats::Statistics>()?;
+    m.add_class::<stats::StatisticsAccumulator>()?;
     m.add_class::<CleanupStats>()?;
     m.add_class::<ExpireVersionsStats>()?;
     m.add_class::<ExpireVersionsPlan>()?;

@@ -13,6 +13,7 @@ import time
 import warnings
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import (
@@ -96,6 +97,7 @@ from .lance import (
     ExpireVersionsStats,
     IOStats,
     LanceSchema,
+    ManifestInfo,
     ScanStatistics,
     _Dataset,
     _write_dataset,
@@ -103,7 +105,7 @@ from .lance import (
 )
 from .lance import __version__ as __version__
 from .lance import _Session as Session
-from .query import DocumentGranularity, FullTextQuery, MinHashQuery
+from .query import CheckedIndexedBm25, DocumentGranularity, FullTextQuery, MinHashQuery
 from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
@@ -585,14 +587,38 @@ class LanceDataset(pa.dataset.Dataset):
         """Returns index information for all indices in the dataset."""
         return self._ds.describe_indices()
 
-    def remap_row_addrs(self, addrs: "pa.Array") -> "Optional[pa.Array]":
+    def remap_row_addrs(
+        self, addrs: Union[List[int], pa.Array, pa.ChunkedArray]
+    ) -> Optional[pa.Array]:
         """Remap row addresses across compactions still recorded in the
         fragment-reuse index. Rows a compaction dropped become null. The index
         retains only recent rounds (older ones are pruned as index remap catches
         up), so remap promptly: an address whose round was pruned is returned
         unchanged, not remapped. Returns ``None`` when there is no fragment-reuse
         index.
+
+        Pass a list of integers or an Arrow integer array, including a chunked
+        column. Addresses must fit in uint64. Arrow nulls remain null.
         """
+        if isinstance(addrs, list):
+            # Arrow can silently truncate floats when given an explicit integer type.
+            if any(
+                isinstance(addr, bool) or not isinstance(addr, Integral)
+                for addr in addrs
+            ):
+                raise TypeError("Row addresses must be integers")
+            try:
+                addrs = pa.array(addrs, type=pa.uint64())
+            except OverflowError as exc:
+                raise ValueError("Row addresses must fit in uint64") from exc
+        elif isinstance(addrs, (pa.Array, pa.ChunkedArray)) and pa.types.is_integer(
+            addrs.type
+        ):
+            if isinstance(addrs, pa.ChunkedArray):
+                addrs = addrs.combine_chunks()
+            addrs = addrs.cast(pa.uint64())
+        else:
+            raise TypeError("Expected a list of integers or an Arrow integer array")
         return self._ds.remap_row_addrs(addrs)
 
     def index_scan_statistics(
@@ -1409,6 +1435,93 @@ class LanceDataset(pa.dataset.Dataset):
         if not isinstance(query, FullTextQuery):
             raise TypeError("query must be a FullTextQuery")
         return self._ds.fts_global_statistics(query.inner, index_name=index_name)
+
+    def checked_indexed_bm25(
+        self,
+        query: FullTextQuery,
+        *,
+        index_name: str,
+        statistics: bytes,
+        expected_snapshot_identity: str,
+        max_import_bytes: int = 64 * 1024 * 1024,
+    ) -> CheckedIndexedBm25:
+        """Import trusted global statistics for assigned indexed FTS retrieval.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            Original exact, unboosted row-level MatchQuery over a top-level
+            UTF8 text field. Phrase, fuzzy, prefix and compound queries are
+            unsupported; query settings are never silently rewritten.
+        index_name : str
+            Explicit logical inverted index used by the producer.
+        statistics : bytes
+            Opaque bytes from ``fts_global_statistics`` for the same query and
+            pinned committed index corpus, excluding unindexed rows.
+        expected_snapshot_identity : str
+            Trusted immutable snapshot identity. Must match this handle;
+            historical snapshots without an identity are rejected.
+        max_import_bytes : int, default 67108864
+            Positive native import budget. Encoded size is checked before
+            copying bytes. This is not a bound on total heap or candidate size.
+
+        Returns
+        -------
+        lance.query.CheckedIndexedBm25
+            Immutable, process-local context retaining the pinned native Dataset
+            and prepared scorer. Later checkout of this handle cannot retarget it.
+
+        Notes
+        -----
+        V1 checks structure, supported profile and committed corpus metadata.
+        It does not authenticate the producer query, analyzer, immutable producer
+        snapshot or numerical truth of statistics. The expected identity binds
+        the worker handle to trusted caller context; it does not authenticate
+        the bytes. Retain the original query, URI, version, identity and payload
+        together and distribute them through trusted transport. The protobuf
+        encoding is not a stable public Python contract.
+
+        Statistics export requires access to the whole named committed corpus.
+        This API provides local retrieval, without scheduling or unindexed-tail
+        completion. See the context's search method for ranking/limit semantics.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> from lance.query import MatchQuery
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"text": ["apple banana", "banana"]}), tmp
+        ...     )
+        ...     ds.create_scalar_index("text", "INVERTED", name="text_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     query = MatchQuery("banana", "text")
+        ...     identity = pinned.snapshot_identity
+        ...     assert identity is not None
+        ...     payload = pinned.fts_global_statistics(query, index_name="text_idx")
+        ...     context = pinned.checked_indexed_bm25(
+        ...         query, index_name="text_idx", statistics=payload,
+        ...         expected_snapshot_identity=identity,
+        ...     )
+        ...     batch = context.search_indexed_segments(context.segment_order)
+        ...     rows = pinned.take_row_ids(
+        ...         batch["row_id"], columns=["text"], missing_row_policy="error"
+        ...     )
+        ...     assert rows.num_rows == batch.num_rows == 2
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError("query must be a FullTextQuery")
+        return CheckedIndexedBm25._from_native(
+            self._ds.checked_indexed_bm25(
+                query.inner,
+                index_name=index_name,
+                statistics=statistics,
+                expected_snapshot_identity=expected_snapshot_identity,
+                max_import_bytes=max_import_bytes,
+            )
+        )
 
     def get_row_addresses(
         self, row_ids: Union[List[int], pa.Array, pa.ChunkedArray]
@@ -3641,6 +3754,53 @@ class LanceDataset(pa.dataset.Dataset):
         value = self._ds.uuid()
         return UUID(value) if value is not None else None
 
+    def manifest_info(self) -> ManifestInfo:
+        """Return structured fields from the opened manifest.
+
+        The snapshot already in memory supplies these fields. The schema,
+        fragments, and table UUID are not included; use :attr:`uuid` for the
+        UUID.
+
+        ``writer_version`` is ``None`` when the manifest was written before
+        that field existed. Physical row counts from those older writers are
+        not trustworthy.
+
+        ``uses_fragment_tree`` follows reader feature flag bit 12. That bit
+        means fragment records live in the manifest fragment tree and the
+        fragments list is empty. This runtime keeps the flag only. It does
+        not keep the tree, so the other fields still describe the opened
+        snapshot.
+
+        ``index_section`` is the file position of the index metadata, or
+        ``None`` when this snapshot has no index section. ``max_fragment_id``
+        is the highest fragment id allocated so far, or ``None`` when no id
+        has been allocated. ``next_row_id`` is the next stable row id to
+        allocate, and is zero when stable row ids are off.
+
+        Returns
+        -------
+        ManifestInfo
+            Writer version, reader and writer feature flags, fragment and row
+            id high-water marks, index section position, and
+            ``uses_fragment_tree``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2]}), "memory://manifest-info"
+        ... )
+        >>> info = ds.manifest_info()
+        >>> info.writer_version.library
+        'lance'
+        >>> info.index_section is None
+        True
+        >>> info.uses_fragment_tree
+        False
+        """
+        return self._ds.manifest_info()
+
     @property
     def version(self) -> int:
         """
@@ -4440,7 +4600,7 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid: Optional[str] = None,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
-        document_granularity: DocumentGranularity = DocumentGranularity.ROW,
+        document_granularity: Optional[DocumentGranularity] = None,
         covering_columns: Optional[list[str]] = None,
         commit_message: Optional[str] = None,
         **kwargs: Any,
@@ -4579,10 +4739,12 @@ class LanceDataset(pa.dataset.Dataset):
             that projects these columns can read them from the index. For example,
             use ``covering_columns=["id", "tenant"]`` to carry both fields.
             The default and an empty list create an ordinary FTS index.
-        document_granularity: DocumentGranularity, default ROW
+        document_granularity: DocumentGranularity, optional
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all
             selected text in one dataset row as one document. ``LIST_ELEMENT``
             treats each element of the deepest list on ``column`` as one document.
+            If unset, uses the ``document_granularity`` parameter of an
+            ``IndexConfig``, or ``ROW`` when there is none.
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
@@ -4720,13 +4882,14 @@ class LanceDataset(pa.dataset.Dataset):
         ``MaterializeIndex`` operator.
 
         """
-        if not isinstance(document_granularity, DocumentGranularity):
-            raise TypeError(
-                "document_granularity must be a lance.query.DocumentGranularity"
-            )
+        if document_granularity is not None:
+            if not isinstance(document_granularity, DocumentGranularity):
+                raise TypeError(
+                    "document_granularity must be a lance.query.DocumentGranularity"
+                )
+            kwargs["document_granularity"] = document_granularity.value
         if covering_columns is not None:
             kwargs["covering_columns"] = covering_columns
-        kwargs["document_granularity"] = document_granularity.value
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
@@ -6536,6 +6699,8 @@ class LanceDataset(pa.dataset.Dataset):
         target_path: str | Path,
         reference: int | str | Tuple[Optional[str], Optional[int]],
         storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
         **kwargs,
     ) -> "LanceDataset":
         """
@@ -6557,11 +6722,26 @@ class LanceDataset(pa.dataset.Dataset):
         storage_options : dict, optional
             Object store configuration for the destination dataset. If omitted,
             the source dataset's storage options are used.
+        resume : bool, default False
+            Reuse completed file copies when retrying the same source snapshot
+            and destination. Pass True on both the first attempt and the retry.
+            Requires a native local destination and a source with a persisted
+            transaction identity and no managed blobs or external bases.
+            Retrying without this option discards saved progress.
 
         Returns
         -------
         LanceDataset
             The deep-cloned dataset.
+
+        Examples
+        --------
+        To retry an interrupted copy, repeat the call with the same version:
+
+        .. code-block:: python
+
+            snapshot = source.version
+            cloned = source.deep_clone("/local/copy.lance", snapshot, resume=True)
         """
         if isinstance(target_path, Path):
             target_uri = os.fspath(target_path)
@@ -6570,7 +6750,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         if storage_options is None:
             storage_options = self._storage_options
-        self._ds.deep_clone(target_uri, reference, storage_options)
+        self._ds.deep_clone(target_uri, reference, storage_options, resume=resume)
 
         return LanceDataset(target_uri, storage_options=storage_options, **kwargs)
 
@@ -7501,13 +7681,15 @@ def write_dataset(
         participates in the rotation as the first slot; when False, only the
         registered bases are used. Cannot be combined with ``target_bases``.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base. These
-        are not persisted to the manifest. These take precedence over
-        ``base_<id>.<key>`` entries in ``storage_options``. When a base has no
-        explicit entry here, the top-level ``storage_options`` is used as a
-        fallback.
+        Runtime-only object store parameters keyed by base path URI or URI
+        prefix. Each key is a URI (e.g., "s3://bucket/path") and each value is
+        a dict of storage options (credentials, endpoint, etc.) for the bases
+        it matches; the most specific match applies. These are not persisted to
+        the manifest. These take precedence over ``base_<id>.<key>`` entries in
+        ``storage_options``. When no entry matches a base, the top-level
+        ``storage_options`` is used as a fallback. When writing to a
+        LanceDataset without ``storage_options``, each base uses the options
+        the dataset reads it with.
     external_blob_mode: {"reference", "ingest"}, default "reference"
         How external blob URIs are handled on write.
 
@@ -7606,7 +7788,7 @@ def write_dataset(
         if data_obj.num_rows > 1:
             partition_size = -(-data_obj.num_rows // n_jobs)
             partition_readers = [
-                data_obj.slice(offset, partition_size).to_reader()
+                _coerce_reader(data_obj.slice(offset, partition_size))
                 for offset in range(0, data_obj.num_rows, partition_size)
             ]
 

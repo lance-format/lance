@@ -445,26 +445,37 @@ pub async fn remap_row_ids_preserving_layout_async(
             Error::invalid_input(format!("row-ID column {row_id_idx} must have type UInt64"))
         })?;
     let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
-    let mut translated = Vec::with_capacity(ids.len());
-    for start in (0..ids.len()).step_by(BATCH_SIZE) {
-        let end = (start + BATCH_SIZE).min(ids.len());
-        let inputs: Vec<_> = (start..end)
-            .map(|position| {
-                if ids.is_null(position) {
-                    tombstone
-                } else {
-                    ids.value(position)
-                }
-            })
-            .collect();
-        let mapped = remap_row_ids_async(remapper, &inputs).await?;
-        translated.extend(mapped.into_iter().enumerate().map(|(offset, id)| {
-            if ids.is_null(start + offset) {
-                tombstone
-            } else {
-                id.unwrap_or(tombstone)
+    let values = ids.values().as_ref();
+    let mut translated = Vec::with_capacity(values.len());
+    match ids.nulls().filter(|nulls| nulls.null_count() != 0) {
+        None => {
+            for chunk in values.chunks(BATCH_SIZE) {
+                let mapped = remap_row_ids_async(remapper, chunk).await?;
+                translated.extend(mapped.into_iter().map(|id| id.unwrap_or(tombstone)));
             }
-        }));
+        }
+        Some(nulls) => {
+            let mut inputs = Vec::with_capacity(BATCH_SIZE.min(values.len()));
+            for start in (0..values.len()).step_by(BATCH_SIZE) {
+                let end = (start + BATCH_SIZE).min(values.len());
+                inputs.clear();
+                inputs.extend((start..end).map(|position| {
+                    if nulls.is_null(position) {
+                        tombstone
+                    } else {
+                        values[position]
+                    }
+                }));
+                let mapped = remap_row_ids_async(remapper, &inputs).await?;
+                translated.extend(mapped.into_iter().enumerate().map(|(offset, id)| {
+                    if nulls.is_null(start + offset) {
+                        tombstone
+                    } else {
+                        id.unwrap_or(tombstone)
+                    }
+                }));
+            }
+        }
     }
     let mut columns = batch.columns().to_vec();
     columns[row_id_idx] = Arc::new(UInt64Array::from(translated));
@@ -792,6 +803,177 @@ mod tests {
                 remapper.remap_row_id(lance_core::utils::address::RowAddress::TOMBSTONE_ROW),
                 None
             );
+        });
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingRemapper {
+        chunk_sizes: std::sync::Mutex<Vec<usize>>,
+        remap_tombstone_to: Option<u64>,
+    }
+
+    #[async_trait]
+    impl BatchRowIdRemapper for RecordingRemapper {
+        async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            self.chunk_sizes.lock().unwrap().push(ids.len());
+            let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+            Ok(ids
+                .iter()
+                .map(|&id| {
+                    if id == tombstone {
+                        self.remap_tombstone_to
+                    } else if id % 10 == 3 {
+                        None
+                    } else {
+                        Some(id.wrapping_add(100))
+                    }
+                })
+                .collect())
+        }
+    }
+
+    fn id_batch(array: UInt64Array) -> RecordBatch {
+        RecordBatch::try_from_iter([("id", Arc::new(array) as arrow_array::ArrayRef)]).unwrap()
+    }
+
+    #[test]
+    fn preserving_layout_zero_nulls_and_all_valid_null_buffer() {
+        block_on(async {
+            let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+            let len = BATCH_SIZE * 2 + 7;
+            let raw: Vec<u64> = (0..len as u64).collect();
+            let expected: Vec<u64> = raw
+                .iter()
+                .map(|&id| if id % 10 == 3 { tombstone } else { id + 100 })
+                .collect();
+
+            // Case 1: None null buffer.
+            let rec = RecordingRemapper::default();
+            let arr = UInt64Array::from(raw.clone());
+            assert!(arr.nulls().is_none());
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(arr), 0)
+                .await
+                .unwrap();
+            let out_ids = out.column(0).as_primitive::<UInt64Type>();
+            assert_eq!(out_ids.values().as_ref(), expected.as_slice());
+            assert_eq!(
+                *rec.chunk_sizes.lock().unwrap(),
+                vec![BATCH_SIZE, BATCH_SIZE, 7]
+            );
+
+            // Case 2: Some(NullBuffer) with null_count() == 0 (sliced away the trailing null).
+            let rec = RecordingRemapper::default();
+            let arr =
+                UInt64Array::from_iter(raw.into_iter().map(Some).chain(std::iter::once(None)))
+                    .slice(0, len);
+            assert!(arr.nulls().is_some());
+            assert_eq!(arr.null_count(), 0);
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(arr), 0)
+                .await
+                .unwrap();
+            let out_ids = out.column(0).as_primitive::<UInt64Type>();
+            assert_eq!(out_ids.values().as_ref(), expected.as_slice());
+            assert_eq!(
+                *rec.chunk_sizes.lock().unwrap(),
+                vec![BATCH_SIZE, BATCH_SIZE, 7]
+            );
+        });
+    }
+
+    #[test]
+    fn preserving_layout_partial_nulls_keep_tombstone_even_if_remapper_maps_it() {
+        block_on(async {
+            let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+            let len = BATCH_SIZE * 2 + 5;
+            let arr = UInt64Array::from_iter(
+                (0..len as u64).map(|id| if id % 7 == 0 { None } else { Some(id) }),
+            );
+            let expected: Vec<u64> = (0..len as u64)
+                .map(|id| {
+                    if id % 7 == 0 || id % 10 == 3 {
+                        tombstone
+                    } else {
+                        id + 100
+                    }
+                })
+                .collect();
+
+            let rec = RecordingRemapper {
+                remap_tombstone_to: Some(42),
+                ..Default::default()
+            };
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(arr), 0)
+                .await
+                .unwrap();
+            let out_ids = out.column(0).as_primitive::<UInt64Type>();
+            assert_eq!(out_ids.values().as_ref(), expected.as_slice());
+            assert_eq!(
+                *rec.chunk_sizes.lock().unwrap(),
+                vec![BATCH_SIZE, BATCH_SIZE, 5]
+            );
+        });
+    }
+
+    #[test]
+    fn preserving_layout_empty_array() {
+        block_on(async {
+            let rec = RecordingRemapper::default();
+            let arr = UInt64Array::from(Vec::<u64>::new());
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(arr), 0)
+                .await
+                .unwrap();
+            assert_eq!(out.num_rows(), 0);
+            assert!(rec.chunk_sizes.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn preserving_layout_sliced_arrays_with_and_without_nulls() {
+        block_on(async {
+            let tombstone = lance_core::utils::address::RowAddress::TOMBSTONE_ROW;
+
+            // Without nulls.
+            let full = UInt64Array::from_iter_values(0..20u64);
+            let sliced = full.slice(5, 8);
+            let rec = RecordingRemapper::default();
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(sliced), 0)
+                .await
+                .unwrap();
+            let expected: Vec<u64> = (5..13u64)
+                .map(|id| if id % 10 == 3 { tombstone } else { id + 100 })
+                .collect();
+            assert_eq!(
+                out.column(0).as_primitive::<UInt64Type>().values().as_ref(),
+                expected.as_slice()
+            );
+            assert_eq!(*rec.chunk_sizes.lock().unwrap(), vec![8]);
+
+            // With nulls and a remapper that turns TOMBSTONE_ROW into Some(42).
+            let full_nulls = UInt64Array::from_iter(
+                (0..20u64).map(|id| if id % 4 == 0 { None } else { Some(id) }),
+            );
+            let sliced_nulls = full_nulls.slice(6, 9);
+            let rec = RecordingRemapper {
+                remap_tombstone_to: Some(42),
+                ..Default::default()
+            };
+            let (out, _) = remap_row_ids_preserving_layout_async(&rec, id_batch(sliced_nulls), 0)
+                .await
+                .unwrap();
+            let expected_nulls: Vec<u64> = (6..15u64)
+                .map(|id| {
+                    if id % 4 == 0 || id % 10 == 3 {
+                        tombstone
+                    } else {
+                        id + 100
+                    }
+                })
+                .collect();
+            assert_eq!(
+                out.column(0).as_primitive::<UInt64Type>().values().as_ref(),
+                expected_nulls.as_slice()
+            );
+            assert_eq!(*rec.chunk_sizes.lock().unwrap(), vec![9]);
         });
     }
 }

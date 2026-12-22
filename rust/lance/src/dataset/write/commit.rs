@@ -14,6 +14,7 @@ use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::dataset::refs::{BranchReservation, Branches};
+use crate::index::vector::ivf::PrevalidatedVectorContracts;
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -29,6 +30,7 @@ pub struct CommitBuilder<'a> {
     dataset: Option<Arc<Dataset>>,
     session: Option<Arc<Session>>,
     local_built_indices: Vec<IndexMetadata>,
+    prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
 }
 
 pub use lance_table_runtime::commit::{
@@ -43,12 +45,14 @@ impl<'a> CommitBuilder<'a> {
                 dataset: Some(dataset),
                 session: None,
                 local_built_indices: Vec::new(),
+                prevalidated_vector_contracts: None,
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
                 dataset: None,
                 session: None,
                 local_built_indices: Vec::new(),
+                prevalidated_vector_contracts: None,
             },
         }
     }
@@ -121,6 +125,14 @@ impl<'a> CommitBuilder<'a> {
 
     pub(crate) fn with_exact_storage_format(mut self, storage_format: ConcreteFileVersion) -> Self {
         self.inner = self.inner.with_exact_storage_format(storage_format);
+        self
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.inner = self.inner.with_pending_data_uploads(pending);
         self
     }
 
@@ -489,6 +501,14 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_prevalidated_vector_contracts(
+        mut self,
+        contracts: PrevalidatedVectorContracts,
+    ) -> Self {
+        self.prevalidated_vector_contracts = Some(contracts);
+        self
+    }
+
     /// Publish a transaction decided against the current table, re-running the
     /// callback on the advanced version when a pinned decision hits a
     /// concurrent commit within the attempt budget.
@@ -541,6 +561,7 @@ impl<'a> CommitBuilder<'a> {
             dataset: Some(dataset),
             session: self.session.clone(),
             local_built_indices: self.local_built_indices.clone(),
+            prevalidated_vector_contracts: self.prevalidated_vector_contracts.clone(),
         }
     }
 
@@ -597,7 +618,8 @@ impl<'a> CommitBuilder<'a> {
             LanceCommitHook::new(session.clone())
                 .with_read_dataset(self.dataset, read_version)
                 .with_initial_history_lock(lock)
-                .with_local_built_indices(self.local_built_indices),
+                .with_local_built_indices(self.local_built_indices)
+                .with_prevalidated_vector_contracts(self.prevalidated_vector_contracts),
         );
         let inner = self
             .inner

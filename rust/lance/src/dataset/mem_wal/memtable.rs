@@ -10,8 +10,12 @@ pub mod scanner;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_array::{Array, RecordBatch, RecordBatchIterator};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::r#struct::StructArrayExt;
 use lance_core::datatypes::Schema;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
@@ -173,6 +177,41 @@ pub fn pk_bloom_filter_bytes() -> usize {
             .map(|f| f.estimated_memory_size())
             .unwrap_or(0)
     })
+}
+
+/// Make every child of a null struct null too, at any struct depth.
+///
+/// Arrow lets a null struct hide valid child values, and a filter on a nested
+/// field reads the child array alone, so it would match the hidden values. A
+/// Lance file does not store them; dropping them here gives a row the same
+/// field values before and after its flush.
+fn push_struct_nulls_down(batch: RecordBatch) -> Result<RecordBatch> {
+    fn push_down(array: &ArrayRef) -> Result<ArrayRef> {
+        let Some(array) = array.as_struct_opt().filter(|s| s.num_columns() > 0) else {
+            return Ok(array.clone());
+        };
+        let (fields, children, nulls) = array.pushdown_nulls()?.into_parts();
+        let children = children.iter().map(push_down).collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(StructArray::try_new(fields, children, nulls)?))
+    }
+
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Struct(_)))
+    {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(push_down)
+        .collect::<Result<Vec<_>>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
 }
 
 impl MemTable {
@@ -491,6 +530,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let batch = push_struct_nulls_down(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Row offset is the current row count (before adding this batch)
@@ -542,6 +582,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let batch = push_struct_nulls_down(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Update bloom filter with primary keys
@@ -594,6 +635,10 @@ impl MemTable {
                 return Err(Error::invalid_input(format!("Batch {} is empty", i)));
             }
         }
+        let batches = batches
+            .into_iter()
+            .map(push_struct_nulls_down)
+            .collect::<Result<Vec<_>>>()?;
         let reservation = self.reserve_dictionary_values(&batches)?;
 
         // Update bloom filter for all batches

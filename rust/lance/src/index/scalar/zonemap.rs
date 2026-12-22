@@ -720,11 +720,15 @@ pub(in crate::index) async fn build_segment_with_seeds(
 /// Rebuild if older addresses still in the file can translate into the newly
 /// scanned fragments. The manifest coverage may already have withdrawn those
 /// old fragments after a column rewrite.
-pub(in crate::index) async fn refresh_overlaps_remapped_zones(
+pub(in crate::index) fn refresh_overlaps_remapped_zones(
     index: &dyn ScalarIndex,
     reuse: &CompactFragReuseIndex,
     refreshed: &RoaringBitmap,
 ) -> Result<bool> {
+    let index = index
+        .as_any()
+        .downcast_ref::<ZoneMapIndex>()
+        .ok_or_else(|| Error::internal("ZoneMap refresh requires a ZoneMap segment"))?;
     let mut sources = refreshed.clone();
     // Walk backwards through compaction so this also finds sources that
     // reached a refreshed fragment through more than one rewrite.
@@ -741,11 +745,9 @@ pub(in crate::index) async fn refresh_overlaps_remapped_zones(
         }
     }
     sources -= refreshed;
-    Ok(!sources.is_empty()
-        && !index
-            .calculate_included_frags()
-            .await?
-            .is_disjoint(&sources))
+    // Both sets must stay in the stored address domain. Included fragments
+    // are already translated through FRI and would miss these old sources.
+    Ok(!sources.is_empty() && !index.stored_fragment_ids()?.is_disjoint(&sources))
 }
 
 /// Append `unindexed` fragments to the ZoneMap segment `reference_index`,

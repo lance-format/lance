@@ -496,6 +496,27 @@ impl DatasetBuilder {
         })
     }
 
+    /// Bind a QN cursor before loading the dataset's manifest body.
+    /// This also supports a pinned version whose token identity is checked
+    /// by the caller after admission.
+    #[doc(hidden)]
+    pub async fn load_admitted_fts_query_snapshot(
+        self,
+        memory: Arc<FtsSearchMemory>,
+    ) -> Result<AdmittedFtsDataset> {
+        let session = self
+            .session
+            .unwrap_or_else(|| Arc::new(Session::new(0, 0, Default::default())));
+        let table = self
+            .table
+            .load_admitted_fts_query_snapshot(session.table_session.clone(), None, memory.as_ref())
+            .await?;
+        Ok(AdmittedFtsDataset {
+            dataset: Dataset::from_table(table, session),
+            memory,
+        })
+    }
+
     /// Open a snapshot using an already resolved store and commit handler.
     #[allow(clippy::too_many_arguments)]
     pub async fn load_by_uri(

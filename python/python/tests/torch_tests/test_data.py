@@ -28,6 +28,32 @@ from lance.torch.data import (  # noqa: E402
 )
 
 
+@pytest.mark.parametrize("columns", [None, ["b", "a"]])
+def test_loader_schema_lookups(tmp_path, monkeypatch, columns):
+    table = pa.table({"a": [1, 2], "b": [3, 4]}).replace_schema_metadata(
+        {"version": "one"}
+    )
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    schema_getter = type(dataset).schema.fget
+    lookups = 0
+
+    def get_schema(dataset):
+        nonlocal lookups
+        lookups += 1
+        return schema_getter(dataset)
+
+    monkeypatch.setattr(type(dataset), "schema", property(get_schema))
+    loader = LanceDataset(dataset, batch_size=2, columns=columns, to_tensor_fn=None)
+    assert lookups == 1
+    expected = table.select(columns) if columns else table
+    assert loader.schema.equals(expected.schema, check_metadata=True)
+    assert lookups == 2
+    assert pa.Table.from_batches(list(loader)).equals(expected)
+
+    dataset.update_schema_metadata({"version": "two"})
+    assert loader.schema.metadata[b"version"] == b"two"
+
+
 @pytest.mark.parametrize("arange", [np.arange, torch.arange], ids=["numpy", "torch"])
 def test_tensor_dataset_batches_one_dimensional_input(arange):
     dataset = TensorDataset(arange(5), batch_size=2)
@@ -1461,6 +1487,18 @@ def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):
     assert [r["id"] for r in rows] == [1, 2, 3], (
         "Worker reopened dataset without dataset_options (got version 2 data)"
     )
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_loader_shards_only_saved_filter(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=5)
+    view = lance.dataset(uri, default_scan_options={"filter": "id >= 7"})
+    batches = LanceDataset(
+        view, batch_size=2, columns=["id"], shard_granularity=granularity
+    )
+    rows = [row for batch in batches for row in batch.tolist()]
+    assert rows == [7, 8, 9, 10, 11]
 
 
 @pytest.mark.parametrize("samples", [0, 3, 12])

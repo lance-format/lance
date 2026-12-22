@@ -527,6 +527,51 @@ impl RabitQuantizationMetadata {
         ))
     }
 
+    /// Zero-Arrow fast path for constructing a [`RabitRawQueryContext`] directly
+    /// from a borrowed `&[f32]` query slice when using `RQRotationType::Fast`.
+    ///
+    /// Returns [`Error::invalid_input`] if `self.rotation_type != RQRotationType::Fast`.
+    #[doc(hidden)]
+    pub fn prepare_raw_query_context_from_slice(
+        &self,
+        query: &[f32],
+    ) -> Result<RabitRawQueryContext> {
+        if self.rotation_type != RQRotationType::Fast {
+            return Err(Error::invalid_input(
+                "prepare_raw_query_context_from_slice requires RQRotationType::Fast",
+            ));
+        }
+        validate_rq_num_bits(self.num_bits)?;
+        let code_dim = self.code_dim();
+        let ex_bits = rabit_ex_bits(self.num_bits)?;
+        let signs = self
+            .fast_rotation_signs
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("RabitQ fast rotation metadata not loaded"))?;
+
+        let mut rotated_query = vec![0.0; code_dim];
+        apply_fast_rotation(query, &mut rotated_query, signs);
+
+        let mut dist_table = vec![0.0; code_dim * 4];
+        build_dist_table_direct_into::<Float32Type>(&rotated_query, &mut dist_table);
+
+        let mut ex_query = Vec::new();
+        if ex_bits > 0 && !code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
+            ex_query.resize(padded_query_len(code_dim), 0.0);
+            pad_query_into(&rotated_query, &mut ex_query);
+        }
+
+        let sum_q = rotated_query.iter().copied().sum();
+        Ok(RabitRawQueryContext::new(
+            code_dim,
+            ex_bits,
+            rotated_query,
+            dist_table,
+            ex_query,
+            sum_q,
+        ))
+    }
+
     /// Canonical cross-ISA (`CanonicalF32x8NoFma`) raw query context preparation
     /// isolated from native SIMD/FMA dense matrix dot routines.
     pub fn prepare_canonical_raw_query_context(

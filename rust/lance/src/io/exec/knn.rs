@@ -1864,6 +1864,10 @@ impl DisplayAs for ANNIvfSubIndexExec {
 
 struct ANNIvfEarlySearchResults {
     k: usize,
+    /// The query's upper distance bound when the partition searches run without
+    /// it. Only hits below it count as found, so probing stops where it would
+    /// if the searches applied the bound.
+    deferred_upper_bound: Option<f32>,
     initial_ids: Mutex<Vec<u64>>,
     /// The rows counted so far, when the index can return a row more than once.
     ///
@@ -1881,6 +1885,7 @@ impl ANNIvfEarlySearchResults {
     fn new(deltas_remaining: usize, k: usize) -> Self {
         Self {
             k,
+            deferred_upper_bound: None,
             // k can exceed the number of indexed rows. Allocate as results arrive.
             initial_ids: Mutex::new(Vec::new()),
             distinct_rows: None,
@@ -1891,17 +1896,34 @@ impl ANNIvfEarlySearchResults {
         }
     }
 
+    fn with_deferred_upper_bound(mut self, upper_bound: Option<f32>) -> Self {
+        self.deferred_upper_bound = upper_bound;
+        self
+    }
+
     /// Count each row once however many of its vectors are found.
     fn with_multivector_rows(mut self) -> Self {
         self.distinct_rows = Some(Mutex::new(HashSet::new()));
         self
     }
 
+    /// Row ids of the hits in `batch` that count as found.
+    fn found_ids(&self, batch: &RecordBatch) -> impl Iterator<Item = u64> {
+        let upper_bound = self.deferred_upper_bound;
+        let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+        distances
+            .iter()
+            .zip(row_ids)
+            .filter(move |(distance, _)| upper_bound.is_none_or(|upper| **distance < upper))
+            .map(|(_, row_id)| *row_id)
+    }
+
     fn record_batch(&self, batch: &RecordBatch) {
         let mut initial_ids = self.initial_ids.lock().unwrap();
         if let Some(distinct_rows) = &self.distinct_rows {
             let mut distinct_rows = distinct_rows.lock().unwrap();
-            for &id in batch.column(1).as_primitive::<UInt64Type>().values() {
+            for id in self.found_ids(batch) {
                 if initial_ids.len() == self.k {
                     break;
                 }
@@ -1911,31 +1933,21 @@ impl ANNIvfEarlySearchResults {
             }
             return;
         }
-        let ids_to_record = (self.k - initial_ids.len()).min(batch.num_rows());
-        initial_ids.extend(
-            batch
-                .column(1)
-                .as_primitive::<UInt64Type>()
-                .values()
-                .iter()
-                .take(ids_to_record),
-        );
+        let ids_to_record = self.k - initial_ids.len();
+        initial_ids.extend(self.found_ids(batch).take(ids_to_record));
     }
 
-    /// Count the rows of a late `batch` that `seg_mask`, if any, still selects.
+    /// Count the hits of a late partition search, restricted to the rows
+    /// `seg_mask` selects when the batch still holds rows of other segments.
     fn record_late_batch(&self, batch: &RecordBatch, seg_mask: Option<&RowAddrMask>) {
+        let selected = self
+            .found_ids(batch)
+            .filter(|&id| seg_mask.is_none_or(|mask| mask.selected(id)));
         let num_rows = if let Some(distinct_rows) = &self.distinct_rows {
             let mut distinct_rows = distinct_rows.lock().unwrap();
-            batch[ROW_ID]
-                .as_primitive::<UInt64Type>()
-                .values()
-                .iter()
-                .filter(|&&id| {
-                    seg_mask.is_none_or(|mask| mask.selected(id)) && distinct_rows.insert(id)
-                })
-                .count()
+            selected.filter(|&id| distinct_rows.insert(id)).count()
         } else {
-            seg_mask.map_or(batch.num_rows(), |mask| num_rows_in_segment(batch, mask))
+            selected.count()
         };
         self.num_results_found
             .fetch_add(num_rows, Ordering::Relaxed);
@@ -2429,16 +2441,6 @@ impl PartitionSearchControl for LatePartitionSearchControl {
         self.state
             .record_late_batch(batch, self.seg_mask.as_deref());
     }
-}
-
-/// How many of `batch`'s rows belong to fragments the segment still owns.
-fn num_rows_in_segment(batch: &RecordBatch, seg_mask: &RowAddrMask) -> usize {
-    batch[ROW_ID]
-        .as_primitive::<UInt64Type>()
-        .values()
-        .iter()
-        .filter(|&&id| seg_mask.selected(id))
-        .count()
 }
 
 /// Drop the rows of `batch` whose fragment the segment no longer owns.
@@ -3380,8 +3382,9 @@ impl ANNIvfSubIndexExec {
             // We know the prefilter should be ready at this point so we shouldn't
             // need to call wait_for_ready
             let prefilter_mask = global_prefilter.mask();
-            let budget =
+            let mut budget =
                 LateSearchBudget::new(&prefilter_mask, query.k).with_distance_range_of(&query);
+            budget.has_distance_range |= state.deferred_upper_bound.is_some();
 
             if budget.emits_unseen_rows(found_so_far)
                 // Quantized refinement must score every returned row and apply its
@@ -4002,8 +4005,18 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let input_stream = self.input.execute(partition, context.clone())?;
         let schema = self.schema();
         let target_partitions = explicit_target_partitions(context.session_config());
-        let query = self.query.clone();
+        let mut query = self.query.clone();
         let quantized_refine_factor = self.quantized_refine_factor;
+        // Refinement re-scores the candidates exactly and applies the range to
+        // those distances. The search ranks by approximate distances, so its own
+        // upper bound could only lose rows that are in range: the nearest
+        // candidates are kept with or without it. The lower bound has to stay,
+        // or rows nearer than the range would use up the candidate list.
+        let deferred_upper_bound = if query.refine_factor.is_some() {
+            query.upper_bound.take()
+        } else {
+            None
+        };
         let cache_options = self.refinement_cache_options;
         let cache_eligible = cache_options.is_some()
             && quantized_refine_factor.is_some()
@@ -4104,7 +4117,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 .collect::<HashMap<_, _>>(),
         );
 
-        let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k);
+        let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k)
+            .with_deferred_upper_bound(deferred_upper_bound);
         if matches!(
             get_vector_type(ds.schema(), &query.column),
             Ok((DataType::List(_), _))
@@ -4118,7 +4132,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         if let Some(vector_byte_width) =
             direct_take_vec_bytes.filter(|_| !pre_filter.is_empty() && !pre_filter.deletions_only())
         {
-            let original_query = query.clone();
+            let original_query = self.query.clone();
             // Everything this branch emits -- the direct take and both IVF
             // arms -- names rows the way the segments do, so its hits are
             // translated once here, exactly as the ordinary path below does.

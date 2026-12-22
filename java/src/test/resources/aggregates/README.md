@@ -23,6 +23,10 @@ ctx.register_record_batches("source", [source.to_batches()])
 queries = {
     "count": "SELECT count(*) AS n, avg(id) AS mean FROM source",
     "where": "SELECT count(*) AS n FROM source WHERE id < 1",
+    "index_splits": (
+        "SELECT count(*) AS n, count(DISTINCT k) AS ids, sum(id) AS total, "
+        "avg(id) AS mean FROM source"
+    ),
     "grouped": (
         "SELECT k, count(*) AS n, count(x) AS present, sum(x) AS total, avg(x) AS "
         "mean, min(x) AS lo, max(x) AS hi, sum(x) FILTER (WHERE keep) AS kept FROM "

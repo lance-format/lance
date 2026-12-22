@@ -7,6 +7,8 @@
 //! [`ShardWriter`], an LSM-aware [`LsmScanner`], an [`ExecutionPlan`] wrapper,
 //! and the point-lookup / vector-search planners.
 
+mod discovery;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -281,33 +283,7 @@ fn read_test_shard_snapshot<'local>(
     };
     let snapshot = block_on(dataset.mem_wal_shard_snapshot(uuid))?
         .ok_or_else(|| Error::input_error(format!("Shard {uuid} has no manifest")))?;
-    let java_snapshot = env.new_object(
-        "org/lance/memwal/ShardSnapshot",
-        "(Ljava/lang/String;)V",
-        &[(&shard_id).into()],
-    )?;
-    env.call_method(
-        &java_snapshot,
-        "withSpecId",
-        "(I)Lorg/lance/memwal/ShardSnapshot;",
-        &[(snapshot.spec_id as jint).into()],
-    )?;
-    env.call_method(
-        &java_snapshot,
-        "withCurrentGeneration",
-        "(J)Lorg/lance/memwal/ShardSnapshot;",
-        &[(snapshot.current_generation as jlong).into()],
-    )?;
-    for sstable in snapshot.sstables {
-        let path = env.new_string(sstable.path)?;
-        env.call_method(
-            &java_snapshot,
-            "withSsTable",
-            "(JLjava/lang/String;)Lorg/lance/memwal/ShardSnapshot;",
-            &[(sstable.generation as jlong).into(), (&path).into()],
-        )?;
-    }
-    Ok(java_snapshot)
+    discovery::java_snapshot(env, &shard_id, &snapshot)
 }
 
 #[unsafe(no_mangle)]
