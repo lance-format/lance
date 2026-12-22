@@ -17574,6 +17574,13 @@ class TestLanceScannerTake:
         positions = [2, 3, 4, 5, 7, 8, 19]
         assert scanner.take(positions)["id"].to_pylist() == positions
 
+        # Ordered positions need no second gather across the native batches.
+        ordered = scanner.take(range(1, 20, 3))
+        assert ordered["id"].to_pylist() == list(range(1, 20, 3))
+        assert ordered["id"].num_chunks > 1
+        assert scanner.take([1, 1, 5])["id"].to_pylist() == [1, 1, 5]
+        assert scanner.take(range(4, 0, -2))["id"].to_pylist() == [4, 2]
+
     @pytest.mark.parametrize(
         "positions",
         [
