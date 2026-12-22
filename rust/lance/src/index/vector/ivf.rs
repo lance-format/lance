@@ -2367,18 +2367,24 @@ fn remap_boxed<'a, S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     mut builder: IvfIndexBuilder<S, Q>,
     mapping: &'a RowAddrTranslator,
     owned_fragments: Option<&'a RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Pin<Box<impl Future<Output = Result<Vec<IndexFile>>> + Send + 'a>> {
-    Box::pin(async move { builder.remap_with(mapping.clone(), owned_fragments).await })
+    Box::pin(async move {
+        builder
+            .remap_with_budget(mapping.clone(), owned_fragments, shared_budget)
+            .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn remap_index_file_v3(
+pub(crate) async fn remap_index_file_v3_with_budget(
     dataset: &Dataset,
     new_uuid: &Uuid,
     index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     column: String,
     owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
     let dataset = dataset.clone();
     let index_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -2392,6 +2398,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2402,6 +2409,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2417,6 +2425,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2427,6 +2436,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2437,6 +2447,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2447,6 +2458,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2457,6 +2469,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2467,6 +2480,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2477,6 +2491,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2488,6 +2503,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2498,6 +2514,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
