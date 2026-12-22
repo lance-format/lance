@@ -1278,6 +1278,39 @@ pub(crate) async fn open_scalar_index_for_pruning(
     stored: &[IndexMetadata],
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let (opened, _) = open_scalar_index_for_pruning_admitted(
+        dataset,
+        column,
+        index,
+        stored,
+        shared,
+        || async {},
+        |_, _| {},
+    )
+    .await?;
+    Ok(opened)
+}
+
+/// Like [`open_scalar_index_for_pruning`], but gates cold cache misses with
+/// `admit_cold_load` and passes the decoded index to `on_cold_loaded` before
+/// returning the guard alongside the opened handle so callers can hold the
+/// admission until the handle is dropped. Warm `LanceCache` hits bypass
+/// `admit_cold_load` and return `None` for the guard.
+pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    shared: Option<&IndexReadSchedulers>,
+    admit_cold_load: F,
+    on_cold_loaded: R,
+) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
+where
+    G: Send + 'static,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = G> + Send,
+    R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
+{
     let metrics = &NoOpMetricsCollector;
     let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
@@ -1289,7 +1322,17 @@ pub(crate) async fn open_scalar_index_for_pruning(
     )
     .await?;
     let store = open_index_store(dataset, index, shared).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    load_scalar_index_with_cold_admit(
+        dataset,
+        column,
+        index,
+        resolved,
+        metrics,
+        store,
+        admit_cold_load,
+        on_cold_loaded,
+    )
+    .await
 }
 
 pub(super) async fn open_scalar_index_with_remapping(
@@ -1311,7 +1354,37 @@ async fn load_scalar_index(
     metrics: &dyn MetricsCollector,
     store: LanceIndexStore,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let index_uuid = index.uuid;
+    let (opened, _) = load_scalar_index_with_cold_admit(
+        dataset,
+        column,
+        index,
+        resolved,
+        metrics,
+        store,
+        || async {},
+        |_, _| {},
+    )
+    .await?;
+    Ok(opened)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_scalar_index_with_cold_admit<G, F, Fut, R>(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+    store: LanceIndexStore,
+    admit_cold_load: F,
+    on_cold_loaded: R,
+) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
+where
+    G: Send + 'static,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = G> + Send,
+    R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
+{
     let index_store = Arc::new(store);
 
     let mut index_details = fetch_index_details(dataset, column, index).await?;
@@ -1325,6 +1398,11 @@ async fn load_scalar_index(
         frag_reuse_index,
         batch_remapping,
     } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+    let index_uuid = index.uuid;
+    let guard_slot: std::sync::Mutex<Option<G>> = std::sync::Mutex::new(None);
+    let guard_slot_ref = &guard_slot;
+    let admit_cold_load = &admit_cold_load;
+    let on_cold_loaded = &on_cold_loaded;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1336,6 +1414,13 @@ async fn load_scalar_index(
         let index_cache = index_cache.clone();
         let index_details = index_details.clone();
         Box::pin(async move {
+            // Release any prior guard before acquiring a fresh admission (e.g.
+            // on a list-element rename reload) so we never double-hold a slot.
+            {
+                let _ = guard_slot_ref.lock().unwrap().take();
+            }
+            let mut guard = admit_cold_load().await;
+
             if index_details.type_url.ends_with("LabelListIndexDetails") {
                 validate_label_list_index_compatibility(
                     dataset,
@@ -1372,6 +1457,9 @@ async fn load_scalar_index(
                         .await?
                 }
             };
+
+            on_cold_loaded(&mut guard, index.as_ref());
+            *guard_slot_ref.lock().unwrap() = Some(guard);
 
             tracing::info!(target: TRACE_IO_EVENTS, index_uuid = %index_uuid, r#type = IO_TYPE_OPEN_SCALAR, index_type = index.index_type().to_string());
             metrics.record_index_load();
@@ -1410,9 +1498,12 @@ async fn load_scalar_index(
     // A list-element index cached before a rename reads its keys by their old
     // names. Searching does not use them, but updating does, so load it again.
     if list_element::has_other_key_names(opened.as_ref(), &index_details) {
-        return make_load().await;
+        let reloaded = make_load().await?;
+        let guard = guard_slot.into_inner().unwrap();
+        return Ok((reloaded, guard));
     }
-    Ok(opened)
+    let guard = guard_slot.into_inner().unwrap();
+    Ok((opened, guard))
 }
 
 fn partition_scope_cache_prefix(partition_ids: &[u64]) -> String {
