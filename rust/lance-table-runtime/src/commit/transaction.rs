@@ -552,6 +552,10 @@ pub struct CommitTransactionOptions<'a> {
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    /// Check run against the manifest an attempt is about to publish. A
+    /// rejection returns before the transaction file or manifest is written.
+    #[allow(clippy::type_complexity)]
+    pub(crate) pre_publication: Option<Arc<dyn Fn(&Manifest) -> Result<()> + Send + Sync>>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -574,6 +578,7 @@ impl<'a> CommitTransactionOptions<'a> {
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
+            pre_publication: None,
             publication: None,
         }
     }
@@ -1108,6 +1113,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
+        pre_publication,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1510,6 +1516,13 @@ async fn commit_transaction_inner(
             hooks.index,
         )
         .await?;
+
+        // Validate the exact manifest this attempt would publish. Running after
+        // the rebase and before any transaction file or manifest write means a
+        // rejection leaves nothing behind and every retry revalidates.
+        if let Some(check) = pre_publication.as_ref() {
+            check(&manifest)?;
+        }
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;

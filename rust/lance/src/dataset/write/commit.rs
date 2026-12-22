@@ -8,7 +8,7 @@ use std::time::Duration;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::{ClusteringDefinition, IndexMetadata};
+use lance_table::format::{ClusteringDefinition, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
@@ -481,6 +481,20 @@ impl<'a> CommitBuilder<'a> {
 
     pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.inner = self.inner.with_expected_latest_version(version);
+        self
+    }
+
+    /// Validate the manifest an attempt is about to publish.
+    ///
+    /// The check runs against the rebased manifest on every commit attempt, after
+    /// conflict resolution and before any transaction file or manifest is written.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn with_pre_publication(
+        mut self,
+        check: Arc<dyn Fn(&Manifest) -> Result<()> + Send + Sync>,
+    ) -> Self {
+        self.inner = self.inner.with_pre_publication(check);
         self
     }
 

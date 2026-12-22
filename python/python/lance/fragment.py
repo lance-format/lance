@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import warnings
@@ -110,6 +111,17 @@ class FragmentMetadata:
         Generic metadata attached to this fragment. Preserved verbatim through
         operations on the fragment, including keys this library does not
         understand; carried here so manual commits round-trip it.
+    schema_witness : Optional[bytes]
+        The identity of the schema the writer used to stage this fragment,
+        returned by :meth:`LanceFragment.create` and :func:`write_fragments`.
+        It travels with the fragment metadata from the writer to the committer
+        (through pickling or the JSON round trip) and is never persisted in the
+        dataset. When an :class:`LanceOperation.Append` carries it, the commit
+        validates it against the dataset schema and rejects a fragment whose
+        field-id mapping would silently misalign columns. ``None`` on fragments
+        read back from a dataset, which keeps the legacy unvalidated behavior.
+
+        Read-only: the writer sets it, callers cannot drop or replace it.
     """
 
     id: int
@@ -122,6 +134,18 @@ class FragmentMetadata:
     overlays: List["LanceOperation.DataOverlayFile"] = field(default_factory=list)
     clustering_id: Optional[int] = None
     metadata: Dict[str, str] = field(default_factory=dict)
+    # Set by the writer (LanceFragment.create or write_fragments); exposed
+    # through the read-only schema_witness property. It is transport metadata,
+    # not part of a fragment's identity, so it does not affect equality.
+    _schema_witness: Optional[bytes] = field(default=None, repr=False, compare=False)
+
+    @property
+    def schema_witness(self) -> Optional[bytes]:
+        """The schema identity the writer staged this fragment with, if known.
+
+        Set by the writer and carried to the committer; read-only.
+        """
+        return self._schema_witness
 
     @property
     def num_deletions(self) -> int:
@@ -190,6 +214,11 @@ class FragmentMetadata:
             ),
             clustering_id=self.clustering_id,
             metadata=dict(self.metadata),
+            schema_witness=(
+                base64.b64encode(self._schema_witness).decode("ascii")
+                if self._schema_witness is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -209,6 +238,10 @@ class FragmentMetadata:
             created_at_version_meta = RowDatasetVersionMeta.from_json(
                 json.dumps(created_at_version_meta)
             )
+
+        schema_witness = json_data.get("schema_witness")
+        if schema_witness is not None:
+            schema_witness = base64.b64decode(schema_witness)
 
         last_updated_at_version_meta = json_data.get("last_updated_at_version_meta")
         if last_updated_at_version_meta is not None:
@@ -242,6 +275,7 @@ class FragmentMetadata:
             # Absent in JSON written before these fields existed.
             clustering_id=json_data.get("clustering_id"),
             metadata=dict(json_data.get("metadata") or {}),
+            _schema_witness=schema_witness,
         )
 
 
@@ -549,7 +583,7 @@ class LanceFragment(pa.dataset.Fragment):
         if progress is None:
             progress = NoopFragmentWriteProgress()
 
-        return _Fragment.create(
+        fragment, witness = _Fragment.create(
             dataset_uri,
             fragment_id,
             reader,
@@ -562,6 +596,8 @@ class LanceFragment(pa.dataset.Fragment):
             table_id=table_id,
             session=session,
         )
+        fragment._schema_witness = witness
+        return fragment
 
     @property
     def fragment_id(self):

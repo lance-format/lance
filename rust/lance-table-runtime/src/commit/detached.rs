@@ -44,6 +44,7 @@ async fn do_commit_detached_transaction(
         commit_config,
         retry_timeout,
         publication,
+        pre_publication,
         ..
     } = options;
     let mut local_publication = ManifestPublication::NotPublished;
@@ -188,6 +189,11 @@ async fn do_commit_detached_transaction(
                 hooks.index,
             )
             .await?;
+            // Validate the detached manifest this attempt would publish before
+            // any transaction file or manifest is written.
+            if let Some(check) = pre_publication.as_ref() {
+                check(&manifest)?;
+            }
             dataset.view().ensure_branch_exists().await?;
             Ok((attempt_build_config, manifest, indices))
         })

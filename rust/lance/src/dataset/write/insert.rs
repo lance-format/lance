@@ -249,10 +249,21 @@ impl<'a> InsertBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
+        let (transaction, _) = self.execute_uncommitted_stream_with_witness(source).await?;
+        Ok(transaction)
+    }
+
+    /// [`Self::execute_uncommitted_stream`], also returning the schema the
+    /// fragments were written with, to carry to the committer as a witness.
+    #[doc(hidden)]
+    pub async fn execute_uncommitted_stream_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(Transaction, lance_core::datatypes::Schema)> {
         let (params, session) = self.runtime_params();
         Box::pin(
             self.runtime_builder(&params, &session)
-                .execute_uncommitted_stream(DataFusionWriteSource(source)),
+                .execute_uncommitted_stream_with_witness(DataFusionWriteSource(source)),
         )
         .await
     }
