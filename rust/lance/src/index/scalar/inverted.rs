@@ -2985,9 +2985,9 @@ mod tests {
             RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(texts)]).unwrap()
         };
 
-        // 200 documents of unique tokens split into 3 partitions at 1 MiB,
-        // the smallest public limit; byte-sized limits are unit-tested in
-        // lance-index.
+        // 200 documents of unique tokens force at least two partitions at
+        // 1 MiB, the smallest public limit; byte-sized limits are unit-tested
+        // in lance-index.
         let batch0 = make_batch(0, 200);
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
