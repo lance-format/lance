@@ -13,7 +13,7 @@
 //! them, read "Ordering and cutoffs in a bounded search" in the
 //! `lance_index::scalar::inverted` module docs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -40,8 +40,9 @@ use uuid::Uuid;
 use super::matches::{PreparedMatch, stable_row_id_lookup_for_fragments, stable_row_id_rank_order};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
+use crate::dataset::index::IndexReadSchedulers;
 use crate::index::prefilter::prefilter_may_match_segment;
-use crate::index::scalar::open_inverted_index_partitions;
+use crate::index::scalar::{open_inverted_index_partitions, open_scalar_index_for_pruning};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// Whether `segments`' own stored identifiers are physical row addresses, for
@@ -513,23 +514,168 @@ pub(super) async fn finalize_row_addrs_and_scores(
     Ok(ranked.into_iter().unzip())
 }
 
-/// Open all committed FTS segments without resolving live-row coverage.
+/// Hard upper bound on committed FTS segments opened concurrently while
+/// aggregating global BM25 statistics, even when individual segments are small.
+pub const MAX_CONCURRENT_FTS_STATS_OPENS: usize = 64;
+
+/// Target memory budget for concurrently open `Arc<InvertedIndex>` handles
+/// during global FTS statistics aggregation when the process is not inside a
+/// constrained cgroup (`< 2 GiB`). Large enough to keep normal multi-segment
+/// tables (including 32-segment multi-MiB FSTs) in one parallel object-store
+/// wave with zero cold latency regression, while bounding huge multi-hundred-
+/// segment tables to `O(1)` memory.
+pub const FTS_STATS_OPEN_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Floor for the cgroup-scaled open-segment memory budget under tight cgroups.
+pub const MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Compute the byte budget for concurrently open `Arc<InvertedIndex>` handles
+/// from an optional process cgroup memory limit, following `lance`'s
+/// constrained-cgroup (`< 2 GiB`) scaling contract:
+/// - Uncapped or `>= 2 GiB`: [`FTS_STATS_OPEN_MEMORY_BUDGET_BYTES`] (`256 MiB`)
+/// - Constrained cgroup (`< 2 GiB`): `(limit / 4)` clamped to
+///   `[16 MiB, 256 MiB]` so tight containers stay well under `memory.max` with
+///   zero OOM kills while ample-memory hosts preserve full single-wave S3 I/O.
+pub fn fts_stats_open_memory_budget_for_cgroup(cgroup_limit: Option<u64>) -> usize {
+    match lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit) {
+        Some(limit) => usize::try_from(limit / 4)
+            .unwrap_or(FTS_STATS_OPEN_MEMORY_BUDGET_BYTES)
+            .clamp(
+                MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES,
+                FTS_STATS_OPEN_MEMORY_BUDGET_BYTES,
+            ),
+        None => FTS_STATS_OPEN_MEMORY_BUDGET_BYTES,
+    }
+}
+
+/// Per-partition baseline footprint in bytes for Lance file readers, Arrow
+/// metadata, `PostingListReader` headers, and `PartitionDocuments` state even
+/// when the FST dictionary is tiny.
+const MIN_FTS_STATS_PARTITION_FOOTPRINT_BYTES: usize = 512 * 1024;
+
+/// Conservative fallback footprint for legacy segments whose `IndexMetadata.files`
+/// manifest does not record `tokens.lance` byte sizes.
+const UNKNOWN_FTS_STATS_SEGMENT_FOOTPRINT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Permit granularity for the byte-budgeted segment-open semaphore (`64 KiB`
+/// per permit keeps permit counts comfortably within `u32` even for multi-GiB
+/// budgets).
+const FTS_STATS_PERMIT_UNIT_BYTES: usize = 64 * 1024;
+
+/// Estimate the peak in-memory footprint of holding one FTS segment open during
+/// global statistics aggregation, using manifest file sizes without issuing any
+/// extra object-store requests.
+pub fn estimated_fts_stats_segment_bytes(segment: &IndexMetadata) -> usize {
+    let Some(files) = segment.files.as_ref().filter(|files| !files.is_empty()) else {
+        return UNKNOWN_FTS_STATS_SEGMENT_FOOTPRINT_BYTES;
+    };
+    let mut token_file_count = 0usize;
+    let mut token_bytes = 0u64;
+    for file in files {
+        if file.path.ends_with("tokens.lance") && file.size_bytes > 0 {
+            token_file_count += 1;
+            token_bytes = token_bytes.saturating_add(file.size_bytes);
+        }
+    }
+    if token_file_count == 0 {
+        return UNKNOWN_FTS_STATS_SEGMENT_FOOTPRINT_BYTES;
+    }
+    // Decoding a partition dictionary transiently holds the Arrow batch
+    // alongside the parsed FST (`~2x` on-disk token file size), plus baseline
+    // per-partition reader/metadata state.
+    let token_mem = usize::try_from(token_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2);
+    let base_mem = token_file_count.saturating_mul(MIN_FTS_STATS_PARTITION_FOOTPRINT_BYTES);
+    token_mem.saturating_add(base_mem)
+}
+
+/// Choose how many leading segments fit into Wave 0 within `max_concurrency`
+/// and `budget_bytes`. Always admits at least one segment when `segments` is
+/// non-empty so oversized segments still make progress.
+pub fn fts_stats_first_wave_len(
+    segments: &[IndexMetadata],
+    max_concurrency: usize,
+    budget_bytes: usize,
+) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let max_len = max_concurrency.max(1).min(segments.len());
+    let mut used_bytes = 0usize;
+    let mut count = 0usize;
+    for segment in &segments[..max_len] {
+        let seg_bytes = estimated_fts_stats_segment_bytes(segment);
+        if count > 0 && used_bytes.saturating_add(seg_bytes) > budget_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(seg_bytes);
+        count += 1;
+    }
+    count.max(1)
+}
+
+/// Convert a byte count into non-zero semaphore permit units (`64 KiB` each).
+pub fn fts_stats_budget_permits(bytes: usize) -> u32 {
+    let units = bytes.div_ceil(FTS_STATS_PERMIT_UNIT_BYTES).max(1);
+    u32::try_from(units).unwrap_or(u32::MAX)
+}
+
+/// Compute the bounded segment-open concurrency for global FTS statistics
+/// aggregation across `segments`, respecting the tightest store I/O
+/// parallelism and [`MAX_CONCURRENT_FTS_STATS_OPENS`].
+pub async fn fts_global_statistics_open_concurrency(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> usize {
+    if segments.len() <= 1 {
+        return 1;
+    }
+    let mut cap = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_CONCURRENT_FTS_STATS_OPENS);
+    let mut seen_base_ids = HashSet::new();
+    for segment in segments {
+        if !seen_base_ids.insert(segment.base_id) {
+            continue;
+        }
+        let Ok(store) = dataset.object_store_for_index(segment).await else {
+            // Defer base-store resolution errors until opening reaches that segment.
+            return 1;
+        };
+        cap = cap.min(store.io_parallelism().max(1));
+    }
+    cap.min(segments.len()).max(1)
+}
+
+/// Open one committed FTS segment without resolving live-row coverage,
+/// reusing pre-loaded index metadata and per-store read schedulers.
 ///
 /// Global statistics describe the committed corpus rather than the rows currently stored
 /// in each segment's fragments, so resolving coverage would add deletion and row-id I/O
 /// without changing the result.
-pub async fn open_fts_segments_without_coverage(
+pub async fn open_fts_segment_without_coverage_shared(
     dataset: &Dataset,
     column: &str,
-    segments: &[IndexMetadata],
-    metrics: &dyn MetricsCollector,
-) -> Result<Vec<Arc<InvertedIndex>>> {
-    try_join_all(
-        segments
-            .iter()
-            .map(|segment| open_fts_segment(dataset, column, segment, None, metrics)),
-    )
-    .await
+    segment: &IndexMetadata,
+    stored: &[IndexMetadata],
+    schedulers: &IndexReadSchedulers,
+) -> Result<Arc<InvertedIndex>> {
+    let index =
+        open_scalar_index_for_pruning(dataset, column, segment, stored, Some(schedulers)).await?;
+    let inverted = index
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .cloned()
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Index for column {} and segment {} is not an inverted index",
+                column, segment.uuid
+            ))
+        })?;
+    Ok(Arc::new(inverted))
 }
 
 /// The segments whose candidate search the prefilter cannot rule out, in
