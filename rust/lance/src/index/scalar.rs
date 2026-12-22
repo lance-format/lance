@@ -129,11 +129,13 @@ impl TrainingRequest {
             ))?;
 
         let mut fields = Vec::with_capacity(3);
-        fields.push(arrow_schema::Field::new(
-            VALUE_COLUMN_NAME,
-            column_field.data_type(),
-            true,
-        ));
+        // Keep the field metadata, as a scan does: it marks JSON columns, which
+        // full-text indices must recognize to pick their tokenizer.
+        fields.push(
+            arrow_schema::Field::from(column_field)
+                .with_name(VALUE_COLUMN_NAME)
+                .with_nullable(true),
+        );
         if criteria.needs_row_ids {
             fields.push(arrow_schema::Field::new(
                 ROW_ID,
