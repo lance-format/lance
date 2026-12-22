@@ -17,8 +17,8 @@ use arrow_array::{
 };
 use arrow_row::{Row, RowConverter, Rows, SortField};
 use arrow_schema::{DataType, SchemaRef};
-use datafusion::common::JoinType;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{JoinSide, JoinType};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -70,11 +70,13 @@ pub const INDEX_SEGMENTS_METRIC: &str = "index_segments";
 pub struct IndexJoinSpec {
     /// Keep the original target scan's batch and I/O limits for the uncovered scan.
     pub provider: Arc<LanceTableProvider>,
-    /// [`JoinType::Inner`] or [`JoinType::Right`], with the table on the left.
+    /// Original inner or outer join preserving only the probe input.
     pub join_type: JoinType,
+    /// Position of the indexed table in the original output schema.
+    pub target_side: JoinSide,
     /// The index on the table's join column.
     pub key: Arc<LookupIndex>,
-    /// The table columns the join emits ahead of the input's columns.
+    /// The table columns in their original projection order.
     pub output_columns: Vec<TargetColumn>,
     /// Rows the lookups cannot see, which are matched through an in-memory map
     /// instead: the live fragments outside the index's coverage, and the
@@ -123,10 +125,8 @@ impl IndexJoinSpec {
 /// Joins each input batch against a Lance table by looking its keys up in the
 /// table's scalar index, so no table data is read for rows the index covers.
 ///
-/// Output is the table's [`TargetColumn`]s followed by the input's columns,
-/// the same as a hash join with the table on the left. Unmatched input rows
-/// are kept, with null table columns, for [`JoinType::Right`]. Null keys never
-/// match.
+/// Output follows the original join's column order. Outer joins keep unmatched
+/// input rows with null table columns. Null keys never match.
 ///
 /// Rows the index does not cover (see [`IndexJoinSpec::uncovered_fragments`]
 /// and [`LookupIndex::stale_rows`]) are matched through an in-memory map.
@@ -1010,7 +1010,7 @@ impl BatchJoiner {
     }
 
     /// Matches arrive from the index in no particular order and are emitted
-    /// in batches of at most [`Self::batch_size`] rows. For a right join, the
+    /// in batches of at most [`Self::batch_size`] rows. For an outer join, the
     /// input rows nothing matched follow once every match is known.
     async fn join_batch(
         &self,
@@ -1081,7 +1081,7 @@ impl BatchJoiner {
                 .await?;
         }
 
-        if self.spec.join_type == JoinType::Right {
+        if matches!(self.spec.join_type, JoinType::Left | JoinType::Right) {
             let unmatched = (0..batch.num_rows() as u32)
                 .filter(|&row| !matched[row as usize])
                 .collect::<Vec<_>>();
@@ -1222,6 +1222,10 @@ impl BatchJoiner {
         for column in batch.columns() {
             columns.push(take(column.as_ref(), &input_rows, None)?);
         }
+        if self.spec.target_side == JoinSide::Right {
+            // Reorder only array handles, including for null-extended rows.
+            columns.rotate_left(self.spec.output_columns.len());
+        }
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
     }
 }
@@ -1346,6 +1350,7 @@ mod tests {
             provider: Arc::new(LanceTableProvider::new(Arc::new(dataset), true, true)),
             key,
             join_type,
+            target_side: JoinSide::Left,
             output_columns: vec![TargetColumn::Key, TargetColumn::RowAddr],
             uncovered_fragments: vec![],
             uncovered_rows: 0,
@@ -1418,6 +1423,7 @@ mod tests {
         let spec = IndexJoinSpec {
             key,
             join_type: JoinType::Inner,
+            target_side: JoinSide::Left,
             output_columns: vec![],
             uncovered_fragments: vec![dataset.fragments()[1].clone()],
             uncovered_rows: 10 + u64::from(with_stale_row),
@@ -1475,6 +1481,7 @@ mod tests {
         let spec = Arc::new(IndexJoinSpec {
             key,
             join_type: JoinType::Inner,
+            target_side: JoinSide::Left,
             output_columns: vec![],
             uncovered_fragments: vec![dataset.fragments()[1].clone()],
             uncovered_rows: 10,

@@ -14,7 +14,7 @@ use datafusion::catalog::Session;
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::common::DFSchemaRef;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, JoinType, NullEquality};
+use datafusion::common::{JoinSide, JoinType, NullEquality};
 use datafusion::error::Result as DFResult;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
@@ -138,31 +138,6 @@ fn uncovered_fragments(dataset: &Dataset, key: &LookupIndex) -> Vec<Fragment> {
         .collect()
 }
 
-/// The target provider and key column of `join` when the index join can rewrite
-/// it: an inner or right equi-join on one plain column, with no join filter,
-/// nulls never equal, and an unfiltered, unlimited Lance table scan on the
-/// left. A composite key would need every column looked up and the matches
-/// intersected, and a low-cardinality column then matches most of the table
-/// per key, so composite keys are not index joined.
-fn index_join_shape(join: &Join) -> Option<(Arc<LanceTableProvider>, &Column)> {
-    if !matches!(join.join_type, JoinType::Inner | JoinType::Right)
-        || join.filter.is_some()
-        || join.null_equality != NullEquality::NullEqualsNothing
-        || join.null_aware
-    {
-        return None;
-    }
-    let scan = table_scan(&join.left)?;
-    if !scan.filters.is_empty() || scan.fetch.is_some() {
-        return None;
-    }
-    let [(Expr::Column(target_key), Expr::Column(_))] = join.on.as_slice() else {
-        return None;
-    };
-    let provider: Arc<dyn Any + Send + Sync> = source_as_provider(&scan.source).ok()?;
-    Some((provider.downcast::<LanceTableProvider>().ok()?, target_key))
-}
-
 /// The table scan `plan` reads, looking through aliases.
 fn table_scan(plan: &LogicalPlan) -> Option<&TableScan> {
     match plan {
@@ -177,9 +152,10 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
     a.uri() == b.uri() && a.manifest.version == b.manifest.version
 }
 
-/// Rewrites `Join(Lance table, input)` into an [`IndexJoinNode`].
+/// Rewrites a join with a Lance table on either side into an [`IndexJoinNode`].
 ///
-/// The join must be an inner or right equi-join on one plain column with
+/// An outer join must preserve only the probe input.
+/// It must join one plain column per side with
 /// [`NullEquality::NullEqualsNothing`] and no extra filter, against this
 /// rule's table and key column, and the table scan must read only the key,
 /// `_rowid` and `_rowaddr`. Run it after projection pushdown has pruned the scan.
@@ -202,10 +178,39 @@ impl IndexJoinRule {
     }
 
     fn plan(&self, join: &Join) -> Option<IndexJoinNode> {
-        let (provider, target_key) = index_join_shape(join)?;
-        let [(_, Expr::Column(input_key))] = join.on.as_slice() else {
+        if join.filter.is_some()
+            || join.null_equality != NullEquality::NullEqualsNothing
+            || join.null_aware
+        {
+            return None;
+        }
+        // Merge may put either input on the left to choose the hash build side.
+        // An index probe can preserve unmatched input rows, never unmatched targets.
+        match join.join_type {
+            JoinType::Right => self.plan_target(join, JoinSide::Left),
+            JoinType::Left => self.plan_target(join, JoinSide::Right),
+            JoinType::Inner => self
+                .plan_target(join, JoinSide::Left)
+                .or_else(|| self.plan_target(join, JoinSide::Right)),
+            _ => None,
+        }
+    }
+
+    fn plan_target(&self, join: &Join, target_side: JoinSide) -> Option<IndexJoinNode> {
+        let [(Expr::Column(left_key), Expr::Column(right_key))] = join.on.as_slice() else {
             return None;
         };
+        let (target, target_key, input, input_key) = match target_side {
+            JoinSide::Left => (&join.left, left_key, &join.right, right_key),
+            JoinSide::Right => (&join.right, right_key, &join.left, left_key),
+            JoinSide::None => return None,
+        };
+        let scan = table_scan(target)?;
+        if !scan.filters.is_empty() || scan.fetch.is_some() {
+            return None;
+        }
+        let provider: Arc<dyn Any + Send + Sync> = source_as_provider(&scan.source).ok()?;
+        let provider = provider.downcast::<LanceTableProvider>().ok()?;
         if target_key.name != self.key.column {
             return None;
         }
@@ -214,23 +219,17 @@ impl IndexJoinRule {
             return None;
         }
 
-        let (_, target_field) = join
-            .left
+        let (_, target_field) = target
             .schema()
             .qualified_field_from_column(target_key)
             .ok()?;
-        let (_, input_field) = join
-            .right
-            .schema()
-            .qualified_field_from_column(input_key)
-            .ok()?;
+        let (_, input_field) = input.schema().qualified_field_from_column(input_key).ok()?;
         if target_field.data_type() != input_field.data_type() {
             return None;
         }
         let key = self.key.clone();
 
-        let output_columns = join
-            .left
+        let output_columns = target
             .schema()
             .fields()
             .iter()
@@ -252,13 +251,14 @@ impl IndexJoinRule {
         let spec = IndexJoinSpec {
             provider,
             join_type: join.join_type,
+            target_side,
             key,
             output_columns,
             uncovered_fragments: uncovered.fragments,
             uncovered_rows: uncovered.rows,
         };
         Some(IndexJoinNode {
-            input: join.right.as_ref().clone(),
+            input: input.as_ref().clone(),
             spec: Arc::new(spec),
             input_key: input_key.clone(),
             schema: join.schema.clone(),
@@ -412,7 +412,7 @@ impl ExtensionPlanner for IndexJoinPlanner {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_array::{Array, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::common::JoinType;
     use datafusion::datasource::MemTable;
@@ -762,13 +762,22 @@ mod tests {
         }
     }
 
-    /// The rule rewrites only inner and right joins: a full join, as for
-    /// `WhenNotMatchedBySource::Delete`, needs every table row.
+    /// Both input orders must preserve the original schema and only unmatched
+    /// source rows. A target-preserving join needs to enumerate the table.
     #[rstest::rstest]
-    #[case::right(JoinType::Right, true)]
-    #[case::full(JoinType::Full, false)]
+    #[case::target_left(JoinSide::Left, JoinType::Right, true)]
+    #[case::target_right(JoinSide::Right, JoinType::Left, true)]
+    #[case::inner_left(JoinSide::Left, JoinType::Inner, true)]
+    #[case::inner_right(JoinSide::Right, JoinType::Inner, true)]
+    #[case::preserve_left_target(JoinSide::Left, JoinType::Left, false)]
+    #[case::preserve_right_target(JoinSide::Right, JoinType::Right, false)]
+    #[case::full(JoinSide::Left, JoinType::Full, false)]
     #[tokio::test]
-    async fn test_index_join_shapes(#[case] join_type: JoinType, #[case] index_join: bool) {
+    async fn test_index_join_shapes(
+        #[case] target_side: JoinSide,
+        #[case] join_type: JoinType,
+        #[case] index_join: bool,
+    ) {
         let mut dataset = lance_datagen::gen_batch()
             .col("id", array::step::<arrow_array::types::Int64Type>())
             .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(10))
@@ -784,6 +793,15 @@ mod tests {
             )
             .await
             .unwrap();
+        // Exercise both indexed and uncovered matches in each orientation.
+        let appended = arrow_array::record_batch!(("id", Int64, [11])).unwrap();
+        dataset
+            .append(
+                arrow_array::RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                Some(WriteParams::default()),
+            )
+            .await
+            .unwrap();
         let dataset = Arc::new(dataset);
         let ctx = SessionContext::new();
         let target = ctx
@@ -795,28 +813,62 @@ mod tests {
             .unwrap()
             .alias("target")
             .unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let source_batch =
-            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
-                .unwrap();
+        let source_batch = arrow_array::record_batch!(
+            ("payload", Int64, [10, 20, 30, 40]),
+            ("customer_id", Int64, [Some(1), Some(99), None, Some(11)])
+        )
+        .unwrap();
         let source = ctx
             .read_table(Arc::new(
-                MemTable::try_new(schema, vec![vec![source_batch]]).unwrap(),
+                MemTable::try_new(source_batch.schema(), vec![vec![source_batch]]).unwrap(),
             ))
             .unwrap()
             .alias("source")
             .unwrap();
-        let (state, plan) = target
-            .join(source, join_type, &["id"], &["id"], None)
-            .unwrap()
-            .into_parts();
+        let (state, plan) = if target_side == JoinSide::Left {
+            target.join(source, join_type, &["id"], &["customer_id"], None)
+        } else {
+            source.join(target, join_type, &["customer_id"], &["id"], None)
+        }
+        .unwrap()
+        .into_parts();
 
         let state = SessionStateBuilder::new_from_existing(state)
             .with_optimizer_rule(Arc::new(
                 index_join_rule(&dataset, "id", MAX_UNCOVERED_MAP_BYTES).await,
             ))
             .build();
-        let display = state.optimize(&plan).unwrap().display_indent().to_string();
+        let optimized = state.optimize(&plan).unwrap();
+        let display = optimized.display_indent().to_string();
         assert_eq!(display.contains("IndexJoin"), index_join, "{display}");
+        if !index_join {
+            return;
+        }
+        assert_eq!(optimized.schema(), plan.schema());
+        let physical =
+            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(IndexJoinPlanner)])
+                .create_physical_plan(&optimized, &state)
+                .await
+                .unwrap();
+        let batches = collect(physical, state.task_ctx()).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in batches {
+            assert_eq!(batch.schema().as_ref(), plan.schema().as_arrow());
+            let payload = batch["payload"].as_primitive::<Int64Type>();
+            let source = batch["customer_id"].as_primitive::<Int64Type>();
+            let target = batch["id"].as_primitive::<Int64Type>();
+            for (i, (source, target)) in source.iter().zip(target.iter()).enumerate() {
+                assert_eq!(batch[ROW_ADDR].is_null(i), target.is_none());
+                assert_eq!(batch[ROW_ID].is_null(i), target.is_none());
+                rows.push((payload.value(i), source, target));
+            }
+        }
+        rows.sort_unstable();
+        let mut expected = vec![(10, Some(1), Some(1)), (40, Some(11), Some(11))];
+        if join_type != JoinType::Inner {
+            expected.extend([(20, Some(99), None), (30, None, None)]);
+            expected.sort_unstable();
+        }
+        assert_eq!(rows, expected);
     }
 }
