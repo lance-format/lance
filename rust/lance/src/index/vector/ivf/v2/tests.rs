@@ -5905,13 +5905,14 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     // let recall_requirement = recall_requirement * 0.99;
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
-    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range.clone()).await;
+    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range).await;
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let indexed_version = dataset.version().version;
 
     let query = vectors.value(0);
     // delete half rows to trigger compact
@@ -5976,11 +5977,9 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     );
 
     // delete so that only one row left, to trigger remap and there must be some empty partitions
-    let (mut dataset, _) = generate_test_dataset::<T>(test_uri, range).await;
-    dataset
-        .create_index(&[vector_column], IndexType::Vector, None, &params, true)
-        .await
-        .unwrap();
+    let mut dataset = dataset.checkout_version(indexed_version).await.unwrap();
+    dataset.restore().await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), NUM_ROWS);
     assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
     dataset.delete("id > 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
@@ -6020,13 +6019,14 @@ async fn test_delete_all_rows_impl<T: ArrowPrimitiveType>(
 {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
-    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range.clone()).await;
+    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range).await;
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let indexed_version = dataset.version().version;
 
     dataset.delete("id >= 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
@@ -6048,15 +6048,10 @@ async fn test_delete_all_rows_impl<T: ArrowPrimitiveType>(
     assert_eq!(results.num_rows(), 0);
 
     // compact after delete all rows
-    let test_dir = TempStrDir::default();
-    let test_uri = test_dir.as_str();
-    let (mut dataset, _) = generate_test_dataset::<T>(test_uri, range).await;
-
-    let vector_column = "vector";
-    dataset
-        .create_index(&[vector_column], IndexType::Vector, None, &params, true)
-        .await
-        .unwrap();
+    let mut dataset = dataset.checkout_version(indexed_version).await.unwrap();
+    dataset.restore().await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), NUM_ROWS);
+    assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
 
     dataset.delete("id >= 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
@@ -6601,13 +6596,17 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
     };
+    // Training may change which partition ranks first. The scoring check needs
+    // distinct offsets and a top-k cutoff, so use the nearest eligible partition.
+    let candidate_limit = 5;
     let (partition_ids, centroid_distances) = index.find_partitions(&query).unwrap();
     let partition_position = (0..partition_ids.len())
-        .find(|&position| index.partition_size(partition_ids.value(position) as usize) > 0)
-        .expect("the test index should contain a non-empty partition");
+        .find(|&position| {
+            index.partition_size(partition_ids.value(position) as usize) > candidate_limit
+        })
+        .expect("the test index should contain a partition larger than the candidate limit");
     let partition_id = partition_ids.value(partition_position) as usize;
     let partition_len = index.partition_size(partition_id);
-    assert!(partition_len >= 3);
 
     let partition_batches = index
         .partition_reader(partition_id, false, &NoOpMetricsCollector)
@@ -6634,7 +6633,6 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         &indices,
         None,
     ));
-    let candidate_limit = partition_len.min(5);
     let partition_search = index
         .search_in_partition_with_candidates(
             partition_id,
@@ -6648,6 +6646,8 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
     assert_eq!(partition_search.batch.num_rows(), candidate_limit);
     assert_eq!(partition_search.candidates.len(), candidate_limit);
     let candidate_row_ids = partition_search.batch[ROW_ID].as_primitive::<UInt64Type>();
+    let unique_candidate_row_ids = candidate_row_ids.values().iter().collect::<HashSet<_>>();
+    assert_eq!(unique_candidate_row_ids.len(), candidate_limit);
     for (position, candidate) in partition_search.candidates.iter().enumerate() {
         assert_eq!(candidate.partition_id as usize, partition_id);
         assert_eq!(
@@ -6859,12 +6859,25 @@ async fn test_build_ivf_rq(
     let ivf_params = IvfBuildParams::new(nlist);
     let rq_params = RQBuildParams::with_rotation_type(5, rotation_type);
     let params = VectorIndexParams::with_ivf_rq_params(distance_type, ivf_params, rq_params);
-    // Boxed for CI clippy `large_futures`: the build-and-search future grew past 16 KiB.
-    Box::pin(test_index(params.clone(), nlist, recall_requirement, None)).await;
-    if distance_type == DistanceType::Cosine {
-        test_index_multivec(params.clone(), nlist, recall_requirement).await;
+    // f64 vectors and remap don't depend on the metric, so only the L2 cases
+    // run them, as in test_create_ivf_hnsw_rq.
+    if distance_type == DistanceType::L2 {
+        // Boxed for CI clippy `large_futures`: the build-and-search future grew past 16 KiB.
+        Box::pin(test_index(params.clone(), nlist, recall_requirement, None)).await;
+        test_remap(params.clone(), nlist, recall_requirement).await;
+    } else {
+        Box::pin(test_index_impl::<Float32Type>(
+            params.clone(),
+            nlist,
+            recall_requirement,
+            0.0..1.0,
+            None,
+        ))
+        .await;
     }
-    test_remap(params.clone(), nlist, recall_requirement).await;
+    if distance_type == DistanceType::Cosine {
+        test_index_multivec(params, nlist, recall_requirement).await;
+    }
 }
 
 #[rstest]

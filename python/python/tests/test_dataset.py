@@ -11498,6 +11498,23 @@ def test_dictionaries(tmp_path: Path):
     ]
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1"])
+def test_categorical_nulls_to_pandas(tmp_path: Path, data_storage_version: str):
+    values = ["a", "b", None, "a", "c", None]
+    df = pd.DataFrame({"c": pd.Categorical(values, categories=["a", "b", "c"])})
+    ds = lance.write_dataset(
+        df, tmp_path, data_storage_version=data_storage_version, max_rows_per_file=4
+    )
+
+    table = ds.to_table()
+    for chunk in table.column("c").chunks:
+        assert chunk.dictionary.null_count == 0
+    tm.assert_frame_equal(ds.to_pandas(), df)
+    taken = ds.take([1, 2, 4]).to_pandas()["c"]
+    assert taken.isna().tolist() == [False, True, False]
+    assert taken.astype(object).tolist()[::2] == ["b", "c"]
+
+
 @pytest.mark.slow
 def test_io_buffer_size(tmp_path: Path):
     # These cases regress deadlock issues that happen when the
@@ -16976,6 +16993,31 @@ def test_branches(tmp_path: Path):
     branch1.checkout_latest()
     assert branch1.version == 2
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
+
+
+def test_branch_deletion_blockers(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    dev = ds.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [3]}), dev, mode="append")
+    child = dev.create_branch("audit")
+    child = lance.write_dataset(pa.table({"id": [4]}), child, mode="append")
+    child.create_branch("review")
+    ds.tags.create("baseline", 1)
+    ds.tags.create("other", ("audit", 3))
+    ds.tags.create("release", ("dev", 2))
+    ds.tags.create("first", ("dev", 1))
+
+    assert ds.branches.deletion_blockers("dev") == {
+        "branches": [("review", 2), ("audit", 2)],
+        "tags": [("first", 1), ("release", 2)],
+    }
+    assert ds.checkout_version("release").count_rows() == 3
+    assert child.branches.get("review")["parent_version"] == 3
+
+    with pytest.raises(ValueError, match="branch missing does not exist"):
+        ds.branches.deletion_blockers("missing")
+    with pytest.raises(ValueError, match="Ref is invalid"):
+        ds.branches.deletion_blockers("main")
 
 
 def test_branch_get_reads_only_requested_ref(tmp_path: Path):

@@ -35,8 +35,9 @@ use crate::index::local_fragment_aliases::prepend_fragment_aliases;
 use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
 };
+use crate::index::vector::bounded_partition_stream::SharedDecodedBudget;
 use crate::index::vector::details::vector_index_details_default;
-use crate::index::vector::remap_vector_index_with_opened;
+use crate::index::vector::remap_vector_index_with_opened_and_budget;
 use crate::{Dataset, Error, Result};
 
 /// Rewrite a training scan's `_rowaddr` column through `mapping`, dropping the
@@ -132,6 +133,16 @@ pub(crate) async fn remap_index(
     index_id: &Uuid,
     row_id_map: &RowAddrTranslator,
     owned_fragments: Option<&RoaringBitmap>,
+) -> Result<RemapResult> {
+    remap_index_with_budget(dataset, index_id, row_id_map, owned_fragments, None).await
+}
+
+pub(crate) async fn remap_index_with_budget(
+    dataset: &Dataset,
+    index_id: &Uuid,
+    row_id_map: &RowAddrTranslator,
+    owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<SharedDecodedBudget>>,
 ) -> Result<RemapResult> {
     // A remap is maintenance: a segment the tagged reader excludes from the
     // listing is still reachable here (its caller decided whether to touch
@@ -237,7 +248,7 @@ pub(crate) async fn remap_index(
                 matched.index_version, matched.name
             ))
         })?;
-        let files = remap_vector_index_with_opened(
+        let files = remap_vector_index_with_opened_and_budget(
             Arc::new(dataset.clone()),
             &field_path,
             index_id,
@@ -246,6 +257,7 @@ pub(crate) async fn remap_index(
             old_index,
             row_id_map,
             owned_fragments,
+            shared_budget,
         )
         .await?;
 
