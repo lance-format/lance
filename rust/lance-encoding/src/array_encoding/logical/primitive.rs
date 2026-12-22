@@ -9,8 +9,9 @@ use std::{
     vec,
 };
 
-use arrow_array::{Array, ArrayRef, cast::AsArray, make_array};
+use arrow_array::{AnyDictionaryArray, Array, ArrayRef, cast::AsArray, make_array};
 use arrow_buffer::bit_util;
+use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
 use log::trace;
@@ -485,6 +486,21 @@ struct PrimitiveFieldDecodeTask {
     data_type: DataType,
 }
 
+/// The values of a decoded dictionary without the null values the writer appended.
+///
+/// To avoid storing index validity, the writer points null rows at a null dictionary value,
+/// appending one if the dictionary has none. Once the indices carry those nulls again, the
+/// trailing null values are no longer referenced. Arrow allows null dictionary values, but
+/// pandas cannot turn them into categories, so drop them.
+fn drop_null_dictionary_values(dict: &dyn AnyDictionaryArray) -> Result<ArrayData> {
+    let values = dict.values();
+    let mut len = values.len();
+    while len > 0 && values.is_null(len - 1) {
+        len -= 1;
+    }
+    Ok(values.slice(0, len).to_data())
+}
+
 impl DecodeArrayTask for PrimitiveFieldDecodeTask {
     fn decode(self: Box<Self>) -> Result<(ArrayRef, u64)> {
         let block = self
@@ -507,7 +523,7 @@ impl DecodeArrayTask for PrimitiveFieldDecodeTask {
                     new_indices
                         .into_builder()
                         .nulls(Some(nulls))
-                        .add_child_data(dict.values().to_data())
+                        .add_child_data(drop_null_dictionary_values(dict)?)
                         .data_type(dict.data_type().clone())
                         .build()?,
                 );
