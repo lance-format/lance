@@ -5,6 +5,7 @@ mod create_index;
 mod rewrite;
 
 use super::*;
+use lance_table::format::IndexDetailsType;
 use lance_table::transaction::action::{
     Collision, Conflict, ConflictCause, FieldRef as ActionFieldRef, Footprint, Verdict, Window,
 };
@@ -1631,7 +1632,8 @@ impl<'a> TransactionRebase<'a> {
 /// Whether index details describe an NGram index, whose segments cannot
 /// reach rows through the fragment reuse history.
 pub(super) fn is_ngram(details: Option<&Arc<prost_types::Any>>) -> bool {
-    details.is_some_and(|details| details.type_url.ends_with("NGramIndexDetails"))
+    details.and_then(|details| IndexDetailsType::backing_type(details))
+        == Some(IndexDetailsType::NGram)
 }
 
 /// Whether `transaction` adds or widens index coverage over committed
