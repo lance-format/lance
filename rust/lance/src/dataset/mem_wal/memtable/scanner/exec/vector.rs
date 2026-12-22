@@ -47,6 +47,10 @@ pub struct VectorIndexExec {
     metrics: ExecutionPlanMetricsSet,
     /// Whether to include _rowid column (row position) in output.
     with_row_id: bool,
+    /// Whether this vector scan deduplicates by primary key (passing the
+    /// complete `SupersededLog` to override-aware indexes; raw scans leave this
+    /// `false` so superseded rows are retained).
+    dedup_pk: bool,
 }
 
 impl Debug for VectorIndexExec {
@@ -130,7 +134,14 @@ impl VectorIndexExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             with_row_id,
+            dedup_pk: false,
         })
+    }
+
+    /// Enable primary-key deduplication filtering during indexed vector search.
+    pub(crate) fn with_dedup_pk(mut self, dedup_pk: bool) -> Self {
+        self.dedup_pk = dedup_pk;
+        self
     }
 
     /// Last row position within `readable_count`, or None if nothing is
@@ -171,8 +182,12 @@ impl VectorIndexExec {
                     "no index on '{column}' answers the vector search planning routed to it"
                 ))
             })?;
-        let Some(MemMatches::Ranked(matches)) =
-            index.search(&query, &SearchContext::new(max_readable_row))?
+        let superseded = self.dedup_pk.then(|| self.indexes.superseded_log());
+        let Some(MemMatches::Ranked(matches)) = index.search_with_superseded_opt(
+            &query,
+            &SearchContext::new(max_readable_row),
+            superseded,
+        )?
         else {
             return Err(Error::internal(format!(
                 "the index on '{column}' accepted a vector search, then did not answer it"
