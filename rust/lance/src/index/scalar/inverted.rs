@@ -256,14 +256,6 @@ impl FtsTraversal {
             Self::List { child } => 1 + child.list_depth(),
         }
     }
-
-    fn is_json(&self) -> bool {
-        match self {
-            Self::Text => false,
-            Self::Json => true,
-            Self::Struct { child, .. } | Self::List { child } => child.is_json(),
-        }
-    }
 }
 
 /// Schema-derived form of an FTS field path.
@@ -316,11 +308,6 @@ impl ResolvedFtsField {
                 for row_index in 0..num_rows {
                     let mut text = String::new();
                     append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
-                    if text.is_empty() && self.traversal.is_json() {
-                        // The JSON tokenizer rejects empty text; an empty
-                        // object has no tokens, like a null text document.
-                        text.push_str("{}");
-                    }
                     documents.push(FtsDocument {
                         row_index,
                         text,

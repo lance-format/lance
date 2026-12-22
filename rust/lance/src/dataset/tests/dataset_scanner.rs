@@ -927,6 +927,87 @@ async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
     }
 }
 
+/// A NULL JSON row has no tokens on either path, also with a tokenizer that
+/// reads the JSON as plain text and would find `{}` in an empty object.
+#[rstest]
+#[case::json("json", "t,str,x")]
+#[case::raw_text("text", "{}")]
+#[tokio::test]
+async fn test_fts_json_postfilter_skips_null_rows(#[case] tokenizer: &str, #[case] text: &str) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(if tokenizer == "json" {
+            r#"{"t":"x"}"#
+        } else {
+            "{}"
+        }),
+        None,
+        Some(r#"{"t":"y"}"#),
+    ]));
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..3).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..3)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut params = InvertedIndexParams::default()
+        .lance_tokenizer(tokenizer.to_string())
+        .stem(false);
+    if tokenizer == "text" {
+        params = params.base_tokenizer("raw".to_string());
+    }
+    dataset
+        .create_index(&["docs"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    // The prefiltered search reads the index, which skips NULL rows; the
+    // post-filter must agree with it.
+    for prefilter in [true, false] {
+        let query = MatchQuery::new(text.to_owned()).with_column(Some("docs".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 3)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(ids, [0], "prefilter={prefilter}\n{plan}");
+    }
+}
+
 #[rstest]
 #[case::list(false)]
 #[case::large_list(true)]
