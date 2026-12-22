@@ -1912,15 +1912,20 @@ impl Scanner {
                     nulls_first: false,
                 },
             };
-            let ann_node = Arc::new(
-                SortExec::new([sort_expr, sort_expr_row_id].into(), ann_node)
-                    .with_fetch(Some(q.k * over_fetch_factor as usize)),
-            );
+            // Not limited here: the index returns one entry per vector of a row, so
+            // the scoring below limits each query vector's candidates by row.
+            let ann_node = Arc::new(SortExec::new(
+                [sort_expr, sort_expr_row_id].into(),
+                ann_node,
+            ));
             let ann_node = scale_distance(ann_node, ann_score_scale)?;
             ann_nodes.push(ann_node);
         }
 
-        let ann_node = Arc::new(MultivectorScoringExec::try_new(ann_nodes, q.clone())?);
+        let ann_node = Arc::new(
+            MultivectorScoringExec::try_new(ann_nodes, q.clone())?
+                .with_rows_per_input(q.k * over_fetch_factor as usize),
+        );
 
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, ann_node.schema().as_ref())?,

@@ -5006,10 +5006,21 @@ pub struct MultivectorScoringExec {
     // the inputs are sorted ANN search results
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     query: Query,
+    /// The most distinct rows read from each input, `None` to read them all.
+    rows_per_input: Option<usize>,
     properties: Arc<PlanProperties>,
 }
 
 impl MultivectorScoringExec {
+    /// Score only the first `rows` distinct rows of each sorted input.
+    ///
+    /// The index stores one entry per vector of a row, so a limit on the
+    /// entries of an input could hold the vectors of only a few rows.
+    pub fn with_rows_per_input(mut self, rows: usize) -> Self {
+        self.rows_per_input = Some(rows);
+        self
+    }
+
     pub fn try_new(inputs: Vec<Arc<dyn ExecutionPlan>>, query: Query) -> Result<Self> {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(KNN_INDEX_SCHEMA.clone()),
@@ -5021,6 +5032,7 @@ impl MultivectorScoringExec {
         Ok(Self {
             inputs,
             query,
+            rows_per_input: None,
             properties,
         })
     }
@@ -5077,7 +5089,8 @@ impl ExecutionPlan for MultivectorScoringExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let plan = Self::try_new(children, self.query.clone())?;
+        let mut plan = Self::try_new(children, self.query.clone())?;
+        plan.rows_per_input = self.rows_per_input;
         Ok(Arc::new(plan))
     }
 
@@ -5098,28 +5111,31 @@ impl ExecutionPlan for MultivectorScoringExec {
         //
         // Reduce each stream as a whole: its sort splits the output into
         // batches of the session batch size, and the index stores one entry per
-        // sub-vector, so a row id can show up in more than one batch.
+        // sub-vector, so a row id can show up in more than one batch. The
+        // stream is sorted by distance, so the last entry read is the worst, and
+        // with `rows_per_input` reading stops before the first row past it.
+        let rows_per_input = self.rows_per_input;
         let reduced_futures = inputs
             .into_iter()
             .map(|mut stream| async move {
                 let mut query_results: HashMap<u64, f32> = HashMap::new();
                 let mut min_sim = 0.0;
-                while let Some(batch) = stream.try_next().await? {
+                'read: while let Some(batch) = stream.try_next().await? {
                     let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
                     let dists = batch[DIST_COL].as_primitive::<Float32Type>();
                     debug_assert_eq!(dists.null_count(), 0);
 
-                    // the results are sorted by distance, so the last row is the worst
-                    if let Some(&worst_dist) = dists.values().last() {
-                        min_sim = 1.0 - worst_dist;
-                    }
                     for (&row_id, &dist) in row_ids.values().iter().zip(dists.values().iter()) {
                         // it's cosine distance, so we need to convert it to similarity
                         let sim = 1.0 - dist;
-                        query_results
-                            .entry(row_id)
-                            .and_modify(|best| *best = best.max(sim))
-                            .or_insert(sim);
+                        if let Some(best) = query_results.get_mut(&row_id) {
+                            *best = best.max(sim);
+                        } else if rows_per_input.is_some_and(|rows| query_results.len() >= rows) {
+                            break 'read;
+                        } else {
+                            query_results.insert(row_id, sim);
+                        }
+                        min_sim = sim;
                     }
                 }
                 Ok::<_, DataFusionError>((min_sim, query_results))
