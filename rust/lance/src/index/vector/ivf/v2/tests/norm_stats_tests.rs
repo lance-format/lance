@@ -510,13 +510,14 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
         all_frags.insert(frag.id() as u32);
     }
     let no_upgrade_uuid = Uuid::new_v4();
-    crate::index::vector::ivf::remap_index_file_v3(
+    crate::index::vector::ivf::remap_index_file_v3_with_budget(
         &ds,
         &no_upgrade_uuid,
         idx_drop.clone(),
         &identity_map,
         "vector".to_string(),
         Some(&all_frags),
+        None,
     )
     .await
     .unwrap();
@@ -532,13 +533,14 @@ async fn test_norm_stats_remap_and_optimize_reconciliation_and_stale_defense() {
     );
     let empty_owned = roaring::RoaringBitmap::new();
     let empty_remap_uuid = Uuid::new_v4();
-    crate::index::vector::ivf::remap_index_file_v3(
+    crate::index::vector::ivf::remap_index_file_v3_with_budget(
         &ds,
         &empty_remap_uuid,
         idx_drop.clone(),
         &empty_mapping,
         "vector".to_string(),
         Some(&empty_owned),
+        None,
     )
     .await
     .unwrap();

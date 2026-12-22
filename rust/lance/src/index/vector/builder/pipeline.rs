@@ -2541,7 +2541,7 @@ pub(in crate::index::vector) mod tests {
             None,
             true,
         )?;
-        let reader = shuffle_and_quantize(
+        let (reader, norm_stats) = shuffle_and_quantize(
             &options,
             &model(),
             &quantizer,
@@ -2554,7 +2554,8 @@ pub(in crate::index::vector) mod tests {
             &options,
             &model(),
             &quantizer,
-            PreparedShuffle::ordinary(reader),
+            PreparedShuffle::ordinary_with_norm_stats(reader, norm_stats),
+            1,
             vec![source],
             reassign,
             &[Some(0), Some(1)],

@@ -2659,6 +2659,7 @@ pub(crate) fn rename_identity_column_to_row_id(
 ///
 /// Not a method of [`IvfIndexBuilder`] so that it is compiled once rather than
 /// once per sub-index and quantizer combination.
+#[allow(clippy::too_many_arguments)]
 async fn shuffle_transformed(
     data: BoxStream<'static, Result<RecordBatch>>,
     spill_store: Option<&dyn SpillStore>,
