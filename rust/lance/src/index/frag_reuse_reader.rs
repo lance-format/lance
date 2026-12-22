@@ -582,7 +582,7 @@ pub mod tests {
     ) -> Vec<RoaringBitmap> {
         mapping
             .ledger()
-            .segment_plans(&mapping.context(), provenance)
+            .translation_plans(&mapping.context(), provenance)
             .into_iter()
             .map(|plan| plan.coverage)
             .collect()

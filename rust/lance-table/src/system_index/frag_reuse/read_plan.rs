@@ -164,7 +164,7 @@ impl FragReuseLedger {
         let mut plans = vec![ReadPlan::Excluded; group.len()];
         for (position, plan) in members
             .into_iter()
-            .zip(self.segment_plans(context, &provenance))
+            .zip(self.translation_plans(context, &provenance))
         {
             plans[position] = if caught_up[position] {
                 ReadPlan::Direct {
@@ -231,7 +231,7 @@ impl FragReuseLedger {
     /// contention: fragments that are not on a path this segment translates are
     /// never checked per-hop, so extra members are inert. Do not "optimize"
     /// this to exact per-path sets.
-    pub fn segment_plans(
+    pub fn translation_plans(
         &self,
         context: &ReadContext<'_>,
         provenance: &[RoaringBitmap],
@@ -644,12 +644,12 @@ mod tests {
             }
         }
 
-        fn segment_plans(&self, provenance: &[RoaringBitmap]) -> Vec<TranslationPlan> {
-            self.ledger.segment_plans(&self.context(), provenance)
+        fn translation_plans(&self, provenance: &[RoaringBitmap]) -> Vec<TranslationPlan> {
+            self.ledger.translation_plans(&self.context(), provenance)
         }
 
         fn coverage(&self, provenance: &[RoaringBitmap]) -> Vec<RoaringBitmap> {
-            self.segment_plans(provenance)
+            self.translation_plans(provenance)
                 .into_iter()
                 .map(|plan| plan.coverage)
                 .collect()
@@ -689,7 +689,7 @@ mod tests {
             segment: usize,
             inputs: &[u64],
         ) -> Vec<Option<u64>> {
-            let plan = &self.segment_plans(provenance)[segment];
+            let plan = &self.translation_plans(provenance)[segment];
             let ownership = self.ledger.segment_ownership(&provenance[segment]);
             self.translate(inputs, &plan.excluded, Some(&ownership))
                 .await
@@ -702,7 +702,7 @@ mod tests {
             segment: usize,
             inputs: &[u64],
         ) -> Vec<Option<u64>> {
-            let plan = &self.segment_plans(provenance)[segment];
+            let plan = &self.translation_plans(provenance)[segment];
             self.translate(inputs, &plan.excluded, None).await
         }
     }
@@ -994,11 +994,11 @@ mod tests {
     }
 
     #[test]
-    fn segment_plans_excludes_the_sibling_direct_union() {
+    fn translation_plans_excludes_the_sibling_direct_union() {
         let reader = chain_reader(&[4, 5]);
         // Segments X, Y, Z with mixed direct and derived coverage.
         let provenance = bitmaps(&[&[0], &[1], &[4]]);
-        let plans = reader.segment_plans(&provenance);
+        let plans = reader.translation_plans(&provenance);
         // Exclusions equal the old sibling-union formula: everything any group
         // member covers directly, minus the segment's own provenance.
         let group: RoaringBitmap = provenance.iter().flatten().collect();
@@ -1139,7 +1139,7 @@ mod tests {
     fn ownership_is_part_of_the_translation_identity() {
         let reader = chain_reader(&[4, 5]);
         let provenance = bitmaps(&[&[0], &[1], &[4]]);
-        let plans = reader.segment_plans(&provenance);
+        let plans = reader.translation_plans(&provenance);
         let ownership: Vec<_> = provenance
             .iter()
             .map(|stored| reader.ledger.segment_ownership(stored))
@@ -1265,7 +1265,7 @@ mod tests {
             &[20],
         );
         let provenance = bitmaps(&[&[11], &[10]]);
-        let plans = reader.segment_plans(&provenance);
+        let plans = reader.translation_plans(&provenance);
         assert!(plans[0].coverage.contains(20));
         assert!(plans[1].coverage.contains(20));
         let a = reader
@@ -1299,7 +1299,7 @@ mod tests {
             &[10, 11],
         );
         let provenance = bitmaps(&[&[10], &[0, 1]]);
-        let plans = reader.segment_plans(&provenance);
+        let plans = reader.translation_plans(&provenance);
         assert_eq!(plans[0].coverage, RoaringBitmap::from_iter([10]));
         assert_eq!(plans[1].coverage, RoaringBitmap::from_iter([11]));
         let inputs = [addr(0, 0), addr(1, 0)];
@@ -1460,7 +1460,7 @@ mod tests {
         let inputs = [addr(10, 0), addr(11, 0), addr(12, 0)];
         let reader = ordered_reader(&[SPLIT_ZERO], &[10, 11, 12]);
         assert_eq!(
-            reader.segment_plans(&provenance)[0].coverage,
+            reader.translation_plans(&provenance)[0].coverage,
             RoaringBitmap::from_iter([10, 11, 12])
         );
         assert_eq!(
@@ -1474,7 +1474,7 @@ mod tests {
         // A later {10, 11} -> 20 keeps every row.
         let reader = ordered_reader(&[SPLIT_ZERO, MERGE_TEN_ELEVEN], &[12, 20]);
         assert_eq!(
-            reader.segment_plans(&provenance)[0].coverage,
+            reader.translation_plans(&provenance)[0].coverage,
             RoaringBitmap::from_iter([12, 20])
         );
         assert_eq!(
@@ -1507,7 +1507,7 @@ mod tests {
         // D is built directly on F10, then {10, 11} -> 20.
         let reader = ordered_reader(&[SPLIT_ZERO, MERGE_TEN_ELEVEN], &[12, 20]);
         let provenance = bitmaps(&[&[0, 12], &[10]]);
-        let plans = reader.segment_plans(&provenance);
+        let plans = reader.translation_plans(&provenance);
         assert_eq!(plans[0].coverage, RoaringBitmap::from_iter([12, 20]));
         assert_eq!(plans[1].coverage, RoaringBitmap::from_iter([20]));
         assert_eq!(
@@ -1548,7 +1548,11 @@ mod tests {
         );
         // D built directly on F11 before the two compactions.
         let provenance = bitmaps(&[&[0, 12], &[11]]);
-        assert!(reader.segment_plans(&provenance)[0].coverage.contains(30));
+        assert!(
+            reader.translation_plans(&provenance)[0]
+                .coverage
+                .contains(30)
+        );
         assert_eq!(
             reader.translate_as(&provenance, 0, &inputs).await,
             vec![Some(addr(30, 0)), None, Some(addr(30, 2))]

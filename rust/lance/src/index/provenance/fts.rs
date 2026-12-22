@@ -456,7 +456,7 @@ async fn unverified_plain_fts_coverage(
     if let Some(tagged) = &tagged {
         let proven = tagged
             .ledger()
-            .segment_plans(&tagged.context(), &proven_coverage)
+            .translation_plans(&tagged.context(), &proven_coverage)
             .into_iter()
             .map(|plan| plan.coverage);
         let mut incomplete = RoaringBitmap::new();

@@ -443,7 +443,7 @@ async fn fri_query_plan(
                     .collect();
                 let plans = mapping
                     .ledger()
-                    .segment_plans(&mapping.context(), &provenance);
+                    .translation_plans(&mapping.context(), &provenance);
                 for (uuid, translation) in members.iter().zip(plans) {
                     translation_by_uuid.insert(*uuid, translation);
                 }
@@ -821,7 +821,7 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 /// the snapshot plan cannot know about (a staged build being merged).
 ///
 /// Every step is the one `fri_query_plan` runs per committed group
-/// (`is_caught_up`, `segment_plans`, `translation_fingerprint`), so a
+/// (`is_caught_up`, `translation_plans`, `translation_fingerprint`), so a
 /// staged segment translates as it would once committed, except for the
 /// ownership only a manifest bitmap establishes: its
 /// provenance is its stored bitmap, its siblings for direct coverage and
@@ -851,7 +851,7 @@ pub(crate) async fn plan_staged_segments(
         .collect::<lance_core::Result<_>>()?;
     let translations = mapping
         .ledger()
-        .segment_plans(&mapping.context(), &provenance);
+        .translation_plans(&mapping.context(), &provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
     // Every listed uuid, with its manifest bitmap if one is listed; the last
     // listed bitmap wins and an entry without one never clears it.
