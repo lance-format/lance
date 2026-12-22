@@ -759,6 +759,30 @@ the remaining workers smaller tasks.
     let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
     ```
 
+=== "Java"
+
+    Both planners accept the same `SplitOptions`. For the aggregate scan,
+    pass a [serialized Substrait aggregate](#aggregate-scan-splits-in-java)
+    in a direct `ByteBuffer` named `aggregate`.
+
+    ```java
+    ScanOptions scan = new ScanOptions.Builder().filter("id LIKE 'abc%'").build();
+    SplitOptions limits = SplitOptions.builder()
+        .indexedMaxFragments(3_000)
+        .unindexedMaxFragments(100)
+        .build();
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        List<List<FragmentSlice>> splits = planner.planSplits(limits);
+    }
+
+    ScanOptions aggregateScan = new ScanOptions.Builder(scan).substraitAggregate(aggregate).build();
+    try (LanceScanner planner = dataset.newScan(aggregateScan);
+         AggregateSplitPlan plan = planner.planAggregateSplits(limits)) {
+        List<List<FragmentSlice>> splits = plan.getSplits();
+        // Keep the plan open until the workers' results have been merged.
+    }
+    ```
+
 For 9,000 consecutive fragments covered by a BTree on `id`, followed by
 1,000 uncovered fragments, this produces 3 indexed splits and 10
 unindexed splits. A change in coverage starts a new split in manifest
@@ -772,11 +796,12 @@ use the unindexed limits. A filter on an individual aggregate has no
 effect on coverage. Workers still apply the same scan filter at the same
 dataset version.
 
-The general `max_rows` and `max_bytes` limits apply to both groups.
-Use `unindexed_max_rows` and `unindexed_max_bytes` in Python, or
-`with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust, to
-limit unindexed splits further. All limits must be positive. Unindexed
-row and byte limits cannot exceed the corresponding general limits.
+The general row and byte limits apply to both groups. To limit unindexed
+splits further, use `unindexed_max_rows` and `unindexed_max_bytes` in
+Python, `with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust,
+or `unindexedMaxRows` and `unindexedMaxBytes` in Java. All limits must be
+positive. Unindexed row and byte limits cannot exceed the corresponding
+general limits.
 A single row can exceed the byte limit, which does not bound aggregate
 state.
 
