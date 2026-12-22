@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
@@ -32,6 +33,7 @@ pub struct TableSession {
     metadata_cache: GlobalMetadataCache,
     index_cache: LanceCache,
     store_registry: Arc<ObjectStoreRegistry>,
+    spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
@@ -52,6 +54,7 @@ impl TableSession {
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache,
             store_registry,
+            spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             index_metadata_observer: None,
@@ -132,6 +135,24 @@ impl TableSession {
     /// The registry used to resolve primary and additional object stores.
     pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
         self.store_registry.clone()
+    }
+
+    /// Supply the temporary storage used for operations requiring an immutable snapshot.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_io::spill::LocalSpillStore;
+    /// use lance_table_runtime::session::TableSession;
+    /// let mut session = TableSession::default();
+    /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
+    /// ```
+    pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.spill_store = store;
+    }
+
+    /// Borrow the shared spill store configured by [Self::set_spill_store].
+    pub fn spill_store(&self) -> &dyn SpillStore {
+        self.spill_store.as_ref()
     }
 
     /// Set the policy for external blob descriptors without a registered base.

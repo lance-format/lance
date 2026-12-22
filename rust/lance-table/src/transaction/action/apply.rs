@@ -27,6 +27,7 @@ use super::{CompositeOperation, FieldId, FieldRef, Ref};
 use crate::feature_flags::{
     FLAG_MANAGED_BLOBS, apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
     inherit_sticky_feature_flags, managed_blobs_enabled, validate_auto_cleanup_config,
+    validate_written_auto_cleanup_interval,
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
@@ -194,6 +195,7 @@ pub(super) struct ApplyState<'a> {
     /// to be written back over the assembled manifest.
     config: HashMap<String, String>,
     table_metadata: HashMap<String, String>,
+    auto_cleanup_interval_written: bool,
     /// Whether an action in this operation wrote or deleted
     /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
     /// An inherited value, even `"1"`, is not an opt-in.
@@ -310,6 +312,7 @@ impl<'a> ApplyState<'a> {
             existing_base_paths: manifest.base_paths.clone(),
             config: manifest.config.clone(),
             table_metadata: manifest.table_metadata.clone(),
+            auto_cleanup_interval_written: false,
             zone_write_seeds_version_written: false,
             fragment_high_water: manifest.max_fragment_id(),
             field_high_water: manifest.max_field_id(),
@@ -367,6 +370,7 @@ impl<'a> ApplyState<'a> {
             field_high_water,
             config: dataset_config,
             table_metadata,
+            auto_cleanup_interval_written,
             zone_write_seeds_version_written,
             updates_field_metadata,
             ..
@@ -448,6 +452,7 @@ impl<'a> ApplyState<'a> {
         {
             validate_auto_cleanup_config(&manifest)?;
         }
+        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
         // Both read the final schema and config, so they come after those land.
         apply_range_segments(&mut manifest, Some(current_manifest))?;
         if managed_blobs_enabled(&manifest.schema)? {
@@ -659,6 +664,10 @@ impl<'a> ApplyState<'a> {
 
     pub(super) fn config_mut(&mut self) -> &mut HashMap<String, String> {
         &mut self.config
+    }
+
+    pub(super) fn mark_auto_cleanup_interval_written(&mut self) {
+        self.auto_cleanup_interval_written = true;
     }
 
     /// Record that this operation itself writes or deletes the zone write seed

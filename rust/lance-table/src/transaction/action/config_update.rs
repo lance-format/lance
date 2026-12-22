@@ -7,7 +7,7 @@ use super::apply::ApplyState;
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
+use crate::feature_flags::{AUTO_CLEANUP_INTERVAL_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -49,6 +49,13 @@ pub struct FieldMetadataUpdate {
 impl ConfigUpdate {
     pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
         if let Some(updates) = &self.config {
+            if updates
+                .update_entries
+                .iter()
+                .any(|entry| entry.key == AUTO_CLEANUP_INTERVAL_KEY)
+            {
+                state.mark_auto_cleanup_interval_written();
+            }
             if updates.replace
                 || updates
                     .update_entries
@@ -619,6 +626,29 @@ mod tests {
         assert!(crate::feature_flags::validate_auto_cleanup_config(&manifest).is_err());
 
         apply(&manifest, vec![set_config(&[("unrelated", Some("1"))])]).unwrap();
+    }
+
+    #[test]
+    fn test_config_update_validates_explicit_auto_cleanup_interval() {
+        let mut manifest = backed_manifest();
+        manifest
+            .config
+            .insert(AUTO_CLEANUP_INTERVAL_KEY.into(), "invalid".into());
+
+        let set_invalid = set_config(&[(AUTO_CLEANUP_INTERVAL_KEY, Some("invalid"))]);
+        let error = apply(&manifest, vec![set_invalid.clone()]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(AUTO_CLEANUP_INTERVAL_KEY));
+
+        let updated = apply(
+            &manifest,
+            vec![
+                set_invalid,
+                set_config(&[(AUTO_CLEANUP_INTERVAL_KEY, Some("10"))]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(updated.config[AUTO_CLEANUP_INTERVAL_KEY], "10");
     }
 
     #[test]

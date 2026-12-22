@@ -2430,6 +2430,17 @@ async fn test_fts_tail_decode_byte_target(
             ..Default::default()
         })
     });
+    let cold_ordinary = dataset.scan().create_plan().await.unwrap();
+    assert_eq!(
+        find_filtered_read(cold_ordinary.as_ref())
+            .unwrap()
+            .options()
+            .file_reader_options
+            .as_ref()
+            .and_then(|opts| opts.batch_size_bytes),
+        dataset_bytes.or(Some(16 * 1024 * 1024))
+    );
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 6);
     let ordinary = dataset.scan().create_plan().await.unwrap();
     assert_eq!(
         find_filtered_read(ordinary.as_ref())

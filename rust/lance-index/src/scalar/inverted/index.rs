@@ -135,6 +135,7 @@ pub use posting_list::*;
 pub use posting_reader::*;
 use prewarm::*;
 pub use scan_statistics::*;
+pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
 pub use token_set::*;
 

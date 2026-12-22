@@ -265,6 +265,8 @@ impl CoveringContract {
 /// overlay files before the feature is generally released.
 pub const ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV: &str = "LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES";
 
+pub(crate) const AUTO_CLEANUP_INTERVAL_KEY: &str = "lance.auto_cleanup.interval";
+
 /// Validate a change to automatic cleanup configuration.
 ///
 /// Retention rules use `lance.auto_cleanup.policy_interval`; the legacy interval
@@ -293,7 +295,7 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
         .config
         .contains_key("lance.auto_cleanup.policy_interval");
     if (has_retention_config || has_policy_interval)
-        && manifest.config.contains_key("lance.auto_cleanup.interval")
+        && manifest.config.contains_key(AUTO_CLEANUP_INTERVAL_KEY)
     {
         return Err(Error::invalid_input(
             "retention rules require lance.auto_cleanup.policy_interval; remove lance.auto_cleanup.interval and lance.auto_cleanup.older_than before activating retention cleanup",
@@ -327,6 +329,22 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
         return Err(Error::invalid_input(
             "lance.auto_cleanup.policy_interval requires a cleanup policy or keep_one rules",
         ));
+    }
+    Ok(())
+}
+
+/// Validate the final legacy interval when a transaction writes the key.
+/// Inherited values may be malformed and must remain repairable.
+pub(crate) fn validate_written_auto_cleanup_interval(
+    manifest: &Manifest,
+    written: bool,
+) -> Result<()> {
+    if written && let Some(value) = manifest.config.get(AUTO_CLEANUP_INTERVAL_KEY) {
+        value.parse::<u64>().map_err(|_| {
+            Error::invalid_input(format!(
+                "{AUTO_CLEANUP_INTERVAL_KEY} must be an unsigned 64-bit integer, got {value:?}. Set a valid interval or remove the key to disable legacy automatic cleanup."
+            ))
+        })?;
     }
     Ok(())
 }

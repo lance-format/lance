@@ -1977,7 +1977,7 @@ mod tests {
         // children deliberately remain synthetic and cannot advance a manifest
         // field-ID high-water mark.
         let mut descriptor = logical;
-        descriptor.fields[0].unloaded_mut();
+        descriptor.fields[0].unload();
         assert_eq!(descriptor.fields[0].id, 0);
         assert!(
             descriptor.fields[0]

@@ -5,6 +5,7 @@ use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::remapping::RowAddrTranslator;
 
 #[derive(Debug, Default)]
@@ -38,6 +39,85 @@ pub struct InvertedIndex {
     /// Rows this segment may report, intersected into every mask it searches with.
     /// See [`Self::with_allowed_rows`].
     pub(super) allowed_rows: Option<Arc<RowAddrMask>>,
+    /// Whether `docs.lance`'s identity column holds physical row addresses
+    /// (`true`) or row ids directly (`false`, a segment persisted before
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]). See
+    /// [`ScalarIndex::results_are_row_addresses`].
+    pub(super) results_are_row_addresses: bool,
+}
+
+enum InvertedLoadRemapping {
+    RowId(Option<Arc<dyn RowIdRemapper>>),
+    Batch(Option<Arc<dyn BatchRowIdRemapper>>),
+}
+
+/// A pending [`InvertedIndex::load`]. Awaited directly in the common case; the
+/// builder exists only so the rare legacy load can name its domain.
+///
+/// The domain carried here is the one the *manifest* declares through
+/// `index_version`; the load rejects a segment whose `docs.lance` names the
+/// other domain's column, so the two cannot disagree past this point. Defaulting it to row addresses -- what every
+/// build from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] onward writes -- leaves
+/// only the legacy segments spelling their domain out.
+#[must_use = "a load does nothing until it is awaited"]
+pub struct InvertedIndexLoad<'a> {
+    store: Arc<dyn IndexStore>,
+    remapping: InvertedLoadRemapping,
+    index_cache: &'a LanceCache,
+    results_are_row_addresses: bool,
+}
+
+impl InvertedIndexLoad<'_> {
+    /// Read `docs.lance`'s identity column as row ids rather than row
+    /// addresses, for a segment persisted before
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
+    pub fn in_legacy_row_id_domain(mut self) -> Self {
+        self.results_are_row_addresses = false;
+        self
+    }
+
+    /// Resolve the domain from the segment's `index_version` instead of
+    /// naming it: the row-id domain below [`INVERTED_ROW_ADDR_DOMAIN_VERSION`],
+    /// row addresses from it onward.
+    pub fn in_domain_of_version(self, index_version: u32) -> Self {
+        if index_version < INVERTED_ROW_ADDR_DOMAIN_VERSION {
+            self.in_legacy_row_id_domain()
+        } else {
+            self
+        }
+    }
+}
+
+impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
+    type Output = Result<Arc<InvertedIndex>>;
+    type IntoFuture = futures::future::BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let Self {
+            store,
+            remapping,
+            index_cache,
+            results_are_row_addresses,
+        } = self;
+        match remapping {
+            InvertedLoadRemapping::RowId(frag_reuse_index) => {
+                Box::pin(InvertedIndex::load_in_domain(
+                    store,
+                    frag_reuse_index,
+                    index_cache,
+                    results_are_row_addresses,
+                ))
+            }
+            InvertedLoadRemapping::Batch(remapping) => {
+                Box::pin(InvertedIndex::load_with_remapping_in_domain(
+                    store,
+                    remapping,
+                    index_cache,
+                    results_are_row_addresses,
+                ))
+            }
+        }
+    }
 }
 
 impl Debug for InvertedIndex {
@@ -59,11 +139,50 @@ impl DeepSizeOf for InvertedIndex {
 }
 
 impl InvertedIndex {
+    /// Reject a segment whose `docs.lance` names its identity column for one
+    /// domain while the manifest declares the other.
+    ///
+    /// The two are written from a single `index_version`
+    /// ([`InvertedIndexPlugin::identity_column_for_version`]), so a
+    /// disagreement means the segment was produced by something other than
+    /// that path -- and the numbers inside are `u64` either way, so without
+    /// this check the mismatch would be read as the wrong numbering system
+    /// rather than reported.
+    fn check_identity_domain(
+        partitions: &[Arc<InvertedPartition>],
+        results_are_row_addresses: bool,
+    ) -> Result<()> {
+        let expected = if results_are_row_addresses {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        for partition in partitions {
+            let found = partition.docs.identity_column();
+            if found != expected {
+                return Err(Error::index(format!(
+                    "FTS partition {} stores its document identities under `{found}`, but this \
+                     segment is declared in the {} domain, whose column is `{expected}`",
+                    partition.id(),
+                    if results_are_row_addresses {
+                        "row-address"
+                    } else {
+                        "row-id"
+                    },
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn format_version(&self) -> InvertedListFormatVersion {
         self.format_version
     }
 
     pub(super) fn index_version(&self) -> u32 {
+        if self.results_are_row_addresses {
+            return INVERTED_ROW_ADDR_DOMAIN_VERSION;
+        }
         if self.params.get_document_granularity().is_list_element() {
             return INVERTED_INDEX_VERSION_V3;
         }
@@ -91,7 +210,16 @@ impl InvertedIndex {
         self.to_builder_with_offset(None)
     }
 
+    /// Every builder derived from an opened index inherits that index's
+    /// `index_version`: a rewrite keeps it, so it must keep the matching
+    /// identity column name, and setting it here means no rewrite path can
+    /// omit it.
     fn to_builder_with_offset(&self, fragment_mask: Option<u64>) -> InvertedIndexBuilder {
+        self.to_builder_with_offset_inner(fragment_mask)
+            .at_index_version(self.index_version())
+    }
+
+    fn to_builder_with_offset_inner(&self, fragment_mask: Option<u64>) -> InvertedIndexBuilder {
         if self.is_legacy() {
             // for legacy format, we re-create the index in the new format
             InvertedIndexBuilder::from_existing_index(
@@ -214,6 +342,13 @@ impl InvertedIndex {
                         .to_string(),
                 ));
             }
+            if segment.results_are_row_addresses != first.results_are_row_addresses {
+                return Err(Error::index(
+                    "cannot merge inverted index segments that disagree on whether they store \
+                     row ids or row addresses -- rebuild them into one segment first"
+                        .to_string(),
+                ));
+            }
         }
 
         let can_update = match (segments, old_data_filters, first.partitions.as_slice()) {
@@ -239,6 +374,7 @@ impl InvertedIndex {
                 .with_progress(progress)
                 .with_token_set_format(first.token_set_format)
                 .with_format_version(first.format_version())
+                .at_index_version(first.index_version())
                 .update_from_segments(new_data, dest_store, segments, old_data_filters)
                 .await?
         };
@@ -325,6 +461,7 @@ impl InvertedIndex {
             document_projections_resident: self.document_projections_resident.clone(),
             deleted_fragments: self.deleted_fragments.clone(),
             allowed_rows: self.allowed_rows.clone(),
+            results_are_row_addresses: self.results_are_row_addresses,
         }))
     }
 
@@ -393,6 +530,9 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            // This ancient (pre-partitioned, no `metadata.lance`) format
+            // predates the row-address-domain migration entirely.
+            results_are_row_addresses: false,
         }))
     }
 
@@ -463,6 +603,9 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            // This ancient (pre-partitioned, no `metadata.lance`) format
+            // predates the row-address-domain migration entirely.
+            results_are_row_addresses: false,
         }))
     }
 
@@ -570,10 +713,31 @@ impl InvertedIndex {
         }
     }
 
-    pub async fn load(
+    /// Load a segment whose `docs.lance` identity column holds physical row
+    /// addresses -- what every build from [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]
+    /// onward writes.
+    ///
+    /// For a segment persisted before that version, whose identity column holds
+    /// row ids instead, chain [`InvertedIndexLoad::in_legacy_row_id_domain`]
+    /// before awaiting.
+    pub fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
+    ) -> InvertedIndexLoad<'_> {
+        InvertedIndexLoad {
+            store,
+            remapping: InvertedLoadRemapping::RowId(frag_reuse_index),
+            index_cache,
+            results_are_row_addresses: true,
+        }
+    }
+
+    async fn load_in_domain(
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        results_are_row_addresses: bool,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
@@ -661,6 +825,8 @@ impl InvertedIndex {
                     DocumentGranularity::ListElement
                 };
 
+                Self::check_identity_domain(&partitions, results_are_row_addresses)?;
+
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {
                     params,
@@ -674,6 +840,7 @@ impl InvertedIndex {
                     document_projections_resident: Arc::new(AtomicBool::new(false)),
                     deleted_fragments,
                     allowed_rows: None,
+                    results_are_row_addresses,
                 }))
             }
             Err(_) => {
@@ -684,11 +851,26 @@ impl InvertedIndex {
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
-    /// asynchronous batch row-ID translation.
-    pub(crate) async fn load_with_remapping(
+    /// asynchronous batch row-ID translation. Carries the same domain default
+    /// and the same [`InvertedIndexLoad::in_legacy_row_id_domain`] opt-out.
+    pub(crate) fn load_with_remapping(
         store: Arc<dyn IndexStore>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
+    ) -> InvertedIndexLoad<'_> {
+        InvertedIndexLoad {
+            store,
+            remapping: InvertedLoadRemapping::Batch(remapping),
+            index_cache,
+            results_are_row_addresses: true,
+        }
+    }
+
+    async fn load_with_remapping_in_domain(
+        store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+        results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         // for new index format, there is a metadata file and multiple partitions,
@@ -774,6 +956,8 @@ impl InvertedIndex {
                     DocumentGranularity::ListElement
                 };
 
+                Self::check_identity_domain(&partitions, results_are_row_addresses)?;
+
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {
                     params,
@@ -787,6 +971,7 @@ impl InvertedIndex {
                     document_projections_resident: Arc::new(AtomicBool::new(false)),
                     deleted_fragments,
                     allowed_rows: None,
+                    results_are_row_addresses,
                 }))
             }
             Err(_) => {
@@ -1190,7 +1375,7 @@ impl ScalarIndex for InvertedIndex {
     }
 
     fn update_criteria(&self) -> UpdateCriteria {
-        let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_id();
+        let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
         if self.is_legacy() {
             UpdateCriteria::requires_old_data(criteria)
         } else {
@@ -1200,5 +1385,9 @@ impl ScalarIndex for InvertedIndex {
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Self::params_for_training(self.params.clone(), self.format_version())
+    }
+
+    fn results_are_row_addresses(&self) -> bool {
+        self.results_are_row_addresses
     }
 }

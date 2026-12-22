@@ -10,6 +10,8 @@ use arrow_schema::DataType;
 use crate::expr::safe_coerce_scalar;
 use crate::numeric_coercion::rewrite as rewrite_numeric;
 use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::{Between, ScalarUDFImpl};
 use datafusion::logical_expr::{BinaryExpr, Operator};
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
@@ -258,7 +260,9 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
         return resolve_expr(&folded, schema);
     }
     if let Some(rewritten) = rewrite_numeric(expr, schema) {
-        return Ok(rewritten);
+        // On a decimal column the rewrite keeps non-literal `IN` items and
+        // `BETWEEN` bounds, which may hold a CASE.
+        return resolve_nested(&rewritten, schema);
     }
     match expr {
         // A predicate wrapped in NOT or IS [NOT] TRUE/FALSE compares the same
@@ -277,12 +281,12 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
             if let Some(inner_expr_type) = resolve_column_type(inner_expr.as_ref(), schema) {
                 Ok(Expr::Between(Between {
                     expr: inner_expr.clone(),
-                    low: Box::new(coerce_expr(low.as_ref(), &inner_expr_type)?),
-                    high: Box::new(coerce_expr(high.as_ref(), &inner_expr_type)?),
+                    low: Box::new(coerce_operand(low, &inner_expr_type, schema)?),
+                    high: Box::new(coerce_operand(high, &inner_expr_type, schema)?),
                     negated: *negated,
                 }))
             } else {
-                Ok(expr.clone())
+                resolve_nested(expr, schema)
             }
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
@@ -297,24 +301,24 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
                     Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
                         left: left.clone(),
                         op: *op,
-                        right: Box::new(coerce_expr(right.as_ref(), &left_type)?),
+                        right: Box::new(coerce_operand(right, &left_type, schema)?),
                     })),
                     // Let DataFusion coerce other expressions. Recursively resolving them
                     // can narrow literals to an inner column's type before arithmetic promotes
                     // its operands, for example the 0.5 in `float_col = int_col + 0.5`.
-                    _ => Ok(expr.clone()),
+                    _ => resolve_nested(expr, schema),
                 }
             } else if let Some(right_type) = resolve_column_type(right.as_ref(), schema) {
                 match left.as_ref() {
                     Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: Box::new(coerce_expr(left.as_ref(), &right_type)?),
+                        left: Box::new(coerce_operand(left, &right_type, schema)?),
                         op: *op,
                         right: right.clone(),
                     })),
-                    _ => Ok(expr.clone()),
+                    _ => resolve_nested(expr, schema),
                 }
             } else {
-                Ok(expr.clone())
+                resolve_nested(expr, schema)
             }
         }
         Expr::InList(in_list) => {
@@ -323,7 +327,7 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
                     let resolved_values = in_list
                         .list
                         .iter()
-                        .map(|val| coerce_expr(val, &resolved_type))
+                        .map(|val| coerce_operand(val, &resolved_type, schema))
                         .collect::<Result<Vec<_>>>()?;
                     Ok(Expr::in_list(
                         in_list.expr.as_ref().clone(),
@@ -331,16 +335,97 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
                         in_list.negated,
                     ))
                 } else {
-                    Ok(expr.clone())
+                    resolve_nested(expr, schema)
                 }
             } else {
-                Ok(expr.clone())
+                resolve_nested(expr, schema)
             }
         }
-        _ => {
-            // Passthrough
-            Ok(expr.clone())
+        Expr::Case(case) => match lower_simple_case(case) {
+            Some(lowered) => resolve_expr(&lowered, schema),
+            None => resolve_nested(expr, schema),
+        },
+        _ => resolve_nested(expr, schema),
+    }
+}
+
+/// Lowers a simple `CASE operand WHEN value ...` to `CASE WHEN operand = value
+/// ...`, so each equality is resolved like a plain comparison. Lance's parser
+/// already does this, but DataFusion builds a function argument's CASE with
+/// its operand attached. A volatile operand is left alone, since lowering
+/// would evaluate it once per WHEN; the planner rejects such a CASE.
+fn lower_simple_case(case: &Case) -> Option<Expr> {
+    let operand = case.expr.as_deref()?;
+    if operand.is_volatile() {
+        return None;
+    }
+    let when_then_expr = case
+        .when_then_expr
+        .iter()
+        .map(|(when, then)| {
+            (
+                Box::new(operand.clone().eq(when.as_ref().clone())),
+                then.clone(),
+            )
+        })
+        .collect();
+    Some(Expr::Case(Case::new(
+        None,
+        when_then_expr,
+        case.else_expr.clone(),
+    )))
+}
+
+/// Coerces an operand compared with a column to the column's type, then
+/// resolves what is inside it, such as a CASE under a CAST, which
+/// `coerce_expr` leaves as it is.
+fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &Schema) -> Result<Expr> {
+    resolve_operand(&coerce_expr(expr, dtype)?, schema)
+}
+
+/// Resolves every comparison nested in `expr` as a standalone filter would be
+/// resolved, wherever it sits: in a CASE branch, a function argument or a
+/// comparison on a boolean. Nothing else is coerced: arithmetic and other
+/// operands are left for DataFusion to promote, since narrowing their
+/// literals to a column type can overflow, for example the 300 in
+/// `uint8_col + 300`. `expr` itself is left to the caller.
+///
+/// Narrowing a nested comparison is best effort. DataFusion parses function
+/// arguments itself, so `0.06` there is a double and `'2024-01-02'` a plain
+/// string, which may not convert to the column type the way Lance's own
+/// literals do. Such a comparison is left for DataFusion to coerce.
+fn resolve_nested(expr: &Expr, schema: &Schema) -> Result<Expr> {
+    Ok(expr
+        .clone()
+        .map_children(|child| Ok(Transformed::yes(resolve_operand(&child, schema)?)))?
+        .data)
+}
+
+/// Resolves `expr` with `resolve_expr` when it is a comparison or a simple
+/// CASE, otherwise only the comparisons nested in it. A comparison whose
+/// literal does not convert to the column type is kept as it is, with only
+/// the comparisons nested in it resolved.
+fn resolve_operand(expr: &Expr, schema: &Schema) -> Result<Expr> {
+    match expr {
+        Expr::Case(Case { expr: Some(_), .. }) => resolve_expr(expr, schema),
+        _ if is_comparison_expr(expr) => {
+            resolve_expr(expr, schema).or_else(|_| resolve_nested(expr, schema))
         }
+        _ => resolve_nested(expr, schema),
+    }
+}
+
+/// Whether `expr` is a comparison `resolve_expr` narrows a literal operand of.
+/// Arithmetic is not, so `uint8_col + 300` still promotes; a comparison on it,
+/// such as `uint8_col + 300 > 400`, leaves the arithmetic to DataFusion.
+fn is_comparison_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
+            is_comparison(op)
+                || matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+        }
+        Expr::Between(_) | Expr::InList(_) => true,
+        _ => false,
     }
 }
 
@@ -607,6 +692,31 @@ mod tests {
     #[case::underflow(
         "x > CAST(1e-300 AS DOUBLE)",
         col("x").gt(cast(lit(1e-300), DataType::Float64))
+    )]
+    #[case::case_when(
+        "CASE WHEN x = 0.5 THEN TRUE ELSE FALSE END",
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("x").eq(lit(0.5_f32))), Box::new(lit(true)))],
+            Some(Box::new(lit(false)))
+        ))
+    )]
+    #[case::simple_case(
+        "CASE x WHEN 0.5 THEN TRUE ELSE FALSE END",
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("x").eq(lit(0.5_f32))), Box::new(lit(true)))],
+            Some(Box::new(lit(false)))
+        ))
+    )]
+    #[case::case_compared(
+        "CASE WHEN x = 0.5 THEN 1 ELSE 0 END = 1",
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("x").eq(lit(0.5_f32))), Box::new(lit(1_i64)))],
+            Some(Box::new(lit(0_i64)))
+        ))
+        .eq(lit(1_i64))
     )]
     fn test_resolve_double_literal_on_float32(#[case] sql: &str, #[case] expected: Expr) {
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Float32, true)]);

@@ -218,6 +218,7 @@ Returns the length of a JSON array.
 
 **Returns:** 
 - Integer: length of the array
+- Integer: number of matched values, when the path matches more than one (the length of the array `json_extract` returns for the same path)
 - null: if path doesn't exist or points to a non-array value
 
 **Example:**

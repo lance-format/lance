@@ -12,27 +12,32 @@ use crate::dataset::Dataset;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 
-/// A watermark marking how far into one shard's fresh tier a prior scan
-/// observed, so membership can be evaluated as of that point (see
+/// The published prefix in one shard's fresh tier. A scan and its subsequent
+/// membership check can use the same watermark (see
 /// [`super::builder::LsmScanner::contains_pks_at`]).
 ///
-/// Only the active memtable grows between two reads (appended batches, and a new
-/// generation when it rolls); everything at a lower generation — frozen and
-/// flushed — is immutable and was fully observed. The watermark includes lower
-/// generations whole, the active generation up to `active_batch_count` batches,
-/// and excludes higher generations (which appeared after it). It uses only the
-/// batch count and generation — both always available, unlike per-batch WAL
-/// positions, which the write path does not track. The bound only excludes rows
-/// the scan did not observe, so a stale watermark under-counts (a tolerable
-/// stale read) rather than dropping a row with no replacement.
+/// Lower generations have been fully published. The frontier generation may
+/// already be frozen while its WAL append is pending. Its batch boundary can
+/// only be enforced from an in-memory copy, since flushing discards those
+/// boundaries. Higher generations are outside the prefix.
 #[derive(Debug, Clone, Copy)]
 pub struct FreshTierWatermark {
-    /// Active generation the scan observed. Higher generations are excluded;
-    /// lower ones are immutable and included whole.
+    /// Frontier generation, active or frozen.
     pub active_generation: u64,
-    /// Active-memtable batch count at snapshot time. Within the active
-    /// generation, only batches at index `< active_batch_count` were observed.
+    /// Exclusive number of published batches within the frontier generation.
     pub active_batch_count: u64,
+}
+
+impl FreshTierWatermark {
+    pub(super) fn memtable_batch_limit(self, generation: u64) -> Option<usize> {
+        match generation.cmp(&self.active_generation) {
+            std::cmp::Ordering::Less => Some(usize::MAX),
+            std::cmp::Ordering::Equal => {
+                Some(usize::try_from(self.active_batch_count).unwrap_or(usize::MAX))
+            }
+            std::cmp::Ordering::Greater => None,
+        }
+    }
 }
 
 /// Generation number in LSM tree.

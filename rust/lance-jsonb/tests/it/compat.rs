@@ -246,3 +246,22 @@ fn test_decode_extended_values() {
         );
     }
 }
+
+/// A payload shorter than its JEntry says is malformed. `serialize` has to
+/// fail on it, so that `to_string` takes its lossy-text fallback instead of
+/// panicking on the slice.
+#[rstest::rstest]
+#[case::scalar_number(vec![
+    0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x05, 0x40, 0x01,
+])]
+#[case::array_string(vec![
+    0x80, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x03, b'a', b'b',
+])]
+#[case::object_key(vec![
+    0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, b'k',
+])]
+fn test_serialize_truncated_payload_is_an_error(#[case] bytes: Vec<u8>) {
+    let raw = RawJsonb::new(&bytes);
+    assert!(serde_json::to_string(&raw).is_err());
+    assert_eq!(raw.to_string(), String::from_utf8_lossy(&bytes).to_string());
+}

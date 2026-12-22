@@ -80,6 +80,28 @@ fn test_json_path() {
     }
 }
 
+#[test]
+fn test_json_path_display_round_trip() {
+    // A name or string literal that contains a raw-name delimiter must render
+    // in the quoted form; written verbatim it parses to a different path, or
+    // fails to parse.
+    let cases = [
+        r#"$."a.b""#,
+        r#"$."st\"ore"."b""#,
+        r#"$["a\"b"]"#,
+        r#"$.x?(@.y == "a\"b")"#,
+    ];
+    for case in cases {
+        let json_path = parse_json_path(case.as_bytes()).unwrap();
+        let text = json_path.to_string();
+        assert_eq!(
+            parse_json_path(text.as_bytes()),
+            Ok(json_path),
+            "{case} rendered as {text}"
+        );
+    }
+}
+
 #[rstest]
 #[case::decimal("0.9", Number::Float64(0.9))]
 #[case::large_decimal("1234.5", Number::Float64(1234.5))]

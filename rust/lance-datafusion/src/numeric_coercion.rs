@@ -896,6 +896,12 @@ mod tests {
     #[case::below_one_unit_gt(PRICE, "d > 0.001", 1, Some(true))]
     #[case::nested(PRICE, "d = (0.05)", 5, Some(true))]
     #[case::cast(PRICE, "d < CAST('0.055' AS DECIMAL(5, 3))", 5, Some(true))]
+    #[case::simple_case(
+        PRICE,
+        "CASE d WHEN 0.055 THEN 1 WHEN 0.06 THEN 2 END = 2",
+        6,
+        Some(true)
+    )]
     #[case::float_null(PRICE, "d = CAST(NULL AS DOUBLE)", 5, None)]
     #[case::fine_unit(
         FINE,
@@ -968,6 +974,28 @@ mod tests {
         let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let expected = BooleanArray::from(vec![expected, None]);
+        assert_eq!(result.as_boolean(), &expected, "{sql}");
+    }
+
+    /// A CASE left in place as a non-literal `IN` item or `BETWEEN` bound still
+    /// has its WHEN literals narrowed: `v = 1.2` on a `Float32` column must match
+    /// the row holding 1.2. `d` holds 0.06 and a NULL.
+    #[rstest]
+    #[case::in_list("d IN (0.055, CASE WHEN v = 1.2 THEN d ELSE 0 END)")]
+    #[case::between("d BETWEEN 0.051 AND CASE WHEN v = 1.2 THEN d ELSE 0 END")]
+    fn decimal_predicates_with_case_operands(#[case] sql: &str) {
+        let d: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(6), None])
+                .with_precision_and_scale(15, 2)
+                .unwrap(),
+        );
+        let v: ArrayRef = Arc::new(Float32Array::from(vec![Some(1.2), Some(1.2)]));
+        let batch = RecordBatch::try_from_iter([("d", d), ("v", v)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let expected = BooleanArray::from(vec![Some(true), None]);
         assert_eq!(result.as_boolean(), &expected, "{sql}");
     }
 

@@ -34,6 +34,7 @@ import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
+import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
@@ -1865,9 +1866,9 @@ public class Dataset implements Closeable {
       Optional<List<Integer>> fragmentIds);
 
   /**
-   * Calculate the size of the dataset.
+   * Sum the encoded page-buffer sizes reported for the snapshot's fields.
    *
-   * @return the size of the dataset
+   * @return field bytes on disk
    */
   public long calculateDataSize() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
@@ -1882,6 +1883,29 @@ public class Dataset implements Closeable {
    * @return the statistics of the dataset
    */
   private native DataStatistics nativeGetDataStatistics();
+
+  /**
+   * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each
+   * shared object's full length is included once per resolved storage client and path. Inline
+   * values and external objects are excluded. This scans descriptors, may spill object keys to
+   * disk, and requests the length of each distinct object.
+   *
+   * <pre>{@code
+   * try (Dataset snapshot = Dataset.open(uri, allocator)) {
+   *   long blobBytes = snapshot.getReferencedBlobObjectBytes();
+   * }
+   * }</pre>
+   *
+   * @return the sum of the referenced object lengths in bytes
+   */
+  public long getReferencedBlobObjectBytes() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReferencedBlobObjectBytes();
+    }
+  }
+
+  private native long nativeReferencedBlobObjectBytes();
 
   /**
    * Get all fragments in this dataset.
@@ -2141,14 +2165,36 @@ public class Dataset implements Closeable {
    * @return opaque, protobuf-encoded global FTS statistics
    */
   public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query) {
+    return getFtsGlobalStatistics(query, FtsQueryOptions.builder().build());
+  }
+
+  /**
+   * Builds global BM25 statistics using the requested logical FTS index. The index must match the
+   * query's single field and document granularity. Statistics cover all its committed segments,
+   * excluding unindexed data, with the same transport contract as {@link
+   * #getFtsGlobalStatistics(FullTextQuery)}.
+   *
+   * <pre>{@code
+   * FtsQueryOptions options = FtsQueryOptions.builder().indexName("text_raw").build();
+   * FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, options);
+   * }</pre>
+   *
+   * @param query query whose token statistics should be collected
+   * @param options logical FTS index selection; must not be null
+   * @return opaque, protobuf-encoded global FTS statistics
+   */
+  public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query, FtsQueryOptions options) {
     Preconditions.checkNotNull(query, "query must not be null");
+    Preconditions.checkNotNull(options, "options must not be null");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return FtsGlobalStatistics.fromBytes(nativeGetFtsGlobalStatistics(query));
+      return FtsGlobalStatistics.fromBytes(
+          nativeGetFtsGlobalStatistics(query, options.getIndexName()));
     }
   }
 
-  private native byte[] nativeGetFtsGlobalStatistics(FullTextQuery query);
+  private native byte[] nativeGetFtsGlobalStatistics(
+      FullTextQuery query, Optional<String> indexName);
 
   /**
    * Describe indices on this dataset filtered by criteria.
@@ -2914,7 +2960,8 @@ public class Dataset implements Closeable {
 
   /**
    * Execute SQL query on the dataset. The underlying SQL engine is DataFusion. Please refer to the
-   * DataFusion documentation for supported SQL syntax.
+   * DataFusion documentation for supported SQL syntax. The {@code hybrid} table function combines
+   * vector and full-text search on this snapshot using the configured SQL table name.
    *
    * @param sql SELECT statement to execute. The default FROM table name is `dataset`, for example:
    *     SELECT * FROM `dataset` LIMIT 10. If FROM table name is a custom value, the {@link

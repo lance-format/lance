@@ -36,6 +36,7 @@ from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
 from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
     ExecuteResult,
@@ -70,7 +71,6 @@ from .indices import IndexDescription as IndexDescription
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
-from .lance import PySearchFilter
 from .optimize import (
     Compaction as Compaction,
 )
@@ -577,6 +577,7 @@ class _Dataset:
         row_addr_blocklist: Optional[bytes] = None,
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
+        ordered_index: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -774,6 +775,7 @@ class _Dataset:
     def count_fragments(self) -> int: ...
     def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...
     def num_small_files(self, max_rows_per_group: int) -> int: ...
+    def data_stats(self, *, include_blob_objects: bool = False) -> DataStatistics: ...
     def get_fragments(
         self, filter: Optional[Union[str, bytes]] = None
     ) -> List[_Fragment]: ...
@@ -1228,6 +1230,14 @@ class PyFullTextQuery:
         boosts: Optional[List[float]] = None,
         operator: str = "OR",
     ) -> PyFullTextQuery: ...
+
+class PySearchFilter:
+    @staticmethod
+    def from_full_text_query(
+        query: PyFullTextQuery, index_name: Optional[str] = None
+    ) -> PySearchFilter: ...
+    @staticmethod
+    def from_vector_search_query(query: Dict[str, Any]) -> PySearchFilter: ...
 
 class ScanStatistics:
     """Statistics about a scan operation."""

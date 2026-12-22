@@ -553,7 +553,9 @@ pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> Result<JsonbI
         STRING_TAG => JsonbItem::String(Cow::Borrowed(std::str::from_utf8(data)?)),
         EXTENSION_TAG => JsonbItem::Extension(ExtensionItem::Raw(data)),
         CONTAINER_TAG => JsonbItem::Raw(RawJsonb::new(data)),
-        _ => unreachable!(),
+        // The three type bits name seven kinds; the eighth code is malformed
+        // input, reported like the sibling decoders do.
+        _ => return Err(Error::InvalidJsonb),
     };
     Ok(item)
 }

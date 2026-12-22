@@ -27,7 +27,7 @@ use roaring::RoaringBitmap;
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::scalar::inverted::{load_segment_details, load_segments};
+use crate::index::scalar::inverted::load_segment_details;
 use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -93,7 +93,8 @@ impl Scanner {
                 "total_hits requires one scalar text column at row granularity",
             ));
         }
-        let segments = load_segments(&self.dataset, column, DocumentGranularity::Row)
+        let segments = self
+            .fts_segments(column, DocumentGranularity::Row)
             .await?
             .unwrap_or_default();
         let mut tokenizer = if segments.is_empty() {
@@ -115,6 +116,7 @@ impl Scanner {
         let terms = Arc::new(terms);
         let mut scope = self.clone();
         scope.full_text_query = None;
+        scope.fts_index_selection = None;
         scope.ordering = None;
         scope.limit = None;
         scope.offset = None;

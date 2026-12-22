@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray, types::UInt64Type};
+use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use futures::TryStreamExt;
 use lance_core::{
     Error, ROW_ADDR, Result,
-    datatypes::{BlobV2Layout, Field as LanceField},
+    datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
 use lance_io::stream::SendableRecordBatchStream;
 
@@ -22,104 +22,95 @@ pub fn field_contains_blob(field: &LanceField) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_contains_blob)
 }
 
-/// The objects referenced by Blob descriptors, collected one row at a time.
-struct ManagedReferenceScan<'a> {
-    table: &'a Table,
-    include_registered_sidecars: bool,
-    locators: HashMap<u32, BlobLocator<'a>>,
-    references: HashSet<(Option<u32>, String)>,
+/// Find each Blob leaf and its enclosing fields in one schema traversal.
+#[doc(hidden)]
+pub fn blob_leaf_paths(schema: &Schema) -> Vec<(i32, Vec<&LanceField>)> {
+    fn visit<'a>(
+        fields: &'a [LanceField],
+        path: &mut Vec<&'a LanceField>,
+        leaves: &mut Vec<(i32, Vec<&'a LanceField>)>,
+    ) {
+        for field in fields {
+            path.push(field);
+            if field.is_blob_v2() {
+                leaves.push((field.id, path.clone()));
+            } else {
+                visit(&field.children, path, leaves);
+            }
+            path.pop();
+        }
+    }
+    let mut leaves = Vec::new();
+    visit(&schema.fields, &mut Vec::new(), &mut leaves);
+    leaves
 }
 
-fn visit_managed_row(
-    field: &LanceField,
-    array: &dyn Array,
-    row: usize,
-    row_addr: u64,
-    scan: &mut ManagedReferenceScan<'_>,
-) -> Result<()> {
-    if array.is_null(row) {
-        return Ok(());
-    }
-    if field.is_blob_v2() {
-        let values = array.as_struct_opt().ok_or_else(|| {
-            Error::internal("Expected Blob descriptor array during reference scan")
-        })?;
-        let field_id = field.id as u32;
-        let table = scan.table;
-        let locator = scan
-            .locators
-            .entry(field_id)
-            .or_insert_with(|| BlobLocator::new(table, field_id));
-        match StoredBlob::parse(values, row)? {
-            Some(StoredBlob::Managed { base_id, uri, .. }) => {
-                let base_id = locator.managed_base(base_id, row_addr)?;
-                scan.references.insert((base_id, uri.to_string()));
-            }
-            Some(StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. })
-                if scan.include_registered_sidecars =>
-            {
-                if let (Some(base_id), uri) = locator.sidecar(row_addr, blob_id)? {
-                    scan.references.insert((Some(base_id), uri.to_string()));
-                }
-            }
-            _ => {}
+/// Iterate a projected Blob leaf with the physical address of its parent row.
+/// Null parents suppress their children, including physically present values.
+#[doc(hidden)]
+pub fn stored_blob_rows<'a>(
+    batch: &'a RecordBatch,
+    ancestry: &[&LanceField],
+) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a>> {
+    let (root, children) = ancestry
+        .split_first()
+        .ok_or_else(|| Error::internal("Blob leaf has no field ancestry"))?;
+    let mut values = batch
+        .column_by_name(&root.name)
+        .ok_or_else(|| Error::internal(format!("Missing projected Blob field {}", root.name)))?
+        .as_ref();
+    let addresses = batch
+        .column_by_name(ROW_ADDR)
+        .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
+        .as_primitive::<UInt64Type>();
+    let mut rows: Box<dyn Iterator<Item = (usize, u64)> + Send> =
+        Box::new(addresses.values().iter().copied().enumerate());
+    for child in children {
+        if values.null_count() > 0 {
+            let parent = values;
+            rows = Box::new(rows.filter(move |&(i, _)| parent.is_valid(i)));
         }
-        return Ok(());
-    }
-    match array.data_type() {
-        ArrowDataType::Struct(_) => {
-            for child in field
-                .children
-                .iter()
-                .filter(|child| field_contains_blob(child))
-            {
-                let values = array
+        match values.data_type() {
+            ArrowDataType::Struct(_) => {
+                values = values
                     .as_struct()
                     .column_by_name(&child.name)
-                    .ok_or_else(|| Error::internal("Missing Blob child during reference scan"))?;
-                visit_managed_row(child, values.as_ref(), row, row_addr, scan)?;
+                    .ok_or_else(|| {
+                        Error::internal(format!("Missing projected Blob child {}", child.name))
+                    })?
+                    .as_ref();
             }
-        }
-        ArrowDataType::List(_) => {
-            let values = array.as_list::<i32>();
-            let child = field
-                .children
-                .first()
-                .ok_or_else(|| Error::internal("Missing Blob list item field"))?;
-            for index in values.value_offsets()[row]..values.value_offsets()[row + 1] {
-                visit_managed_row(
-                    child,
-                    values.values().as_ref(),
-                    index as usize,
-                    row_addr,
-                    scan,
-                )?;
+            ArrowDataType::List(_) => {
+                let list = values.as_list::<i32>();
+                let offsets = list.value_offsets();
+                rows = Box::new(rows.flat_map(move |(i, addr)| {
+                    (offsets[i] as usize..offsets[i + 1] as usize).map(move |item| (item, addr))
+                }));
+                values = list.values().as_ref();
             }
-        }
-        ArrowDataType::LargeList(_) => {
-            let values = array.as_list::<i64>();
-            let child = field
-                .children
-                .first()
-                .ok_or_else(|| Error::internal("Missing Blob list item field"))?;
-            for index in values.value_offsets()[row]..values.value_offsets()[row + 1] {
-                visit_managed_row(
-                    child,
-                    values.values().as_ref(),
-                    index as usize,
-                    row_addr,
-                    scan,
-                )?;
+            ArrowDataType::LargeList(_) => {
+                let list = values.as_list::<i64>();
+                let offsets = list.value_offsets();
+                rows = Box::new(rows.flat_map(move |(i, addr)| {
+                    (offsets[i] as usize..offsets[i + 1] as usize).map(move |item| (item, addr))
+                }));
+                values = list.values().as_ref();
             }
-        }
-        _ => {
-            return Err(Error::not_supported(format!(
-                "Cannot scan Managed references in {}",
-                array.data_type()
-            )));
+            other => {
+                return Err(Error::not_supported(format!(
+                    "Cannot scan Blob descriptors in {other}"
+                )));
+            }
         }
     }
-    Ok(())
+    let values = values.as_struct_opt().ok_or_else(|| {
+        Error::internal("Expected a Blob descriptor struct during reference scan")
+    })?;
+    Ok(rows.filter_map(move |(row, addr)| {
+        StoredBlob::parse(values, row)
+            .transpose()
+            .map(|value| value.map(|blob| (addr, blob)))
+    }))
 }
 
 /// Discover referenced objects from stored descriptors without reading payloads.
@@ -129,42 +120,33 @@ pub async fn managed_references(
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
 ) -> Result<HashSet<(Option<u32>, String)>> {
-    let fields = table
-        .schema()
-        .fields
-        .iter()
-        .filter(|field| field_contains_blob(field))
-        .collect::<Vec<_>>();
-    if fields.is_empty() {
-        return Ok(HashSet::new());
+    let leaves = blob_leaf_paths(table.schema());
+    let mut references = HashSet::new();
+    if leaves.is_empty() {
+        return Ok(references);
     }
-    let mut reference_scan = ManagedReferenceScan {
-        table,
-        include_registered_sidecars,
-        locators: HashMap::new(),
-        references: HashSet::new(),
-    };
     while let Some(batch) = stream.try_next().await? {
-        let row_addrs = batch
-            .column_by_name(ROW_ADDR)
-            .ok_or_else(|| Error::internal("Missing row addresses during reference scan"))?
-            .as_primitive::<UInt64Type>();
-        for field in &fields {
-            let values = batch
-                .column_by_name(&field.name)
-                .ok_or_else(|| Error::internal("Missing Blob column during reference scan"))?;
-            for row in 0..batch.num_rows() {
-                visit_managed_row(
-                    field,
-                    values.as_ref(),
-                    row,
-                    row_addrs.value(row),
-                    &mut reference_scan,
-                )?;
+        for (id, ancestry) in &leaves {
+            let mut locator = BlobLocator::new(table, *id as u32);
+            for row in stored_blob_rows(&batch, ancestry)? {
+                let (addr, blob) = row?;
+                match blob {
+                    StoredBlob::Managed { base_id, uri, .. } => {
+                        references.insert((locator.managed_base(base_id, addr)?, uri.to_owned()));
+                    }
+                    StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
+                        if include_registered_sidecars =>
+                    {
+                        if let (Some(base_id), uri) = locator.sidecar(addr, blob_id)? {
+                            references.insert((Some(base_id), uri.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    Ok(reference_scan.references)
+    Ok(references)
 }
 
 /// Preserve Managed references and adopt Packed/Dedicated objects in place.

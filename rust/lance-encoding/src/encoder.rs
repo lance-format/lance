@@ -36,6 +36,9 @@ pub mod structural;
 /// The minimum alignment for a page buffer.  Writers must respect this.
 pub const MIN_PAGE_BUFFER_ALIGNMENT: u64 = 8;
 
+/// Alignment of file page buffers written by Lance.
+pub const DEFAULT_PAGE_BUFFER_ALIGNMENT: u64 = 64;
+
 /// An array encoded with the `pb::ArrayEncoding` grammar.
 #[derive(Debug)]
 pub struct EncodedArray {
@@ -267,8 +270,10 @@ pub struct EncodingOptions {
     ///
     /// This cache is applied on a per-column basis
     pub cache_bytes_per_column: u64,
-    /// The maximum size of a page in bytes, if a single array would create
-    /// a page larger than this then it will be split into multiple pages
+    /// Best-effort target page size in bytes. The 2.0 encoder estimates page count
+    /// from the in-memory Arrow buffer size when flushing a single array. In 2.1 and
+    /// later, this option plans splits by uncompressed value bytes for eligible wide
+    /// variable-width values only.
     pub max_page_bytes: u64,
     /// If false (the default) then arrays will be copied (deeply) before
     /// being cached.  This ensures any data kept alive by the array can
@@ -288,7 +293,7 @@ impl Default for EncodingOptions {
             cache_bytes_per_column: 8 * 1024 * 1024,
             max_page_bytes: 32 * 1024 * 1024,
             keep_original_array: true,
-            buffer_alignment: 64,
+            buffer_alignment: DEFAULT_PAGE_BUFFER_ALIGNMENT,
         }
     }
 }

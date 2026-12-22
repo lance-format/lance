@@ -101,7 +101,13 @@ pub(super) fn maxscore_scores(
     require_all_terms: bool,
     scorer: &CombinedFieldsBM25Scorer,
 ) -> (Vec<f32>, MaxscoreStats) {
-    let (top, stats) = combined_maxscore(cursors, dl_prime, limit, require_all_terms, scorer);
+    let operator = if require_all_terms {
+        Operator::And
+    } else {
+        Operator::Or
+    };
+    let (top, stats) =
+        combined_maxscore(cursors, dl_prime, limit, operator.into(), scorer).unwrap();
     let mut scores: Vec<f32> = top.into_iter().map(|Reverse(doc)| doc.score.0).collect();
     scores.sort_by(|a, b| b.partial_cmp(a).unwrap());
     (scores, stats)

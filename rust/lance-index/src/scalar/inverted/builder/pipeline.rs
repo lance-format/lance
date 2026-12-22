@@ -115,6 +115,7 @@ pub(super) async fn build(
         worker_memory_limit_bytes: config.run_memory_limit_bytes,
         block_size: builder.params.block_size,
         coordinate_rank: document_coordinate_rank(&stream.schema()),
+        identity_column: builder.identity_column(),
     };
     let ids = builder.partition_id_allocator();
     let tokenized = Arc::new(AtomicU64::new(0));
@@ -948,7 +949,7 @@ mod tests {
             .await?;
         assert_eq!(docs.num_rows(), 384);
         let batch = docs.read_range(0..384, None).await?;
-        let mut rows = batch[lance_core::ROW_ID]
+        let mut rows = batch[lance_core::ROW_ADDR]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values()
             .to_vec();

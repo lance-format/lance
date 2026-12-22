@@ -319,7 +319,7 @@ async fn test_merge_legacy_decimal_mixed_null_singleton_is_rejected() {
             Bound::Included(candidate.clone()),
             Bound::Included(candidate.clone()),
         ),
-        SargableQuery::IsIn(vec![candidate]),
+        SargableQuery::IsIn(ScalarValue::iter_to_array([candidate]).unwrap()),
     ];
     for query in queries {
         assert!(
@@ -1050,11 +1050,11 @@ async fn test_nan_zonemap_index() {
     assert_eq!(result, SearchResult::at_most(expected));
 
     // Test IsIn query with NaN and finite values
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Float32(Some(f32::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-        ScalarValue::Float32(Some(150.0)), // This value exists in the second zone
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![
+        f32::NAN,
+        5.0,
+        150.0, // This value exists in the second zone
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
     // Should match all zones since they all contain NaN values
@@ -1125,18 +1125,18 @@ async fn test_nan_zonemap_index() {
     expected.insert_range(0..500);
     assert_eq!(result, SearchResult::at_most(expected));
 
-    // Test IsIn query with mixed float types (Float16, Float32, Float64)
-    let query = SargableQuery::IsIn(vec![
+    // Each floating-point representation of NaN must keep NaN-bearing zones.
+    for nan in [
         ScalarValue::Float16(Some(half::f16::NAN)),
         ScalarValue::Float32(Some(f32::NAN)),
         ScalarValue::Float64(Some(f64::NAN)),
-        ScalarValue::Float32(Some(5.0)),
-    ]);
-    let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
-    // Should match all zones since they all contain NaN values
-    let mut expected = RowAddrTreeMap::new();
-    expected.insert_range(0..500);
-    assert_eq!(result, SearchResult::at_most(expected));
+    ] {
+        let query = SargableQuery::IsIn(nan.to_array().unwrap());
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let mut expected = RowAddrTreeMap::new();
+        expected.insert_range(0..500);
+        assert_eq!(result, SearchResult::at_most(expected));
+    }
 }
 
 #[tokio::test]
@@ -1318,26 +1318,20 @@ async fn test_basic_zonemap_index() {
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::exact(RowAddrTreeMap::new()));
     // 9. IsIn query: [0, 100, 101, 50]
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(0)),
-        ScalarValue::Int32(Some(100)),
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(50)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![
+        0, 100, 101, 50,
+    ])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     // 0 and 50 are in the first zone, 100 in the second, 101 is not present
     assert_eq!(result, SearchResult::at_most(0..=100));
 
     // 10. IsIn query: [101, 102] (should match nothing)
-    let query = SargableQuery::IsIn(vec![
-        ScalarValue::Int32(Some(101)),
-        ScalarValue::Int32(Some(102)),
-    ]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![101, 102])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
     // 11. IsIn query: [null] (should match nothing, as there are no nulls)
-    let query = SargableQuery::IsIn(vec![ScalarValue::Int32(None)]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![None])));
     let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
     assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
@@ -1736,7 +1730,7 @@ async fn test_multiple_fragments_zonemap() {
         assert_eq!(result, SearchResult::at_most(RowAddrTreeMap::new()));
 
         // Test is_in query
-        let query = SargableQuery::IsIn(vec![ScalarValue::Int64(Some(16385))]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![16385])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         let mut expected = RowAddrTreeMap::new();
         expected.insert_range(2u64 << 32..((2u64 << 32) + 42));
@@ -2853,7 +2847,7 @@ async fn test_null_type_index_with_stale_null_counts(
     assert_eq!(candidates, Some([0, 3].into_iter().collect()));
     for query in [
         SargableQuery::Equals(ScalarValue::Null),
-        SargableQuery::IsIn(vec![ScalarValue::Null]),
+        SargableQuery::IsIn(Arc::new(arrow_array::NullArray::new(1))),
     ] {
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
         assert_eq!(result, SearchResult::at_most(all_rows.clone()), "{query:?}");
@@ -3918,7 +3912,7 @@ async fn test_equals_nan_payload_targets() {
         "a -NaN target keeps a zone with negative NaNs regardless of payload"
     );
     let legacy = f32_zone_legacy(&only_neg);
-    let query = SargableQuery::IsIn(vec![ScalarValue::Float32(Some(pos_big))]);
+    let query = SargableQuery::IsIn(Arc::new(arrow_array::Float32Array::from(vec![pos_big])));
     assert!(
         index.evaluate_zone_against_query(&legacy, &query).unwrap(),
         "an unknown sign split stays conservative for NaN targets"
@@ -4457,10 +4451,13 @@ async fn test_fsl_zonemap_is_in_conservative() {
     assert_eq!(index.zones.len(), 2);
 
     // IsIn with non-null values: conservative — neither zone is pruned
-    let q = SargableQuery::IsIn(vec![
-        fsl_scalar(vec![Some(4.0), Some(5.0)]),
-        fsl_scalar(vec![Some(100.0), Some(200.0)]),
-    ]);
+    let q = SargableQuery::IsIn(
+        ScalarValue::iter_to_array([
+            fsl_scalar(vec![Some(4.0), Some(5.0)]),
+            fsl_scalar(vec![Some(100.0), Some(200.0)]),
+        ])
+        .unwrap(),
+    );
     assert!(
         index
             .evaluate_zone_against_query(&index.zones[0], &q)
@@ -5032,7 +5029,7 @@ async fn test_eval_nan_sign_split() {
     assert!(eval(&pos, &eq_pos));
     assert!(!eval(&pos, &eq_neg));
     assert!(eval(&unknown, &eq_pos) && eval(&unknown, &eq_neg));
-    let in_neg = SargableQuery::IsIn(vec![ScalarValue::Float64(Some(-f64::NAN))]);
+    let in_neg = SargableQuery::IsIn(Arc::new(arrow_array::Float64Array::from(vec![-f64::NAN])));
     assert!(eval(&neg, &in_neg));
     assert!(!eval(&pos, &in_neg));
 }
@@ -7390,10 +7387,13 @@ async fn test_fixed_size_binary_zonemap_prunes() {
         vec![2]
     );
     assert_eq!(
-        matching_zones(SargableQuery::IsIn(vec![
-            fixed_size_binary_scalar([0x01; 16]),
-            fixed_size_binary_scalar([0x09; 16]),
-        ])),
+        matching_zones(SargableQuery::IsIn(
+            ScalarValue::iter_to_array([
+                fixed_size_binary_scalar([0x01; 16]),
+                fixed_size_binary_scalar([0x09; 16]),
+            ])
+            .unwrap()
+        )),
         vec![0, 2]
     );
     assert_eq!(matching_zones(SargableQuery::IsNull()), vec![1]);

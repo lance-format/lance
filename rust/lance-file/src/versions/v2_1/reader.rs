@@ -103,10 +103,7 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
             general.values.as_deref(),
             "general-compression values",
         )?),
-        Some(Compression::FixedSizeList(list)) => validate_compressive_encoding(required(
-            list.values.as_deref(),
-            "fixed-size-list values",
-        )?),
+        Some(Compression::FixedSizeList(list)) => structural::validate_stable_fsl(list),
         Some(Compression::PackedStruct(packed)) => validate_compressive_encoding(required(
             packed.values.as_deref(),
             "packed-struct values",

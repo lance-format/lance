@@ -3,7 +3,6 @@
 
 use lance_core::Error;
 use lance_table::format::IndexMetadata;
-use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
     metadata::is_tagged,
@@ -114,12 +113,7 @@ pub async fn derive_tagged_trim(
     dataset: &Table,
     index_hook: Option<&dyn CommitIndexHook>,
 ) -> lance_core::Result<TaggedTrimOutcome> {
-    let indices = read_manifest_indexes(
-        &dataset.state.object_store,
-        &dataset.state.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let indices = dataset.state.read_index_metadata(&dataset.manifest).await?;
     let Some(entry) = indices
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)

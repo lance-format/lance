@@ -46,14 +46,8 @@ pub async fn read_with_meta(
     options: GetOptions,
     retries: usize,
 ) -> Result<(Bytes, ObjectMeta)> {
-    let request = GetRequest {
-        object_store,
-        path: path.clone(),
-        options,
-    };
-    let download = open_download(request, retries).await?;
-    let meta = download.meta.clone();
-    let bytes = object_store::collect_bytes(download.into_stream(), Some(meta.size))
+    let (meta, range, body) = read_stream_with_meta(object_store, path, options, retries).await?;
+    let bytes = object_store::collect_bytes(body, Some(range.end - range.start))
         .await
         .map_err(|error| match error {
             object_store::Error::NotFound { path, source } => {
@@ -62,6 +56,25 @@ pub async fn read_with_meta(
             error => error,
         })?;
     Ok((bytes, meta))
+}
+
+pub async fn read_stream_with_meta(
+    object_store: Arc<dyn ObjectStore>,
+    path: &Path,
+    options: GetOptions,
+    retries: usize,
+) -> Result<(ObjectMeta, Range<u64>, ByteStream)> {
+    let request = GetRequest {
+        object_store,
+        path: path.clone(),
+        options,
+    };
+    let download = open_download(request, retries).await?;
+    Ok((
+        download.meta.clone(),
+        download.remaining.clone(),
+        download.into_stream(),
+    ))
 }
 
 async fn open_download(request: GetRequest, mut retries: usize) -> Result<StreamingDownload> {

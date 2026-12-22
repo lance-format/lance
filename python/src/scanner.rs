@@ -680,16 +680,18 @@ pub(crate) fn vector_query_params_from_dict(
 #[derive(Debug, Clone)]
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
+    pub(crate) index_name: Option<String>,
 }
 
 #[pymethods]
 impl PySearchFilter {
     /// Create a search filter from a full text query.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_full_text_query(query: PyFullTextQuery) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_full_text_query(query: PyFullTextQuery, index_name: Option<String>) -> PyResult<Self> {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
+            index_name,
         })
     }
 
@@ -750,6 +752,7 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
+            index_name: None,
         })
     }
 }

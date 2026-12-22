@@ -86,6 +86,43 @@ async fn hybrid_payload_batch_bytes(#[case] stable: bool) {
     assert_eq!(payload.as_string::<i32>().value(2), "2".repeat(8192));
 }
 
+#[tokio::test]
+async fn hybrid_dataset_sql_overrides_payload_batch_options() {
+    let data = payload_dataset(true)
+        .await
+        .with_file_reader_options(Some(FileReaderOptions {
+            batch_size_bytes: Some(8192),
+            read_chunk_size: 1024,
+            ..Default::default()
+        }));
+    let sql = format!("SELECT payload FROM {}", relation(json!({})));
+    let expected = query(&context(Arc::new(data.clone()), 2, 32), &sql).await;
+    let frame = data
+        .sql(&sql)
+        .table_name("docs")
+        .batch_size_bytes(512)
+        .build()
+        .await
+        .unwrap()
+        .into_dataframe();
+    let task_ctx = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await.unwrap();
+    let readers = final_payload_readers(&plan);
+    assert_eq!(readers.len(), 1);
+    let reader = readers[0].downcast_ref::<FilteredReadExec>().unwrap();
+    let options = reader.options().file_reader_options.as_ref().unwrap();
+    assert_eq!(options.batch_size_bytes, Some(512));
+    assert_eq!(options.read_chunk_size, 1024);
+    let read_batches = collect(readers[0].clone(), task_ctx).await.unwrap();
+    assert!(
+        read_batches
+            .iter()
+            .any(|batch| { batch.num_rows() == 1 && batch.get_array_memory_size() > 8192 })
+    );
+    let actual = arrow_select::concat::concat_batches(&reader.schema(), &read_batches).unwrap();
+    assert_eq!(&actual["payload"], &expected["payload"]);
+}
+
 #[derive(Debug)]
 struct PayloadReads {
     paths: Vec<String>,

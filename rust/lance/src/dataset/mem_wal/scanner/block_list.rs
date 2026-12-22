@@ -236,8 +236,8 @@ pub async fn compute_source_block_lists(
 ///
 /// When `watermarks` carries a watermark for a source's shard, membership is
 /// bounded to it (see [`FreshTierWatermark`]): higher generations are excluded,
-/// the active generation is bounded to its first `active_batch_count` batches,
-/// and lower generations (frozen and flushed) are immutable and included whole.
+/// the frontier generation is bounded to its first `active_batch_count` batches,
+/// and lower generations are fully published and included whole.
 /// A shard absent from `watermarks` (or `watermarks == None`) uses the live tier.
 pub async fn fresh_tier_block_list(
     sources: &[LsmDataSource],
@@ -262,35 +262,17 @@ pub async fn fresh_tier_block_list(
                 visible_batch_count,
                 ..
             } => {
-                let membership = match watermarks.and_then(|m| m.get(shard_id)) {
-                    None => Some(in_memory_membership(
+                let batch_limit = match watermarks.and_then(|m| m.get(shard_id)) {
+                    None => Some(usize::MAX),
+                    Some(watermark) => watermark.memtable_batch_limit(generation.as_u64()),
+                };
+                slots.push(batch_limit.map(|limit| {
+                    in_memory_membership(
                         batch_store,
                         index_store,
-                        *visible_batch_count,
-                    )),
-                    Some(watermark) => {
-                        let g = generation.as_u64();
-                        if g > watermark.active_generation {
-                            // Rolled in after the snapshot; the arm never saw it.
-                            None
-                        } else if g == watermark.active_generation {
-                            // Bound the active generation to the batches the arm saw.
-                            Some(bounded_in_memory_membership(
-                                batch_store,
-                                index_store,
-                                watermark.active_batch_count,
-                            ))
-                        } else {
-                            // Lower (frozen) generations are immutable — include all.
-                            Some(in_memory_membership(
-                                batch_store,
-                                index_store,
-                                *visible_batch_count,
-                            ))
-                        }
-                    }
-                };
-                slots.push(membership);
+                        (*visible_batch_count).min(limit),
+                    )
+                }));
             }
             LsmDataSource::SsTable {
                 path,
@@ -298,12 +280,9 @@ pub async fn fresh_tier_block_list(
                 generation,
                 ..
             } => {
-                // A generation at or above the active one was flushed after the
-                // snapshot; exclude it. Lower generations are immutable. The
-                // `==` case is the active generation flushed between the two
-                // reads: excluding the flushed copy loses nothing, since its
-                // rows are already captured by the in-memory arm above (bounded
-                // to `active_batch_count`).
+                // The frontier's SSTable cannot honor the batch cut. Its
+                // retained in-memory copy supplies membership during the
+                // post-flush grace period.
                 let flushed_after_snapshot = watermarks
                     .and_then(|m| m.get(shard_id))
                     .is_some_and(|watermark| generation.as_u64() >= watermark.active_generation);
@@ -342,27 +321,6 @@ fn in_memory_membership(
     visible_batch_count: usize,
 ) -> GenMembership {
     let max_visible_row = batch_store.max_visible_row(visible_batch_count);
-    GenMembership::InMemory {
-        index_store: index_store.clone(),
-        max_visible_row,
-    }
-}
-
-/// As-of variant of [`in_memory_membership`] for the active generation under a
-/// watermark: bounds visibility to the first `batch_count` batches — those a
-/// prior scan observed before the memtable grew. A later append lands at a
-/// higher row position and is excluded by the probe, so it can't shadow a base
-/// row whose replacement the scan never delivered. `batch_count == 0` leaves the
-/// membership empty.
-fn bounded_in_memory_membership(
-    batch_store: &Arc<BatchStore>,
-    index_store: &Arc<IndexStore>,
-    batch_count: u64,
-) -> GenMembership {
-    // `batch_count` is already an exclusive count, and so is what
-    // `max_visible_row` takes, so it passes straight through: no
-    // count-to-inclusive-position conversion, and `0` yields `None` on its own.
-    let max_visible_row = batch_store.max_visible_row(batch_count as usize);
     GenMembership::InMemory {
         index_store: index_store.clone(),
         max_visible_row,

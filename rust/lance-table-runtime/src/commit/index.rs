@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::manifest::read_manifest_indexes;
@@ -16,11 +16,48 @@ use lance_table::system_index::frag_reuse::{
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::{Operation, action::Action};
 
-use crate::Table;
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
+use crate::{Table, TableState};
 
 use super::CommitIndexHook;
+
+impl TableState {
+    /// Read raw index entries from the physical manifest selected by this handle.
+    #[doc(hidden)]
+    pub async fn read_index_metadata(
+        &self,
+        manifest: &Arc<Manifest>,
+    ) -> Result<Vec<IndexMetadata>> {
+        if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await
+        } else {
+            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
+        }
+    }
+
+    /// Scope index listings and query plans to the selected manifest.
+    /// A tag without a generation token must derive these privately: identical
+    /// index bytes may have different feature flags or fragment coverage.
+    #[doc(hidden)]
+    pub fn index_listing_cache<'a>(
+        &self,
+        manifest: &Arc<Manifest>,
+        parent: &'a LanceCache,
+    ) -> Option<Cow<'a, LanceCache>> {
+        match self.selected_manifest(manifest) {
+            Some(_) => self.manifest_location.e_tag.as_ref().map(|etag| {
+                Cow::Owned(crate::manifest::TaggedManifest::index_cache(
+                    parent,
+                    &self.object_store,
+                    &self.manifest_location,
+                    etag,
+                ))
+            }),
+            None => Some(Cow::Borrowed(parent)),
+        }
+    }
+}
 
 impl Table {
     /// Read every index entry stored in this snapshot's manifest, including
@@ -30,19 +67,14 @@ impl Table {
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
         let load = || async {
-            let indices = read_manifest_indexes(
-                &self.state.object_store,
-                &self.state.manifest_location,
-                &self.manifest,
-            )
-            .await?;
+            let indices = self.state.read_index_metadata(&self.manifest).await?;
             self.state
                 .session
                 .observe_index_metadata(&self.manifest, &indices);
             Ok(indices)
         };
-        if self.state.manifest_location.e_tag.is_some() {
-            self.index_cache()
+        if let Some(cache) = self.index_listing_cache() {
+            cache
                 .get_or_insert_with_key(self.index_metadata_key(), load)
                 .await
         } else {
@@ -56,6 +88,12 @@ impl Table {
             store_identity: &self.state.object_store.store_prefix,
             e_tag: self.state.manifest_location.e_tag.as_deref(),
         }
+    }
+
+    fn index_listing_cache(&self) -> Option<Cow<'_, LanceCache>> {
+        self.state.manifest_location.e_tag.as_ref()?;
+        self.state
+            .index_listing_cache(&self.manifest, self.index_cache())
     }
 }
 
@@ -114,15 +152,20 @@ pub async fn load_all_indices_from_metadata(
             .iter()
             .any(|index| hook.needs_legacy_details(table, index))
     {
-        let inferred_key = hook
+        let cached_listing = hook
             .legacy_details_cache_namespace()
-            .filter(|_| key.e_tag.is_some())
-            .map(|namespace| InferredIndexListingKey {
-                snapshot: key,
-                namespace,
+            .zip(table.index_listing_cache())
+            .map(|(namespace, cache)| {
+                (
+                    cache,
+                    InferredIndexListingKey {
+                        snapshot: key,
+                        namespace,
+                    },
+                )
             });
-        if let Some(key) = &inferred_key
-            && let Some(cached) = table.index_cache().get_with_key(key).await
+        if let Some((cache, key)) = &cached_listing
+            && let Some(cached) = cache.get_with_key(key).await
         {
             indices = cached;
             if !indices
@@ -138,11 +181,8 @@ pub async fn load_all_indices_from_metadata(
             indices = Arc::new(inferred);
             // Keep partial results while retrying unreadable entries on the
             // next read. The raw listing retains the manifest's original Any.
-            if let Some(key) = inferred_key {
-                table
-                    .index_cache()
-                    .insert_with_key(&key, indices.clone())
-                    .await;
+            if let Some((cache, key)) = cached_listing {
+                cache.insert_with_key(&key, indices.clone()).await;
             }
         }
     }
@@ -183,8 +223,9 @@ async fn listing_with_v0_coverage(
         }
         return Ok(raw);
     }
-    if key.e_tag.is_some()
-        && let Some(cached) = table.index_cache().get_with_key(&key).await
+    let cache = table.index_listing_cache();
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
     {
         return Ok(cached);
     }
@@ -196,11 +237,8 @@ async fn listing_with_v0_coverage(
         }
     }
     let remapped = Arc::new(remapped);
-    if key.e_tag.is_some() {
-        table
-            .index_cache()
-            .insert_with_key(&key, remapped.clone())
-            .await;
+    if let Some(cache) = cache {
+        cache.insert_with_key(&key, remapped.clone()).await;
     }
     Ok(remapped)
 }

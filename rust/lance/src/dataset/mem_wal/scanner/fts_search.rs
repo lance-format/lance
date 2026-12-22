@@ -328,6 +328,7 @@ fn remap_combined_fields(
     }
     let remapped = CombinedFieldsQuery::try_new(combined.terms().to_string(), columns)?
         .try_with_boosts(weights)?
+        .try_with_boost(combined.boost())?
         .with_operator(combined.operator());
     Ok(Some(remapped))
 }
@@ -1429,9 +1430,9 @@ impl LsmFtsSearchPlanner {
                 visible_batch_count,
                 ..
             } => {
-                // A filtered, multi-column or partially visible memtable already
-                // materializes every hit before truncating. Read it once when
-                // the block list requires an exact answer.
+                // Keep exact cross-generation blocking on the single-pass
+                // path for filters, multi-column queries, or a suffix
+                // already known to be outside the requested prefix.
                 let can_prune = self.filter.is_none()
                     && columns.len() == 1
                     && batch_store.len() <= *visible_batch_count;

@@ -157,6 +157,26 @@ pub struct ObjectStoreRegistryStats {
 /// Serializes the builds of one cached store key.
 type BuildLock = Arc<tokio::sync::Mutex<()>>;
 
+// A weak reference keeps the provider's allocation, so a replacement cannot
+// reuse its address while an old cache entry or in-flight build still holds
+// the key, yet a stale key does not keep the replaced provider alive.
+#[derive(Clone, Debug)]
+struct ProviderIdentity(Weak<dyn ObjectStoreProvider>);
+
+impl PartialEq for ProviderIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProviderIdentity {}
+
+impl std::hash::Hash for ProviderIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.as_ptr().cast::<()>(), state);
+    }
+}
+
 /// Identity of one cached object store.
 ///
 /// The storage options accessor is represented by its scoped `accessor_id()`
@@ -164,8 +184,12 @@ type BuildLock = Arc<tokio::sync::Mutex<()>>;
 /// retain everything the accessor owns, including a namespace client and its
 /// session, which in turn owns this registry. The full params still drive the
 /// actual build; only the cache key strips the accessor.
+///
+/// The provider identity keeps a store built by a replaced provider from
+/// serving opens that resolve to its replacement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObjectStoreCacheKey {
+    provider: ProviderIdentity,
     cache_path: String,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
@@ -174,6 +198,7 @@ struct ObjectStoreCacheKey {
 
 impl ObjectStoreCacheKey {
     fn new(
+        provider: &Arc<dyn ObjectStoreProvider>,
         cache_path: String,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
@@ -184,6 +209,7 @@ impl ObjectStoreCacheKey {
             .take()
             .map(|accessor| accessor.accessor_id());
         Self {
+            provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
             params,
             accessor_id,
@@ -504,7 +530,8 @@ impl ObjectStoreRegistry {
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        let cache_key = ObjectStoreCacheKey::new(cache_path.clone(), params, scheduler_error_mode);
+        let cache_key =
+            ObjectStoreCacheKey::new(&provider, cache_path.clone(), params, scheduler_error_mode);
 
         // Check if we have a cached store for this base path and params
         {
@@ -1140,6 +1167,57 @@ mod tests {
         assert!(stores.iter().all(|store| Arc::ptr_eq(store, &stores[0])));
         let stats = registry.stats();
         assert_eq!((stats.hits, stats.misses), (7, 1));
+    }
+
+    #[rstest]
+    #[case::cached(false)]
+    #[case::building(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_replacing_provider_uses_new_store(#[case] is_building: bool) {
+        let registry = Arc::new(ObjectStoreRegistry::empty());
+        let original = Arc::new(SlowProvider::default());
+        let observer = Arc::downgrade(&original);
+        registry.insert("slowmem", original.clone());
+        let url = Url::parse("slowmem:///").unwrap();
+        let params = ObjectStoreParams::default();
+        let old_registry = registry.clone();
+        let old_url = url.clone();
+        let old_params = params.clone();
+        let old_open =
+            tokio::spawn(
+                async move { old_registry.get_store(old_url, &old_params).await.unwrap() },
+            );
+        tokio::task::yield_now().await;
+        assert_eq!(original.builds.load(Ordering::Relaxed), 1);
+        if !is_building {
+            // The completed task retains the store and its live cache entry.
+            tokio::time::sleep(Duration::from_millis(101)).await;
+            assert!(old_open.is_finished());
+        }
+        registry.insert("slowmem", Arc::new(SchedulerModeIgnoringStoreProvider));
+        let new_store = registry.get_store(url.clone(), &params).await.unwrap();
+        if is_building {
+            assert!(!old_open.is_finished());
+        }
+        let old_store = old_open.await.unwrap();
+        assert!(!Arc::ptr_eq(&old_store, &new_store));
+        let reopened = registry.get_store(url, &params).await.unwrap();
+        assert!(Arc::ptr_eq(&new_store, &reopened));
+
+        let path = Path::from("data");
+        old_store.put(&path, b"old").await.unwrap();
+        new_store.put(&path, b"new").await.unwrap();
+        assert_eq!(
+            old_store.read_one_all(&path).await.unwrap().as_ref(),
+            b"old"
+        );
+        assert_eq!(reopened.read_one_all(&path).await.unwrap().as_ref(), b"new");
+
+        // The old provider's cache entry is still present, but it must not keep
+        // that provider alive once callers drop it.
+        drop((original, old_store));
+        assert_eq!(registry.active_stores.read().unwrap().len(), 2);
+        assert!(observer.upgrade().is_none());
     }
 
     #[tokio::test(start_paused = true)]

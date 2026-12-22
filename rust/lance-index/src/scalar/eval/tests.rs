@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow_array::Float64Array;
 use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use futures::future::BoxFuture;
@@ -337,6 +338,59 @@ async fn reference_eval_nullable(
             .await?
             .into_nullable()),
     }
+}
+
+#[test]
+fn in_list_hashes_logical_values_across_slices() {
+    let values = Float64Array::new(
+        vec![8.0, f64::NAN, 42.0, -0.0, 9.0].into(),
+        Some(vec![true, true, false, true, true].into()),
+    );
+    let sliced = SargableQuery::IsIn(Arc::new(values.slice(1, 3)));
+    let query = |zero| {
+        SargableQuery::IsIn(Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            None,
+            Some(zero),
+        ])))
+    };
+    let hash = |query: &SargableQuery| {
+        let mut hasher = DefaultHasher::new();
+        hash_sargable_query(query, "v", &mut hasher);
+        hasher.finish()
+    };
+
+    let compact = query(-0.0);
+    assert_eq!(sliced, compact);
+    assert_eq!(hash(&sliced), hash(&compact));
+    // Exact comparison must distinguish the encodings even if their hashes collide.
+    assert_ne!(sliced, query(0.0));
+}
+
+#[test]
+fn in_list_hashes_equal_maps_with_different_field_names() {
+    use arrow_array::builder::{Int32Builder, MapBuilder, MapFieldNames};
+
+    let make_map = |names| {
+        let mut builder = MapBuilder::new(names, Int32Builder::new(), Int32Builder::new());
+        builder.keys().append_value(1);
+        builder.values().append_value(2);
+        builder.append(true).unwrap();
+        builder.finish()
+    };
+    let left = make_map(None);
+    let right = make_map(Some(MapFieldNames {
+        entry: "items".into(),
+        key: "k".into(),
+        value: "v".into(),
+    }));
+    assert_eq!(left, right);
+    let hash = |array: &dyn Array| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_in_list(array, &mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(&left), hash(&right));
 }
 
 #[tokio::test]
@@ -866,7 +920,9 @@ async fn test_conjunct_ordering_tiers() {
     let in_big = q_search(
         "c_in_big",
         "BTree",
-        SargableQuery::IsIn((0..17_i64).map(ScalarValue::from).collect()),
+        SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from_iter_values(
+            0..17_i64,
+        ))),
         false,
     );
     let not_node = ScalarIndexExpr::Not(Box::new(q_search(
@@ -923,19 +979,21 @@ async fn test_conjunct_ordering_tiers() {
         q_search(
             "c_in_4_bt",
             "BTree",
-            SargableQuery::IsIn((1..=4_i64).map(ScalarValue::from).collect()),
+            SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from_iter_values(
+                1..=4_i64,
+            ))),
             false,
         ),
         q_search(
             "c_in_2_bm",
             "Bitmap",
-            SargableQuery::IsIn(vec![1_i64.into(), 2_i64.into()]),
+            SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![1, 2]))),
             false,
         ),
         q_search(
             "c_in_2_bt",
             "BTree",
-            SargableQuery::IsIn(vec![1_i64.into(), 2_i64.into()]),
+            SargableQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![1, 2]))),
             false,
         ),
         eq_r_bm.clone(),

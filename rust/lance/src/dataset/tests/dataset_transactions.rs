@@ -2,7 +2,7 @@ use std::collections::HashMap;
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::vec;
 
 use crate::dataset::builder::DatasetBuilder;
@@ -44,6 +44,7 @@ use lance_core::Error;
 use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datagen::{BatchCount, RowCount, array};
 
@@ -916,14 +917,18 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     let latest_manifest_size = manifest_size(&ds).await;
     assert!(latest_manifest_size > MANIFEST_PADDING_BYTES as u64);
 
-    // Cost of `read_transaction()` on an equivalent fresh handle is the yardstick.
+    // Measure the underlying storage read independently of either public API.
     let yardstick = DatasetBuilder::from_uri(&test_uri)
         .with_session(Arc::new(Session::default()))
         .load()
         .await
         .unwrap();
     yardstick.table_state.object_store.io_stats_incremental();
-    let expected_transaction = yardstick.read_transaction().await.unwrap();
+    let expected_transaction = yardstick
+        .table_state
+        .read_transaction_from_storage(yardstick.manifest(), yardstick.manifest_location())
+        .await
+        .unwrap();
     let yardstick_stats = yardstick.table_state.object_store.io_stats_incremental();
 
     // Same version as the handle: no resolve, no manifest body, just the
@@ -1202,6 +1207,146 @@ async fn test_read_version_transaction_on_branch() {
             ..
         })
     ));
+
+    let first = branch_ds.checkout_version(1).await.unwrap();
+    let uncached = DatasetBuilder::from_uri(branch_ds.uri()).with_session(Arc::new(Session::new(
+        0,
+        0,
+        main_ds.session.store_registry(),
+    )));
+    let retained = uncached.clone().load().await.unwrap();
+    assert_eq!(
+        retained.get_transactions(1).await.unwrap(),
+        std::slice::from_ref(&version_transaction.transaction)
+    );
+    main_ds.delete_branch("dev").await.unwrap();
+    let mut replacement = main_ds.create_branch("dev", 1, None).await.unwrap();
+    replacement.append(gen_rows(), None).await.unwrap();
+    let new_commit = replacement.read_version_transaction(latest).await.unwrap();
+    assert_eq!(
+        uncached
+            .load()
+            .await
+            .unwrap()
+            .get_transactions(1)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&new_commit.transaction)
+    );
+    assert!(matches!(
+        retained.get_transactions(1).await,
+        Err(Error::RefNotFound { .. })
+    ));
+    assert_ne!(
+        new_commit.transaction.unwrap().uuid,
+        version_transaction.transaction.unwrap().uuid
+    );
+    for reader in [&branch_ds, &first] {
+        assert!(
+            matches!(
+                reader.read_version_transaction(latest).await,
+                Err(Error::RefNotFound { .. })
+            ),
+            "old handle returned history from a recreated branch"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::historical(false)]
+#[case::held(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_read_version_transaction_on_branch_during_recreation(#[case] held: bool) {
+    use mock_instant::thread_local::MockClock;
+    use prost::Message;
+    use std::time::Duration;
+
+    MockClock::set_system_time(Duration::from_secs(1));
+    let uri = TempStrDir::default();
+    let mut root = write_versions(&uri, 1, true).await;
+    let mut old = root.create_branch("dev", 1, None).await.unwrap();
+    old.append(gen_rows(), None).await.unwrap();
+    old.migrate_manifest_paths_v2().await.unwrap();
+
+    let mut reader = root.checkout_version(("dev", 1)).await.unwrap();
+    let target = old.manifest_location().path.clone();
+    let replace = Arc::new(AtomicBool::new(false));
+    let pending = replace.clone();
+    let writer = root.clone();
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_obj_meta_policy(
+        "no_etag",
+        Arc::new(|_, mut meta| {
+            meta.e_tag = None;
+            Ok(meta)
+        }),
+    );
+    policy.set_before_policy(
+        "recreate",
+        Arc::new(move |method, path| {
+            if method == "get_opts" && *path == target && pending.swap(false, Ordering::SeqCst) {
+                let mut writer = writer.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        writer.delete_branch("dev").await.unwrap();
+                        let mut new = writer.create_branch("dev", 1, None).await.unwrap();
+                        MockClock::set_system_time(Duration::from_secs(2));
+                        new.append(gen_rows(), None).await.unwrap();
+                        new.migrate_manifest_paths_v2().await.unwrap();
+                    })
+                });
+            }
+            Ok(())
+        }),
+    );
+    let store = Arc::make_mut(&mut reader.table_state.object_store);
+    store.inner = Arc::new(ProxyObjectStore::new(
+        store.inner.clone(),
+        Arc::new(Mutex::new(policy)),
+    ));
+    let cached = reader.checkout_version(2).await.unwrap();
+    assert!(cached.manifest_location().size.is_some());
+    assert!(cached.manifest_location().e_tag.is_none());
+
+    replace.store(true, Ordering::SeqCst);
+    let in_flight = if held { &cached } else { &reader };
+    let result = in_flight.read_version_transaction(2).await;
+    assert!(!replace.load(Ordering::SeqCst));
+    assert!(matches!(result, Err(Error::RefNotFound { .. })));
+
+    let fresh = root.checkout_version(("dev", 2)).await.unwrap();
+    let expected = fresh.read_version_transaction(2).await.unwrap();
+    assert_ne!(cached.manifest.timestamp(), expected.timestamp);
+
+    // A transferred manifest can predate the registration and location bound at open.
+    let serialized = lance_table::format::pb::Manifest::from(cached.manifest()).encode_to_vec();
+    let transferred = DatasetBuilder::from_uri(fresh.uri())
+        .with_serialized_manifest(&serialized)
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert!(transferred.manifest_location().e_tag.is_some());
+    assert_eq!(
+        transferred.manifest().timestamp(),
+        cached.manifest.timestamp()
+    );
+    let actual = transferred.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
+
+    let mut shared = root.clone();
+    shared.table_state.object_store = reader.table_state.object_store.clone();
+    let reopened = shared.checkout_version(("dev", 2)).await.unwrap();
+    assert!(reopened.manifest_location().e_tag.is_none());
+    let actual = reopened.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
+    let mut first = fresh.checkout_version(1).await.unwrap();
+    first.table_state.object_store = reader.table_state.object_store;
+    let actual = first.read_version_transaction(2).await.unwrap();
+    assert_eq!(actual.timestamp, expected.timestamp);
+    assert_eq!(actual.transaction, expected.transaction);
 }
 
 #[tokio::test]

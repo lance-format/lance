@@ -142,7 +142,8 @@ class MatchQuery(FullTextQuery):
         document_granularity : DocumentGranularity, optional
             Explicitly select row or deepest-list-element documents. If omitted,
             the indexed granularity is inferred. When both granularities are indexed
-            for the field, this must be specified. With no index, ``ROW`` is used.
+            for the field, specify this or select a logical index with the scanner's
+            ``index_name`` option. With no index, ``ROW`` is used.
         """
         self._inner = PyFullTextQuery.match_query(
             query,
@@ -184,7 +185,8 @@ class PhraseQuery(FullTextQuery):
         document_granularity : DocumentGranularity, optional
             Explicitly select row or deepest-list-element documents. If omitted,
             the indexed granularity is inferred. When both granularities are indexed
-            for the field, this must be specified. With no index, ``ROW`` is used.
+            for the field, specify this or select a logical index with the scanner's
+            ``index_name`` option. With no index, ``ROW`` is used.
         """
         self._inner = PyFullTextQuery.phrase_query(
             query,

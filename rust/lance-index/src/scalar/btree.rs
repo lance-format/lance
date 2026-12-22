@@ -56,11 +56,7 @@ use async_trait::async_trait;
 use datafusion_common::hash_utils::{RandomState, with_hashes};
 use datafusion_common::utils::normalize_float_zero;
 use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
-use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_physical_expr::{
-    PhysicalExpr, PhysicalSortExpr, create_physical_expr, expressions::Column,
-};
+use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
     ExecutionPlan, SendableRecordBatchStream,
     sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
@@ -203,11 +199,17 @@ impl PartialOrd for OrderableScalarValue {
 // TODO: Consider upstreaming this
 impl Ord for OrderableScalarValue {
     fn cmp(&self, other: &Self) -> Ordering {
+        Self::cmp_values(&self.0, &other.0)
+    }
+}
+
+impl OrderableScalarValue {
+    pub(super) fn cmp_values(left: &ScalarValue, right: &ScalarValue) -> Ordering {
         use ScalarValue::*;
         // This purposely doesn't have a catch-all "(_, _)" so that
         // any newly added enum variant will require editing this list
         // or else face a compile error
-        match (&self.0, &other.0) {
+        match (left, right) {
             (Decimal32(v1, p1, s1), Decimal32(v2, p2, s2)) => {
                 if p1.eq(p2) && s1.eq(s2) {
                     v1.cmp(v2)
@@ -668,8 +670,8 @@ impl Ord for OrderableScalarValue {
                 }
             }
             (Struct(_arr), _) => panic!("Attempt to compare Struct with non-Struct"),
-            (Dictionary(_k1, v1), Dictionary(_k2, v2)) => Self(*v1.clone()).cmp(&Self(*v2.clone())),
-            (Dictionary(_, v1), Null) => Self(*v1.clone()).cmp(&Self(ScalarValue::Null)),
+            (Dictionary(_, v1), Dictionary(_, v2)) => Self::cmp_values(v1, v2),
+            (Dictionary(_, v1), Null) => Self::cmp_values(v1, &ScalarValue::Null),
             (Dictionary(_, _), _) => panic!("Attempt to compare Dictionary with non-Dictionary"),
             // What would a btree of unions even look like?  May not be possible.
             (Union(_, _, _), _) => todo!("Support for union scalars"),
@@ -742,6 +744,24 @@ fn reinterpret_primitive<K: ArrowPrimitiveType>(arr: &dyn Array) -> Result<Primi
             ))
         })?;
     Ok(PrimitiveArray::<K>::from(data))
+}
+
+/// Timezone labels and decimal precision do not change the number represented by
+/// a stored epoch count or unscaled integer, provided their unit or scale agrees.
+fn comparable_key_types(left: &DataType, right: &DataType) -> bool {
+    use DataType::*;
+    match (left, right) {
+        (Timestamp(a, _), Timestamp(b, _)) => a == b,
+        (Decimal32(_, a), Decimal32(_, b))
+        | (Decimal64(_, a), Decimal64(_, b))
+        | (Decimal128(_, a), Decimal128(_, b))
+        | (Decimal256(_, a), Decimal256(_, b)) => a == b,
+        (Dictionary(lk, lv), Dictionary(rk, rv)) => lk == rk && comparable_key_types(lv, rv),
+        (RunEndEncoded(lk, lv), RunEndEncoded(rk, rv)) => {
+            lk.data_type() == rk.data_type() && comparable_key_types(lv.data_type(), rv.data_type())
+        }
+        _ => left == right,
+    }
 }
 
 /// Like [`accessor_cmp`] but for primitive columns, comparing native values with
@@ -931,43 +951,18 @@ impl BTreeLookup {
     }
 
     // All pages that could have a value equal to one of the values
-    fn pages_in(
-        &self,
-        values: impl IntoIterator<Item = OrderableScalarValue>,
-    ) -> Result<Vec<Matches>> {
-        // Equality lookups never produce a full-page (`Matches::All`) match because a
-        // single value cannot cover an entire page's range, so every candidate is
-        // `Matches::Some`. Refining this for low-cardinality data is the TODO in
-        // `pages_between`.
-        let values = values.into_iter();
-        let mut has_null = false;
-        let mut non_null = Vec::with_capacity(values.size_hint().0);
-        for val in values {
-            if val.0.is_null() {
-                has_null = true;
-            } else {
-                non_null.push(val.0);
-            }
+    fn pages_in(&self, values: &dyn Array) -> Result<Vec<Matches>> {
+        let mut pages = self.candidate_pages_for_values(values)?;
+        if values.logical_null_count() > 0 {
+            pages.extend(self.pages_null().into_iter().map(|page| page.page_id()));
+            pages.sort_unstable();
+            pages.dedup();
         }
-
-        // Build a single array holding every queried value so the comparators are
-        // constructed once and reused across all of them, rather than per value.
-        let mut all_pages = if non_null.is_empty() {
-            Vec::new()
-        } else {
-            let query_arr = ScalarValue::iter_to_array(non_null)?;
-            self.candidate_pages_for_values(query_arr.as_ref())?
-        };
-        if has_null {
-            all_pages.extend(self.pages_null().into_iter().map(|m| m.page_id()));
-        }
-        all_pages.sort_unstable();
-        all_pages.dedup();
-        Ok(all_pages.into_iter().map(Matches::Some).collect())
+        Ok(pages.into_iter().map(Matches::Some).collect())
     }
 
     /// Candidate page numbers (deduped, ascending) for an equality search against
-    /// every value in `query`. A page is a candidate when its `[min, max]` range
+    /// every non-null value in `query`. A page is a candidate when its `[min, max]` range
     /// could contain the value, i.e. `min <= value <= max`.
     ///
     /// The comparators are built once over the whole `query` array and reused for
@@ -975,12 +970,19 @@ impl BTreeLookup {
     /// of three per value.
     fn candidate_pages_for_values(&self, query: &dyn Array) -> Result<Vec<u32>> {
         let num_rows = self.batch.num_rows();
-        if self.search_start >= num_rows || query.is_empty() {
+        if self.search_start >= num_rows || query.logical_null_count() == query.len() {
             return Ok(vec![]);
         }
 
         let mins = self.batch.column(0).as_ref();
         let maxs = self.batch.column(1).as_ref();
+        if !comparable_key_types(query.data_type(), mins.data_type()) {
+            return Err(Error::invalid_input(format!(
+                "BTree query values have type {} but page bounds have type {}",
+                query.data_type(),
+                mins.data_type()
+            )));
+        }
         let page_ids = self.page_numbers()?.values();
 
         // Compare against the page columns with a native, monomorphized comparator
@@ -989,8 +991,7 @@ impl BTreeLookup {
         // storage type route to one path via a zero-copy reinterpret, so e.g. every
         // date/time/timestamp/duration type reuses the `i32`/`i64` path instead of
         // generating its own. Types with no native path (intervals with struct
-        // natives, booleans, ...) take the `make_comparator` fallback. The query
-        // array always matches the column type, so its type selects the branch.
+        // natives, booleans, ...) take the `make_comparator` fallback.
         use DataType::*;
         match query.data_type() {
             Int8 => self.scan_native::<Int8Type>(mins, maxs, query, page_ids),
@@ -1060,7 +1061,7 @@ impl BTreeLookup {
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             primitive_cmp(&mins, &query),
@@ -1082,7 +1083,7 @@ impl BTreeLookup {
         let maxs = reinterpret_primitive::<K>(maxs)?;
         let query = reinterpret_primitive::<K>(query)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             primitive_float_cmp(&mins, &query),
@@ -1100,7 +1101,7 @@ impl BTreeLookup {
         A: ArrayAccessor<Item = T> + Copy,
     {
         self.scan_equality_pages(
-            query.len(),
+            &query,
             page_ids,
             |idx| maxs.is_null(idx),
             accessor_cmp(mins, query),
@@ -1128,7 +1129,7 @@ impl BTreeLookup {
         let cmp_max = make_comparator(maxs, query, opts)?;
         let cmp_min_min = make_comparator(mins, mins, opts)?;
         Ok(self.scan_equality_pages(
-            query.len(),
+            query,
             page_ids,
             |idx| maxs.is_null(idx),
             cmp_min,
@@ -1148,7 +1149,7 @@ impl BTreeLookup {
     ///   * `cmp_min_min(i, anchor)` — two page `min`s, to expand left onto a straddle
     fn scan_equality_pages(
         &self,
-        num_query: usize,
+        query: &dyn Array,
         page_ids: &[u32],
         max_is_null: impl Fn(usize) -> bool,
         cmp_min: impl Fn(usize, usize) -> Ordering,
@@ -1158,8 +1159,12 @@ impl BTreeLookup {
         let num_rows = self.batch.num_rows();
         // High-cardinality lookups hit ~one page per value; presize to avoid the
         // element-by-element `RawVec` growth that profiling flagged.
-        let mut pages = Vec::with_capacity(num_query);
-        for j in 0..num_query {
+        let mut pages = Vec::with_capacity(query.len());
+        let nulls = query.logical_nulls();
+        for j in 0..query.len() {
+            if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
+                continue;
+            }
             // Start row: peek a little to the left of the value. A query for 7 must
             // still reach a page like [5, 10], so we include every page whose `min`
             // equals the largest `min` strictly less than the value.
@@ -2199,16 +2204,8 @@ impl BTreeIndex {
                     self.page_lookup.page_numbers()?.values(),
                 )
             } else {
-                let non_null_keys = if lookup_keys.keys.null_count() > 0 {
-                    arrow_select::filter::filter(
-                        &lookup_keys.keys,
-                        &arrow::compute::is_not_null(&lookup_keys.keys)?,
-                    )?
-                } else {
-                    lookup_keys.keys.clone()
-                };
                 self.page_lookup
-                    .candidate_pages_for_values(non_null_keys.as_ref())?
+                    .candidate_pages_for_values(lookup_keys.keys.as_ref())?
                     .into_iter()
                     .map(|page_id| LookupPage {
                         page_id,
@@ -2270,9 +2267,15 @@ impl BTreeIndex {
             let index_reader = index_reader.clone();
             async move {
                 let page = self.lookup_page(page_number, index_reader, metrics).await?;
-                let needles: Vec<OrderableScalarValue> =
-                    entries.iter().map(|(_, ov)| ov.clone()).collect();
-                let present = page.contains_values(&needles)?;
+                // Encoding a dictionary position per probe can overflow narrow key types.
+                let needles = ScalarValue::iter_to_array(entries.iter().map(|(_, key)| {
+                    let mut value = &key.0;
+                    while let ScalarValue::Dictionary(_, inner) = value {
+                        value = inner;
+                    }
+                    value.clone()
+                }))?;
+                let present = page.contains_values(needles)?;
                 Result::Ok((entries, present))
             }
         });
@@ -2491,12 +2494,7 @@ impl BTreeIndex {
     /// a large IN-list is not re-materialized for every page.
     fn compile_predicate(&self, query: &SargableQuery) -> Result<Arc<dyn PhysicalExpr>> {
         let df_schema = DFSchema::try_from(self.page_schema())?;
-        Ok(create_physical_expr(
-            &query.to_expr(BTREE_VALUES_COLUMN.to_string()),
-            &df_schema,
-            &ExecutionProps::default(),
-            &PhysicalPlanningContext::default(),
-        )?)
+        flat::compile_page_predicate(query, &df_schema)
     }
 
     fn page_cache_key(&self, page_number: u32) -> Result<&PreparedCacheKey<BTreePageKey>> {
@@ -3228,9 +3226,7 @@ impl BTreeIndex {
             SargableQuery::Range(start, end) => self
                 .page_lookup
                 .pages_between((wrap_bound(start).as_ref(), wrap_bound(end).as_ref())),
-            SargableQuery::IsIn(values) => self
-                .page_lookup
-                .pages_in(values.iter().map(|val| OrderableScalarValue(val.clone()))),
+            SargableQuery::IsIn(values) => self.page_lookup.pages_in(values.as_ref()),
             SargableQuery::FullTextSearch(_) => {
                 return Err(Error::invalid_input(
                     "full text search is not supported for BTree index, build a inverted index for it",
@@ -3441,14 +3437,7 @@ impl ScalarIndex for BTreeIndex {
         if self.results_are_row_addresses && self.data_type == DataType::UInt64 {
             return self.lookup_u64(keys, metrics);
         }
-        let non_null_keys = if keys.null_count() > 0 {
-            arrow_select::filter::filter(&keys, &arrow::compute::is_not_null(&keys)?)?
-        } else {
-            keys.clone()
-        };
-        let pages = self
-            .page_lookup
-            .candidate_pages_for_values(non_null_keys.as_ref())?;
+        let pages = self.page_lookup.candidate_pages_for_values(keys.as_ref())?;
 
         // FlatIndex re-sorts each loaded page by row id (search builds row
         // masks from that order), so its values can't be binary searched and
@@ -4736,8 +4725,9 @@ mod tests {
 
     use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
     use arrow_array::{
-        Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, StringArray, UInt64Array,
-        cast::AsArray, new_empty_array, new_null_array, record_batch,
+        Array, ArrayRef, FixedSizeListArray, Float64Array, Int8DictionaryArray, Int32Array,
+        Int64Array, StringArray, UInt64Array, cast::AsArray, new_empty_array, new_null_array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_common::{DataFusionError, ScalarValue};
@@ -6131,6 +6121,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_contains_keys_repeated_dictionary_key() {
+        let values: Int8DictionaryArray = ["apple"].into_iter().collect();
+        let key = ScalarValue::try_from_array(&values, 0).unwrap();
+        let (_tmpdir, index) = train_dictionary_btree(Arc::new(values)).await;
+
+        // An Int8 dictionary can address 128 values, but the probe count is unbounded.
+        let keys = vec![key; 129];
+        let present = index
+            .contains_keys(&keys, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(present, vec![true; keys.len()]);
+    }
+
+    #[tokio::test]
     async fn test_like_prefix_search_dictionary() {
         use arrow_array::{DictionaryArray, types::Int16Type};
 
@@ -7017,10 +7022,7 @@ mod tests {
         }
 
         // Test 3: IsIn query [0, 5] - should return allow=[1, 2], null=[0]
-        let query = SargableQuery::IsIn(vec![
-            ScalarValue::Int32(Some(0)),
-            ScalarValue::Int32(Some(5)),
-        ]);
+        let query = SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![0, 5])));
         let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
 
         match result {
@@ -8005,12 +8007,9 @@ mod tests {
             ),
             (
                 // 50 is a NULL slot and 99_999 is absent; both must be ignored.
-                SargableQuery::IsIn(
-                    [7_u64, 100, 4999, 12_000, 50, 99_999]
-                        .into_iter()
-                        .map(int)
-                        .collect(),
-                ),
+                SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![
+                    7, 100, 4999, 12_000, 50, 99_999,
+                ]))),
                 expected_rows(&|i| [7, 100, 4999, 12_000].contains(&i)),
                 all_nulls.clone(),
             ),
@@ -8454,7 +8453,11 @@ mod tests {
 
                 // IN merges and dedups across values.
                 let mut in_pages: Vec<u32> = lookup
-                    .pages_in([5u16, 15].into_iter().map(|v| OrderableScalarValue(sv(v))))
+                    .pages_in(
+                        ScalarValue::iter_to_array([sv(5), sv(15)])
+                            .unwrap()
+                            .as_ref(),
+                    )
                     .unwrap()
                     .into_iter()
                     .map(|m| m.page_id())
@@ -8588,6 +8591,83 @@ mod tests {
             ])),
             &|v| ScalarValue::Date32(Some(v as i32)),
         );
+    }
+
+    #[rstest::rstest]
+    #[case::timestamp_timezone(
+        ScalarValue::TimestampMicrosecond(Some(42), Some("America/Los_Angeles".into())),
+        ScalarValue::TimestampMicrosecond(Some(42), Some("UTC".into())),
+        ScalarValue::TimestampMillisecond(Some(42), Some("UTC".into()))
+    )]
+    #[case::decimal_precision(
+        ScalarValue::Decimal128(Some(42), 12, 2),
+        ScalarValue::Decimal128(Some(42), 8, 2),
+        ScalarValue::Decimal128(Some(42), 8, 1)
+    )]
+    fn test_lookup_with_different_key_metadata(
+        #[case] stored: ScalarValue,
+        #[case] equivalent: ScalarValue,
+        #[case] incompatible: ScalarValue,
+        #[values(false, true)] dictionary: bool,
+    ) {
+        let key = |value| {
+            if dictionary {
+                ScalarValue::Dictionary(Box::new(DataType::Int16), Box::new(value))
+            } else {
+                value
+            }
+        };
+        let stored = key(stored).to_array().unwrap();
+        let equivalent = key(equivalent);
+        let in_list = equivalent.to_array().unwrap();
+        let incompatible = key(incompatible).to_array().unwrap();
+        let lookup = BTreeLookup::try_new(
+            RecordBatch::try_from_iter([
+                ("min", stored.clone()),
+                ("max", stored.clone()),
+                (
+                    "null_count",
+                    Arc::new(arrow_array::UInt32Array::from(vec![0])) as ArrayRef,
+                ),
+                (
+                    "page_idx",
+                    Arc::new(arrow_array::UInt32Array::from(vec![0])),
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup.pages_eq(&OrderableScalarValue(equivalent)).unwrap(),
+            [Matches::Some(0)]
+        );
+        assert_eq!(
+            lookup.pages_in(in_list.as_ref()).unwrap(),
+            [Matches::Some(0)]
+        );
+        let error = lookup.pages_in(incompatible.as_ref()).unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(&format!(
+            "type {} but page bounds have type {}",
+            incompatible.data_type(),
+            stored.data_type()
+        )));
+
+        let page = FlatIndex::try_new(
+            RecordBatch::try_from_iter([
+                (super::BTREE_VALUES_COLUMN, stored),
+                (
+                    super::BTREE_IDS_COLUMN,
+                    Arc::new(UInt64Array::from(vec![17])) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let matched = page
+            .search_matches(&SargableQuery::IsIn(in_list), true, &NoOpMetricsCollector)
+            .unwrap();
+        assert_eq!(matched.selected(), &[17]);
     }
 
     /// Exercises the remaining physical-type dispatch arms that the temporal and
@@ -8824,25 +8904,33 @@ mod tests {
             vec![Matches::Some(1), Matches::Some(2), Matches::All(0)]
         );
 
-        let in_ids = |vals: Vec<Option<i32>>| {
-            let mut p: Vec<u32> = lookup
-                .pages_in(
-                    vals.into_iter()
-                        .map(|v| OrderableScalarValue(ScalarValue::Int32(v))),
-                )
+        let in_ids = |values: &dyn Array| {
+            lookup
+                .pages_in(values)
                 .unwrap()
                 .into_iter()
                 .map(|m| m.page_id())
-                .collect();
-            p.sort_unstable();
-            p
+                .collect::<Vec<_>>()
         };
         // Baseline: a non-null value only -> just its value page.
-        assert_eq!(in_ids(vec![Some(45)]), vec![4]);
-        // A NULL in the list unions in every null page (0, 1, 2).
-        assert_eq!(in_ids(vec![Some(45), None]), vec![0, 1, 2, 4]);
+        assert_eq!(in_ids(&Int32Array::from(vec![45])), vec![4]);
+        // A sliced list with NULL unions in every null page, but its non-null
+        // candidates (used for ordered searches) exclude all three null pages.
+        let values = Int32Array::from(vec![Some(25), None, Some(45), Some(5)]).slice(1, 2);
+        assert_eq!(lookup.candidate_pages_for_values(&values).unwrap(), vec![4]);
+        assert_eq!(in_ids(&values), vec![0, 1, 2, 4]);
         // A NULL-only list (empty non-null set) returns exactly the null pages.
-        assert_eq!(in_ids(vec![None]), vec![0, 1, 2]);
+        assert_eq!(in_ids(&Int32Array::from(vec![None])), vec![0, 1, 2]);
+        assert_eq!(in_ids(&arrow_array::NullArray::new(1)), vec![0, 1, 2]);
+        assert!(in_ids(&Int32Array::from(Vec::<i32>::new())).is_empty());
+
+        let error = lookup.pages_in(&StringArray::from(vec!["45"])).unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Utf8 but page bounds have type Int32")
+        );
     }
 
     /// A 0-row page_lookup batch (an index over an empty dataset) must yield no
@@ -8863,7 +8951,12 @@ mod tests {
         assert!(lookup.all_null_pages.is_empty());
 
         assert!(lookup.pages_eq(&osv(5)).unwrap().is_empty());
-        assert!(lookup.pages_in([osv(5)]).unwrap().is_empty());
+        assert!(
+            lookup
+                .pages_in(&Int32Array::from(vec![5]))
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             lookup
                 .pages_between((

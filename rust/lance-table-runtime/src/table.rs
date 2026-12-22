@@ -32,6 +32,7 @@ use tokio::sync::OnceCell;
 use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
+use crate::manifest::TaggedManifest;
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -74,6 +75,7 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
+    pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -115,6 +117,7 @@ impl TableState {
             uri,
             manifest_location,
             snapshot_manifest: None,
+            tagged_manifest: None,
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -133,6 +136,7 @@ impl TableState {
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
+        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
     }
 
@@ -155,7 +159,16 @@ impl TableState {
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
+        self.tagged_manifest = None;
         self.row_visibility_fingerprint = Default::default();
+    }
+
+    pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
+        self.tagged_manifest.as_deref().filter(|_| {
+            self.snapshot_manifest
+                .as_ref()
+                .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), Arc::as_ptr(manifest)))
+        })
     }
 
     /// Scope caches for row visibility and stable row addresses to this snapshot.
@@ -279,6 +292,7 @@ impl<'a> TableView<'a> {
         &self,
         version_number: Option<u64>,
         branch: Option<&str>,
+        pinned_branch: Option<BranchIdentifier>,
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -289,10 +303,16 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
-        let branch_identifier = self
-            .branches()
-            .get_identifier(standardized_branch.as_deref())
-            .await?;
+        let tagged = pinned_branch.is_some();
+        let tagged_branch = tagged && standardized_branch.is_some();
+        let branch_identifier = match pinned_branch {
+            Some(identifier) => identifier,
+            None => {
+                self.branches()
+                    .get_identifier(standardized_branch.as_deref())
+                    .await?
+            }
+        };
         if standardized_branch == self.manifest.branch
             && self.state.branch_identifier.as_ref() != &branch_identifier
         {
@@ -308,7 +328,7 @@ impl<'a> TableView<'a> {
             .branch_location()
             .find_branch(standardized_branch.as_deref())?;
 
-        let manifest_location = if let Some(version_number) = version_number {
+        let mut manifest_location = if let Some(version_number) = version_number {
             self.state
                 .commit_handler
                 .resolve_version_location(
@@ -324,18 +344,58 @@ impl<'a> TableView<'a> {
                 .await?
         };
 
-        if self.already_checked_out(&manifest_location, standardized_branch.as_deref()) {
+        if tagged
+            && let Some(version) = version_number
+            && version != manifest_location.version
+        {
+            return Err(Error::VersionNotFound {
+                message: format!(
+                    "expected tagged version {version}, resolved location for {}",
+                    manifest_location.version
+                ),
+            });
+        }
+        // An IPC manifest can carry old bytes paired with the current object's
+        // ETag. A tag on a replaceable branch needs the storage-backed manifest.
+        let matches_location =
+            self.already_checked_out(&manifest_location, standardized_branch.as_deref());
+        if !tagged_branch && matches_location {
             self.ensure_branch_exists().await?;
             return Ok(None);
         }
 
-        let manifest = Table::get_manifest(
-            self.state.object_store.as_ref(),
-            &manifest_location,
-            &new_location.uri,
-            self.state.session.as_ref(),
-        )
-        .await?;
+        let (manifest, transaction) = if tagged_branch {
+            Table::load_tagged_manifest(
+                &self.state.object_store,
+                &mut manifest_location,
+                &new_location.uri,
+                &self.state.session,
+            )
+            .await?
+        } else {
+            (
+                Table::get_manifest(
+                    &self.state.object_store,
+                    &manifest_location,
+                    &new_location.uri,
+                    &self.state.session,
+                )
+                .await?,
+                None,
+            )
+        };
+
+        if tagged
+            && let Some(version) = version_number
+            && manifest.version != version
+        {
+            return Err(Error::VersionNotFound {
+                message: format!(
+                    "expected version {version}, resolved manifest version {}",
+                    manifest.version
+                ),
+            });
+        }
 
         // The resolved manifest must belong to the requested branch. A mismatch
         // means the commit handler resolved against a different chain (for
@@ -350,27 +410,26 @@ impl<'a> TableView<'a> {
             )));
         }
 
-        let table = Table::checkout_manifest(
-            self.state.object_store.clone(),
-            new_location.path,
-            new_location.uri,
-            manifest,
-            manifest_location,
-            self.state.session.clone(),
-            self.state.commit_handler.clone(),
-            self.state.file_reader_options.as_deref().cloned(),
-            self.state.store_params.as_deref().cloned(),
-            self.state.base_store_params.clone(),
-        )
-        .await?;
-        if table.state.branch_identifier.as_ref() != &branch_identifier {
-            return Err(Error::RefNotFound {
-                message: format!(
-                    "branch {} was deleted and recreated during checkout",
-                    refs::normalize_branch(branch)
-                ),
-            });
-        }
+        let mut table = if matches_location && Arc::ptr_eq(self.manifest, &manifest) {
+            self.ensure_branch_exists().await?;
+            self.to_table()
+        } else {
+            Table::checkout_manifest(
+                self.state.object_store.clone(),
+                new_location.path,
+                new_location.uri,
+                manifest,
+                manifest_location,
+                self.state.session.clone(),
+                self.state.commit_handler.clone(),
+                self.state.file_reader_options.as_deref().cloned(),
+                self.state.store_params.as_deref().cloned(),
+                self.state.base_store_params.clone(),
+            )
+            .await?
+        };
+        table.verify_branch_checkout(&branch_identifier)?;
+        table.state.tagged_manifest = transaction.map(Arc::new);
         Ok(Some(table))
     }
 
@@ -379,19 +438,44 @@ impl<'a> TableView<'a> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref())
+                self.checkout_by_ref(version_number, branch.as_deref(), None)
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
-                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref())
+                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref(), None)
                     .await
             }
             refs::Ref::Tag(tag_name) => {
                 let tag_contents = self.tags().get(tag_name.as_str()).await?;
-                self.checkout_by_ref(Some(tag_contents.version), tag_contents.branch.as_deref())
-                    .await
+                self.checkout_tag(&tag_name, tag_contents).await
             }
         }
+    }
+
+    pub(crate) async fn checkout_tag(
+        &self,
+        name: &str,
+        target: refs::TagContents,
+    ) -> Result<Option<Table>> {
+        let identifier = if target.branch == self.manifest.branch {
+            // This handle observed its branch generation before reading the tag.
+            self.state.branch_identifier.as_ref().clone()
+        } else {
+            self.branches()
+                .get_identifier(target.branch.as_deref())
+                .await?
+        };
+        let selected = self
+            .checkout_by_ref(
+                Some(target.version),
+                target.branch.as_deref(),
+                Some(identifier),
+            )
+            .await?;
+        if target.branch.is_some() {
+            self.tags().confirm_checkout(name, &target).await?;
+        }
+        Ok(selected)
     }
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
@@ -884,6 +968,18 @@ impl Table {
         TableView::new(&self.state, &self.manifest, &self.refs)
     }
 
+    pub(crate) fn verify_branch_checkout(&self, expected: &BranchIdentifier) -> Result<()> {
+        if self.state.branch_identifier.as_ref() != expected {
+            return Err(Error::RefNotFound {
+                message: format!(
+                    "branch {} was deleted and recreated during checkout",
+                    refs::normalize_branch(self.manifest.branch.as_deref())
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Return the session used by this snapshot.
     pub fn session(&self) -> Arc<TableSession> {
         self.state.session.clone()
@@ -1142,14 +1238,11 @@ impl Table {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// When `version` is the version this handle is checked out at, the
-    /// in-memory manifest is used and the transaction is read directly from
-    /// storage, so no manifest download is needed. Otherwise the version's
-    /// manifest is read transiently: no historical `Dataset` is constructed,
-    /// no `IndexSection` is decoded, and no session cache is written, so
-    /// scanning many historical versions does not fill the shared caches. A
-    /// manifest that the session cache already holds (for example after
-    /// `checkout_version`) is reused instead of being downloaded again.
+    /// On the main branch, the held version uses the in-memory manifest without
+    /// looking up its location. On a named branch, even the held version is
+    /// resolved again. A manifest cached with that location's ETag can be reused.
+    /// On a cache miss the manifest is read transiently. A lookup constructs no
+    /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
     ///
     /// Neither path consults or populates the session's transaction cache
     /// (unlike [`Self::read_transaction`]): that cache is keyed only by
@@ -1157,7 +1250,7 @@ impl Table {
     /// and recreated at the same URI within the same session (see #8916).
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up).
+    /// been cleaned up) or the handle's branch has been deleted and recreated.
     ///
     /// # Example
     ///

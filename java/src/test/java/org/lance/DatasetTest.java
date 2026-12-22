@@ -1376,6 +1376,12 @@ public class DatasetTest {
 
       try (Dataset dataset2 = testDataset.write(1, 5)) {
         assertEquals(112, dataset2.calculateDataSize());
+        assertEquals(0, dataset2.getReferencedBlobObjectBytes());
+      }
+      String historicalPath =
+          Path.of("..", "test_data", "v11.0.0", "blob_sidecars").toAbsolutePath().toString();
+      try (Dataset historical = Dataset.open(historicalPath, allocator)) {
+        assertEquals(48, historical.getReferencedBlobObjectBytes());
       }
     }
   }

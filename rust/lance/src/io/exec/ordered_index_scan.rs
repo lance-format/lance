@@ -63,6 +63,9 @@ use crate::{Dataset, index::DatasetIndexInternalExt};
 /// fetch still needs, then doubles the in-scope rows it has reached each time
 /// deleted rows use them up.
 ///
+/// No output batch has more rows than the task context's batch size. The scan
+/// slices a longer run of live rows from one index batch without copying it.
+///
 /// ```
 /// # use std::sync::Arc;
 /// # use lance::deps::arrow_schema::SortOptions;
@@ -167,7 +170,7 @@ impl OrderedIndexScanExec {
         let column = schema.field_path_minimal(field_id)?;
         let nullable = ancestry.iter().any(|field| field.nullable);
         let output_schema = Arc::new(Schema::new(vec![
-            Field::new(&column, key.data_type(), nullable),
+            Field::from(*key).with_name(&column).with_nullable(nullable),
             ROW_ADDR_FIELD.clone(),
         ]));
         let ordering = PhysicalSortExpr::new(Arc::new(Column::new(&column, 0)), options);
@@ -531,9 +534,17 @@ impl ExecutionPlan for OrderedIndexScanExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        let batch_size = context.session_config().batch_size();
         let rows = stream::once(self.clone().live_rows(partition))
+            .try_flatten()
+            .map_ok(move |batch| {
+                let num_rows = batch.num_rows();
+                stream::iter((0..num_rows).step_by(batch_size).map(move |offset| {
+                    Ok::<_, Error>(batch.slice(offset, batch_size.min(num_rows - offset)))
+                }))
+            })
             .try_flatten()
             .map_err(DataFusionError::from);
         Ok(Box::pin(InstrumentedRecordBatchStreamAdapter::new(

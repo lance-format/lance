@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-mod hybrid;
+pub(super) mod hybrid;
 pub use hybrid::{HybridQueryUDTF, HybridQueryUDTFBuilder};
 
 /// Provide a table based on full text search query.
@@ -34,6 +34,7 @@ struct FtsTableProvider {
     fts_query: FullTextSearchQuery,
     full_schema: Arc<Schema>,
     ordered: bool,
+    index_name: Option<String>,
 }
 
 impl FtsTableProvider {
@@ -43,6 +44,7 @@ impl FtsTableProvider {
         with_row_id: bool,
         with_row_addr: bool,
         ordered: bool,
+        index_name: Option<String>,
     ) -> datafusion::common::Result<Self> {
         let dataset_schema = Schema::from(dataset.schema());
         if dataset_schema.column_with_name(SCORE_COL).is_some() {
@@ -63,6 +65,7 @@ impl FtsTableProvider {
             fts_query,
             full_schema: Arc::new(full_schema),
             ordered,
+            index_name,
         })
     }
 }
@@ -86,6 +89,9 @@ impl TableProvider for FtsTableProvider {
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let mut scan = self.dataset.scan();
         scan.full_text_search(self.fts_query.clone())?;
+        if let Some(index_name) = &self.index_name {
+            scan.with_fts_index_name(index_name)?;
+        }
         let columns: Vec<&str> = match projection {
             Some(projection) => projection
                 .iter()
@@ -147,7 +153,8 @@ impl TableProvider for FtsTableProvider {
 /// It takes 3 parameters:
 /// 1. table_name: the name of the table to be queried.
 /// 2. fts_query: the fts query in json format.
-/// 3. options: the query options in json format.
+/// 3. options: the query options in json format. Optional `index_name` selects
+///    one logical FTS index; absent or null preserves unnamed selection.
 ///
 /// ```ignore
 /// use crate::datafusion::LanceTableProvider;
@@ -208,11 +215,11 @@ impl TableFunctionImpl for FtsQueryUDTF {
             ));
         };
 
-        let (with_row_id, with_row_addr, ordered) =
+        let (with_row_id, with_row_addr, ordered, index_name) =
             if let Some(Expr::Literal(ScalarValue::Utf8(Some(options)), _)) = expr.get(2) {
                 parse_query_options(options)?
             } else {
-                (false, false, false)
+                (false, false, false, None)
             };
 
         // Fts query
@@ -227,18 +234,32 @@ impl TableFunctionImpl for FtsQueryUDTF {
             with_row_id,
             with_row_addr,
             ordered,
+            index_name,
         )?;
         Ok(Arc::new(provider))
     }
 }
 
-fn parse_query_options(options: &str) -> datafusion::common::Result<(bool, bool, bool)> {
+fn parse_query_options(
+    options: &str,
+) -> datafusion::common::Result<(bool, bool, bool, Option<String>)> {
     let value: Value = serde_json::from_str(options)
         .map_err(|e| Error::invalid_input(format!("invalid json options: {}", e)))?;
+    let index_name = match value.get("index_name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(value) => {
+            return Err(Error::invalid_input(format!(
+                "invalid fts option 'index_name': expected a string, got {value}"
+            ))
+            .into());
+        }
+    };
     Ok((
         parse_bool_option(&value, "with_row_id")?,
         parse_bool_option(&value, "with_row_addr")?,
         parse_bool_option(&value, "ordered")?,
+        index_name,
     ))
 }
 
@@ -281,6 +302,7 @@ impl FtsQueryUDTFBuilder {
 #[cfg(test)]
 mod tests {
     use crate::Dataset;
+    use crate::dataset::WriteParams;
     use crate::dataset::udtf::{FtsQueryUDTFBuilder, parse_query_options};
     use crate::index::DatasetIndexExt;
     use arrow::compute::concat_batches;
@@ -299,6 +321,91 @@ mod tests {
     use lance_index::scalar::inverted::DocumentGranularity;
     use rstest::rstest;
     use std::sync::Arc;
+
+    #[rstest]
+    #[case::simple("simple_idx", vec![0, 1, 3, 4])]
+    #[case::raw("raw_idx", vec![1, 4])]
+    #[tokio::test]
+    async fn test_fts_udtf_index_name(#[case] index_name: &str, #[case] expected: Vec<i32>) {
+        let batch = record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5]),
+            (
+                "text",
+                Utf8,
+                vec![
+                    Some("hello world"),
+                    Some("hello"),
+                    None,
+                    Some("hello world"),
+                    Some("hello"),
+                    Some("other")
+                ]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for (name, tokenizer) in [("simple_idx", "simple"), ("raw_idx", "raw")] {
+            dataset
+                .create_index(
+                    &["text"],
+                    IndexType::Inverted,
+                    Some(name.into()),
+                    &InvertedIndexParams::default()
+                        .base_tokenizer(tokenizer.into())
+                        .stem(false)
+                        .remove_stop_words(false)
+                        .with_position(true),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let ctx = SessionContext::new();
+        ctx.register_udtf(
+            "fts",
+            Arc::new(
+                FtsQueryUDTFBuilder::builder()
+                    .register_table("t", Arc::new(dataset))
+                    .build(),
+            ),
+        );
+        let sql = format!(
+            "SELECT id FROM fts('t', '{{\"match\":{{\"terms\":\"hello\",\"fuzziness\":0}}}}', \
+             '{{\"index_name\":\"{index_name}\"}}') ORDER BY id"
+        );
+        let frame = ctx.sql(&sql).await.unwrap();
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await.unwrap();
+        let result = concat_batches(&schema, &batches).unwrap();
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &expected);
+    }
+
+    #[rstest]
+    #[case::name(r#"{"index_name":"text_fts"}"#, Some("text_fts"))]
+    #[case::null(r#"{"index_name":null}"#, None)]
+    #[case::absent("{}", None)]
+    fn test_fts_udtf_index_name_option(#[case] options: &str, #[case] expected: Option<&str>) {
+        assert_eq!(parse_query_options(options).unwrap().3.as_deref(), expected);
+    }
+
+    #[test]
+    fn test_fts_udtf_invalid_index_name_type() {
+        let error = parse_query_options(r#"{"index_name":123}"#).unwrap_err();
+        assert!(matches!(error, DataFusionError::External(_)), "{error}");
+        assert!(
+            error.to_string().contains("index_name': expected a string"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     pub async fn test_fts_query_udtf() {
@@ -521,7 +628,7 @@ mod tests {
         #[case] options: &str,
         #[case] expected: Option<(bool, bool, bool)>,
     ) {
-        let parsed = parse_query_options(options);
+        let parsed = parse_query_options(options).map(|(a, b, c, _)| (a, b, c));
         match expected {
             Some(expected) => assert_eq!(parsed.unwrap(), expected),
             None => {

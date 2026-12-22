@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, QuickCacheBackend,
 };
@@ -351,7 +352,7 @@ async fn load_counted_v3_index(
             Utf8,
             ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
         ),
-        (ROW_ID, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
+        (ROW_ADDR, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let params = InvertedIndexParams::default()

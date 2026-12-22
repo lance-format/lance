@@ -15,9 +15,11 @@ use datafusion::{
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
 use lance_arrow::SchemaExt;
+use lance_core::datatypes::Projection;
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
+use crate::dataset::scanner::Scanner;
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -84,28 +86,8 @@ impl LanceTableProvider {
     /// When unset, the underlying dataset scan uses its default
     /// [`BlobHandling`](lance_core::datatypes::BlobHandling) policy.
     pub fn with_blob_handling(mut self, handling: lance_core::datatypes::BlobHandling) -> Self {
-        let converted = self
-            .dataset
-            .full_projection()
-            .with_blob_handling(handling.clone())
-            .to_bare_schema();
-        let mut full_schema = Schema::from(&converted);
-        if self.row_id_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ID_FIELD.clone()).unwrap();
-        }
-        if self.row_addr_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ADDR_FIELD.clone()).unwrap();
-        }
-        if let Some(idx) = self.row_created_at_idx {
-            full_schema.fields = full_schema
-                .fields
-                .iter()
-                .cloned()
-                .chain([self.full_schema.fields[idx].clone()])
-                .collect();
-        }
-        self.full_schema = Arc::new(full_schema);
         self.blob_handling = Some(handling);
+        self.full_schema = Arc::new(Schema::from(&self.dataset_projection().to_schema()));
         self
     }
 
@@ -140,6 +122,28 @@ impl LanceTableProvider {
     pub fn dataset(&self) -> Arc<Dataset> {
         self.dataset.clone()
     }
+
+    pub(crate) fn dataset_projection(&self) -> Projection {
+        let mut projection = self
+            .dataset
+            .full_projection()
+            .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
+        projection.with_row_id = self.row_id_idx.is_some();
+        projection.with_row_addr = self.row_addr_idx.is_some();
+        projection.with_row_created_at_version = self.row_created_at_idx.is_some();
+        projection
+    }
+
+    pub(crate) fn dataset_scanner(&self) -> Scanner {
+        let mut scan = self.dataset.scan();
+        if let Some(batch_size) = self.batch_size {
+            scan.batch_size(batch_size);
+        }
+        if let Some(batch_size_bytes) = self.batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        scan
+    }
 }
 
 #[async_trait]
@@ -159,17 +163,10 @@ impl TableProvider for LanceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let mut scan = self.dataset.scan();
+        let mut scan = self.dataset_scanner();
         if let Some(handling) = self.blob_handling.clone() {
             scan.blob_handling(handling);
         }
-        if let Some(batch_size) = self.batch_size {
-            scan.batch_size(batch_size);
-        }
-        if let Some(batch_size_bytes) = self.batch_size_bytes {
-            scan.batch_size_bytes(batch_size_bytes);
-        }
-
         if self.row_created_at_idx.is_some() {
             // Project all system columns by name to preserve DataFusion's
             // requested order. The legacy row-id/address setters move those

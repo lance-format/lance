@@ -53,8 +53,23 @@ pub(in crate::scalar::inverted) fn score_sum_cannot_compete(
     upper_bound_factor: f64,
     floor_mode: CompetitiveFloorMode,
 ) -> bool {
-    let upper_bound = (f64::from(partial_score) + remaining_upper_bound) * upper_bound_factor;
-    floor_mode.rejects_upper_bound(f64::from(outward_f32_upper_bound(upper_bound)), floor)
+    floor_mode.rejects_upper_bound(
+        f64::from(score_sum_upper_bound(
+            partial_score,
+            remaining_upper_bound,
+            upper_bound_factor,
+        )),
+        floor,
+    )
+}
+
+#[inline]
+pub(in crate::scalar::inverted) fn score_sum_upper_bound(
+    partial_score: f32,
+    remaining_upper_bound: f64,
+    upper_bound_factor: f64,
+) -> f32 {
+    outward_f32_upper_bound((f64::from(partial_score) + remaining_upper_bound) * upper_bound_factor)
 }
 
 pub(super) type ScoreContribution = ((u32, u32), f32);

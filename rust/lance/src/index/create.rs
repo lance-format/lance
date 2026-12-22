@@ -244,11 +244,9 @@ impl<'a> CreateIndexBuilder<'a> {
         // manifest carries: one this build cannot read still owns its name, and
         // handing that name out again commits two indices under it.
         let indices = load_all_indices(self.dataset).await?;
-        // These always store row ids, so refuse them before training.
+        // Vector indices always store row ids, so refuse them before training.
         let index_kind = if self.index_type.is_vector() {
             Some("vector")
-        } else if self.index_type == IndexType::Inverted || scalar_fts_request {
-            Some("full-text")
         } else {
             None
         };
@@ -4821,9 +4819,9 @@ mod tests {
                     1,
                 ))]))
             }
-            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(
-                (0..4).map(|id| ScalarValue::Int32(Some(id))).collect(),
-            )),
+            IndexType::BloomFilter => Box::new(BloomFilterQuery::IsIn(Arc::new(
+                arrow_array::Int32Array::from_iter_values(0..4),
+            ))),
             _ => Box::new(SargableQuery::Range(
                 Bound::Included(ScalarValue::Int32(Some(0))),
                 Bound::Excluded(ScalarValue::Int32(Some(4))),

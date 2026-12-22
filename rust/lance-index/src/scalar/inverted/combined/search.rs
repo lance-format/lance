@@ -13,7 +13,7 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_select::RowAddrMask;
 
 use super::super::documents::AddressKeyedDocuments;
-use super::super::query::{FtsSearchParams, Operator, Tokens};
+use super::super::query::{CombinedFieldsScoring, FtsSearchParams, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
 use super::maxscore::combined_maxscore;
@@ -68,7 +68,7 @@ pub async fn combined_fields_search(
     columns: &[CombinedFieldColumn],
     tokens: &Tokens,
     params: &FtsSearchParams,
-    operator: Operator,
+    scoring: impl Into<CombinedFieldsScoring>,
     scorer: &CombinedFieldsBM25Scorer,
     prefilter: Arc<dyn PreFilter>,
     metrics: &dyn MetricsCollector,
@@ -80,7 +80,7 @@ pub async fn combined_fields_search(
     }
 
     let mask = prefilter.mask();
-    let require_all_terms = operator == Operator::And;
+    let scoring = scoring.into();
 
     // Load every term's postings across all columns, in the canonical
     // column → index → partition order. The length sources are collected in that
@@ -138,13 +138,7 @@ pub async fn combined_fields_search(
             .zip(loaded)
             .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
             .collect();
-        Result::Ok(combined_maxscore(
-            &mut cursors,
-            dl_prime,
-            limit,
-            require_all_terms,
-            &scorer,
-        ))
+        combined_maxscore(&mut cursors, dl_prime, limit, scoring, &scorer)
     })
     .await?;
 
@@ -160,6 +154,7 @@ pub async fn combined_fields_search(
 #[cfg(test)]
 mod tests {
     use super::super::super::index::InvertedListFormatVersion;
+    use super::super::super::query::Operator;
     use super::super::super::scorer::idf;
     use super::super::super::tokenizer::document_tokenizer::DocType;
     use super::super::stats::{CombinedCorpusStats, build_combined_bm25_scorer};

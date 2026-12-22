@@ -33,7 +33,7 @@ use super::super::documents::resident_row_address_projection_for_test;
 use super::super::impact::build_impact_skip_data;
 use super::bounds::{
     ScoreContribution, conservative_score_sum, exclusive_partial_score_limit, next_down_f32,
-    next_up_f32, score_contributions_in_query_order,
+    next_up_f32, score_contributions_in_query_order, score_sum_cannot_compete,
 };
 use super::collector::TopKCollector;
 use super::maxscore::{MAXSCORE_INNER_WINDOW, MaxScoreClause, MaxScoreSoaScratch};

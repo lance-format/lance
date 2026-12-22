@@ -61,5 +61,9 @@ harness = false
 name = "schema"
 harness = false
 
+[[bench]]
+name = "writer"
+harness = false
+
 [lints]
 workspace = true

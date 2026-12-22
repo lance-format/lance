@@ -1636,7 +1636,7 @@ pub trait BufferExt {
 }
 
 fn is_pwr_two(n: u64) -> bool {
-    n & (n - 1) == 0
+    n.is_power_of_two()
 }
 
 impl BufferExt for arrow_buffer::Buffer {
@@ -3842,5 +3842,13 @@ mod tests {
         assert!(!renamed_field.is_nullable());
         assert_eq!(renamed_field.metadata(), &field_metadata);
         assert_eq!(renamed.schema().metadata(), &schema_metadata);
+    }
+
+    #[test]
+    fn test_is_pwr_two_rejects_zero() {
+        assert!(!is_pwr_two(0));
+        assert!(is_pwr_two(1));
+        assert!(is_pwr_two(8));
+        assert!(!is_pwr_two(12));
     }
 }

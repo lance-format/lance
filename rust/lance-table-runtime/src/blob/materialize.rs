@@ -324,7 +324,7 @@ pub fn schema_has_blob_v2_binary_view(schema: &Schema) -> bool {
 
 fn blob_v2_descriptor_field(mut field: LanceField) -> LanceField {
     if is_blob_v2_binary_view(&field) {
-        field.unloaded_mut();
+        field.unload();
         return field;
     }
 

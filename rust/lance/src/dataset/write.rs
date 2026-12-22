@@ -536,6 +536,177 @@ mod tests {
         assert!(!params.skip_auto_cleanup);
     }
 
+    /// The option activates non-reusable field IDs only on the dataset it
+    /// creates. An existing dataset keeps its setting, since it may have older
+    /// writers and opts in through the explicit migration.
+    #[rstest::rstest]
+    #[case::create(None, true)]
+    #[case::append_to_existing(Some(WriteMode::Append), false)]
+    #[case::overwrite_existing(Some(WriteMode::Overwrite), false)]
+    #[tokio::test]
+    async fn test_enable_non_reusable_field_ids_applies_to_new_datasets(
+        #[case] write_to_existing: Option<WriteMode>,
+        #[case] expect_active: bool,
+    ) {
+        use crate::dataset::NewColumnTransform;
+        use lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str();
+        let data = || {
+            gen_batch()
+                .col("id", array::step::<arrow_array::types::Int32Type>())
+                .into_reader_rows(RowCount::from(3), BatchCount::from(1))
+        };
+        let with_flag = |mode| WriteParams {
+            mode,
+            enable_non_reusable_field_ids: true,
+            ..Default::default()
+        };
+
+        let mut dataset = match write_to_existing {
+            None => Dataset::write(data(), uri, Some(with_flag(WriteMode::Create)))
+                .await
+                .unwrap(),
+            Some(mode) => {
+                Dataset::write(data(), uri, None).await.unwrap();
+                Dataset::write(data(), uri, Some(with_flag(mode)))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            dataset.manifest.uses_non_reusable_field_ids(),
+            expect_active
+        );
+        assert_eq!(
+            dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS != 0,
+            expect_active
+        );
+
+        // Add a column, drop it, then add another: only an active dataset
+        // keeps the dropped column's ID out of reuse.
+        let add =
+            |name: &str| NewColumnTransform::SqlExpressions(vec![(name.into(), "id * 2".into())]);
+        dataset.add_columns(add("b"), None, None).await.unwrap();
+        dataset.drop_columns(&["b"]).await.unwrap();
+        dataset.add_columns(add("c"), None, None).await.unwrap();
+        let reopened = Dataset::open(uri).await.unwrap();
+        let c = reopened.schema().field("c").unwrap();
+        assert_eq!(c.id, if expect_active { 2 } else { 1 });
+    }
+
+    /// A staged create commits through the public `CommitBuilder`, so the
+    /// opt-in goes on the commit. On the staged `WriteParams` it is rejected
+    /// before any data file is written, rather than lost.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_staged_create_with_non_reusable_field_ids(#[values(false, true)] stream: bool) {
+        use crate::dataset::{CommitBuilder, InsertBuilder, NewColumnTransform};
+
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str();
+        let batch = || {
+            gen_batch()
+                .col("id", array::step::<arrow_array::types::Int32Type>())
+                .col("b", array::step::<arrow_array::types::Int32Type>())
+                .into_batch_rows(RowCount::from(3))
+                .unwrap()
+        };
+        let stage = |params: WriteParams| async move {
+            let builder = InsertBuilder::new(uri).with_params(&params);
+            if stream {
+                let batch = batch();
+                let schema = batch.schema();
+                builder
+                    .execute_uncommitted_stream(RecordBatchIterator::new([Ok(batch)], schema))
+                    .await
+            } else {
+                builder.execute_uncommitted(vec![batch()]).await
+            }
+        };
+
+        let err = stage(WriteParams {
+            enable_non_reusable_field_ids: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            !std::path::Path::new(uri).join(DATA_DIR).exists(),
+            "a rejected staged create must not leave data files behind"
+        );
+
+        let transaction = stage(WriteParams::default()).await.unwrap();
+        CommitBuilder::new(uri)
+            .use_non_reusable_field_ids(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+
+        // Drop the highest-ID column and add another: it gets a fresh ID.
+        let mut dataset = Dataset::open(uri).await.unwrap();
+        assert!(dataset.manifest.uses_non_reusable_field_ids());
+        assert_eq!(dataset.schema().field("b").unwrap().id, 1);
+        dataset.drop_columns(&["b"]).await.unwrap();
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("c".into(), "id * 2".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reopened = Dataset::open(uri).await.unwrap();
+        assert_eq!(reopened.schema().field("c").unwrap().id, 2);
+    }
+
+    /// A clone copies its source's manifest rather than building one, so it
+    /// cannot take the opt-in; the commit is refused before anything is
+    /// written instead of creating a clone that reuses field IDs.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_clone_rejects_non_reusable_field_ids(#[values(false, true)] is_shallow: bool) {
+        use crate::dataset::CommitBuilder;
+        use crate::dataset::transaction::{Operation, TransactionBuilder};
+
+        let source_dir = TempStrDir::default();
+        let data = gen_batch()
+            .col("id", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(3), BatchCount::from(1));
+        let source = Dataset::write(data, source_dir.as_str(), None)
+            .await
+            .unwrap();
+
+        let clone_dir = TempStrDir::default();
+        let clone_uri = clone_dir.as_str();
+        let transaction = TransactionBuilder::new(
+            source.manifest().version,
+            Operation::Clone {
+                is_shallow,
+                ref_name: None,
+                ref_version: source.manifest().version,
+                ref_path: source.uri().to_string(),
+                branch_name: None,
+            },
+        )
+        .build();
+        let mut builder = CommitBuilder::new(clone_uri).use_non_reusable_field_ids(true);
+        if !is_shallow {
+            // Gets the deep clone past its own check, so the refusal under
+            // test is the one that fires.
+            builder = builder.with_deep_clone_files_copied();
+        }
+        let err = builder.execute(transaction).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("use_non_reusable_field_ids"),
+            "{err}"
+        );
+        assert!(Dataset::open(clone_uri).await.is_err());
+    }
+
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;

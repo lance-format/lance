@@ -1637,12 +1637,9 @@ fn fixed_width_values_have_no_nulls(encoding: &CompressiveEncoding) -> bool {
             .values
             .as_deref()
             .is_some_and(fixed_width_values_have_no_nulls),
-        Some(Compression::ByteStreamSplit(compressed)) => compressed
-            .values
-            .as_deref()
-            .is_some_and(fixed_width_values_have_no_nulls),
         Some(
             Compression::Flat(_)
+            | Compression::ByteStreamSplit(_)
             | Compression::OutOfLineBitpacking(_)
             | Compression::InlineBitpacking(_)
             | Compression::Range(_)

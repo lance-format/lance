@@ -130,6 +130,7 @@ pub(super) fn build_materialized_term(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::query::Operator;
     use super::super::maxscore::combined_maxscore;
     use super::super::testing::{compressed_list, modern_identity_docs};
     use super::*;
@@ -225,7 +226,8 @@ mod tests {
         // did not exist.
         let mut cursors = vec![term];
         let dl_prime = |row_id: u64| -> f32 { 2.0 * docs.doc_length_at(row_id) as f32 };
-        let (top, _) = combined_maxscore(&mut cursors, dl_prime, 10, false, &scorer);
+        let (top, _) =
+            combined_maxscore(&mut cursors, dl_prime, 10, Operator::Or.into(), &scorer).unwrap();
         let hits: Vec<(u64, u32)> = top
             .into_sorted_vec()
             .into_iter()

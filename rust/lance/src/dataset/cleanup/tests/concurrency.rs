@@ -3,6 +3,172 @@
 
 use super::*;
 
+#[derive(Debug, Default)]
+struct SweepListingActivity {
+    data_pending: AtomicUsize,
+    transactions_pending: AtomicUsize,
+    overlapped: AtomicBool,
+}
+
+struct PendingListing<'a>(&'a AtomicUsize);
+
+impl Drop for PendingListing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SweepListingProbe {
+    data_dir: Path,
+    transactions_dir: Path,
+    activity: Arc<SweepListingActivity>,
+}
+
+impl WrappingObjectStore for SweepListingProbe {
+    fn wrap(
+        &self,
+        _storage_prefix: &str,
+        inner: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(SweepListingStore {
+            inner,
+            probe: self.clone(),
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _storage_prefix: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct SweepListingStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    probe: SweepListingProbe,
+}
+
+impl std::fmt::Display for SweepListingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SweepListingStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for SweepListingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let listing = self.inner.list(prefix);
+        // These prefixes identify the sweep and exclude manifest discovery under `_versions`.
+        let is_data = prefix == Some(&self.probe.data_dir);
+        if !is_data && prefix != Some(&self.probe.transactions_dir) {
+            return listing;
+        }
+
+        let activity = Arc::clone(&self.probe.activity);
+        stream::once(async move {
+            let (pending, other_pending) = if is_data {
+                (&activity.data_pending, &activity.transactions_pending)
+            } else {
+                (&activity.transactions_pending, &activity.data_pending)
+            };
+            pending.fetch_add(1, Ordering::SeqCst);
+            let _pending = PendingListing(pending);
+            if other_pending.load(Ordering::SeqCst) > 0 {
+                activity.overlapped.store(true, Ordering::SeqCst);
+            }
+            // Start on first poll and model a pending first response using Tokio's paused clock.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            listing
+        })
+        .flatten()
+        .boxed()
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_subtree_listings_overlap() {
+    let batch = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
+    let dataset = InsertBuilder::new("memory://")
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    let activity = Arc::new(SweepListingActivity::default());
+    let probe: Arc<dyn WrappingObjectStore> = Arc::new(SweepListingProbe {
+        data_dir: dataset.data_dir(),
+        transactions_dir: dataset.transactions_dir(),
+        activity: Arc::clone(&activity),
+    });
+    let dataset = dataset.with_object_store_wrappers([probe]);
+    dataset
+        .cleanup(CleanupPolicyBuilder::default().build())
+        .explain()
+        .await
+        .unwrap();
+
+    assert!(
+        activity.overlapped.load(Ordering::SeqCst),
+        "the cleanup sweep should have data and transaction listings pending at the same time"
+    );
+}
+
 #[rstest]
 #[case::default(None, false)]
 #[case::serial(Some(1), false)]

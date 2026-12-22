@@ -91,7 +91,7 @@ pub(super) fn encode(
             "Dictionary item encoder returned non-structural metadata",
         ));
     };
-    let planar = crate::format::planar::from_dense_execution(layout)?;
+    let planar = crate::format::planar::from_dense_execution(*layout)?;
     let Some(pb23::ValuePlane {
         codec: Some(pb23::value_plane::Codec::Zipped(mut items)),
     }) = planar.values

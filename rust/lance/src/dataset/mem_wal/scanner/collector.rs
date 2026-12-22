@@ -11,7 +11,7 @@ use arrow_schema::SchemaRef;
 use lance_core::Result;
 use uuid::Uuid;
 
-use super::data_source::{LsmDataSource, LsmGeneration, ShardSnapshot};
+use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration, ShardSnapshot};
 use crate::dataset::Dataset;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -104,6 +104,8 @@ pub struct LsmDataSourceCollector {
     shard_snapshots: Vec<ShardSnapshot>,
     /// In-memory memtables by shard (active + frozen-awaiting-flush).
     in_memory_memtables: HashMap<Uuid, InMemoryMemTables>,
+    /// Captured published prefixes. Shards without a watermark are live.
+    watermarks: HashMap<Uuid, FreshTierWatermark>,
     /// The MemWAL's `dir_id`; SSTables resolve under its directory.
     dir_id: String,
 }
@@ -124,6 +126,7 @@ impl LsmDataSourceCollector {
             base_path,
             shard_snapshots,
             in_memory_memtables: HashMap::new(),
+            watermarks: HashMap::new(),
             dir_id: String::new(),
         }
     }
@@ -142,6 +145,7 @@ impl LsmDataSourceCollector {
             base_path: base_path.into().trim_end_matches('/').to_string(),
             shard_snapshots,
             in_memory_memtables: HashMap::new(),
+            watermarks: HashMap::new(),
             dir_id: String::new(),
         }
     }
@@ -181,6 +185,18 @@ impl LsmDataSourceCollector {
         self
     }
 
+    /// Limit one shard to a captured published prefix. For example,
+    /// `collector.with_fresh_tier_watermark(shard_id, watermark)` pins that
+    /// shard for both source collection and point lookups.
+    pub fn with_fresh_tier_watermark(
+        mut self,
+        shard_id: Uuid,
+        watermark: FreshTierWatermark,
+    ) -> Self {
+        self.watermarks.insert(shard_id, watermark);
+        self
+    }
+
     /// Get the base table, if any.
     pub fn base_table(&self) -> Option<&Arc<Dataset>> {
         self.base_table.as_ref()
@@ -201,7 +217,13 @@ impl LsmDataSourceCollector {
     /// missing every in-memory memtable, between "definitely absent" (`false`)
     /// and "must consult disk via the plan path" (`true`). Cheap: no allocation.
     pub fn has_on_disk_sources(&self) -> bool {
-        self.base_table.is_some() || self.shard_snapshots.iter().any(|s| !s.sstables.is_empty())
+        self.base_table.is_some()
+            || self.shard_snapshots.iter().any(|snapshot| {
+                snapshot
+                    .sstables
+                    .iter()
+                    .any(|s| self.includes_sstable(&snapshot.shard_id, s.generation))
+            })
     }
 
     /// The in-memory memtables (active + frozen across all shards) as
@@ -209,12 +231,39 @@ impl LsmDataSourceCollector {
     /// that probe many keys against the same set of memtables; clones no
     /// `Arc`s. Empty when there are no in-memory memtables.
     pub fn in_memory_refs_newest_first(&self) -> Vec<&InMemoryMemTableRef> {
-        let mut refs: Vec<&InMemoryMemTableRef> = Vec::new();
-        for mems in self.in_memory_memtables.values() {
-            refs.push(&mems.active);
-            refs.extend(mems.frozen.iter());
-        }
+        let mut refs: Vec<_> = self.in_memory_refs_with_limits().map(|(m, _)| m).collect();
         refs.sort_by_key(|m| std::cmp::Reverse(m.generation));
+        refs
+    }
+
+    pub(super) fn memtable_batch_limit(&self, shard_id: &Uuid, generation: u64) -> Option<usize> {
+        match self.watermarks.get(shard_id) {
+            Some(watermark) => watermark.memtable_batch_limit(generation),
+            None => Some(usize::MAX),
+        }
+    }
+
+    fn shard_memtable_refs<'a>(
+        &'a self,
+        shard_id: &'a Uuid,
+        mems: &'a InMemoryMemTables,
+    ) -> impl Iterator<Item = (&'a InMemoryMemTableRef, usize)> {
+        std::iter::once(&mems.active)
+            .chain(&mems.frozen)
+            .filter_map(move |m| Some((m, self.memtable_batch_limit(shard_id, m.generation)?)))
+    }
+
+    fn in_memory_refs_with_limits(&self) -> impl Iterator<Item = (&InMemoryMemTableRef, usize)> {
+        self.in_memory_memtables
+            .iter()
+            .flat_map(|(shard_id, mems)| self.shard_memtable_refs(shard_id, mems))
+    }
+
+    pub(super) fn in_memory_refs_with_limits_newest_first(
+        &self,
+    ) -> Vec<(&InMemoryMemTableRef, usize)> {
+        let mut refs: Vec<_> = self.in_memory_refs_with_limits().collect();
+        refs.sort_by_key(|(m, _)| std::cmp::Reverse(m.generation));
         refs
     }
 
@@ -230,21 +279,25 @@ impl LsmDataSourceCollector {
         &self,
         mut f: impl FnMut(&InMemoryMemTableRef) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.find_in_memory_with_limit_newest_first(|m, _| f(m))
+    }
+
+    pub(super) fn find_in_memory_with_limit_newest_first<T>(
+        &self,
+        mut f: impl FnMut(&InMemoryMemTableRef, usize) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         // Hot path: one shard, only the active memtable → no Vec, no sort.
         if self.in_memory_memtables.len() == 1 {
-            let mems = self.in_memory_memtables.values().next().unwrap();
+            let (shard_id, mems) = self.in_memory_memtables.iter().next().unwrap();
             if mems.frozen.is_empty() {
-                return f(&mems.active);
+                return match self.memtable_batch_limit(shard_id, mems.active.generation) {
+                    Some(limit) => f(&mems.active, limit),
+                    None => Ok(None),
+                };
             }
         }
-        let mut refs: Vec<&InMemoryMemTableRef> = Vec::new();
-        for mems in self.in_memory_memtables.values() {
-            refs.push(&mems.active);
-            refs.extend(mems.frozen.iter());
-        }
-        refs.sort_by_key(|m| std::cmp::Reverse(m.generation));
-        for m in refs {
-            if let Some(v) = f(m)? {
+        for (m, limit) in self.in_memory_refs_with_limits_newest_first() {
+            if let Some(v) = f(m, limit)? {
                 return Ok(Some(v));
             }
         }
@@ -258,19 +311,17 @@ impl LsmDataSourceCollector {
     /// is the newest generation; the frozen ones are older — so without
     /// this sort a stale frozen row could outrank a re-write in the active
     /// memtable for the same pk.
-    fn in_memory_sources(shard_id: Uuid, mems: &InMemoryMemTables) -> Vec<LsmDataSource> {
-        let mut refs: Vec<&InMemoryMemTableRef> = std::iter::once(&mems.active)
-            .chain(mems.frozen.iter())
-            .collect();
-        refs.sort_by_key(|m| m.generation);
+    fn in_memory_sources(&self, shard_id: &Uuid, mems: &InMemoryMemTables) -> Vec<LsmDataSource> {
+        let mut refs: Vec<_> = self.shard_memtable_refs(shard_id, mems).collect();
+        refs.sort_by_key(|(m, _)| m.generation);
         refs.into_iter()
-            .map(|m| LsmDataSource::ActiveMemTable {
+            .map(|(m, limit)| LsmDataSource::ActiveMemTable {
                 batch_store: m.batch_store.clone(),
                 index_store: m.index_store.clone(),
                 schema: m.schema.clone(),
-                shard_id,
+                shard_id: *shard_id,
                 generation: LsmGeneration::memtable(m.generation),
-                visible_batch_count: m.index_store.visible_count(),
+                visible_batch_count: m.index_store.visible_count().min(limit),
             })
             .collect()
     }
@@ -284,17 +335,17 @@ impl LsmDataSourceCollector {
         by_shard
     }
 
-    /// True when `generation` for `shard_id` is still pinned in memory as a
-    /// frozen memtable. During the post-flush grace window a generation is both
-    /// committed to the manifest (a flushed source) and held in memory (an
-    /// in-memory source); it must be served only from memory — which preserves
-    /// the per-batch boundaries the SSTable dataset has lost, so as-of reads
-    /// stay snapshot-bounded — and its on-disk copy skipped to avoid scanning
-    /// the generation twice. See `ShardWriterConfig::frozen_memtable_grace`.
-    fn sstable_pinned_in_memory(&self, shard_id: &Uuid, generation: u64) -> bool {
-        self.in_memory_memtables
+    fn includes_sstable(&self, shard_id: &Uuid, generation: u64) -> bool {
+        // Keep the captured memtable when a flush becomes visible in the
+        // manifest. Its batch boundaries survive even if it was active when
+        // the caller captured the refs.
+        self.watermarks
             .get(shard_id)
-            .is_some_and(|mems| mems.frozen.iter().any(|f| f.generation == generation))
+            .is_none_or(|w| generation < w.active_generation)
+            && !self.in_memory_memtables.get(shard_id).is_some_and(|mems| {
+                mems.active.generation == generation
+                    || mems.frozen.iter().any(|m| m.generation == generation)
+            })
     }
 
     /// Collect all data sources.
@@ -305,33 +356,7 @@ impl LsmDataSourceCollector {
     /// 3. In-memory memtables per shard (active + frozen-awaiting-flush),
     ///    by shard id
     pub fn collect(&self) -> Result<Vec<LsmDataSource>> {
-        let mut sources = Vec::new();
-
-        if let Some(base) = &self.base_table {
-            sources.push(LsmDataSource::BaseTable {
-                dataset: base.clone(),
-            });
-        }
-
-        for snapshot in &self.shard_snapshots {
-            for sstable in &snapshot.sstables {
-                if self.sstable_pinned_in_memory(&snapshot.shard_id, sstable.generation) {
-                    continue;
-                }
-                let path = self.resolve_sstable_path(&snapshot.shard_id, &sstable.path);
-                sources.push(LsmDataSource::SsTable {
-                    path,
-                    shard_id: snapshot.shard_id,
-                    generation: LsmGeneration::memtable(sstable.generation),
-                });
-            }
-        }
-
-        for (shard_id, mems) in self.in_memory_memtables_by_shard() {
-            sources.extend(Self::in_memory_sources(*shard_id, mems));
-        }
-
-        Ok(sources)
+        Ok(self.collect_sources(None))
     }
 
     /// Collect data sources for specific shards only.
@@ -342,7 +367,12 @@ impl LsmDataSourceCollector {
     /// The base table (when configured) is always included since it may
     /// contain data from any shard (after merging).
     pub fn collect_for_shards(&self, shard_ids: &HashSet<Uuid>) -> Result<Vec<LsmDataSource>> {
+        Ok(self.collect_sources(Some(shard_ids)))
+    }
+
+    fn collect_sources(&self, shard_ids: Option<&HashSet<Uuid>>) -> Vec<LsmDataSource> {
         let mut sources = Vec::new();
+        let includes_shard = |id: &Uuid| shard_ids.is_none_or(|ids| ids.contains(id));
 
         if let Some(base) = &self.base_table {
             sources.push(LsmDataSource::BaseTable {
@@ -351,12 +381,12 @@ impl LsmDataSourceCollector {
         }
 
         for snapshot in &self.shard_snapshots {
-            if !shard_ids.contains(&snapshot.shard_id) {
+            if !includes_shard(&snapshot.shard_id) {
                 continue;
             }
 
             for sstable in &snapshot.sstables {
-                if self.sstable_pinned_in_memory(&snapshot.shard_id, sstable.generation) {
+                if !self.includes_sstable(&snapshot.shard_id, sstable.generation) {
                     continue;
                 }
                 let path = self.resolve_sstable_path(&snapshot.shard_id, &sstable.path);
@@ -369,17 +399,15 @@ impl LsmDataSourceCollector {
         }
 
         for (shard_id, mems) in self.in_memory_memtables_by_shard() {
-            if !shard_ids.contains(shard_id) {
-                continue;
+            if includes_shard(shard_id) {
+                sources.extend(self.in_memory_sources(shard_id, mems));
             }
-
-            sources.extend(Self::in_memory_sources(*shard_id, mems));
         }
 
-        Ok(sources)
+        sources
     }
 
-    /// Get the total number of data sources.
+    /// Upper bound on the number of sources before pruning and deduplication.
     pub fn num_sources(&self) -> usize {
         let sstable_count: usize = self.shard_snapshots.iter().map(|s| s.sstables.len()).sum();
         let base_count = if self.base_table.is_some() { 1 } else { 0 };
@@ -566,5 +594,55 @@ mod tests {
             "only the unpinned SSTable gen from disk"
         );
         assert_eq!(in_memory, vec![2, 3], "pinned gen 2 served from memory");
+    }
+
+    #[test]
+    fn published_watermark_limits_shard_collection() {
+        let shard = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(5)
+            .with_sstable(1, "older".to_string())
+            .with_sstable(2, "frozen_capture".to_string())
+            .with_sstable(3, "active_capture".to_string())
+            .with_sstable(4, "after_capture".to_string());
+        // The manifest advanced after the refs were captured. Gen 3 was
+        // active at capture and gen 2 frozen.
+        let collector = LsmDataSourceCollector::without_base_table("memory://", vec![snapshot])
+            .with_in_memory_memtables(
+                shard,
+                InMemoryMemTables {
+                    active: memtable_ref(3),
+                    frozen: vec![memtable_ref(2)],
+                },
+            )
+            .with_active_memtable(other, memtable_ref(6));
+        let live = collector.collect().unwrap();
+        let captured_active: Vec<_> = live
+            .iter()
+            .filter(|source| source.generation().as_u64() == 3)
+            .collect();
+        assert_eq!(captured_active.len(), 1);
+        assert!(captured_active[0].is_active_memtable());
+
+        let collector = collector.with_fresh_tier_watermark(
+            shard,
+            FreshTierWatermark {
+                active_generation: 3,
+                active_batch_count: 0,
+            },
+        );
+
+        let sources = collector
+            .collect_for_shards(&HashSet::from([shard]))
+            .unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(matches!(&sources[0], LsmDataSource::SsTable { .. }));
+        assert!(sources[1..].iter().all(LsmDataSource::is_active_memtable));
+        let gens: Vec<_> = sources.iter().map(|s| s.generation().as_u64()).collect();
+        assert_eq!(gens, [1, 2, 3]);
+        let all = collector.collect().unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().any(|s| s.shard_id() == Some(other)));
     }
 }

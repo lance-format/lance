@@ -60,10 +60,12 @@ impl JsonTextStream {
             .iter()
             .zip(batch.columns())
             .map(|(field, column)| match JsonValues::try_new(field, column) {
-                Some(values) if field.name() == &self.json_col => values.to_text(),
-                _ => column.clone(),
+                Some(values) if field.name() == &self.json_col => values
+                    .try_to_text()
+                    .map_err(|e| Error::invalid_input(format!("column {}: {e}", self.json_col))),
+                _ => Ok(column.clone()),
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
     }
 }
@@ -90,7 +92,7 @@ mod tests {
     use crate::scalar::inverted::json::JsonTextStream;
     use arrow_array::builder::UInt64Builder;
     use arrow_array::cast::AsArray;
-    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::RecordBatchStream;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -165,6 +167,42 @@ mod tests {
             let converted_value: Value = serde_json::from_str(converted_json_str).unwrap();
             assert_eq!(original_value, converted_value);
         }
+    }
+
+    /// A stored value that is not a JSONB value fails the stream with the
+    /// column named, instead of a panic or a parse error from the tokenizer.
+    #[tokio::test]
+    async fn test_json_text_stream_rejects_undecodable_jsonb() {
+        let text = StringArray::from(vec![r#"{"a":"hello world"}"#]);
+        let good = JsonArray::try_from(&text).unwrap().into_inner();
+        let truncated = good.value(0)[..12].to_vec();
+
+        let mut rowid_builder = UInt64Builder::new();
+        rowid_builder.append_slice(&[0]);
+        let schema = Arc::new(Schema::new(vec![
+            json_field("json_col", true),
+            Field::new("rowid", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(LargeBinaryArray::from(vec![Some(truncated.as_slice())])) as ArrayRef,
+                Arc::new(rowid_builder.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(async { Ok(batch) }),
+        ));
+
+        let json_text_stream = JsonTextStream::try_new(stream, "json_col".to_string()).unwrap();
+        let error = json_text_stream
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("json_col"), "{error}");
     }
 
     #[test]

@@ -11,12 +11,13 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX, FLAG_INDEPENDENT_COVERING_FIELDS,
-    FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_object_metadata_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
+    FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags,
+    apply_index_object_metadata_flag, apply_row_addr_index_feature_flag,
+    apply_zone_write_seeds_version_config, ensure_can_read_manifest, ensure_can_write_manifest,
+    inherit_sticky_feature_flags, managed_blobs_enabled, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -1940,11 +1941,13 @@ impl Transaction {
         // Refusing a field metadata update that changes how a field decodes
         // waits for the blob nesting check, which has the more specific error.
         let mut decoding_check = Ok(());
+        let mut auto_cleanup_interval_written = false;
         match &self.operation {
             Operation::Overwrite {
                 config_upsert_values: Some(tm),
                 ..
             } => {
+                auto_cleanup_interval_written = tm.contains_key(AUTO_CLEANUP_INTERVAL_KEY);
                 manifest.config_mut().extend(tm.clone());
             }
             Operation::UpdateConfig {
@@ -1985,6 +1988,10 @@ impl Transaction {
                     }
                 }
                 if let Some(config_updates) = config_updates {
+                    auto_cleanup_interval_written = config_updates
+                        .update_entries
+                        .iter()
+                        .any(|entry| entry.key == AUTO_CLEANUP_INTERVAL_KEY);
                     let mut config = manifest.config.clone();
                     apply_update_map(&mut config, config_updates);
                     manifest.config = config;
@@ -2128,6 +2135,7 @@ impl Transaction {
         if changes_auto_cleanup_config(&self.operation) {
             validate_auto_cleanup_config(&manifest)?;
         }
+        validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
 
         apply_range_segments(&mut manifest, current_manifest)?;
 
@@ -4308,6 +4316,29 @@ mod tests {
             activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
             0
         );
+    }
+
+    #[test]
+    fn overwrite_rejects_an_invalid_auto_cleanup_interval_upsert() {
+        let manifest = sample_manifest();
+        let transaction = Transaction::new(
+            manifest.version,
+            Operation::Overwrite {
+                fragments: vec![Fragment::new(0)],
+                schema: manifest.schema.clone(),
+                config_upsert_values: Some(HashMap::from([(
+                    AUTO_CLEANUP_INTERVAL_KEY.into(),
+                    "invalid".into(),
+                )])),
+                initial_bases: None,
+            },
+            None,
+        );
+        let error = transaction
+            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(AUTO_CLEANUP_INTERVAL_KEY));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::{
         bloomfilter::BloomFilterIndexPlugin,
         btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndexPlugin},
         fmindex::FMIndexPlugin,
-        inverted::{INVERTED_INDEX_VERSION_V3, InvertedIndexPlugin},
+        inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin},
         json::{JSON_ROW_ADDR_DOMAIN_VERSION, JsonIndexPlugin},
         label_list::{LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LabelListIndexPlugin},
         list_element::{LIST_ELEMENT_INDEX_VERSION, ListElementIndexPlugin},
@@ -65,7 +65,10 @@ const BUILTIN_SCALAR_INDICES: &[BuiltinScalarIndex] = &[
         ZoneMapIndexVersion::CURRENT as u32,
     ),
     BuiltinScalarIndex::new::<pb::BloomFilterIndexDetails>("bloomfilter", 0),
-    BuiltinScalarIndex::new::<pbold::InvertedIndexDetails>("inverted", INVERTED_INDEX_VERSION_V3),
+    BuiltinScalarIndex::new::<pbold::InvertedIndexDetails>(
+        "inverted",
+        INVERTED_ROW_ADDR_DOMAIN_VERSION,
+    ),
     BuiltinScalarIndex::new::<pb::JsonIndexDetails>("json", JSON_ROW_ADDR_DOMAIN_VERSION),
     BuiltinScalarIndex::new::<pb::ListElementIndexDetails>(
         "listelement",

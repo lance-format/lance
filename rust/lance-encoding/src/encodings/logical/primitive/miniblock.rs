@@ -163,6 +163,17 @@ impl MiniBlockCompressionContext {
     pub(crate) fn supports_large_chunk(self) -> bool {
         self.support_large_chunk
     }
+
+    pub(crate) fn has_level_buffers(self) -> bool {
+        self.common_chunk_buffers != 0
+    }
+}
+
+/// Serialized sizes of dense structural buffers for a given chunk partition.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MiniBlockLevelSizes {
+    pub(crate) chunk_bytes: u64,
+    pub(crate) repetition_index_bytes: u64,
 }
 
 /// Describes the size of a mini-block chunk of data
@@ -232,6 +243,17 @@ pub trait MiniBlockCompressor: std::fmt::Debug + Send + Sync {
         context: MiniBlockCompressionContext,
         page: DataBlock,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)>;
+
+    /// Compress with access to the exact level sizes for proposed uniform chunk counts.
+    /// Codecs that do not compare partitions can leave level sizing to the caller.
+    fn compress_with_level_sizes(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+        _level_sizes: &mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        self.compress(context, page)
+    }
 }
 
 #[cfg(test)]

@@ -12,8 +12,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
-use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
+use lance_arrow::{DataTypeExt, FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -603,6 +604,131 @@ struct ShardInfo {
     row_filter: Option<Arc<OldIndexDataFilter>>,
 }
 
+// This is the combined decoded payload target across all shard buffers.
+// Encoder, decoder, and I/O allocations are governed by their own limits.
+const NON_TRANSFORMED_READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHARDS_WITH_READ_AHEAD: usize = 4;
+
+fn supports_non_transformed_read_ahead(store: &lance_io::object_store::ObjectStore) -> bool {
+    store.scheme() == "s3"
+        && store.list_is_lexically_ordered
+        && !store.use_constant_size_upload_parts
+}
+
+async fn stream_shard_partition(
+    shard: &ShardInfo,
+    writer: &mut FileWriter,
+    range: Range<usize>,
+) -> Result<usize> {
+    if let Some(filter) = shard.row_filter.as_deref() {
+        write_filtered_partition_rows(&shard.reader, writer, range, filter).await
+    } else {
+        let rows = range.len();
+        write_partition_rows(&shard.reader, writer, range).await?;
+        Ok(rows)
+    }
+}
+
+fn non_transformed_read_ahead_rows(shards: &[ShardInfo]) -> Option<usize> {
+    let width = shards.iter().try_fold(0usize, |width, shard| {
+        let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+        schema.fields.iter().try_fold(width, |width, field| {
+            // Allow one byte per row for each field's validity bits.
+            width.checked_add(field.data_type().byte_width_opt()?.checked_add(1)?)
+        })
+    })?;
+    let rows = NON_TRANSFORMED_READ_AHEAD_BYTES.checked_div(width)?;
+    (rows > 0).then_some(rows.min(MERGE_READ_BATCH_ROWS as usize))
+}
+
+#[derive(Default)]
+struct ShardReadAhead {
+    batches: VecDeque<RecordBatch>,
+    consumed: usize,
+}
+
+impl ShardReadAhead {
+    async fn write_partition(
+        &mut self,
+        shard: &ShardInfo,
+        writer: &mut FileWriter,
+        range: Range<usize>,
+        read_ahead_rows: usize,
+    ) -> Result<usize> {
+        if self.batches.is_empty() {
+            // Stop on a partition boundary. Reading ahead is useful only if
+            // multiple nonempty partitions fit, so large partitions can keep
+            // streaming without splitting into smaller independent reads.
+            let limit = range.start.saturating_add(read_ahead_rows);
+            let end = if shard.total_rows <= limit {
+                shard.total_rows
+            } else {
+                let end = shard
+                    .partition_offsets
+                    .partition_point(|&start| start <= limit);
+                shard.partition_offsets[end - 1]
+            };
+            if end <= range.end {
+                return stream_shard_partition(shard, writer, range).await;
+            }
+            let mut stream = shard
+                .reader
+                .read_stream(
+                    lance_io::ReadBatchParams::Range(range.start..end),
+                    MERGE_READ_BATCH_ROWS,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await?;
+            let mut decoded_rows = 0;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                if batch.num_rows() > 0 {
+                    decoded_rows += batch.num_rows();
+                    self.batches.push_back(batch);
+                }
+            }
+            if decoded_rows != end - range.start {
+                return Err(Error::index(format!(
+                    "Read {decoded_rows} shard rows for range {}..{end}, expected {}",
+                    range.start,
+                    end - range.start,
+                )));
+            }
+        }
+
+        let mut remaining = range.len();
+        let mut written = 0;
+        while remaining > 0 {
+            let batch = self.batches.front().ok_or_else(|| {
+                Error::index("Shard read-ahead ended before the partition boundary".to_string())
+            })?;
+            let batch_rows = batch.num_rows();
+            let count = remaining.min(batch_rows - self.consumed);
+            let mut slice = batch.slice(self.consumed, count);
+            self.consumed += count;
+            if self.consumed == batch_rows {
+                self.batches.pop_front();
+                self.consumed = 0;
+            }
+            if let Some(filter) = shard.row_filter.as_deref() {
+                slice = filter_batch_to_owned_rows(&slice, filter)?;
+            }
+            if count < batch_rows && slice.num_rows() == count {
+                // An unfiltered slice can keep the whole coalesced batch alive
+                // when the writer buffers rows. A selective filter owns its output.
+                slice = lance_arrow::deepcopy::deep_copy_batch_sliced(&slice)?;
+            }
+            if slice.num_rows() > 0 {
+                writer.write_batch(&slice).await?;
+                written += slice.num_rows();
+            }
+            remaining -= count;
+        }
+        Ok(written)
+    }
+}
+
 #[derive(Debug)]
 struct ShardWindowReadJob {
     reader: Arc<V2Reader>,
@@ -877,8 +1003,15 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &object_store::path::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_inner(object_store, aux_paths, target_dir, None, progress)
-        .await
+    merge_partial_vector_auxiliary_files_inner(
+        object_store,
+        aux_paths,
+        target_dir,
+        None,
+        progress,
+        supports_non_transformed_read_ahead(object_store),
+    )
+    .await
 }
 
 /// Merge auxiliary files while retaining only rows owned by each source segment.
@@ -902,6 +1035,7 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
         target_dir,
         Some(row_filters),
         progress,
+        supports_non_transformed_read_ahead(object_store),
     )
     .await
 }
@@ -912,6 +1046,7 @@ async fn merge_partial_vector_auxiliary_files_inner(
     target_dir: &object_store::path::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
+    allow_read_ahead: bool,
 ) -> Result<lance_table::format::IndexFile> {
     if aux_paths.is_empty() {
         return Err(Error::index(
@@ -1712,12 +1847,22 @@ async fn merge_partial_vector_auxiliary_files_inner(
             }
         }
         _ => {
-            // FLAT, SQ, and their HNSW variants do not need whole-partition
-            // transforms. Stream one shard partition at a time so filtering
-            // never materializes a multi-partition window in memory.
+            // FLAT and SQ can coalesce adjacent reads without changing row
+            // order. Keep the streaming path for local stores and S3 backends
+            // with specialized directory or multipart behavior.
+            let read_ahead_shards = shard_infos.len().min(MAX_SHARDS_WITH_READ_AHEAD);
+            let mut read_ahead = allow_read_ahead
+                .then(|| non_transformed_read_ahead_rows(&shard_infos[..read_ahead_shards]))
+                .flatten()
+                .map(|rows| {
+                    let buffers = (0..read_ahead_shards)
+                        .map(|_| ShardReadAhead::default())
+                        .collect::<Vec<_>>();
+                    (buffers, rows)
+                });
             for (pid, merged_length) in merged_lengths.iter_mut().enumerate() {
                 let mut partition_len = 0usize;
-                for shard in &shard_infos {
+                for (shard_id, shard) in shard_infos.iter().enumerate() {
                     let source_len = shard.lengths[pid] as usize;
                     if source_len == 0 {
                         continue;
@@ -1726,22 +1871,14 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     let writer = v2w_opt.as_mut().ok_or_else(|| {
                         Error::index("Failed to initialize unified writer".to_string())
                     })?;
-                    let written = if let Some(row_filter) = shard.row_filter.as_deref() {
-                        write_filtered_partition_rows(
-                            shard.reader.as_ref(),
-                            writer,
-                            offset..offset + source_len,
-                            row_filter,
-                        )
-                        .await?
+                    let range = offset..offset + source_len;
+                    let retained = read_ahead.as_mut().and_then(|(buffers, rows)| {
+                        buffers.get_mut(shard_id).map(|buffer| (buffer, *rows))
+                    });
+                    let written = if let Some((buffer, rows)) = retained {
+                        buffer.write_partition(shard, writer, range, rows).await?
                     } else {
-                        write_partition_rows(
-                            shard.reader.as_ref(),
-                            writer,
-                            offset..offset + source_len,
-                        )
-                        .await?;
-                        source_len
+                        stream_shard_partition(shard, writer, range).await?
                     };
                     partition_len = partition_len.checked_add(written).ok_or_else(|| {
                         Error::index(format!("Merged partition {pid} exceeds usize row capacity"))
@@ -2170,8 +2307,11 @@ mod tests {
         assert_eq!(total_rows, expected_total);
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_merge_ivf_flat_filters_each_source_by_ownership() {
+    async fn test_merge_ivf_flat_filters_each_source_by_ownership(
+        #[values(false, true)] allow_read_ahead: bool,
+    ) {
         let object_store = ObjectStore::memory();
         let index_dir = Path::from("index/uuid");
         let aux0 = index_dir
@@ -2182,7 +2322,7 @@ mod tests {
             .clone()
             .join("fresh")
             .join(INDEX_AUXILIARY_FILE_NAME);
-        let lengths = vec![2_u32, 1_u32];
+        let lengths = vec![2_u32, 0_u32, 1_u32];
 
         write_flat_partial_aux(
             &object_store,
@@ -2207,18 +2347,19 @@ mod tests {
         .await
         .unwrap();
 
-        merge_partial_vector_auxiliary_files_with_row_filters(
+        merge_partial_vector_auxiliary_files_inner(
             &object_store,
             &[aux0, aux1],
             &index_dir,
-            &[
+            Some(&[
                 OldIndexDataFilter::Fragments {
                     to_keep: roaring::RoaringBitmap::new(),
                     to_remove: roaring::RoaringBitmap::new(),
                 },
                 OldIndexDataFilter::RowIds(lance_select::RowAddrTreeMap::from_iter(100_u64..103)),
-            ],
+            ]),
             Arc::new(RecordingProgress::default()),
+            allow_read_ahead,
         )
         .await
         .unwrap();
@@ -2243,7 +2384,7 @@ mod tests {
         let merged_ivf = try_read_ivf_proto(&reader).await.unwrap().unwrap();
         assert_eq!(merged_ivf.lengths, lengths);
 
-        let mut total_rows = 0;
+        let mut row_ids: Vec<u64> = Vec::new();
         let mut stream = reader
             .read_stream(
                 lance_io::ReadBatchParams::RangeFull,
@@ -2254,9 +2395,14 @@ mod tests {
             .await
             .unwrap();
         while let Some(batch) = stream.next().await {
-            total_rows += batch.unwrap().num_rows();
+            let batch = batch.unwrap();
+            row_ids.extend(batch[ROW_ID].as_primitive::<UInt64Type>().values());
         }
-        assert_eq!(total_rows, 3, "stale source rows must not be copied");
+        assert_eq!(
+            row_ids,
+            [100, 101, 102],
+            "stale source rows must not be copied"
+        );
     }
 
     /// A partition longer than one read batch is streamed in several batches;
