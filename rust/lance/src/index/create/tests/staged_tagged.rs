@@ -4844,3 +4844,127 @@ async fn a_partial_vector_commit_beside_an_unreadable_retained_segment_commits_n
         HashSet::from([p.uuid, q.uuid])
     );
 }
+
+/// Released v12 writers stamped a deferred compaction's legacy record with the
+/// version it read (`R`) and kept that stamp on rebase. An index built at
+/// `S > R` and committed before the compaction still holds source addresses
+/// once its bitmap is projected onto the destinations. After the tagged lift
+/// keeps those bytes, the stamp must not make the segment read directly.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn a_lifted_legacy_stamp_does_not_mark_a_segment_caught_up() {
+    use lance_table::format::pb::fragment_reuse_index_details::Content;
+    use lance_table::io::commit::write_manifest_file_to_path;
+
+    let dir = TempStrDir::default();
+    let dataset = disk_fixture(dir.as_str()).await;
+    let dataset = append_scalar_rows(dataset, 100, 2).await;
+    let mut dataset = append_scalar_rows(dataset, 102, 2).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let rewrite_read_version = dataset.manifest.version;
+    reserve_fragments(&mut dataset, 1).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 4,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let destination = *fragment_ids(&dataset).iter().find(|&&id| id > 3).unwrap();
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let source = indices
+        .iter()
+        .find(|entry| entry.name == "i_idx")
+        .unwrap()
+        .clone();
+    let raw = raw_segment_row_addrs(&dataset, &source, 100).await;
+    assert_eq!(raw.len(), 1);
+    assert_eq!(
+        lance_core::utils::address::RowAddress::from(raw[0]).fragment_id(),
+        2
+    );
+    assert!(
+        source
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .contains(destination)
+    );
+    assert!(!source.fragment_bitmap.as_ref().unwrap().contains(2));
+
+    // Restamp the legacy record the way a v12 writer would have.
+    let fri = indices
+        .iter_mut()
+        .find(|entry| entry.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .unwrap();
+    let mut details = lance_table::format::pb::FragmentReuseIndexDetails::decode(
+        fri.index_details.as_ref().unwrap().value.as_slice(),
+    )
+    .unwrap();
+    let Some(Content::Inline(content)) = details.content.as_mut() else {
+        panic!("the fixture's FRI is inline");
+    };
+    assert_eq!(content.legacy_versions.len(), 1);
+    assert!(source.dataset_version > rewrite_read_version);
+    content.legacy_versions[0].dataset_version = rewrite_read_version;
+    fri.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+
+    // Commit below current validation, as the old writer did.
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.version += 1;
+    manifest.transaction_file = None;
+    manifest.transaction_section = None;
+    let location = dataset
+        .table_state
+        .commit_handler
+        .commit(
+            &mut manifest,
+            Some(indices),
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            write_manifest_file_to_path,
+            dataset.table_state.manifest_location.naming_scheme,
+            None,
+        )
+        .await
+        .unwrap();
+    let dataset = dataset.checkout_version(location.version).await.unwrap();
+    assert_eq!(values(&dataset, Some("i = 100"), true).await, vec![100]);
+    assert_eq!(values(&dataset, Some("i = 100"), false).await, vec![100]);
+
+    // An unrelated partition lifts the legacy bytes unchanged.
+    let (_dataset, _) = upgrade_by_stable_partition(dataset, 200).await;
+    let dataset = fresh_session(dir.as_str()).await;
+    let source = stored_segment(&dataset, "i_idx").await;
+    assert!(source.dataset_version > legacy_versions(&dataset).await[0].dataset_version);
+    assert_eq!(raw_segment_row_addrs(&dataset, &source, 100).await, raw);
+    assert_eq!(values(&dataset, Some("i = 100"), false).await, vec![100]);
+    assert_eq!(values(&dataset, Some("i = 100"), true).await, vec![100]);
+}
