@@ -1472,6 +1472,11 @@ impl Transaction {
                     assembly.map(|assembly| &assembly.reordered_sources),
                 )?;
 
+                let fingerprint_enabled = current_manifest.is_some_and(|m| {
+                    m.config
+                        .get(crate::feature_flags::IVF_FINGERPRINT_CONFIG)
+                        .is_some_and(|v| v == "true")
+                });
                 if next_row_id.is_some() {
                     // We can re-use indices, but need to rewrite the fragment bitmaps.
                     //
@@ -1488,6 +1493,7 @@ impl Transaction {
                             &mut final_indices,
                             rewritten_indices,
                             &ordered_groups,
+                            fingerprint_enabled,
                         )?;
                     }
                     let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
@@ -1528,6 +1534,7 @@ impl Transaction {
                         &mut final_indices,
                         rewritten_indices,
                         &ordered_groups,
+                        fingerprint_enabled,
                     )?;
                 }
 
@@ -2212,15 +2219,8 @@ impl Transaction {
         if writes_config_key(
             &self.operation,
             crate::feature_flags::IVF_FINGERPRINT_CONFIG,
-        ) && let Some(value) = manifest
-            .config
-            .get(crate::feature_flags::IVF_FINGERPRINT_CONFIG)
-            && !matches!(value.as_str(), "true" | "false")
-        {
-            return Err(Error::invalid_input(format!(
-                "{} must be 'true' or 'false', got {value:?}",
-                crate::feature_flags::IVF_FINGERPRINT_CONFIG
-            )));
+        ) {
+            crate::feature_flags::validate_ivf_fingerprint_config(&manifest.config)?;
         }
         if changes_auto_cleanup_config(&self.operation) {
             validate_auto_cleanup_config(&manifest)?;

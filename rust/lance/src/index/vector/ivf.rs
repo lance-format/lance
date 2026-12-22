@@ -2760,8 +2760,10 @@ pub(crate) async fn merge_remapped_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    // Rewrite inherits a common fingerprint at commit; this intermediate
+    // result only carries the physical files and index details.
     merge_segments_inner(
-        CoarseQuantizerFingerprint::enabled(dataset),
+        false,
         dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,

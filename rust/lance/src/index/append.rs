@@ -1905,6 +1905,8 @@ fn fresh_vector_segment_result<'a>(
 ) -> Result<IndexMergeResults<'a>> {
     // Stamped when the segment was built.
     let copied_minor_version = Some(segment.minor_version);
+    let routing_fingerprint =
+        super::vector::coarse_quantizer::CoarseQuantizerFingerprint::from_metadata(&segment);
     let fragment_bitmap = segment.fragment_bitmap.ok_or_else(|| {
         Error::index(
             "Optimize vector index: newly built segment has no fragment bitmap".to_string(),
@@ -1951,7 +1953,7 @@ fn fresh_vector_segment_result<'a>(
     })?;
 
     Ok(IndexMergeResults {
-        routing_fingerprint: None,
+        routing_fingerprint,
         new_uuid: segment.uuid,
         removed_indices,
         new_fragment_bitmap: fragment_bitmap,

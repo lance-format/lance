@@ -575,6 +575,9 @@ pub(super) async fn validate_new_segments(
         Operation::CompositeOperation(composite) => composite.iter_actions().any(|action|
             matches!(action, Action::AddIndexSegment(index) if index.parts().metadata.contains_key(key))
         ),
+        Operation::Rewrite { rewritten_indices, .. } => rewritten_indices.iter().any(|r| {
+            r.old_id != r.new_id && indices.iter().any(|s| s.uuid == r.new_id && s.metadata.contains_key(key))
+        }),
         _ => false,
     };
     if has_claim {

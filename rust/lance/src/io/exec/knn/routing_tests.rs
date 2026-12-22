@@ -327,6 +327,52 @@ async fn assert_recall(dataset: &Dataset, k: usize, ranked: usize) {
     assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
 }
 
+#[tokio::test]
+async fn rewrite_cannot_inherit_a_different_models_fingerprint() {
+    use lance_table::transaction::{Operation, RewrittenIndex, Transaction};
+
+    let dir = TempStrDir::default();
+    let (mut dataset, mut segments) = Fixture::build_segments(&dir, [0, 0, 1]).await;
+    let other = segments.pop().unwrap();
+    let old_id = segments[0].uuid;
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", segments)
+        .await
+        .unwrap();
+    let version = dataset.manifest.version;
+    // A raw rewrite can name a replacement with the same dtype, metric and
+    // dimension but reversed partition IDs. It must not inherit the old key.
+    let transaction = Transaction::new(
+        version,
+        Operation::Rewrite {
+            groups: vec![],
+            rewritten_indices: vec![RewrittenIndex {
+                old_id,
+                new_id: other.uuid,
+                new_index_details: other.index_details.unwrap().as_ref().clone(),
+                new_index_version: other.index_version as u32,
+                new_index_files: other.files,
+                new_minor_version: Some(other.minor_version),
+            }],
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let error = dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(IVF_FINGERPRINT_KEY), "{error}");
+    assert_eq!(
+        Dataset::open(dir.as_str()).await.unwrap().manifest.version,
+        version
+    );
+}
+
 #[rstest]
 #[case::legacy_details(2, "legacy")]
 #[case::unknown_scheme(2, "v2")]

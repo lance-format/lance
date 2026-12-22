@@ -5831,6 +5831,7 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(
             "vector",
             "IVF_FLAT",
             name="after_disable",
+            fragment_ids=[frags[0].fragment_id],
             ivf_centroids=ivf_model.centroids,
         )
         assert key not in new_segment.metadata

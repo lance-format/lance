@@ -1720,6 +1720,31 @@ async fn standalone_refuses_vector_validation_without_index_hook(
 }
 
 mod initial_history;
+#[tokio::test]
+async fn standalone_rewrite_cannot_publish_unverified_routing() {
+    let table = test_commit_table(2, 1).await;
+    let key = lance_table::feature_flags::IVF_FINGERPRINT_KEY;
+    let mut output = opaque_segment("vector_index", Some(RoaringBitmap::from_iter([0])));
+    output.metadata.insert(key.into(), "ab".repeat(32));
+    let op = Operation::Rewrite {
+        groups: vec![],
+        rewritten_indices: vec![lance_table::transaction::RewrittenIndex {
+            old_id: Uuid::new_v4(),
+            new_id: output.uuid,
+            new_index_details: output.index_details.as_deref().unwrap().clone(),
+            new_index_version: output.index_version as u32,
+            new_index_files: output.files.clone(),
+            new_minor_version: None,
+        }],
+        frag_reuse_index: None,
+    };
+    let err = super::index::validate_new_segments(None, &table, &op, table.manifest(), &[output])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains(key), "{err}");
+}
+
 #[rstest::rstest]
 #[case::attached(false)]
 #[case::detached(true)]

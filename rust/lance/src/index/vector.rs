@@ -3239,6 +3239,7 @@ pub async fn initialize_vector_index(
         fingerprint.write(&mut new_idx.metadata);
     }
     new_idx.minor_version = crate::index::segment::written_minor_version(&new_idx);
+    let local_outputs = vec![new_idx.clone()];
 
     let transaction = Transaction::new(
         target_dataset.manifest.version,
@@ -3249,8 +3250,11 @@ pub async fn initialize_vector_index(
         None,
     );
 
-    target_dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
+    coarse_quantizer::LOCAL_OUTPUTS
+        .scope(
+            local_outputs,
+            target_dataset.apply_commit(transaction, &Default::default(), &Default::default()),
+        )
         .await?;
 
     Ok(())

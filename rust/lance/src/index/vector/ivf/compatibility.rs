@@ -993,9 +993,20 @@ pub async fn validate_committed_vector_segments(
                 _ => None,
             })
             .collect(),
+        Operation::Rewrite {
+            rewritten_indices, ..
+        } => {
+            claimed.extend(
+                rewritten_indices
+                    .iter()
+                    .filter(|r| r.old_id != r.new_id)
+                    .map(|r| r.new_id),
+            );
+            BTreeMap::new()
+        }
         _ => return Ok(()),
     };
-    if segments_by_name.is_empty() {
+    if segments_by_name.is_empty() && claimed.is_empty() {
         return Ok(());
     }
     // Actions can introduce fields and base paths in the same commit, so
@@ -1005,29 +1016,40 @@ pub async fn validate_committed_vector_segments(
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
     // Check new claims even on a single segment: a later append can make
     // that segment a routing representative. Retained segments need no I/O.
+    let rewrite = matches!(operation, Operation::Rewrite { .. });
     let operation = operation.name();
     for segment in proposed_indices {
-        if claimed.contains(&segment.uuid) {
-            if proposed_manifest
-                .config
-                .get(IVF_FINGERPRINT_CONFIG)
-                .is_none_or(|v| v != "true")
+        if claimed.contains(&segment.uuid)
+            && let Some(value) = segment.metadata.get(IVF_FINGERPRINT_KEY)
+        {
+            // Deferred remaps publish via CreateIndex. They retain a previously
+            // published identity even if new builds have since opted out.
+            let inherited =
+                super::super::coarse_quantizer::RemappedRouting::matches(segment, value);
+            if !rewrite
+                && !inherited
+                && proposed_manifest
+                    .config
+                    .get(IVF_FINGERPRINT_CONFIG)
+                    .is_none_or(|v| v != "true")
             {
                 return Err(Error::invalid_input(format!(
                     "Segment {} declares {IVF_FINGERPRINT_KEY} without {IVF_FINGERPRINT_CONFIG}=true",
                     segment.uuid
                 )));
             }
-            let expected = CoarseQuantizerFingerprint::from_metadata(segment).ok_or_else(|| {
-                Error::invalid_input(format!(
+            if let Some(expected) = CoarseQuantizerFingerprint::from_metadata(segment) {
+                if !inherited
+                    && !local_builds.contains(segment)
+                    && !super::super::coarse_quantizer::is_local_build_output(segment)
+                {
+                    Box::pin(verify_routing_fingerprint(dataset, segment, expected)).await?;
+                }
+            } else if !rewrite && !inherited {
+                return Err(Error::invalid_input(format!(
                     "Invalid {IVF_FINGERPRINT_KEY} for segment {}",
                     segment.uuid
-                ))
-            })?;
-            if !local_builds.contains(segment)
-                && !super::super::coarse_quantizer::is_local_optimize_output(segment)
-            {
-                Box::pin(verify_routing_fingerprint(dataset, segment, expected)).await?;
+                )));
             }
         }
         if let Some(segments) = segments_by_name.get_mut(segment.name.as_str()) {

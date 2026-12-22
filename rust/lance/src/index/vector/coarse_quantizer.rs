@@ -6,19 +6,65 @@ use arrow_array::types::{Float16Type, Float32Type, Float64Type, Int8Type, UInt8T
 use arrow_array::{Array, FixedSizeListArray};
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_linalg::distance::DistanceType;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexFile, IndexMetadata};
+use std::cell::RefCell;
+use uuid::Uuid;
 
 use crate::Dataset;
 use lance_table::feature_flags::{IVF_FINGERPRINT_CONFIG, IVF_FINGERPRINT_KEY};
 use std::collections::HashMap;
 
 tokio::task_local! {
-    // Only the one-process optimizer can attest to its own outputs. A serialized
-    // worker result or a staged coverage receipt is not a routing attestation.
+    // Only local builders can attest to their outputs. A serialized worker
+    // result or a staged coverage receipt is not a routing attestation.
     pub(in crate::index) static LOCAL_OUTPUTS: Vec<IndexMetadata>;
+
+    // Rewrite assigns coverage at commit, so match the physical output and
+    // its inherited identity, not the final fragment bitmap.
+    pub static LOCAL_REMAPS: RefCell<HashMap<Uuid, RemappedRouting>>;
 }
 
-pub(in crate::index) fn is_local_optimize_output(segment: &IndexMetadata) -> bool {
+/// Physical output of a model-preserving remap, scoped to its commit.
+pub struct RemappedRouting {
+    base_id: Option<u32>,
+    files: Option<Vec<IndexFile>>,
+    fingerprint: String,
+}
+
+impl RemappedRouting {
+    pub fn record(source: &IndexMetadata, target: Uuid, files: &Option<Vec<IndexFile>>) {
+        if let Some(value) = source.metadata.get(IVF_FINGERPRINT_KEY) {
+            let _ = LOCAL_REMAPS.try_with(|outputs| {
+                outputs.borrow_mut().insert(
+                    target,
+                    Self {
+                        base_id: if target == source.uuid {
+                            source.base_id
+                        } else {
+                            None
+                        },
+                        files: files.clone(),
+                        fingerprint: value.clone(),
+                    },
+                );
+            });
+        }
+    }
+
+    pub fn matches(segment: &IndexMetadata, value: &str) -> bool {
+        LOCAL_REMAPS
+            .try_with(|outputs| {
+                outputs.borrow().get(&segment.uuid).is_some_and(|output| {
+                    output.base_id == segment.base_id
+                        && output.files == segment.files
+                        && output.fingerprint == value
+                })
+            })
+            .unwrap_or(false)
+    }
+}
+
+pub(in crate::index) fn is_local_build_output(segment: &IndexMetadata) -> bool {
     LOCAL_OUTPUTS
         .try_with(|outputs| outputs.contains(segment))
         .unwrap_or(false)
@@ -30,7 +76,7 @@ const FINGERPRINT_DOMAIN: &[u8] = b"lance.coarse_quantizer.v1";
 
 /// Content identity of the state used to route queries to IVF partitions.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct CoarseQuantizerFingerprint([u8; FINGERPRINT_SIZE]);
+pub struct CoarseQuantizerFingerprint([u8; FINGERPRINT_SIZE]);
 
 impl CoarseQuantizerFingerprint {
     /// Compute an identity from the final IVF model that will be written.
@@ -79,7 +125,7 @@ impl CoarseQuantizerFingerprint {
 }
 
 #[cfg(test)]
-pub(crate) fn common_fingerprint(indices: &[IndexMetadata]) -> Option<CoarseQuantizerFingerprint> {
+pub fn common_fingerprint(indices: &[IndexMetadata]) -> Option<CoarseQuantizerFingerprint> {
     let mut indices = indices.iter();
     let expected = CoarseQuantizerFingerprint::from_metadata(indices.next()?)?;
     indices
@@ -98,35 +144,24 @@ fn metric_tag(metric: DistanceType) -> u8 {
 
 fn hash_centroids(hasher: &mut blake3::Hasher, centroids: &FixedSizeListArray) -> Option<()> {
     let values = centroids.values();
-    match values.data_type() {
-        arrow_schema::DataType::Float16 => {
-            hasher.update(&[1]);
-            for value in values.as_primitive::<Float16Type>().values() {
-                hasher.update(&value.to_bits().to_le_bytes());
-            }
-        }
-        arrow_schema::DataType::Float32 => {
-            hasher.update(&[2]);
-            for value in values.as_primitive::<Float32Type>().values() {
-                hasher.update(&value.to_bits().to_le_bytes());
-            }
-        }
-        arrow_schema::DataType::Float64 => {
-            hasher.update(&[3]);
-            for value in values.as_primitive::<Float64Type>().values() {
-                hasher.update(&value.to_bits().to_le_bytes());
-            }
-        }
-        arrow_schema::DataType::UInt8 => {
-            hasher.update(&[4]);
-            hasher.update(values.as_primitive::<UInt8Type>().values().as_ref());
-        }
-        arrow_schema::DataType::Int8 => {
-            hasher.update(&[5]);
-            for value in values.as_primitive::<Int8Type>().values() {
+    macro_rules! hash_values {
+        ($tag:literal, $ty:ty) => {{
+            hasher.update(&[$tag]);
+            let scalars = values.as_primitive::<$ty>().values();
+            #[cfg(target_endian = "little")]
+            hasher.update(scalars.inner().as_slice());
+            #[cfg(target_endian = "big")]
+            for value in scalars {
                 hasher.update(&value.to_le_bytes());
             }
-        }
+        }};
+    }
+    match values.data_type() {
+        arrow_schema::DataType::Float16 => hash_values!(1, Float16Type),
+        arrow_schema::DataType::Float32 => hash_values!(2, Float32Type),
+        arrow_schema::DataType::Float64 => hash_values!(3, Float64Type),
+        arrow_schema::DataType::UInt8 => hash_values!(4, UInt8Type),
+        arrow_schema::DataType::Int8 => hash_values!(5, Int8Type),
         _ => return None,
     }
     Some(())
@@ -160,6 +195,25 @@ mod tests {
                 0xc5, 0x24, 0xe2, 0x14,
             ]
         );
+    }
+
+    #[test]
+    fn hash_only_logical_centroid_bytes() {
+        let values = [f32::from_bits(0x7fc00001), -0.0, 0.0, f32::INFINITY];
+        let padded = Float32Array::from_iter_values(
+            [42.0, 99.0].into_iter().chain(values).chain([3.0, 4.0]),
+        );
+        let centroids = FixedSizeListArray::try_new_from_values(padded, 2)
+            .unwrap()
+            .slice(1, 2);
+        let mut actual = blake3::Hasher::new();
+        hash_centroids(&mut actual, &centroids).unwrap();
+        let mut expected = blake3::Hasher::new();
+        expected.update(&[2]);
+        for value in values {
+            expected.update(&value.to_bits().to_le_bytes());
+        }
+        assert_eq!(actual.finalize(), expected.finalize());
     }
 
     #[test]

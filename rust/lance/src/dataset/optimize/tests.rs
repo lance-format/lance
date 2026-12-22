@@ -1515,6 +1515,11 @@ async fn check_vector_remap_and_trim(
         .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(64))
         .await
         .unwrap();
+    use lance_table::feature_flags::{IVF_FINGERPRINT_CONFIG, IVF_FINGERPRINT_KEY};
+    dataset
+        .update_config([(IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
     dataset
         .create_index(
             &["vec"],
@@ -1531,6 +1536,11 @@ async fn check_vector_remap_and_trim(
         .unwrap()
         .unwrap();
     let original_uuid = original.uuid;
+    let fingerprint = original.metadata[IVF_FINGERPRINT_KEY].clone();
+    dataset
+        .update_config([(IVF_FINGERPRINT_CONFIG, "false")])
+        .await
+        .unwrap();
 
     // Sample queries from stored vectors + capture the pre-compaction answer.
     let mut rows: Vec<Vec<f32>> = Vec::new();
@@ -1602,6 +1612,7 @@ async fn check_vector_remap_and_trim(
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(remapped.metadata[IVF_FINGERPRINT_KEY], fingerprint);
     assert_ne!(
         remapped.uuid, original_uuid,
         "index should have been physically remapped"

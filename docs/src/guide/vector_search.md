@@ -288,14 +288,21 @@ dataset.update_config({"lance.vector_index.coarse_quantizer_fingerprint": "true"
 This setting defaults to `"false"`. It affects new builds only. Readers group
 matching fingerprints within a single execution, even after you turn the setting
 off. Segments with missing or unrecognized fingerprints route independently.
-Existing indices are not backfilled. Lance checks externally supplied fingerprints
-against the stored model at commit time.
+Existing indices are not backfilled. Remapping row IDs preserves the fingerprint
+even when the setting is off. When compaction merges segments, the new segment
+retains a fingerprint only if the setting is on and all inputs have the same
+valid fingerprint. Matching fingerprints alone do not make segments mergeable.
+
+Lance checks externally supplied fingerprints against the stored model at
+commit time, including when a rewrite replaces the physical index.
 
 !!! warning "Writer compatibility"
     Publishing a fingerprint uses segment metadata and sets the existing
     `FLAG_OBJECT_METADATA` writer feature. Upgrade all writers to versions
-    supporting object metadata first. Turning the setting off does not clear
-    the flag or restore support for older writers.
+    supporting object metadata first. Writers that copy segment metadata must
+    preserve the routing model, including centroid order. Older writers that
+    support the metadata map may not check this invariant. Turning the setting
+    off does not clear the flag or restore support for older writers.
 
 ## Tune Search Parameters
 

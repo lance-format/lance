@@ -8451,7 +8451,7 @@ mod tests {
             );
             assert_eq!(
                 stats.all_counts.get(PARTITIONS_RANKED_METRIC).unwrap(),
-                &100
+                &(100 * num_deltas)
             );
             assert_find_partitions_elapsed_recorded(&stats);
         }
