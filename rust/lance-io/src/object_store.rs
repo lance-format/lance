@@ -968,6 +968,7 @@ pub fn uri_to_url(uri: &str) -> Result<Url> {
 /// ```
 /// # use lance_io::object_store::absolute_uri;
 /// assert_eq!(absolute_uri("s3://bucket/path").unwrap(), "s3://bucket/path");
+/// # #[cfg(unix)]
 /// assert_eq!(absolute_uri("/tmp/data").unwrap(), "/tmp/data");
 ///
 /// let absolute = absolute_uri("data").unwrap();
