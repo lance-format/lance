@@ -260,11 +260,14 @@ impl<'a> TransactionRebase<'a> {
         Err(self.retryable_conflict_err(other_transaction, other_version))
     }
 
-    /// A committed fragment this transaction newly covers that a commit in
+    /// A fragment holding rows this transaction newly covers that a commit in
     /// `committed` compacted with no reuse record, and that commit's position
-    /// in `committed`. The repair follows a recorded move; coverage across an
-    /// unrecorded one names rows that are gone, so it retries, as legacy
-    /// `CreateIndex` does over an eager compaction.
+    /// in `committed`. That is a covered fragment with no recorded move, or a
+    /// fragment a recorded move put its rows in, since recorded moves are
+    /// already followed to their last destination. The repair follows a
+    /// recorded move; coverage across an unrecorded one names rows that are
+    /// gone, so it retries, as legacy `CreateIndex` does over an eager
+    /// compaction.
     fn unrecorded_move_under_new_coverage(&self, committed: &[Footprint]) -> Option<(usize, u64)> {
         if committed
             .iter()
@@ -275,9 +278,10 @@ impl<'a> TransactionRebase<'a> {
         new_coverage(&self.transaction, &self.coverage_repair.widened_segments)
             .iter()
             .flat_map(|coverage| coverage.fragments.iter().copied())
-            .filter(|fragment| {
-                self.moved_to(*fragment)
-                    .is_some_and(|moved| moved.is_empty())
+            .flat_map(|fragment| match self.moved_to(fragment) {
+                Some(moved) if moved.is_empty() => vec![fragment],
+                Some(moved) => moved,
+                None => Vec::new(),
             })
             .find_map(|fragment| {
                 committed
