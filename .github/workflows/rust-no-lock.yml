@@ -32,8 +32,8 @@ env:
 jobs:
   build-no-lock:
     if: github.event_name != 'schedule' || github.repository == 'lance-format/lance'
-    runs-on: ubuntu-24.04
-    # Leave time for a cold build with reduced parallelism on the standard runner.
+    runs-on: ubuntu-24.04-8x
+    # Leave time for a cold build with a single Cargo job.
     timeout-minutes: 120
     env:
       # Need up-to-date compilers for kernels
@@ -62,13 +62,6 @@ jobs:
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
-      # Even a single Cargo job can approach the runner's RAM limit during linking.
-      - name: Add 8 GiB of swap on the ephemeral runner
-        run: |
-          swapfile=$(sudo mktemp /lance-swap.XXXXXXXX)
-          sudo fallocate -l 8G "$swapfile"
-          sudo mkswap "$swapfile"
-          sudo swapon "$swapfile"
       - name: Build all
         env:
           # Serialize Cargo jobs to leave memory headroom for compilation and linking.
@@ -84,10 +77,7 @@ jobs:
 
           sample_resources() {
             local memory disk
-            memory=$(free -m | awk '
-              /^Mem:/ { printf "memory_available=%s memory_total=%s ", $7, $2 }
-              /^Swap:/ { print "swap_used=" $3, "swap_total=" $2 }
-            ')
+            memory=$(free -m | awk '/^Mem:/ { print "memory_available=" $7, "memory_total=" $2 }')
             disk=$(df -m --output=used,avail . | awk 'NR == 2 { print "disk_used=" $1, "disk_available=" $2 }')
             printf 'Runner resources (MiB): %s %s\n' "$memory" "$disk"
           }
