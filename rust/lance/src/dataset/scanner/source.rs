@@ -1116,6 +1116,11 @@ impl Scanner {
 
         let needs_recheck = index_expr.needs_recheck();
 
+        // The caller may ask for `_rowaddr` to identify rows for a later step even when
+        // the scan's own output does not carry it.
+        let with_row_addr =
+            projection.with_row_addr || self.projection_plan.physical_projection.with_row_addr;
+
         // Figure out which fragments are covered by ALL indices, and which rows within
         // covered fragments are stale due to data overlay files.
         let (relevant_frags, missing_frags, stale_rows) = self
@@ -1169,6 +1174,8 @@ impl Scanner {
                 let refine_cols = Planner::column_names_in_expr(refine_expr);
                 take_projection = take_projection.union_columns(refine_cols, OnMissing::Error)?;
             }
+            // `TakeExec` cannot add an identity column; `AddRowAddrExec` adds it below.
+            take_projection.with_row_addr = false;
             log::trace!("need to take additional columns for scalar_indexed_scan");
             plan = self.take(plan, take_projection)?;
         }
@@ -1187,7 +1194,7 @@ impl Scanner {
             plan = Arc::new(LanceFilterExec::try_new(optimized_filter, plan)?);
         }
 
-        if self.projection_plan.physical_projection.with_row_addr {
+        if with_row_addr {
             plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
         }
 
@@ -1234,7 +1241,7 @@ impl Scanner {
             let new_data_scan = self.scan_fragments(
                 ScanOptions {
                     with_row_id: true,
-                    with_row_address: self.projection_plan.physical_projection.with_row_addr,
+                    with_row_address: with_row_addr,
                     with_row_last_updated_at_version: self
                         .projection_plan
                         .physical_projection

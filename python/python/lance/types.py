@@ -9,7 +9,16 @@ import itertools
 import math
 from dataclasses import dataclass
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Literal,
+    Optional,
+    Union,
+)
 
 import pyarrow as pa
 import pyarrow.dataset
@@ -425,7 +434,7 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             "`write_dataset`. "
         )
     if isinstance(data_obj, hf_datasets.IterableDataset):
-        rows = iter(_undecoded_iterable(data_obj))
+        rows = _iterable_rows(data_obj)
 
         def batch_iter(batch_schema, inferred=False):
             # Callers can supply their own reader to control the batch size.
@@ -583,6 +592,43 @@ def _same_scalar(value, converted) -> bool:
 
 
 _NUMBERS = (int, float, decimal.Decimal)
+
+
+def _iterable_rows(data_obj) -> Iterator[dict[str, Any]]:
+    """Iterate the stored rows of a Hugging Face IterableDataset as dicts.
+
+    An output format set by ``with_format`` changes what iteration yields:
+    table formats yield one-row tables instead of dicts, and tensor formats
+    yield tensors that Arrow cannot always convert back and whose default types
+    can be narrower than the stored ones. The format does not change the data,
+    so read the rows without it, as a formatted ``Dataset`` is written.
+    """
+    formatting = data_obj._formatting
+    if formatting is None or formatting.format_type is None:
+        yield from _undecoded_iterable(data_obj)
+        return
+    # The Arrow format reads Arrow-backed examples the way every other format
+    # does, so a checkpoint taken while iterating the formatted dataset still
+    # resumes at the same row. It also leaves media features undecoded. Python
+    # examples are read as they are: a table format would convert them one by
+    # one, which skips empty rows and can change nested values.
+    use_arrow = data_obj._ex_iterable.iter_arrow is not None
+    unformatted = data_obj.with_format("arrow" if use_arrow else None)
+    unformatted.set_epoch(data_obj.epoch)
+    if data_obj._starting_state_dict is not None:
+        if not use_arrow and formatting.format_type in ("arrow", "pandas", "polars"):
+            # The checkpoint counts converted tables, not the Python examples.
+            raise ValueError(
+                "Cannot write a resumed Hugging Face IterableDataset of Python "
+                f"examples with the {formatting.format_type!r} format; call "
+                "with_format(None) before iterating and load_state_dict"
+            )
+        unformatted.load_state_dict(data_obj._starting_state_dict)
+    if not use_arrow:
+        yield from _undecoded_iterable(unformatted)
+        return
+    for table in unformatted:
+        yield from table.to_pylist()
 
 
 def _undecoded_iterable(data_obj):

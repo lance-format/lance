@@ -64,6 +64,75 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tracing_mock::{expect, subscriber};
 
+/// `_rowaddr` and row counts come back from a scan that a scalar index serves, on the
+/// fragments the index covers and on the one appended after it was built.
+#[rstest]
+#[tokio::test]
+async fn test_scalar_indexed_scan_row_address(
+    #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)] version: LanceFileVersion,
+    #[values(IndexType::BTree, IndexType::ZoneMap)] index_type: IndexType,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] append: bool,
+) {
+    use arrow::datatypes::UInt64Type;
+    use lance_core::ROW_ADDR;
+    use lance_core::utils::address::RowAddress;
+
+    let batch = record_batch!(("i", Int32, (0..20).collect::<Vec<_>>())).unwrap();
+    let schema = batch.schema();
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        data_storage_version: Some(version),
+        enable_stable_row_ids,
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new([Ok(batch)], schema.clone());
+    let mut dataset = Dataset::write(reader, "memory://", Some(params))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            index_type,
+            None,
+            &ScalarIndexParams::for_builtin(index_type.try_into().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+    if append {
+        let batch = record_batch!(("i", Int32, (20..30).collect::<Vec<_>>())).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        dataset.append(reader, None).await.unwrap();
+    }
+
+    let filter = "i >= 5";
+    let end = if append { 30 } else { 20 };
+    assert_eq!(
+        dataset.count_rows(Some(filter.to_string())).await.unwrap(),
+        end as usize - 5
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.with_row_address().filter(filter).unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let values = batch["i"].as_primitive::<Int32Type>().values();
+    let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+    let mut actual = values
+        .iter()
+        .copied()
+        .zip(addrs.iter().copied())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    let expected = (5..end)
+        .map(|i| {
+            let addr = RowAddress::new_from_parts(i as u32 / 10, i as u32 % 10);
+            (i, u64::from(addr))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 #[rstest]
 #[case::struct_null_check(false, "c IS NOT NULL", vec![0, 1, 2])]
 #[case::struct_value(false, "c.t > 0", vec![1, 2])]
@@ -124,6 +193,59 @@ async fn test_partial_projection_with_filter_on_same_column(
     let result = scan.try_into_batch().await.unwrap();
     assert_eq!(result.schema().as_ref(), &expected_schema, "{filter}");
     assert_eq!(result, expected, "{filter}");
+}
+
+#[rstest]
+#[case::disjoint_lists("x NOT IN (1, 2) OR x NOT IN (3, 4)", vec![1, 2, 3])]
+#[case::negated_disjoint_lists("NOT (x IN (1, 2) AND x IN (3, 4))", vec![1, 2, 3])]
+#[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
+#[tokio::test]
+async fn test_filter_and_delete_with_two_in_lists(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(false, true)] indexed: bool,
+) {
+    // SQL leaves the row whose `x` is NULL out of every filter.
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4]),
+        ("x", Int32, [Some(1), Some(3), Some(5), None]),
+        ("y", Int32, [1, 3, 9, 9]),
+        ("z", Int32, [1, 9, 5, 9])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=4)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 /// A scan reports the most bytes its plan held reserved in DataFusion's memory

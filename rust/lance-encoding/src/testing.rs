@@ -140,6 +140,10 @@ impl CompressionStrategy for TestCompressionStrategy {
         self.encoding == TestEncoding::StructuralSparse
     }
 
+    fn allows_fixed_packed_struct_full_zip(&self) -> bool {
+        self.encoding != TestEncoding::StructuralU16
+    }
+
     fn create_dictionary_index_compressor(
         &self,
         field: &LanceField,

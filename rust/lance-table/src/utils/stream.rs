@@ -2221,6 +2221,48 @@ mod tests {
         assert_eq!(merged, expected);
     }
 
+    /// A file's read can wait on a sibling's: their responses share one I/O
+    /// budget, which a completed read frees only once its stream is polled.
+    /// So while the first stream is pending, the merge must still poll the
+    /// second, here the only thing that lets the first make progress.
+    #[tokio::test]
+    async fn test_merge_polls_siblings_behind_a_pending_stream() {
+        let x = arrow_array::record_batch!(("x", Int32, [0, 1])).unwrap();
+        let y = arrow_array::record_batch!(("y", Int32, [2, 3])).unwrap();
+        let sibling_polled = Arc::new(tokio::sync::Notify::new());
+        let waiting = sibling_polled.clone();
+        let first = batch_task_stream(
+            stream::once(async move {
+                waiting.notified().await;
+                Ok(x)
+            })
+            .boxed(),
+        );
+        let mut y = Some(y);
+        let second = batch_task_stream(
+            stream::poll_fn(move |_| {
+                sibling_polled.notify_one();
+                std::task::Poll::Ready(y.take().map(Ok))
+            })
+            .boxed(),
+        );
+
+        let merged = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::merge_streams(vec![first, second])
+                .map(|batch_task| batch_task.task)
+                .buffered(1)
+                .try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the merge never polled the sibling behind a pending stream")
+        .unwrap();
+
+        let expected =
+            arrow_array::record_batch!(("x", Int32, [0, 1]), ("y", Int32, [2, 3])).unwrap();
+        assert_eq!(merged, vec![expected]);
+    }
+
     async fn check_row_id(params: ReadBatchParams, expected: impl IntoIterator<Item = u32>) {
         let expected = Vec::from_iter(expected);
 

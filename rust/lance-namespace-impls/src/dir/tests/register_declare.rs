@@ -151,6 +151,30 @@ async fn test_register_table() {
     assert!(tables.tables.contains(&"registered_table".to_string()));
 }
 
+/// The URL parser drops tabs and line breaks, so a location made of them would
+/// name its parent directory, which a drop then deletes.
+#[rstest]
+#[case::newline_segment("data/\n")]
+#[case::tab_segment("data/\t")]
+#[case::carriage_return("data/t\r.lance")]
+#[tokio::test]
+async fn test_register_table_rejects_control_characters(#[case] location: &str) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+
+    let mut register_req = RegisterTableRequest::new(location.to_string());
+    register_req.id = Some(vec!["t".to_string()]);
+    let err = namespace.register_table(register_req).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must not contain control characters"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn test_register_table_duplicate_fails() {
     use lance_namespace::models::RegisterTableRequest;
