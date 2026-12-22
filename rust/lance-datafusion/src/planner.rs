@@ -4,7 +4,7 @@
 //! Exec plan planner
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
@@ -50,6 +50,7 @@ use datafusion::sql::sqlparser::ast::{
     DataType as SQLDataType, DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Subscript,
     TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, visit_expressions,
+    visit_expressions_mut,
 };
 use datafusion::{
     common::{Column, TableReference},
@@ -840,11 +841,16 @@ impl Planner {
         } else {
             DFSchema::try_from(self.schema.as_ref().clone())?
         };
-        let typed_strings = typed_string_values(&function);
+        let mut function = function;
+        let marked = mark_typed_strings(&mut function);
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
-        let expr = keep_timestamp_offsets(expr, &typed_strings)?;
+        let expr = if marked {
+            keep_timestamp_offsets(expr)?
+        } else {
+            expr
+        };
         // DataFusion keeps the operand of a simple CASE in an argument, which
         // resolution lowers to one equality per WHEN, so reject a volatile
         // operand as `parse_sql_expr` does.
@@ -1646,47 +1652,66 @@ fn with_utc_zone_if_offset(value: &str, data_type: ArrowDataType) -> ArrowDataTy
     ArrowDataType::Timestamp(unit, has_offset.then(|| Arc::from("+00:00")))
 }
 
-/// The strings of the typed literals in `expr`, such as `2020-01-01` in
-/// `DATE '2020-01-01'`.
-fn typed_string_values(expr: &SQLExpr) -> HashSet<String> {
-    let mut values = HashSet::new();
-    let _ = visit_expressions(expr, |expr| {
+/// Put in front of the text of each typed literal by [`mark_typed_strings`]. A
+/// literal's text never holds a NUL, so no other string starts with this.
+const TYPED_STRING_MARK: &str = "\u{0}lance-typed-string\u{0}";
+
+/// Marks the text of each typed literal in `expr`, such as the `2020-01-01` of
+/// `DATE '2020-01-01'`, and returns whether there was any. DataFusion plans
+/// `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`, so the mark is
+/// what tells the literal apart from an explicit cast of the same text in
+/// [`keep_timestamp_offsets`].
+fn mark_typed_strings(expr: &mut SQLExpr) -> bool {
+    let mut marked = false;
+    let _ = visit_expressions_mut(expr, |expr| {
         if let SQLExpr::TypedString(TypedString { value, .. }) = expr
-            && let Some(value) = value.clone().into_string()
+            && let Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) =
+                &mut value.value
         {
-            values.insert(value);
+            text.insert_str(0, TYPED_STRING_MARK);
+            marked = true;
         }
         ControlFlow::<()>::Continue(())
     });
-    values
+    marked
 }
 
-/// Applies [`with_utc_zone_if_offset`] to the timestamp literals that DataFusion planned
-/// in `expr`. It plans `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`,
-/// so `typed_strings` tells the literals apart from explicit casts.
-fn keep_timestamp_offsets(expr: Expr, typed_strings: &HashSet<String>) -> Result<Expr> {
-    if typed_strings.is_empty() {
-        return Ok(expr);
-    }
-    let expr = expr.transform_up(|expr| {
-        let zoned_type = match &expr {
-            Expr::Cast(cast) => match cast.expr.as_ref() {
-                Expr::Literal(ScalarValue::Utf8(Some(value)), _)
-                    if typed_strings.contains(value) =>
-                {
-                    let data_type = cast.field.data_type();
-                    let zoned_type = with_utc_zone_if_offset(value, data_type.clone());
-                    (zoned_type != *data_type).then_some(zoned_type)
+/// Removes the marks of [`mark_typed_strings`] from `expr` and applies
+/// [`with_utc_zone_if_offset`] to the timestamp literals they marked. Explicit
+/// casts keep the type they were written with.
+fn keep_timestamp_offsets(expr: Expr) -> Result<Expr> {
+    let unmark = |value: &str| value.strip_prefix(TYPED_STRING_MARK).map(str::to_string);
+    // Top-down, so a cast is seen before the literal inside it is unmarked.
+    let expr = expr.transform_down(|expr| {
+        Ok(match expr {
+            Expr::Cast(cast) => {
+                let text = match cast.expr.as_ref() {
+                    Expr::Literal(ScalarValue::Utf8(Some(value)), _) => unmark(value),
+                    _ => None,
+                };
+                match text {
+                    Some(text) => {
+                        let data_type = cast.field.data_type();
+                        let zoned_type = with_utc_zone_if_offset(&text, data_type.clone());
+                        let literal = Box::new(Expr::Literal(ScalarValue::Utf8(Some(text)), None));
+                        Transformed::yes(if zoned_type == *data_type {
+                            Expr::Cast(datafusion::logical_expr::Cast::new_from_field(
+                                literal, cast.field,
+                            ))
+                        } else {
+                            Expr::Cast(datafusion::logical_expr::Cast::new(literal, zoned_type))
+                        })
+                    }
+                    None => Transformed::no(Expr::Cast(cast)),
                 }
-                _ => None,
+            }
+            Expr::Literal(ScalarValue::Utf8(Some(value)), metadata) => match unmark(&value) {
+                Some(text) => {
+                    Transformed::yes(Expr::Literal(ScalarValue::Utf8(Some(text)), metadata))
+                }
+                None => Transformed::no(Expr::Literal(ScalarValue::Utf8(Some(value)), metadata)),
             },
-            _ => None,
-        };
-        Ok(match (zoned_type, expr) {
-            (Some(zoned_type), Expr::Cast(cast)) => Transformed::yes(Expr::Cast(
-                datafusion::logical_expr::Cast::new(cast.expr, zoned_type),
-            )),
-            (_, expr) => Transformed::no(expr),
+            expr => Transformed::no(expr),
         })
     })?;
     Ok(expr.data)
@@ -4592,6 +4617,44 @@ mod tests {
         let expected = TimestampMicrosecondArray::from_iter(expected_seconds.map(to_micros))
             .with_timezone_opt(column_tz);
         assert_eq!(result.as_ref(), &expected, "unexpected result for {sql}");
+    }
+
+    /// An explicit cast keeps its type when a timestamp literal elsewhere in the
+    /// call has the same text. The first argument of `coalesce` is never NULL
+    /// for a non-NULL `ts`, so the result must match the explicit cast alone.
+    #[rstest]
+    fn test_explicit_cast_beside_timestamp_literal_with_same_text(
+        #[values("TIMESTAMP(6)", "TIMESTAMP")] precision: &str,
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let start = 1_704_110_400_000_000_i64;
+        let ts = TimestampMicrosecondArray::from_iter(
+            [Some(0), Some(1), Some(2), Some(3), None].map(|s| s.map(|s| start + s * 1_000_000)),
+        )
+        .with_timezone_opt(column_tz);
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |sql: &str| {
+            let expr = planner.parse_expr(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        let text = "'2024-01-01T12:00:02Z'";
+        let cast = format!("ts = CAST({text} AS {precision})");
+        let expected = evaluate(&format!("coalesce({cast})"));
+        for sql in [
+            format!("coalesce({cast}, ts = {precision} {text})"),
+            format!("coalesce({cast}, ts > {precision} {text})"),
+        ] {
+            assert_eq!(evaluate(&sql).as_ref(), expected.as_ref(), "{sql}");
+        }
     }
 
     #[test]
