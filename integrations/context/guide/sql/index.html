@@ -1432,8 +1432,9 @@ low, or the high, end of its own range. The query's memory is estimated too:
 hash join build sides (twice their size while they are concatenated) and
 window buffers cannot spill; aggregation and sort state can.</p>
 <p>One node's memory is also estimated as its memory pool reserves it: the
-<code>single</code> candidate's <code>reserved_memory</code>. Whether <code>single</code> fits rests on that
-estimate, which differs in two ways:</p>
+<code>single</code> candidate's <code>reserved_memory</code>. Whether <code>single</code> fits, and what a
+<code>single</code> query holds in admission's budget, rest on that estimate, which
+differs in two ways:</p>
 <ul>
 <li>It counts the rows runtime filters are sure to remove. At a scan below a
   hash join's probe side, the join's filter keeps the rows an equi-join with
@@ -1446,8 +1447,8 @@ estimate, which differs in two ways:</p>
   collects its build side; each a power of two of buckets for eight sevenths
   of its rows), but not the copy the batches are concatenated into.</li>
 </ul>
-<p>The reported estimate, its time and admission leave both out, so the
-single-node reference stays comparable. Distributed candidates hold their
+<p>The reported estimate and its time leave both out, so the single-node
+reference stays comparable. Distributed candidates hold their
 hash join builds as the pool reserves them too, in every task that builds
 them: a build side collected whole has one table of all its rows in each
 task that collects it, and a partitioned join one table per partition in
@@ -3510,7 +3511,8 @@ queries cannot keep short ones waiting, and while a heavy query waits for a
 slot, interactive queries leave it the last one.</p>
 <p>With <code>SQL_MEMORY_ADMISSION</code> (the default), a query also waits until seven
 eighths of the memory pool can hold the state its estimate says cannot spill
-(hash join build sides, window buffers), next to what the running queries'
+(hash join build sides, window buffers; for a <code>single</code> query, as its memory
+pool reserves it, see <a href="#routing">Routing</a>), next to what the running queries'
 estimates hold; queries that hold no such state, such as scans, filters and
 aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an
