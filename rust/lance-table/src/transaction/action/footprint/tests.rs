@@ -1203,9 +1203,22 @@ fn test_a_compatible_verdict_names_a_dropped_field_whose_id_was_reused() {
 /// live in a row id column, claim everything.
 #[rstest]
 #[case::the_same_ids(10..15, Conflicts)]
+#[case::overlapping_ids(14..19, Conflicts)]
 #[case::other_ids(15..20, Lands)]
 fn test_named_new_fragments_claim_their_row_ids(
-    #[values(false, true)] named_update: bool,
+    #[values(
+        |fragment| Operation::Append { fragments: vec![fragment] },
+        |fragment| legacy_update(vec![], vec![fragment]),
+        |fragment| Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: table().fragments.as_ref().clone(),
+                new_fragments: vec![fragment],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        }
+    )]
+    named_operation: fn(Fragment) -> Operation,
     #[case] action_ids: std::ops::Range<u64>,
     #[case] expected: Outcome,
 ) {
@@ -1226,13 +1239,7 @@ fn test_named_new_fragments_claim_their_row_ids(
         let mut fragment = table().fragments[0].clone();
         fragment.id = 7;
         fragment.row_id_meta = Some(row_id_meta);
-        if named_update {
-            legacy_update(vec![], vec![fragment])
-        } else {
-            Operation::Append {
-                fragments: vec![fragment],
-            }
-        }
+        named_operation(fragment)
     };
     let window_outcome = |ours: &Operation, theirs: &Operation| {
         // Applying stable row ids needs a table that keeps them, so the
