@@ -4748,5 +4748,58 @@ mod tests {
         let raw_null = scan_addrs_expr(&ds, col("col").is_null(), false, false).await;
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
+
+        // A 40 MiB cgroup takes the constrained scan bounds (1 MiB batches, 4 MiB
+        // I/O buffer, one fragment at a time) with an 8 MiB sort pool, which can
+        // seat only a few of these 1.4 MiB keys per merge pass.
+        const LIMIT_40M: u64 = 40 * 1024 * 1024;
+        const KEY_1400K: usize = 1400 * 1024;
+        let keys: Vec<String> = (0..8u8)
+            .rev()
+            .map(|i| {
+                let mut k = format!("k{i:02}_");
+                k.extend(std::iter::repeat_n((b'a' + i) as char, KEY_1400K - k.len()));
+                k
+            })
+            .collect();
+        let batches: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(StringArray::from(vec![Some(k.as_str())]))],
+                )
+            })
+            .collect();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(batches, schema.clone()),
+            "memory://bitmap_constrained_multi_pass",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.get_fragments().len(), 4);
+        super::TEST_TRAINING_MEMORY_LIMIT
+            .scope(LIMIT_40M, async {
+                ds.create_index(
+                    &["col"],
+                    IndexType::Bitmap,
+                    Some("col_idx".into()),
+                    &params,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        for key in &keys {
+            let idx = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), true, true).await;
+            let raw = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), false, false).await;
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx, raw, "exact _rowaddr mismatch for key {}", &key[..4]);
+        }
     }
 }
