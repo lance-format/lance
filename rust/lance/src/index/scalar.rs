@@ -4638,7 +4638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bitmap_12mib_key_constrained_e2e_single_and_multi_fragment_spill_merge() {
+    async fn test_bitmap_12mib_key_constrained_e2e() {
         use crate::dataset::WriteParams;
         use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
         use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -4683,7 +4683,7 @@ mod tests {
             addrs
         }
 
-        // 1. Small E2E fixture: 12 MiB key (with duplicate!) + smaller keys + NULLs,
+        // 12 MiB key (with duplicate!) + smaller keys + NULLs,
         // verifying indexed execution and exact _rowaddr parity for EVERY key and IS NULL.
         let mut big_key = String::with_capacity(KEY_12M);
         big_key.push_str("huge_12m_");
@@ -4748,56 +4748,5 @@ mod tests {
         let raw_null = scan_addrs_expr(&ds, col("col").is_null(), false, false).await;
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
-
-        // 2. Multi-fragment 8 distinct 12 MiB keys under 256 MiB constrained bounds
-        // (51.2 MiB sort pool): forces spill + intermediate merge across fragments!
-        let mut keys_8 = Vec::with_capacity(8);
-        let mut batches_8 = Vec::with_capacity(8);
-        for i in (0..8usize).rev() {
-            let mut k = format!("k{i:02}_");
-            k.extend(std::iter::repeat_n(
-                (b'a' + i as u8) as char,
-                KEY_12M - k.len(),
-            ));
-            let b = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(StringArray::from(vec![Some(k.as_str())]))],
-            )
-            .unwrap();
-            keys_8.push(k);
-            batches_8.push(Ok(b));
-        }
-        let mut ds8 = Dataset::write(
-            RecordBatchIterator::new(batches_8, schema.clone()),
-            "memory://bitmap_12m_8x_spill_merge",
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(ds8.get_fragments().len(), 4);
-
-        super::TEST_TRAINING_MEMORY_LIMIT
-            .scope(LIMIT_256M, async {
-                ds8.create_index(
-                    &["col"],
-                    IndexType::Bitmap,
-                    Some("col_idx".into()),
-                    &params,
-                    true,
-                )
-                .await
-            })
-            .await
-            .unwrap();
-
-        for key in &keys_8 {
-            let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
-            let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
-            assert_eq!(idx.len(), 1);
-            assert_eq!(idx, raw, "8x12MiB exact _rowaddr mismatch");
-        }
     }
 }

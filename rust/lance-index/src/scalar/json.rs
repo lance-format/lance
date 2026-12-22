@@ -94,12 +94,6 @@ const JSON_MINOR_VERSION: u32 = 0;
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 
-#[cfg(test)]
-tokio::task_local! {
-    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
-    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
-}
-
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
 ///
@@ -1630,15 +1624,20 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        #[cfg(test)]
-        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
-            .try_with(|limit| *limit)
-            .ok()
-            .or_else(cgroup_memory_limit_bytes);
-        #[cfg(not(test))]
-        let memory_limit = cgroup_memory_limit_bytes();
         let has_explicit_pool =
             std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+        let (plan, options) =
+            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), has_explicit_pool)?;
+        execute_plan(plan, options)
+    }
+
+    /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
+    /// memory limit and whether `LANCE_MEM_POOL_SIZE` sets the pool explicitly.
+    fn sort_by_value_plan(
+        data: SendableRecordBatchStream,
+        memory_limit: Option<u64>,
+        has_explicit_pool: bool,
+    ) -> Result<(Arc<dyn ExecutionPlan>, LanceExecutionOptions)> {
         let mut options = LanceExecutionOptions {
             use_spilling: true,
             ..Default::default()
@@ -1678,7 +1677,7 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(plan, options)
+        Ok((plan, options))
     }
 }
 
@@ -4823,9 +4822,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+    async fn test_json_sort_by_value_8x12mib_constrained_intermediate_merge() {
         use arrow_array::{StringArray, UInt64Array};
         use futures::stream;
+        use lance_datafusion_exec::exec::{execute_plan_with_diagnostics, new_task_context};
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
@@ -4850,14 +4850,27 @@ mod tests {
         }
         let input: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
-        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
-            .scope(
-                256 * 1024 * 1024,
-                JsonIndexPlugin::sort_stream_by_value(input),
-            )
-            .await
-            .unwrap();
+        let (plan, options) =
+            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), false).unwrap();
+        let ctx = new_task_context(&options).unwrap();
+        let counts = Arc::new(std::sync::Mutex::new(None));
+        let report = Arc::clone(&counts);
+        let sorted = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *report.lock().unwrap() = Some(diag.summary.all_counts.clone());
+            }),
+        )
+        .unwrap();
         let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let counts = counts.lock().unwrap().take().unwrap();
+        assert!(
+            counts.get("intermediate_merge_runs_written") > Some(&0)
+                && counts.get("intermediate_merge_runs_read") > Some(&0),
+            "expected an intermediate merge pass, got {counts:?}"
+        );
         let got_addrs: Vec<u64> = out
             .iter()
             .flat_map(|b| {
