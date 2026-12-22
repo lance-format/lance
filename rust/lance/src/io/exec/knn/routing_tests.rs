@@ -258,7 +258,8 @@ impl Fixture {
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
         };
-        ANNIvfPartitionExec::try_new(self.dataset.clone(), &self.indices, query).unwrap()
+        ANNIvfPartitionExec::try_new_with_metadata(self.dataset.clone(), &self.indices, query)
+            .unwrap()
     }
 
     fn release(&self, segment: usize) {
@@ -516,9 +517,10 @@ async fn routing_errors_are_shared_without_retry_and_do_not_escape_the_execution
 }
 
 #[tokio::test]
-async fn dropping_the_stream_releases_blocked_cold_opens() {
+async fn dropping_the_stream_cancels_routing_while_cold_reads_drain() {
     let mut fixture = Fixture::new([0, 0, 0]).await;
     let exec = fixture.exec();
+    let owners = Arc::strong_count(&fixture.dataset);
     let mut stream = exec.execute(0, context(2)).unwrap();
     for _ in 0..2 {
         while_pending(&mut stream, fixture.started.recv())
@@ -526,11 +528,24 @@ async fn dropping_the_stream_releases_blocked_cold_opens() {
             .unwrap();
     }
     assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 2);
+    assert!(Arc::strong_count(&fixture.dataset) > owners);
     drop(stream);
-    assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&fixture.dataset), owners);
+
+    // ScanScheduler can finish already submitted reads after the opening
+    // futures are dropped. They must not resume routing or start segment 3.
     for i in 0..3 {
         fixture.release(i);
     }
+    timeout(Duration::from_secs(5), async {
+        while fixture.opens.active.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("submitted reads did not drain after cancellation");
+    assert!(fixture.started.try_recv().is_err());
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 0);
     assert_eq!(
         exec.execute(0, context(2))
             .unwrap()
@@ -541,5 +556,27 @@ async fn dropping_the_stream_releases_blocked_cold_opens() {
         3
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
+    fixture.assert_recall().await;
+}
+
+#[tokio::test]
+async fn uuid_only_plan_ranks_each_segment_independently() {
+    let fixture = Fixture::new([0, 0, 0]).await;
+    let plan = fixture.exec();
+    let exec = ANNIvfPartitionExec::try_new(plan.dataset, plan.index_uuids, plan.query).unwrap();
+    for i in 0..3 {
+        fixture.release(i);
+    }
+    let batches = exec
+        .execute(0, context(2))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(batch_uuid).collect::<Vec<_>>(),
+        exec.index_uuids
+    );
+    assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 6);
     fixture.assert_recall().await;
 }

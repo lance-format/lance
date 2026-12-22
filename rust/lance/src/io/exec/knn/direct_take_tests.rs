@@ -1480,12 +1480,8 @@ async fn test_direct_take_rejects_inexact_scalar_prefilter_overestimate() {
         rq_graph_scoring: Default::default(),
     };
     let part_exec = Arc::new(
-        super::ANNIvfPartitionExec::try_new(
-            cold_ds.clone(),
-            std::slice::from_ref(&vec_meta),
-            query.clone(),
-        )
-        .unwrap(),
+        super::ANNIvfPartitionExec::try_new(cold_ds.clone(), vec![vec_meta.uuid], query.clone())
+            .unwrap(),
     );
     let sub_exec: Arc<dyn ExecutionPlan> = Arc::new(
         super::ANNIvfSubIndexExec::try_new(

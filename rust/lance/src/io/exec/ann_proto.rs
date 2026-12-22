@@ -313,7 +313,7 @@ pub async fn ann_ivf_partition_exec_from_proto(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    ANNIvfPartitionExec::try_new(dataset, &indices, query)
+    ANNIvfPartitionExec::try_new_with_metadata(dataset, &indices, query)
 }
 
 // =============================================================================
@@ -683,7 +683,12 @@ mod tests {
             rq_graph_scoring: Default::default(),
         };
 
-        let exec = ANNIvfPartitionExec::try_new(dataset.clone(), &indices, query).unwrap();
+        let exec = ANNIvfPartitionExec::try_new(
+            dataset.clone(),
+            indices.iter().map(|idx| idx.uuid).collect(),
+            query,
+        )
+        .unwrap();
 
         let proto = ann_ivf_partition_exec_to_proto(&exec).await.unwrap();
         assert_eq!(proto.index_uuids.len(), indices.len());

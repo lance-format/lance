@@ -1426,7 +1426,8 @@ pub fn new_knn_exec_with_refinement_cache(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let opened_indices: OpenedIndicesMap =
         Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
-    let mut ivf_node = ANNIvfPartitionExec::try_new(dataset.clone(), indices, query.clone())?;
+    let mut ivf_node =
+        ANNIvfPartitionExec::try_new_with_metadata(dataset.clone(), indices, query.clone())?;
     ivf_node.opened_indices = Some(opened_indices.clone());
 
     let mut sub_index = ANNIvfSubIndexExec::try_new(
@@ -1495,17 +1496,15 @@ pub struct ANNIvfPartitionExec {
 }
 
 impl ANNIvfPartitionExec {
-    pub fn try_new(dataset: Arc<Dataset>, indices: &[IndexMetadata], query: Query) -> Result<Self> {
+    /// Rank partitions independently when only segment UUIDs are available.
+    pub fn try_new(dataset: Arc<Dataset>, index_uuids: Vec<Uuid>, query: Query) -> Result<Self> {
         let dataset_schema = dataset.schema();
         get_vector_type(dataset_schema, &query.column)?;
-        if indices.is_empty() {
+        if index_uuids.is_empty() {
             return Err(Error::execution(
                 "ANNIVFPartitionExec node: no index found for query".to_string(),
             ));
         }
-
-        let index_uuids = indices.iter().map(|index| index.uuid).collect();
-        let routing_groups = routing_groups(indices);
 
         let schema = KNN_PARTITION_SCHEMA.clone();
         let properties = Arc::new(PlanProperties::new(
@@ -1519,11 +1518,22 @@ impl ANNIvfPartitionExec {
             dataset,
             query,
             index_uuids,
-            routing_groups,
+            routing_groups: Vec::new(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             opened_indices: None,
         })
+    }
+
+    pub(super) fn try_new_with_metadata(
+        dataset: Arc<Dataset>,
+        indices: &[IndexMetadata],
+        query: Query,
+    ) -> Result<Self> {
+        let index_uuids = indices.iter().map(|index| index.uuid).collect();
+        let mut exec = Self::try_new(dataset, index_uuids, query)?;
+        exec.routing_groups = routing_groups(indices);
+        Ok(exec)
     }
 }
 
@@ -1631,17 +1641,11 @@ impl ExecutionPlan for ANNIvfPartitionExec {
             .index_uuids
             .iter()
             .map(|uuid| {
-                routing_by_uuid
-                    .get(uuid)
-                    .cloned()
-                    .map(|routing| (*uuid, routing))
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "Missing IVF routing state for segment {uuid}"
-                        ))
-                    })
+                // UUIDs alone never establish that two segments share a model.
+                let routing = routing_by_uuid.get(uuid).cloned().unwrap_or_default();
+                (*uuid, routing)
             })
-            .collect::<DataFusionResult<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let concurrency = self.index_uuids.len().min(target_partitions).max(1);
         let stream = stream::iter(segments)
             .map(move |(uuid, routing)| {
