@@ -1051,13 +1051,19 @@ async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
     }
 }
 
-/// A NULL JSON row has no tokens on either path, also with a tokenizer that
-/// reads the JSON as plain text and would find `{}` in an empty object.
+/// A NULL JSON row is no document on either path, also with a tokenizer that
+/// reads the JSON as plain text: it would find `{}` in an empty object, and an
+/// empty token in empty text.
 #[rstest]
-#[case::json("json", "t,str,x")]
-#[case::raw_text("text", "{}")]
+#[case::json("json", "t,str,x", &[0])]
+#[case::raw_text("text", "{}", &[0])]
+#[case::raw_text_empty_query("text", "", &[])]
 #[tokio::test]
-async fn test_fts_json_postfilter_skips_null_rows(#[case] tokenizer: &str, #[case] text: &str) {
+async fn test_fts_json_postfilter_skips_null_rows(
+    #[case] tokenizer: &str,
+    #[case] text: &str,
+    #[case] expected: &[i32],
+) {
     let docs_field =
         ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
             ARROW_EXT_NAME_KEY.to_string(),
@@ -1128,7 +1134,7 @@ async fn test_fts_json_postfilter_skips_null_rows(#[case] tokenizer: &str, #[cas
         assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
         let result = scanner.try_into_batch().await.unwrap();
         let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
-        assert_eq!(ids, [0], "prefilter={prefilter}\n{plan}");
+        assert_eq!(ids, expected, "prefilter={prefilter}\n{plan}");
     }
 }
 

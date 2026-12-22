@@ -307,7 +307,12 @@ impl ResolvedFtsField {
                 documents.reserve(num_rows);
                 for row_index in 0..num_rows {
                     let mut text = String::new();
-                    append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
+                    // A row with no value (a NULL, or NULLs all the way down) is no
+                    // document, as the index skips a NULL top-level value. Empty
+                    // text would still give some tokenizers an empty token.
+                    if !append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)? {
+                        continue;
+                    }
                     documents.push(FtsDocument {
                         row_index,
                         text,
@@ -389,22 +394,26 @@ fn append_row_text(
     array: &dyn Array,
     index: usize,
     output: &mut String,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut found = false;
     match traversal {
         FtsTraversal::Text => {
             if let Some(text) = string_value(array, index)? {
                 append_text(output, text);
+                found = true;
             }
         }
         FtsTraversal::Json => {
             if let Some(text) = json_value(array, index)? {
                 append_text(output, &text);
+                found = true;
             }
         }
         FtsTraversal::Struct { child_index, child } => {
             if !array.is_null(index) {
                 let structs = array.as_struct();
-                append_row_text(child, structs.column(*child_index).as_ref(), index, output)?;
+                found =
+                    append_row_text(child, structs.column(*child_index).as_ref(), index, output)?;
             }
         }
         FtsTraversal::List { child } => match array.data_type() {
@@ -415,7 +424,8 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        found |=
+                            append_row_text(child, lists.values().as_ref(), element_index, output)?;
                     }
                 }
             }
@@ -426,7 +436,8 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        found |=
+                            append_row_text(child, lists.values().as_ref(), element_index, output)?;
                     }
                 }
             }
@@ -437,7 +448,7 @@ fn append_row_text(
             }
         },
     }
-    Ok(())
+    Ok(found)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1002,9 +1013,12 @@ pub(crate) fn flatten_fts_document_column(
         let documents = resolved
             .documents_from_array(source, batch.num_rows())
             .map_err(DataFusionError::from)?;
-        let texts = Arc::new(StringArray::from_iter_values(
-            documents.iter().map(|document| document.text.as_str()),
-        )) as ArrayRef;
+        // Rows without a value have no document; keep them aligned as empty text.
+        let mut row_texts = vec![""; batch.num_rows()];
+        for document in &documents {
+            row_texts[document.row_index] = document.text.as_str();
+        }
+        let texts = Arc::new(StringArray::from_iter_values(row_texts)) as ArrayRef;
         let mut columns = batch.columns().to_vec();
         match replaced {
             Some(index) => columns[index] = texts,
