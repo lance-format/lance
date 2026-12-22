@@ -203,7 +203,13 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                 sleep_fut.await?;
 
                 let mut ds = dataset_ref.as_ref().clone();
-                ds.checkout_latest().await?;
+                maybe_timeout(
+                    backoff.attempt(),
+                    start,
+                    config.retry_timeout,
+                    ds.checkout_latest(),
+                )
+                .await??;
                 dataset_ref = Arc::new(ds);
                 continue;
             }
@@ -220,6 +226,7 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[rstest::rstest]
     #[case::unset(None, DEFAULT_COMMIT_RETRY_TIMEOUT)]
@@ -301,5 +308,78 @@ mod tests {
     #[case::saturated(Duration::MAX, u32::MAX)]
     fn test_slot_backoff_unit(#[case] elapsed: Duration, #[case] expected: u32) {
         assert_eq!(slot_backoff_unit(elapsed), expected);
+    }
+
+    #[derive(Clone)]
+    struct Refresh {
+        stalled: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RetrySnapshot for Refresh {
+        async fn checkout_latest(&mut self) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.stalled {
+                return std::future::pending().await;
+            }
+            Err(Error::io("failed to read the latest snapshot"))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ConflictingWrite {
+        executions: Arc<AtomicUsize>,
+    }
+
+    impl RetryExecutor<Refresh> for ConflictingWrite {
+        type Data = ();
+        type Result = ();
+
+        async fn execute_impl(&self) -> Result<()> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn commit(&self, _: Arc<Refresh>, _: ()) -> Result<()> {
+            Err(Error::retryable_commit_conflict_source(
+                2,
+                "another writer committed".into(),
+            ))
+        }
+
+        fn update_dataset(&mut self, _: Arc<Refresh>) {}
+    }
+
+    #[rstest::rstest]
+    #[case::stalled(true)]
+    #[case::storage_error(false)]
+    #[tokio::test(start_paused = true)]
+    async fn retry_deadline_bounds_snapshot_refresh(#[case] stalled: bool) {
+        let snapshot = Arc::new(Refresh {
+            stalled,
+            calls: Arc::default(),
+        });
+        let write = ConflictingWrite::default();
+        let budget = Duration::from_secs(5);
+        let config = RetryConfig {
+            max_retries: 2,
+            retry_timeout: budget,
+        };
+        let operation = execute_with_retry(write.clone(), snapshot.clone(), config);
+        let err = tokio::time::timeout(budget + Duration::from_secs(1), operation)
+            .await
+            .expect("snapshot refresh outlived the operation's retry budget")
+            .unwrap_err();
+        if stalled {
+            assert!(matches!(err, Error::TooMuchWriteContention { .. }), "{err}");
+        } else {
+            assert!(matches!(err, Error::IO { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("failed to read the latest snapshot")
+            );
+        }
+        assert_eq!(snapshot.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(write.executions.load(Ordering::SeqCst), 1);
     }
 }
