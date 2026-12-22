@@ -335,22 +335,37 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
 
 /// Whether decoding `stored` by position would not give `projected`: it leaves
 /// out children that `stored` has, or asks for them in another order, at any
-/// depth. Children that are not all stored under their names are compared by
-/// position: a table can rename children after the file was written, and they
-/// still decode by position.
+/// depth. Children are matched by field id when both sides carry ids: a
+/// metadata-only rename keeps the ids and the order of the children, so after
+/// swapping the names of `s.a` and `s.b` they still decode by position. Without
+/// ids, children that are all stored under their names are matched by name,
+/// and any others by position.
 fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
     if projected.children.len() != stored.children.len() {
         return true;
     }
-    let reordered = projected
-        .children
-        .iter()
-        .zip(&stored.children)
-        .any(|(projected, stored)| projected.name != stored.name)
-        && projected
+    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
+    let reordered = if has_ids(projected) && has_ids(stored) {
+        projected
             .children
             .iter()
-            .all(|child| stored.child(&child.name).is_some());
+            .zip(&stored.children)
+            .any(|(projected, stored)| projected.id != stored.id)
+            && projected
+                .children
+                .iter()
+                .all(|child| stored.children.iter().any(|source| source.id == child.id))
+    } else {
+        projected
+            .children
+            .iter()
+            .zip(&stored.children)
+            .any(|(projected, stored)| projected.name != stored.name)
+            && projected
+                .children
+                .iter()
+                .all(|child| stored.child(&child.name).is_some())
+    };
     reordered
         || projected
             .children

@@ -2562,3 +2562,106 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
     let err = result.expect_err("an unresolved packed struct must not decode by position");
     assert!(err.contains("packed struct 'p'"), "unexpected error: {err}");
 }
+
+/// A metadata-only rename keeps the ids and the order of a packed struct's
+/// children. After swapping the names of `s.a` and `s.b`, a full read decodes
+/// the children by position, so `b` holds what was written as `a`.
+#[rstest]
+#[tokio::test]
+async fn test_project_packed_struct_after_swapping_child_names(
+    #[values(
+        ConcreteFileVersion::V2_0,
+        ConcreteFileVersion::V2_1,
+        ConcreteFileVersion::V2_2,
+        ConcreteFileVersion::V2_3
+    )]
+    version: ConcreteFileVersion,
+    #[values(false, true)] is_blocking: bool,
+) {
+    let children = vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ];
+    let array = Arc::new(StructArray::new(
+        children.into(),
+        vec![
+            Arc::new(Int32Array::from(vec![100, 101])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![200, 201])) as ArrayRef,
+        ],
+        None,
+    )) as ArrayRef;
+    let field = Field::new("s", array.data_type().clone(), false).with_metadata(HashMap::from([(
+        "lance-encoding:packed".to_string(),
+        "true".to_string(),
+    )]));
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        scheduler,
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut projection =
+        versions::reader_projection_from_column_names(version, reader.schema(), &["s"]).unwrap();
+    let fields = &mut Arc::make_mut(&mut projection.schema).fields[0].children;
+    fields[0].name = "b".into();
+    fields[1].name = "a".into();
+    let batches = if is_blocking {
+        tokio::task::spawn_blocking(move || {
+            reader
+                .read_stream_projected_blocking(
+                    ReadBatchParams::RangeFull,
+                    16,
+                    Some(projection),
+                    FilterExpression::no_filter(),
+                )
+                .unwrap()
+                .collect::<ArrowResult<Vec<_>>>()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    } else {
+        reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                16,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+    };
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let actual = actual.column(0).as_struct();
+    let values = |name: &str| {
+        actual
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec()
+    };
+    assert_eq!(values("b"), [100, 101]);
+    assert_eq!(values("a"), [200, 201]);
+}
