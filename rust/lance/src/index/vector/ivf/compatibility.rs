@@ -13,7 +13,7 @@ use std::{
 };
 
 use arrow_schema::DataType;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_core::{
     Error, Result,
@@ -294,6 +294,36 @@ impl TailCachedRangeReader {
         }
         None
     }
+
+    fn split_overlapping_range(&self, range: &Range<u64>) -> Option<(Range<u64>, Bytes)> {
+        if range.start < self.tail_start
+            && range.end > self.tail_start
+            && range.end <= self.file_len
+        {
+            let tail_prefix_len = usize::try_from(range.end - self.tail_start).ok()?;
+            if tail_prefix_len <= self.tail.len() {
+                return Some((
+                    range.start..self.tail_start,
+                    self.tail.slice(0..tail_prefix_len),
+                ));
+            }
+        }
+        None
+    }
+
+    fn stitch_prefix_and_tail(
+        prefix_fut: BoxFuture<'static, object_store::Result<Bytes>>,
+        tail_suffix: Bytes,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        async move {
+            let prefix = prefix_fut.await?;
+            let mut out = BytesMut::with_capacity(prefix.len() + tail_suffix.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&tail_suffix);
+            Ok(out.freeze())
+        }
+        .boxed()
+    }
 }
 
 impl Reader for TailCachedRangeReader {
@@ -339,12 +369,24 @@ impl Reader for TailCachedRangeReader {
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
         }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&u64_range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_u64(prefix_range),
+                tail_suffix,
+            );
+        }
         self.inner.get_range(range)
     }
 
     fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
+        }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_u64(prefix_range),
+                tail_suffix,
+            );
         }
         self.inner.get_range_u64(range)
     }
@@ -359,6 +401,12 @@ impl Reader for TailCachedRangeReader {
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
         }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&u64_range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_with_stats_u64(prefix_range, stats),
+                tail_suffix,
+            );
+        }
         self.inner.get_range_with_stats(range, stats)
     }
 
@@ -369,6 +417,12 @@ impl Reader for TailCachedRangeReader {
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
+        }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_with_stats_u64(prefix_range, stats),
+                tail_suffix,
+            );
         }
         self.inner.get_range_with_stats_u64(range, stats)
     }

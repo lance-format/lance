@@ -484,9 +484,26 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
     Ok((model.num_partitions(), model.dimension()))
 }
 
-/// Initial tail bytes fetched by bounded range readers in `shape.rs` before
-/// inspecting the 40-byte Lance v2 footer and GBO table.
-const SHAPE_INITIAL_TAIL_READ_BYTES: u64 = 4096;
+/// Initial tail bytes fetched by bounded range readers in `shape.rs` when
+/// only file schema metadata is needed (e.g., `auxiliary.idx` identity-domain
+/// checks).
+const SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES: u64 = 4096;
+
+/// Maximum initial tail bytes fetched by bounded range readers in `shape.rs`
+/// when model/IVF global buffers will also be read. Matches the default cloud
+/// object-store `block_size` (64 KiB) so small model files (`<= 64 KiB`, such
+/// as modern `IVF_PQ` `auxiliary.idx` with external codebooks) are served in a
+/// single physical GET via `TailCachedRangeReader` (matching `SmallReader`),
+/// while large `ObjectStoreParams::block_size` overrides (e.g. 16 MiB) remain
+/// strictly bounded to `<= 64 KiB`.
+const SHAPE_MAX_MODEL_TAIL_READ_BYTES: u64 = 64 * 1024;
+
+fn bounded_model_tail_read_bytes(store: &ObjectStore) -> u64 {
+    (store.block_size() as u64).clamp(
+        SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES,
+        SHAPE_MAX_MODEL_TAIL_READ_BYTES,
+    )
+}
 
 async fn validate_cached_or_read_aux_identity_domain(
     dataset: &Dataset,
@@ -521,7 +538,7 @@ async fn validate_cached_or_read_aux_identity_domain(
         aux_path,
         aux_known_size,
         aux_meta_hint,
-        SHAPE_INITIAL_TAIL_READ_BYTES,
+        SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES,
     )
     .await?
     else {
@@ -610,6 +627,7 @@ pub async fn inspect_vector_segment_query_summary(
     let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
 
+    let index_tail_bytes = bounded_model_tail_read_bytes(&store);
     let (index_probe_res, aux_probe_res) = if check_aux_domain {
         let (idx_probe, aux_probe) = tokio::join!(
             open_bounded_range_file(
@@ -618,7 +636,7 @@ pub async fn inspect_vector_segment_query_summary(
                 &index_path,
                 index_known_size,
                 index_meta_hint,
-                SHAPE_INITIAL_TAIL_READ_BYTES,
+                index_tail_bytes,
             ),
             open_bounded_range_file(
                 &store,
@@ -626,7 +644,7 @@ pub async fn inspect_vector_segment_query_summary(
                 &aux_path,
                 aux_known_size,
                 aux_meta_hint,
-                SHAPE_INITIAL_TAIL_READ_BYTES,
+                SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES,
             ),
         );
         (idx_probe, Some(aux_probe))
@@ -638,7 +656,7 @@ pub async fn inspect_vector_segment_query_summary(
                 &index_path,
                 index_known_size,
                 index_meta_hint,
-                SHAPE_INITIAL_TAIL_READ_BYTES,
+                index_tail_bytes,
             )
             .await,
             None,
@@ -965,8 +983,9 @@ enum QuantizerPhase {
 ///
 /// Uses `open_range_reader` + `TailCachedRangeReader` (bypassing whole-object
 /// `SmallReader` even under large `ObjectStoreParams::block_size`). Initial
-/// `<= 4 KiB` tail probes proceed at caller `io_concurrency`, while expanded
-/// schema reads / legacy inline quantizer parsing (`pq_in_schema`) and IVF /
+/// `<= min(store.block_size(), 64 KiB)` tail probes serve small model files in
+/// a single physical GET at caller `io_concurrency`, while expanded schema
+/// reads / legacy inline quantizer parsing (`pq_in_schema`) and IVF /
 /// quantizer global-buffer downloads are gated by non-nested phases of
 /// `model_budget` (provably deadlock-free) and immediately hashed into a
 /// fixed-size [`VectorSegmentModelRef`] before releasing the budget guard and
@@ -1025,6 +1044,7 @@ pub async fn inspect_vector_segment_planning_model(
     let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
 
+    let model_tail_bytes = bounded_model_tail_read_bytes(&store);
     let (index_probe_res, aux_probe_res) = tokio::join!(
         open_bounded_range_file(
             &store,
@@ -1032,7 +1052,7 @@ pub async fn inspect_vector_segment_planning_model(
             &index_path,
             index_known_size,
             index_meta_hint,
-            SHAPE_INITIAL_TAIL_READ_BYTES,
+            model_tail_bytes,
         ),
         open_bounded_range_file(
             &store,
@@ -1040,7 +1060,7 @@ pub async fn inspect_vector_segment_planning_model(
             &aux_path,
             aux_known_size,
             aux_meta_hint,
-            SHAPE_INITIAL_TAIL_READ_BYTES,
+            model_tail_bytes,
         ),
     );
 

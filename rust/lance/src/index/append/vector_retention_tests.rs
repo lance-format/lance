@@ -27,6 +27,7 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::storage::{ResidentColumns, ResidentColumnsSetting};
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_linalg::distance::MetricType;
@@ -55,6 +56,20 @@ impl ReadLog {
         let mut bytes = 0u64;
         for (path, b) in entries.iter() {
             if path.contains(&needle) {
+                count += 1;
+                bytes += *b;
+            }
+        }
+        (count, bytes)
+    }
+
+    fn segment_gets(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
+        let needle = format!("{uuid}/{file_name}");
+        let entries = self.entries.lock().unwrap();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for (path, b) in entries.iter() {
+            if path.contains(&needle) && *b > 0 {
                 count += 1;
                 bytes += *b;
             }
@@ -3347,5 +3362,294 @@ async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantize
     assert!(
         vector_models_share_merge_model(&infos[0].model, &full_ref),
         "inline pq_in_schema VectorSegmentModelRef must match canonical open_vector_index"
+    );
+}
+
+#[tokio::test]
+async fn test_h1_small_modern_model_file_uses_single_physical_get() {
+    // Part 1: Checked-in modern v2.1 external-codebook IVF_PQ fixture
+    // (`fri_straddle_pre_6610`) with 18 KiB auxiliary.idx (> 4 KiB, <= 64 KiB)
+    // and default cloud 64 KiB block_size must use 1 physical GET per file.
+    let fixture_dir = copy_test_data_to_tmp("fri_straddle_pre_6610/fri_straddle_dataset").unwrap();
+    let fixture_uri = fixture_dir.path_str();
+    let fixture_log = Arc::new(ReadLog::default());
+    let fixture_ds = Arc::new(
+        DatasetBuilder::from_uri(&fixture_uri)
+            .with_block_size(64 * 1024)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                store_options: Some(ObjectStoreParams {
+                    block_size: Some(64 * 1024),
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(fixture_log.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let fixture_segs = fixture_ds.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(fixture_segs.len(), 2);
+    let budget = Arc::new(PlanningModelByteBudget::default());
+
+    for seg in &fixture_segs {
+        let idx_disk_size = std::fs::metadata(format!(
+            "{}/_indices/{}/{}",
+            fixture_uri, seg.uuid, INDEX_FILE_NAME
+        ))
+        .unwrap()
+        .len();
+        let aux_disk_size = std::fs::metadata(format!(
+            "{}/_indices/{}/{}",
+            fixture_uri, seg.uuid, INDEX_AUXILIARY_FILE_NAME
+        ))
+        .unwrap()
+        .len();
+        assert!(
+            (4096 + 1..=64 * 1024).contains(&aux_disk_size),
+            "expected 4 KiB < auxiliary.idx <= 64 KiB for {}, got {aux_disk_size} B",
+            seg.uuid
+        );
+
+        fixture_log.clear();
+        let info = inspect_vector_segment_planning_model(fixture_ds.as_ref(), "vec", seg, &budget)
+            .await
+            .unwrap()
+            .expect("fri_straddle_pre_6610 segment must use bounded planning path");
+        let (idx_gets, idx_bytes) = fixture_log.segment_gets(&seg.uuid, INDEX_FILE_NAME);
+        let (aux_gets, aux_bytes) = fixture_log.segment_gets(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        assert_eq!(
+            idx_gets, 1,
+            "small index.idx ({idx_disk_size} B) with 64 KiB block_size must use 1 physical GET, got {idx_gets}"
+        );
+        assert_eq!(idx_bytes, idx_disk_size);
+        assert_eq!(
+            aux_gets, 1,
+            "small external-codebook auxiliary.idx ({aux_disk_size} B) with 64 KiB block_size must use 1 physical GET, got {aux_gets}"
+        );
+        assert_eq!(aux_bytes, aux_disk_size);
+
+        // Verify parity against canonical full open.
+        let full_index = fixture_ds
+            .open_vector_index("vec", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let full_ref = VectorSegmentModelRef::of_index(seg, full_index.as_ref());
+        assert!(vector_models_share_merge_model(&info.model, &full_ref));
+
+        fixture_log.clear();
+        let summary = inspect_vector_segment_query_summary(
+            fixture_ds.as_ref(),
+            "vec",
+            seg,
+            true,
+            Some(&budget),
+        )
+        .await
+        .unwrap()
+        .expect("fri_straddle_pre_6610 segment must use bounded query-summary path");
+        assert_eq!(summary.dimension, 16);
+        let (sum_idx_gets, _) = fixture_log.segment_gets(&seg.uuid, INDEX_FILE_NAME);
+        let (sum_aux_gets, sum_aux_bytes) =
+            fixture_log.segment_gets(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        assert_eq!(sum_idx_gets, 1);
+        assert_eq!(sum_aux_gets, 1);
+        assert!(sum_aux_bytes <= 4096);
+    }
+
+    // Part 2: Modern external-codebook IVF_PQ dataset with populated
+    // `file_size_map()` and 64 KiB block_size must incur 0 HEADs + 1 GET per
+    // small model file during direct planning and end-to-end cold `default()`
+    // and `rebalancing_append()` maintenance.
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim: i32 = 32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let make_batch = |start: i32, count: i32| {
+        let ids = Int32Array::from_iter_values(start..start + count);
+        let vals: Vec<f32> = (0..(count as usize * dim as usize))
+            .map(|i| (((start as usize * 17 + i * 31) % 257) as f32) * 0.01)
+            .collect();
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap()
+    };
+
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, 256))], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_pq_params(
+        MetricType::L2,
+        IvfBuildParams::new(2),
+        PQBuildParams {
+            num_sub_vectors: 8,
+            num_bits: 8,
+            max_iters: 10,
+            ..Default::default()
+        },
+    );
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(256, 32))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    // Leave a 3rd unindexed fragment for end-to-end rebalancing_append().
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(512, 32))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let segs = ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segs.len(), 2);
+    for seg in &segs {
+        let idx_size = seg.file_size_map().get(INDEX_FILE_NAME).copied().unwrap();
+        let aux_size = seg
+            .file_size_map()
+            .get(INDEX_AUXILIARY_FILE_NAME)
+            .copied()
+            .unwrap();
+        assert!(
+            idx_size <= 64 * 1024,
+            "expected <= 64 KiB index.idx, got {idx_size} B"
+        );
+        assert!(
+            (16 * 1024..=64 * 1024).contains(&aux_size),
+            "expected 16 KiB <= auxiliary.idx <= 64 KiB (32 KiB PQ codebook), got {aux_size} B"
+        );
+    }
+
+    let log = Arc::new(ReadLog::default());
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_block_size(64 * 1024)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                store_options: Some(ObjectStoreParams {
+                    block_size: Some(64 * 1024),
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    // Cold `default()` with no unindexed fragments plans both segments cleanly
+    // with 1 total store request (0 HEAD + 1 GET) per file.
+    let seg_refs: Vec<&_> = segs.iter().collect();
+    log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        cold_ds.clone(),
+        &seg_refs,
+        &[],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    for seg in &segs {
+        let (idx_reqs, _) = log.segment_reads(&seg.uuid, INDEX_FILE_NAME);
+        let (aux_reqs, _) = log.segment_reads(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        let (idx_gets, _) = log.segment_gets(&seg.uuid, INDEX_FILE_NAME);
+        let (aux_gets, _) = log.segment_gets(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        assert_eq!(
+            (idx_reqs, idx_gets),
+            (1, 1),
+            "cold default() planning must issue 1 request (1 GET, 0 HEAD) for small index.idx {}",
+            seg.uuid
+        );
+        assert_eq!(
+            (aux_reqs, aux_gets),
+            (1, 1),
+            "cold default() planning must issue 1 request (1 GET, 0 HEAD) for small auxiliary.idx {}",
+            seg.uuid
+        );
+    }
+
+    // Cold rebalancing-append planning with no unindexed fragments inspects
+    // every segment via `inspect_vector_segment_planning_model` with 1 GET
+    // (0 HEAD) per small model file.
+    log.clear();
+    let mut rebal_opts = OptimizeOptions::append();
+    rebal_opts.enable_partition_rebalancing = true;
+    let _ = merge_indices_with_unindexed_frags(cold_ds.clone(), &seg_refs, &[], &rebal_opts)
+        .await
+        .unwrap();
+    for seg in &segs {
+        let (idx_reqs, _) = log.segment_reads(&seg.uuid, INDEX_FILE_NAME);
+        let (aux_reqs, _) = log.segment_reads(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        let (idx_gets, _) = log.segment_gets(&seg.uuid, INDEX_FILE_NAME);
+        let (aux_gets, _) = log.segment_gets(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        assert_eq!(
+            (idx_reqs, idx_gets),
+            (1, 1),
+            "cold rebalancing-append planning must issue 1 request (1 GET, 0 HEAD) for small index.idx {}",
+            seg.uuid
+        );
+        assert_eq!(
+            (aux_reqs, aux_gets),
+            (1, 1),
+            "cold rebalancing-append planning must issue 1 request (1 GET, 0 HEAD) for small auxiliary.idx {}",
+            seg.uuid
+        );
+    }
+
+    // Cold `merge(1)` with an unindexed fragment keeps `segs[0]` unselected
+    // and inspects it in 1 GET (0 HEAD) per file.
+    log.clear();
+    let unindexed_frag = cold_ds.manifest.fragments.last().unwrap().clone();
+    let _ = merge_indices_with_unindexed_frags(
+        cold_ds.clone(),
+        &seg_refs,
+        &[unindexed_frag],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap();
+    let unselected = &segs[0];
+    let (idx_reqs, _) = log.segment_reads(&unselected.uuid, INDEX_FILE_NAME);
+    let (aux_reqs, _) = log.segment_reads(&unselected.uuid, INDEX_AUXILIARY_FILE_NAME);
+    let (idx_gets, _) = log.segment_gets(&unselected.uuid, INDEX_FILE_NAME);
+    let (aux_gets, _) = log.segment_gets(&unselected.uuid, INDEX_AUXILIARY_FILE_NAME);
+    assert_eq!(
+        (idx_reqs, idx_gets),
+        (1, 1),
+        "cold merge(1) must issue 1 request (1 GET, 0 HEAD) for unselected small index.idx {}",
+        unselected.uuid
+    );
+    assert_eq!(
+        (aux_reqs, aux_gets),
+        (1, 1),
+        "cold merge(1) must issue 1 request (1 GET, 0 HEAD) for unselected small auxiliary.idx {}",
+        unselected.uuid
     );
 }
