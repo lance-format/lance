@@ -9382,7 +9382,8 @@ mod tests {
     #[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
         MetricType::Dot,
         IvfBuildParams::new(4),
-        HnswBuildParams::default(),
+        // The search returns every row, so graph quality does not matter.
+        HnswBuildParams::default().num_edges(12).ef_construction(40),
         PQBuildParams::new(8, 8),
     ))]
     #[case::control_l2(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::L2, 10))]

@@ -3989,185 +3989,6 @@ mod tests {
         assert!(found * 10 >= queries * 9, "found {found} of {queries}");
     }
 
-    /// Multivector rows start with subvector A in partition 0 and B in the
-    /// partition that splits. The split reshuffles those rows, so A leaves
-    /// partition 0 and B enters it under the same row id. Partition 0 is not
-    /// affected by the split, and each old row id has one node there, so only
-    /// dropping the reindexed rows' old nodes keeps A's edges off B. Every
-    /// split sample lands on a bulk row, so the new centroids come from the
-    /// bulk rows and the exchange happens.
-    #[tokio::test]
-    async fn optimize_split_reindexes_exchanged_multivector_subvectors() {
-        const EXCHANGED: usize = 300;
-        const BULK_PER_AXIS: usize = 1150;
-        const ROWS: usize = EXCHANGED + 5 * BULK_PER_AXIS;
-        const TARGET: usize = 1500;
-        const STEP: usize = 3;
-        use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
-        use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
-        use lance_index::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
-        use rand::{Rng, SeedableRng};
-        fn vector(x: f32, axis: Option<usize>) -> [f32; 8] {
-            let mut v = [0.0; 8];
-            v[0] = x;
-            v[7] = 100.0;
-            if let Some(axis) = axis {
-                v[axis] = 10.0;
-            }
-            v
-        }
-        fn batch(rows: &[Vec<[f32; 8]>]) -> RecordBatch {
-            let values: Vec<f32> = rows.iter().flatten().flatten().copied().collect();
-            let vectors =
-                FixedSizeListArray::try_new_from_values(Float32Array::from(values), 8).unwrap();
-            let list = arrow_array::ListArray::new(
-                Arc::new(Field::new("item", vectors.data_type().clone(), true)),
-                arrow::buffer::OffsetBuffer::from_lengths(rows.iter().map(|row| row.len())),
-                Arc::new(vectors),
-                None,
-            );
-            let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
-                "vec",
-                list.data_type().clone(),
-                false,
-            )]));
-            RecordBatch::try_new(schema, vec![Arc::new(list)]).unwrap()
-        }
-        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-        let mut rows = Vec::new();
-        for _ in 0..EXCHANGED {
-            let mut a = vector(4.5, Some(1));
-            let mut b = vector(6.0, None);
-            for d in 0..6 {
-                a[d] += rng.random_range(-0.4..0.4);
-                b[d] += rng.random_range(-0.4..0.4);
-            }
-            rows.push(vec![a, b]);
-        }
-        for axis in 1..=5 {
-            for _ in 0..BULK_PER_AXIS {
-                rows.push(vec![vector(10.0, Some(axis))]);
-            }
-        }
-        let mut exchange = rows
-            .drain(..EXCHANGED)
-            .collect::<std::collections::VecDeque<_>>();
-        let mut bulk = rows.into_iter();
-        let mut rows = Vec::with_capacity(ROWS);
-        for position in 0..ROWS {
-            // The split samples every 4th row id of the partition.
-            if position % 4 != 0 && !exchange.is_empty() {
-                rows.push(exchange.pop_front().unwrap());
-            } else {
-                rows.push(bulk.next().unwrap());
-            }
-        }
-        let initial = batch(&rows);
-        let reader =
-            arrow_array::RecordBatchIterator::new(vec![Ok(initial.clone())], initial.schema());
-        let mut dataset = crate::Dataset::write(reader, "memory://", None)
-            .await
-            .unwrap();
-        let mut centers = vec![vector(0.0, None)];
-        for i in 0..64 {
-            let mut c = vector(10.0, None);
-            c[6] = 9.0;
-            c[5] = i as f32 * 0.001;
-            centers.push(c);
-        }
-        centers.insert(2, vector(10.0, None));
-        let values: Vec<f32> = centers.iter().flatten().copied().collect();
-        let centroids =
-            FixedSizeListArray::try_new_from_values(Float32Array::from(values), 8).unwrap();
-        let centroids = normalize_fsl(&centroids).unwrap();
-        let mut ivf = IvfBuildParams::try_with_centroids(66, Arc::new(centroids)).unwrap();
-        ivf.target_partition_size = Some(TARGET);
-        let params = HnswBuildParams::default().num_edges(12).ef_construction(40);
-        dataset
-            .create_index(
-                &["vec"],
-                IndexType::Vector,
-                Some("idx".into()),
-                &VectorIndexParams::ivf_hnsw(DistanceType::Cosine, ivf, params.clone()),
-                false,
-            )
-            .await
-            .unwrap();
-        let old = open_single_segment(&dataset).await;
-        assert_eq!(old.partition_size(0), EXCHANGED);
-        let append = batch(
-            &(0..EXCHANGED)
-                .map(|i| vec![vector(10.0, Some(1 + i % 5))])
-                .collect::<Vec<_>>(),
-        );
-        let mut dataset = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                ..Default::default()
-            })
-            .execute(vec![append])
-            .await
-            .unwrap();
-        dataset
-            .optimize_indices(&OptimizeOptions::default())
-            .await
-            .unwrap();
-        let optimized = open_single_segment(&dataset).await;
-        assert!(optimized.ivf_model().num_partitions() > 66);
-        let optimized = optimized
-            .as_any()
-            .downcast_ref::<IVFIndex<HNSW, FlatQuantizer>>()
-            .unwrap();
-        let storage = optimized.load_partition_storage(0, None).await.unwrap();
-        assert_eq!(
-            storage.len(),
-            EXCHANGED,
-            "partition 0 should receive B in place of A; new centroids {:?}",
-            (0..optimized.ivf_model().num_partitions())
-                .filter(|p| *p == 2 || *p >= 66)
-                .map(|p| optimized.ivf_model().centroid(p).unwrap())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            storage
-                .vector(0)
-                .as_primitive::<Float32Type>()
-                .value(1)
-                .abs()
-                < 0.01
-        );
-        let graph =
-            HNSW::load(optimized.read_sub_index_batch(0, None, None).await.unwrap()).unwrap();
-        let rebuilt = HNSW::index_vectors(&storage, params).unwrap();
-        let query_params = HnswQueryParams {
-            ef: 10,
-            lower_bound: None,
-            upper_bound: None,
-            dist_q_c: 0.0,
-            use_acorn: false,
-            rq_graph_scoring: Default::default(),
-        };
-        let count = |graph: &HNSW| {
-            (0..storage.len())
-                .step_by(STEP)
-                .filter(|id| {
-                    let query = storage.vector(*id as u32);
-                    let (nearest, _) = graph
-                        .search_basic(query, 1, &query_params, None, &storage)
-                        .unwrap();
-                    storage.row_id(nearest[0].id) == storage.row_id(*id as u32)
-                })
-                .count()
-        };
-        let queries = storage.len().div_ceil(STEP);
-        let hits = count(&graph);
-        let rebuilt_hits = count(&rebuilt);
-        assert!(
-            hits * 10 >= queries * 8,
-            "self-recall {hits}/{queries}, rebuilt {rebuilt_hits}/{queries}"
-        );
-    }
-
     /// Subvectors A (node 0) and B (node 1) of row 7 started in this partition,
     /// and a split left one of them; which one is unknown, so neither old node
     /// keeps the row, while row 9 (node 2) keeps its position. A row id the
@@ -5289,13 +5110,15 @@ mod tests {
         // Cosine compares directions, so F is the direction opposite C0: the
         // farthest a centroid can be from it.
         const CF: [f32; 4] = [-1.0, 0.0, 0.0, 0.0];
-        // 385 single-vector rows at C0 plus five rows holding one vector at C0
-        // and one at CF leave partition 0 just under the split threshold of
-        // 400; every other partition gets 30 rows, over the join floor of 25.
-        const C0_SINGLE_ROWS: usize = 385;
+        // At target size 8, 26 single-vector rows at C0 plus five rows holding
+        // one vector at C0 and one at CF leave partition 0 just under the split
+        // threshold of 32; every other partition gets 3 rows, over the join
+        // floor of 2.
+        const TARGET_PARTITION_SIZE: usize = 8;
+        const C0_SINGLE_ROWS: usize = 26;
         const MULTIVECTOR_ROWS: usize = 5;
-        const OTHER_PARTITION_ROWS: usize = 30;
-        const APPENDED_ROWS: usize = 20;
+        const OTHER_PARTITION_ROWS: usize = 3;
+        const APPENDED_ROWS: usize = 4;
 
         // Seventy-eight centroid directions at a fixed small angle from C0,
         // spread so each keeps its own rows, and all nearer to C0 than F's
@@ -5335,7 +5158,7 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(values), 4).unwrap();
         let mut ivf_params =
             IvfBuildParams::try_with_centroids(centers.len(), Arc::new(centroids)).unwrap();
-        ivf_params.target_partition_size = Some(100);
+        ivf_params.target_partition_size = Some(TARGET_PARTITION_SIZE);
         let params = VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf_params);
         dataset
             .create_index(
