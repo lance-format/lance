@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -872,16 +872,30 @@ impl FilteredRowIdsToPrefilter {
 }
 
 impl FilteredRowIdsToPrefilter {
+    /// The domain a filtered scan with `schema` identifies its rows in, and
+    /// so the domain [`Self::load`] tags its mask with.
+    pub(crate) fn domain(schema: &Schema) -> Result<MaskDomain> {
+        if schema.column_with_name(ROW_ADDR).is_some() {
+            Ok(MaskDomain::RowAddress)
+        } else if schema.column_with_name(ROW_ID).is_some() {
+            Ok(MaskDomain::RowId)
+        } else {
+            Err(Error::internal(format!(
+                "prefilter input schema has neither a {ROW_ADDR} nor a {ROW_ID} column: {schema:?}"
+            )))
+        }
+    }
+
     pub(crate) async fn load(mut self) -> Result<DomainMask> {
         let metrics = self.metrics.as_ref();
         let _load_timer = metrics.map(|m| m.load_time.timer());
         if let Some(metrics) = metrics {
             metrics.loads.add(1);
         }
-        let (column, domain) = if self.stream.schema().column_with_name(ROW_ADDR).is_some() {
-            (ROW_ADDR, MaskDomain::RowAddress)
-        } else {
-            (ROW_ID, MaskDomain::RowId)
+        let domain = Self::domain(&self.stream.schema())?;
+        let column = match domain {
+            MaskDomain::RowAddress => ROW_ADDR,
+            MaskDomain::RowId => ROW_ID,
         };
         let mut allow_list = RowAddrTreeMap::new();
         loop {

@@ -19,7 +19,7 @@ use datafusion::{
 };
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
 use futures::{StreamExt, TryStreamExt};
-use lance_core::{Error, ROW_ADDR, utils::address::RowAddress};
+use lance_core::{Error, utils::address::RowAddress};
 use lance_select::{
     IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
 };
@@ -272,12 +272,17 @@ impl ExecutionPlan for PrefilterUnionExec {
             .transpose()?;
         // A `missing` child that emits row ids forces the scalar mask to join
         // it in that domain. Otherwise nothing here needs row ids, and the mask
-        // stays in the address domain the scalar index produced it in.
-        let missing_emits_row_ids = self
+        // stays in the address domain the scalar index produced it in. The
+        // child's domain comes from the same rule its loader tags the mask
+        // with, so the two cannot disagree.
+        let missing_domain = self
             .missing
             .as_ref()
-            .is_some_and(|child| child.schema().column_with_name(ROW_ADDR).is_none());
-        let domain = if missing_emits_row_ids || !self.dataset.manifest().uses_stable_row_ids() {
+            .map(|child| FilteredRowIdsToPrefilter::domain(&child.schema()))
+            .transpose()?;
+        let domain = if missing_domain == Some(MaskDomain::RowId)
+            || !self.dataset.manifest().uses_stable_row_ids()
+        {
             MaskDomain::RowId
         } else {
             MaskDomain::RowAddress
@@ -339,8 +344,8 @@ impl ExecutionPlan for PrefilterUnionExec {
             };
             let missing_future = async {
                 match missing {
-                    // Its identifiers are in `domain`: the domain was chosen
-                    // from the column this child projects.
+                    // Its identifiers are in `domain`, or, without stable
+                    // row ids, are addresses equal to their row ids.
                     Some(stream) => FilteredRowIdsToPrefilter::new(stream)
                         .with_metrics(&metrics, 0)
                         .load()
@@ -388,7 +393,7 @@ mod tests {
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
-    use lance_core::ROW_ID;
+    use lance_core::{ROW_ADDR, ROW_ID};
     use lance_datagen::{array, gen_batch};
     use rstest::rstest;
 
@@ -512,12 +517,12 @@ mod tests {
             [0, 1].into_iter().collect(),
             format,
         );
+        // The union reads its domain from the child's schema, so a child
+        // without an identity column is rejected before anything runs.
         let error = invalid
             .execute(0, Arc::new(TaskContext::default()))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap_err();
+            .err()
+            .expect("a missing child without an identity column must be rejected");
         assert!(matches!(error, DataFusionError::External(_)));
         assert!(
             error
