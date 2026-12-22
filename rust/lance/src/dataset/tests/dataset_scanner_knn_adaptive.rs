@@ -1358,7 +1358,9 @@ async fn test_knn_adaptive_fewer_than_k_match_skips_null_vectors(
 /// An index build also leaves out a row whose vector it cannot score: one with
 /// a `NaN` element, or an all-zero vector under cosine, which has no
 /// direction. Probing never reaches such a row either, so the fewer-than-k
-/// shortcut must leave it out, as a flat search does.
+/// shortcut must leave it out, as a flat search does. A cosine build keeps a
+/// nonzero vector with a null element (normalizing reads it as zero, as flat
+/// search does), so the shortcut must keep that row.
 #[rstest]
 #[tokio::test]
 async fn test_knn_adaptive_fewer_than_k_match_skips_unindexable_vectors(
@@ -1381,9 +1383,15 @@ async fn test_knn_adaptive_fewer_than_k_match_skips_unindexable_vectors(
             vector[0] = f32::NAN;
         }
     }
-    let vectors =
-        FixedSizeListArray::try_new_from_values(Float32Array::from(values), ADAPTIVE_DIM as i32)
-            .unwrap();
+    // Under cosine, row 2 has a null first element and stays indexable.
+    let null_element = (metric == MetricType::Cosine).then_some(2 * ADAPTIVE_DIM);
+    let values = Float32Array::from_iter(
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (Some(i) != null_element).then_some(*value)),
+    );
+    let vectors = FixedSizeListArray::try_new_from_values(values, ADAPTIVE_DIM as i32).unwrap();
     let rows = RecordBatch::try_from_iter([
         (
             "i",
