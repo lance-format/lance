@@ -37,6 +37,7 @@ pub(in crate::storage) struct DynamicOpenDalStore {
     normalize_config: NormalizeConfigFn,
     build_store: BuildStoreFn,
     protected_keys: Vec<&'static str>,
+    fallback_option: Option<(&'static [&'static str], String)>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
     is_directory_view: bool,
 }
@@ -65,6 +66,7 @@ impl DynamicOpenDalStore {
             normalize_config,
             build_store,
             protected_keys: Vec::new(),
+            fallback_option: None,
             cache: Arc::new(RwLock::new(None)),
             is_directory_view: false,
         }
@@ -83,6 +85,18 @@ impl DynamicOpenDalStore {
         self
     }
 
+    /// Set `spellings[0]` to `value` after merging when no option uses any of
+    /// `spellings`, in any case. The value then never outranks an option the
+    /// provider returns under another spelling.
+    pub(in crate::storage) fn with_fallback_option(
+        mut self,
+        spellings: &'static [&'static str],
+        value: Option<String>,
+    ) -> Self {
+        self.fallback_option = value.map(|value| (spellings, value));
+        self
+    }
+
     fn merge_options(
         &self,
         mut dynamic_options: HashMap<String, String>,
@@ -92,6 +106,15 @@ impl DynamicOpenDalStore {
         }
         let mut merged = self.base_options.as_ref().clone();
         merged.extend(dynamic_options);
+        if let Some((spellings, value)) = &self.fallback_option
+            && !merged.keys().any(|key| {
+                spellings
+                    .iter()
+                    .any(|spelling| key.eq_ignore_ascii_case(spelling))
+            })
+        {
+            merged.insert(spellings[0].to_string(), value.clone());
+        }
         merged
     }
 

@@ -877,6 +877,63 @@ async fn scattered_take_matches_arrow(#[case] version: ConcreteFileVersion, #[ca
 }
 
 #[tokio::test]
+async fn test_v2_0_dictionary_nulls_stay_in_indices() {
+    // 2.0 files store null rows as a null dictionary value. Reads must return them as
+    // null indices over the written values: pandas cannot convert null categories.
+    let values = StringArray::from(vec!["a", "b"]);
+    let keys = Int8Array::from(vec![Some(0), Some(1), None, Some(0), None]);
+    let dictionary = DictionaryArray::<Int8Type>::new(keys, Arc::new(values.clone()));
+    let batch =
+        RecordBatch::try_from_iter([("c", Arc::new(dictionary.clone()) as ArrayRef)]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        ConcreteFileVersion::V2_0,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+
+    let scanned = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            1024,
+            16,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let take = UInt32Array::from(vec![1, 2, 4]);
+    let tasks = reader
+        .read_tasks(
+            ReadBatchParams::Indices(take.clone()),
+            1024,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let taken = collect_read_tasks(tasks, 1).await;
+    let expected_take = arrow_select::take::take(&dictionary, &take, None).unwrap();
+
+    for (read, expected) in [
+        (&scanned, &dictionary as &dyn Array),
+        (&taken, expected_take.as_ref()),
+    ] {
+        assert_eq!(read.len(), 1);
+        let column = read[0].column(0);
+        assert_eq!(column.as_ref(), expected);
+        let column = column.as_dictionary::<Int8Type>();
+        assert_eq!(column.values().as_ref(), &values as &dyn Array);
+        assert_eq!(column.keys().nulls(), expected.logical_nulls().as_ref());
+    }
+}
+
+#[tokio::test]
 async fn test_integer_bitpacking_file_selection_accounts_for_levels() {
     // The 19 values span 44 bits. With no levels, the Flat and FOR chunk data
     // both round up to 192 bytes. With definition levels, Flat needs 256

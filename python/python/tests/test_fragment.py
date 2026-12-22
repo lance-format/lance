@@ -322,6 +322,52 @@ def test_write_fragment_two_phases(tmp_path: Path):
     )
 
 
+def _reordered(ds):
+    return pa.table({"b": [70, 80], "a": [7, 8]})
+
+
+def _earlier_column_dropped(ds):
+    ds.drop_columns(["a"])
+    ds.add_columns({"c": "b * 10"})
+    return pa.table({"b": [7, 8], "c": [70, 80]})
+
+
+def _column_cast(ds):
+    ds.alter_columns({"path": "a", "data_type": pa.int32()})
+    return pa.table({"a": pa.array([7, 8], pa.int32()), "b": [70, 80]})
+
+
+def _column_subset(ds):
+    return pa.table({"b": [70, 80]})
+
+
+@pytest.mark.parametrize(
+    "evolve", [_reordered, _earlier_column_dropped, _column_cast, _column_subset]
+)
+@pytest.mark.parametrize("non_reusable_field_ids", [False, True])
+def test_overwrite_with_fragments_staged_in_default_mode(
+    tmp_path: Path, evolve, non_reusable_field_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3], "b": [4, 5, 6]}),
+        tmp_path,
+        enable_non_reusable_field_ids=non_reusable_field_ids,
+    )
+    data = evolve(ds)
+
+    fragments = [
+        FragmentMetadata.from_json(json.dumps(fragment.to_json()))
+        for row in range(data.num_rows)
+        for fragment in write_fragments(
+            data.slice(row, 1), tmp_path, schema=data.schema
+        )
+    ]
+    ds = LanceDataset.commit(tmp_path, LanceOperation.Overwrite(data.schema, fragments))
+
+    ds.validate()
+    assert ds.to_table() == data
+
+
 def test_write_legacy_fragment(tmp_path: Path):
     tab = pa.table({"a": range(1024)})
     frag = LanceFragment.create(tmp_path, tab, data_storage_version="legacy")
