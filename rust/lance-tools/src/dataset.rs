@@ -10,11 +10,11 @@ use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::write::CommitBuilder;
-use lance_core::storage::path::Path;
 use lance_core::{Error, Result};
 use lance_file::reader::FileReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 
 use crate::cli::{

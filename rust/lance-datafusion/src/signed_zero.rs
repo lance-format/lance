@@ -1292,6 +1292,8 @@ mod tests {
     #[case::array_has("array_has(values, 0.0)")]
     #[case::is_not_distinct_from("value IS NOT DISTINCT FROM 0.0")]
     #[case::is_distinct_from("value IS DISTINCT FROM 0.0")]
+    #[case::simple_case("CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'")]
+    #[case::searched_case("CASE WHEN value = 0.0 THEN TRUE END")]
     fn optimizing_twice_changes_nothing(#[case] filter: &str) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("value", DataType::Float64, true),
@@ -1354,6 +1356,19 @@ mod tests {
     #[case::negative_nan_lt_nan("-CAST('NaN' AS DOUBLE) < CAST('NaN' AS DOUBLE)", false)]
     #[case::negative_nan_gt_eq_nan("-CAST('NaN' AS DOUBLE) >= CAST('NaN' AS DOUBLE)", true)]
     #[case::negative_nan_gt_finite("-CAST('NaN' AS DOUBLE) > 1.0", true)]
+    // A simple CASE is lowered to an equality per WHEN, so it folds the same way.
+    #[case::simple_case_folded_zero(
+        "CASE (-1.0 * 0.0) WHEN (1.0 - 1.0) THEN TRUE ELSE FALSE END",
+        true
+    )]
+    #[case::simple_case_folded_zero_swapped(
+        "CASE (1.0 - 1.0) WHEN (-1.0 * 0.0) THEN TRUE ELSE FALSE END",
+        true
+    )]
+    #[case::searched_case_folded_lt(
+        "CASE WHEN (-1.0 * 0.0) < (1.0 - 1.0) THEN TRUE ELSE FALSE END",
+        false
+    )]
     fn folded_constant_comparisons_use_ieee_semantics(
         #[case] filter: &str,
         #[case] expected: bool,

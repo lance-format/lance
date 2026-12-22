@@ -10,87 +10,202 @@ increments the shared major version number.
 - **Shared package versions (`1.0.0` and later)**: Following `0.39`, Lance adopted strict [semantic versioning](../community/release.md#release-versioning) starting at `1.0.0`. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the [GitHub Releases](https://github.com/lance-format/lance/releases) for full changelogs).
 - **On-disk format versions (`2.0`, `2.1`, `2.2`, `2.3`)**: Package release versions are independent of the dataset `data_storage_version`. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See [Choosing a data file version](read_and_write.md#choosing-a-data-file-version) for format compatibility details.
 
+## Unreleased
+
+* The `simple` and `code` full-text tokenizers now keep Unicode combining marks
+  inside words. If your indexed text contains such marks, rebuild each affected
+  partitioned index after upgrading. Index optimization retains the old word
+  fragments, so searches can miss older rows until the rebuild. For example,
+  searching for `नमस्ते` now looks for one term where an older index stored two.
+  Historical unpartitioned indices continue to use their original word boundaries.
+  Use any one of the SDKs below with the original column, index name, and options.
+
+    === "Python"
+
+        ```python
+        dataset.create_scalar_index(
+            column, "INVERTED", name=index_name, replace=True, **original_options
+        )
+        ```
+
+    === "Rust"
+
+        ```rust
+        use lance::index::DatasetIndexExt;
+        use lance_index::IndexType;
+
+        dataset
+            .create_index_builder(&[column], IndexType::Inverted, &original_params)
+            .name(index_name.to_owned())
+            .replace(true)
+            .await?;
+        ```
+
+    === "Java"
+
+        ```java
+        import java.util.List;
+        import org.lance.index.IndexOptions;
+        import org.lance.index.IndexType;
+
+        dataset.createIndex(
+            IndexOptions.builder(List.of(column), IndexType.INVERTED, originalIndexParams)
+                .withIndexName(indexName)
+                .replace(true)
+                .build());
+        ```
+
+* With `analyzer="code"` and `split_identifiers=True`, full-text search now
+  finds `__init__` by its subword `init`. Rebuild existing indices that use
+  identifier splitting after upgrading so searches for `init` include older
+  rows. If the index also uses `preserve_original=False`, even a query for
+  `__init__` can miss older rows until the rebuild. With the default
+  `preserve_original=True`, the original spelling still matches. Call
+  `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  with the original options. Indices with the default `split_identifiers=False`
+  need no rebuild. See [Maintain full-text indexes](full_text_search.md#maintain-full-text-indexes).
+
+* The code analyzer also keeps plural acronyms together when splitting
+  identifiers. A query for `user_ids` now matches `userIDs`, and both `URL`
+  and `URLs` match `parseURLs`. It also keeps `IPv` together in `IPv6Address`.
+  Rebuild existing code indices with `split_identifiers=True` and the same
+  options as above. With either value of `preserve_original`, AND and phrase
+  queries can miss older rows until the rebuild because their stored subwords
+  and positions differ.
+
+* If a code index uses `index_operators=True`, rebuild it after upgrading.
+  The analyzer now splits operators that start with an angle bracket, such as
+  `>>`, `>=`, and `<-`, and recognizes `?.`, `..`, `..=`, and `...`. Searches for
+  affected terms can miss older rows until the rebuild. For example, a
+  phrase query for `Vec<i32>` can miss older rows containing `Vec<Vec<i32>>`.
+  Update readers before rebuilding so they generate the same terms as the
+  index. Call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  with the original options. Incremental optimization keeps existing postings.
+
+* With `analyzer="code"` and `split_identifiers=True`, a search for
+  `variable` now matches `日本語Variable`. Numeric splitting also recognizes
+  Unicode numbers, so an ASCII phrase query for `utf8` matches `ｕｔｆ８` with
+  the default ASCII folding. If your data contains affected identifiers,
+  upgrade readers and fully rebuild the index with its original options.
+  Until then, AND and phrase queries can miss older rows even when
+  `preserve_original=True`. Follow the rebuild examples above.
+
+* Full-text dataset searches previously treated Python's `fuzziness=None` and
+  Java's `Optional.empty()` as exact matching. These values now choose the
+  edit distance for each analyzed term based on its length. To keep exact
+  matching, pass `fuzziness=0` to Python's `MatchQuery` or `Optional.of(0)`
+  to Java's `FullTextQuery.match`. Omitting the fuzziness argument in either
+  language also selects exact matching. See
+  [Boolean and fuzzy queries](full_text_search.md#boolean-and-fuzzy-queries).
+
 ## Unreleased: Rust Storage API
 
-The Rust storage API is now owned by Lance. This is a source-level breaking
-change with no compatibility aliases; it does not change the on-disk format.
+This is a source-level breaking change with no deprecated aliases. Update
+imports and call sites together. Dataset files, URI schemes, storage option
+keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
 
-| Previous API | Replacement |
+| Previous name | New name |
 | --- | --- |
-| `lance_io::object_store` | `lance_io::storage` |
+| `lance_io::object_store` | [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/) |
 | `ObjectStore` | `Storage` |
+| `ObjectStoreExt` | `StorageExt` |
 | `ObjectStoreParams` | `StorageParams` |
 | `ObjectStoreProvider` | `StorageProvider` |
 | `ObjectStoreRegistry` | `StorageRegistry` |
+| `ObjectStoreRegistryStats` | `StorageRegistryStats` |
 | `WrappingObjectStore` | `BackendWrapper` |
-| `object_store_wrapper` / chained wrappers | `StorageParams::backend_wrappers`, in application order |
+| `calculate_object_store_prefix` | `calculate_storage_prefix` |
+| `calculate_object_store_prefix_for_match` | `calculate_storage_prefix_for_match` |
+| `ReadParams::store_options` | `ReadParams::store_params` (matches `WriteParams::store_params`) |
+| `Dataset::object_store`, `Dataset::with_object_store` | `Dataset::storage`, `Dataset::with_storage` |
+| `DatasetBuilder::build_object_store` | `DatasetBuilder::build_storage` |
+| `TableView::storage()` | `TableView::table_storage()` (returns `TableStorage`) |
+| `TableView::object_store(base_id)` | `TableView::storage(base_id)` (returns an `Arc<Storage>` on success) |
+| `with_object_store_wrappers` | `with_backend_wrappers` |
+| `OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION` | `STORAGE_CACHE_PRUNE_THRESHOLD_OPTION` |
 
-### Opening and extending storage
+All fallible `Storage` methods now return `lance_io::storage::Result<T>`.
+Listing and removal streams yield that result for each item. Match
+`storage::Error` before converting it to `lance_core::Error` if you need
+to distinguish invalid paths, permission failures, or write conflicts.
+Conversion preserves `NotFound` and maps other storage errors to `IO`.
 
-Open a configured handle with `Storage::from_uri` or
-`Storage::from_uri_and_params`. `Storage::local()` and `Storage::memory()` remain
-available for built-in stores. The old direct-backend constructors, backend
-injection through params, and deprecated dataset `with_object_store` entry
-points have been removed.
+Custom providers implement `StorageProvider::new_backend` and return a
+`BackendConfig` containing a `StorageBackend`. Wrap this backend with
+`BackendWrapper` or adapt an existing Arrow store as described in the
+[Rust storage API](object_store.md#rust-storage-api).
 
-Custom integrations implement `StorageProvider::new_backend`, return a
-`BackendConfig`, and register their provider in a `StorageRegistry`. Supply that
-registry through the dataset session, or pass it to
-`Storage::from_uri_and_params`. The registry owns handle construction and installs
-tracing, metrics, caller wrappers, and per-binding IO tracking. Providers should
-return an uninstrumented backend, retaining their authorization scope, endpoint,
-credential refresh, and cache identity.
+### Refreshing AWS credentials
 
-`Storage::inner` is private. Replace direct calls with `Storage` methods for
-reads, writes, metadata, listing, deletion, and conditional publication. Use
-`BackendWrapper` for middleware; migrate its implementation to Lance's
-`StorageBackend`. Use the getters for `store_prefix`,
-`use_constant_size_upload_parts`, and `list_is_lexically_ordered`; providers set
-these policies through their configuration instead of mutating a live handle.
+Replace `DatasetBuilder::with_aws_credentials_provider` with
+`DatasetBuilder::with_storage_options_provider`. If you previously set
+`ObjectStoreParams::aws_credentials` or called `ObjectStoreParams::with_aws_credentials`,
+set `StorageParams::storage_options_accessor` to
+`Some(Arc::new(StorageOptionsAccessor::with_provider(provider)))`.
 
-### Backend operations and value types
+Have the provider fetch a fresh session on each call. Return the expiration
+as a decimal Unix timestamp in milliseconds so Lance can refresh the session
+before it expires. In this example, `fetch_session` is your credential service
+and `role` identifies the credential scope for caching.
 
-Import `Path`, request options, metadata, payloads, and storage errors from
-`lance_io::storage`, rather than the third-party `object_store` crate.
-`StorageBackend` requires eleven operations, including `list_paginated`.
-Multipart implementations use Lance's `MultipartUpload`. Atomic conditional
-operations must remain atomic or return `NotSupported`.
+```rust
+use std::{collections::HashMap, sync::Arc};
+use lance::dataset::builder::DatasetBuilder;
+use lance_io::storage::StorageOptionsProvider;
 
-The separate `PaginatedBackend` and wrapper `wrap_paginated` method are removed.
-Implement pagination on the backend so it passes through the same policies and
-instrumentation as other IO. Return `NotSupported` if pagination cannot be
-provided; `Storage` falls back to the wrapped ordinary listing. Other errors
-propagate. Unsupported native operations are normalized to `NotSupported`; do
-not match the removed `NotImplemented` variant.
+#[derive(Debug)]
+struct Credentials { role: String }
 
-Adapt an existing third-party backend once, at the provider boundary, with
-`storage::backend::object_store::from_object_store` (or
-`from_object_store_with_pagination`). Convert native errors there with
-`from_error`. There is no reverse adapter and no implicit conversion between
-`object_store::Error` and `lance_core::Error`.
+#[async_trait::async_trait]
+impl StorageOptionsProvider for Credentials {
+    fn provider_id(&self) -> String {
+        self.role.clone()
+    }
 
-### Options, HTTP clients, and local access
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        let session = fetch_session(&self.role).await?;
+        Ok(Some(HashMap::from([
+            ("aws_access_key_id".into(), session.access_key_id),
+            ("aws_secret_access_key".into(), session.secret_access_key),
+            ("aws_session_token".into(), session.session_token),
+            ("expires_at_millis".into(), session.expires_at_millis.to_string()),
+        ])))
+    }
+}
 
-Use `StorageOptionsAccessor` with static options or a `StorageOptionsProvider`
-for renewable options. Credential providers must use distinct IDs for distinct
-authorization scopes. `StorageParams` no longer accepts third-party credential
-or HTTP client types. Use Lance's `storage::transport::HttpClientWrapper` for HTTP
-customization. The public `StorageOptions::client_options()` accessor is removed;
-pass timeout, proxy, and TLS settings as storage options instead.
+let provider = Arc::new(Credentials { role: "reader".into() });
+let dataset = DatasetBuilder::from_uri("s3://bucket/table.lance")
+    .with_storage_options_provider(provider)
+    .load().await?;
+```
 
-`BackendConfig` declares local directory semantics, remote IO, and single-request
-copy limits. A local scheme or `is_local` declaration does not grant host
-filesystem access. Native access remains restricted to the built-in file provider.
-Backend wrappers intercept object IO, including pagination. They do not disable
-provider-owned native directory maintenance: canonicalization, hidden staging-file
-cleanup, recursive directory deletion, and empty-directory cleanup retain the
-provider's local root mapping. Installing a wrapper still disables direct local
-file reads and writes, so those operations go through the wrapped backend.
-A backend wrapper alone does not define a local IO sandbox; custom integrations
-must establish their storage scope through the provider.
+### Python provider wheels
 
-See [Object Store Configuration](object_store.md) and the Rust API examples for
-provider registration and storage options.
+Use `lance.StorageRegistry` in place of `lance.ObjectStoreRegistry`. The
+extension classes are now `_StorageRegistry` and `_StorageProvider`.
+External wheels using `_StorageProvider.from_capsule` must name their Rust
+trait-object capsule `lance_storage_provider.v<version>`, where `<version>`
+is the exact Lance Cargo package version exposed as `lance.__version__`.
+A mismatched name raises `ValueError`. Both wheels must still use identical
+Rust toolchains, source, features, and dependency versions. The experimental
+C ABI v1 protocol retains `__lance_object_store_provider__()` and
+`lance_object_store_provider_abi_v1`.
+
+## 15.0.0
+
+* `DirectoryNamespace` and `RestNamespace` `create_table_version`,
+  `describe_table_version`, and `batch_delete_table_versions` now always return the
+  corresponding `lance_namespace` response model. In v14, a dict request returned a
+  dict; the same dict request is still accepted, but the return type is now a model.
+  Read fields through attributes (`response.version.version`,
+  `response.version.manifest_path`, and `response.deleted_count` for
+  `batch_delete_table_versions`), or call `model_dump()` when a dict is needed.
+
+    ```python
+    described = namespace.describe_table_version({"id": table_id, "version": 1})
+    manifest_path = described.version.manifest_path
+    assert described.version.version == 1
+    ```
 
 ## 11.0.0
 

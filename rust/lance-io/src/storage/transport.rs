@@ -76,7 +76,7 @@ pub trait HttpClient: std::fmt::Debug + Send + Sync + 'static {
 
 /// Decorates or replaces each configured HTTP client opened by a cloud provider.
 ///
-/// Reuse one `Arc` in [`StorageParams`](super::StorageParams) to share cached stores.
+/// Reuse one `Arc` across store parameters to share cached stores.
 /// A replacement client owns its transport settings; a decorator retains those
 /// of the supplied client. Neither should add retries already owned by the provider.
 ///
@@ -97,7 +97,7 @@ pub trait HttpClientWrapper: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// Preserve the native transport and its options when no customization is requested.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Option<Arc<dyn HttpClientWrapper>>);
 
 impl Transport {

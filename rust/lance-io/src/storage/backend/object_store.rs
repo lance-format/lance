@@ -9,6 +9,7 @@ mod conversions;
 use ::object_store::ObjectStore as OSObjectStore;
 pub use conversions::from_error;
 use conversions::to_error;
+#[allow(dead_code)]
 pub(crate) use conversions::to_path;
 use std::sync::Arc;
 
@@ -212,6 +213,7 @@ impl MultipartUpload for NativeUpload {
 }
 
 /// Adapt an upload opened by a provider-specific native client.
+#[allow(dead_code)]
 pub(crate) fn from_multipart(
     upload: Box<dyn ::object_store::MultipartUpload>,
 ) -> Box<dyn MultipartUpload> {

@@ -43,7 +43,7 @@ use lance_core::error::Result;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use lance_core::storage::path::Path;
+use lance_io::storage::Path;
 
 use super::DataFile;
 use crate::format::pb;

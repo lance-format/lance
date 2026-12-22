@@ -3,7 +3,131 @@
 
 use super::super::posting_prewarm::ChunkPostingMode;
 use super::*;
+use crate::scalar::inverted::{
+    compound_search_with_base_scorer, compound_search_with_base_scorer_and_score_floor,
+};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+
+#[rstest::rstest]
+#[case::exact(1024, 0, true)]
+#[case::alignment_tail(1088, 0, true)]
+#[case::alignment_prefix(1088, 64, true)]
+#[case::oversized_tail(1152, 0, false)]
+#[case::rare_slice(16 * 1024, 512, false)]
+fn test_shared_positions_bound_retained_allocation_and_preserve_lifetime(
+    #[case] capacity: usize,
+    #[case] offset: i64,
+    #[case] shares_backing: bool,
+    #[values(false, true)] arrow_aligned: bool,
+) {
+    let data = (0..capacity).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let expected = data[offset as usize..offset as usize + 1024].to_vec();
+    let backing = if arrow_aligned {
+        Buffer::from(data.as_slice())
+    } else {
+        Buffer::from_vec(data)
+    };
+    assert_eq!(backing.capacity(), capacity);
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![offset, offset + 1024].into()),
+        backing,
+        None,
+    );
+    let address = values.value(0).as_ptr();
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0, 512], values);
+    assert_eq!(stream.bytes().as_ptr() == address, shares_backing);
+    let retained = if shares_backing { capacity } else { 1024 };
+    assert_eq!(stream.size(), retained + 2 * std::mem::size_of::<u32>());
+    assert_eq!(stream.block(0), &expected[..512]);
+    let clone = stream.clone();
+    drop(stream);
+    assert_eq!(clone.block(1), &expected[512..]);
+    // Allocation accounting is not part of position-stream value equality.
+    assert_eq!(
+        clone,
+        SharedPositionStream::new(
+            PositionStreamCodec::PackedDelta,
+            vec![0, 512],
+            bytes::Bytes::from(expected),
+        )
+    );
+}
+
+#[test]
+fn test_shared_positions_do_not_retain_an_aliased_owned_buffer() {
+    let backing = Buffer::from_vec(vec![7_u8; 1024]);
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        backing.clone(),
+        None,
+    );
+    let address = values.value(0).as_ptr();
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert_ne!(stream.bytes().as_ptr(), address);
+    assert_eq!(backing.strong_count(), 1);
+    assert_eq!(stream.block(0), &[7_u8; 1024]);
+}
+
+#[rstest::rstest]
+#[case::compact(1088, true)]
+#[case::oversized(4096, false)]
+fn test_shared_positions_reuse_uniquely_owned_io_bytes(
+    #[case] capacity: usize,
+    #[case] shares_backing: bool,
+) {
+    let mut data = Vec::with_capacity(capacity);
+    data.extend((0..1088).map(|i| (i % 251) as u8));
+    let expected = data[64..].to_vec();
+    let bytes = bytes::Bytes::from(data).slice(64..1088);
+    let buffer = lance_encoding::buffer::LanceBuffer::from_bytes(bytes, 1).into_buffer();
+    let pointer = buffer.as_ptr();
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        buffer,
+        None,
+    );
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert_eq!(stream.bytes().as_ptr() == pointer, shares_backing);
+    assert_eq!(stream.bytes(), expected);
+    assert_eq!(
+        stream.size(),
+        (if shares_backing { capacity } else { 1024 }) + std::mem::size_of::<u32>()
+    );
+}
+
+#[test]
+fn test_shared_positions_copy_external_owner_with_hidden_capacity() {
+    struct Owner(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    let parent = Arc::new((0..16 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let expected = parent[512..1536].to_vec();
+    let owner = Arc::downgrade(&parent);
+    let bytes = bytes::Bytes::from_owner(Owner(parent)).slice(512..1536);
+    let backing = lance_encoding::buffer::LanceBuffer::from_bytes(bytes, 1).into_buffer();
+    // Custom capacity is only the visible span, not its owner's allocation.
+    assert_eq!(backing.capacity(), 1024);
+    assert!(owner.upgrade().is_some());
+    let values = LargeBinaryArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0_i64, 1024].into()),
+        backing,
+        None,
+    );
+    let stream =
+        SharedPositionStream::from_arrow(PositionStreamCodec::PackedDelta, vec![0], values);
+    assert!(
+        owner.upgrade().is_none(),
+        "the hidden 16 KiB owner must be released"
+    );
+    assert_eq!(stream.size(), 1024 + std::mem::size_of::<u32>());
+    assert_eq!(stream.block(0), expected.as_slice());
+}
 
 #[rstest::rstest]
 #[case::zero_width(vec![2; 2048], 16 * 1024)]
@@ -899,6 +1023,115 @@ async fn test_build_search_uses_configured_posting_block_size() {
 }
 
 #[rstest::rstest]
+#[case::competitive_top_k(false)]
+#[case::initial_floor(true)]
+#[tokio::test]
+async fn quantized_impact_search_keeps_the_first_row_on_a_score_tie(#[case] initial_floor: bool) {
+    let doc_length = 3734;
+    let params = InvertedIndexParams::default()
+        .stem(false)
+        .block_size(256)
+        .unwrap();
+    let format = params.resolved_format_version();
+    let block_size = params.posting_block_size();
+    let tempdirs = [TempObjDir::default(), TempObjDir::default()];
+    let caches = [
+        LanceCache::with_capacity(4096),
+        LanceCache::with_capacity(4096),
+    ];
+    let mut indices = Vec::new();
+    // Search visits the segment with row 2000 first. The second segment's
+    // impact frontier retains 3734 and must bound row 1000 at frequency 3733.
+    for (partition_id, ((tempdir, cache), docs)) in (0u64..).zip(
+        tempdirs
+            .iter()
+            .zip(&caches)
+            .zip([&[(2000, 3733)][..], &[(1000, 3733), (1001, 3734)][..]]),
+    ) {
+        let store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            tempdir.as_ref().clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            partition_id,
+            false,
+            TokenSetFormat::default(),
+            format,
+            block_size,
+        );
+        builder.tokens.get_or_add("needle");
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            format.posting_tail_codec(),
+            block_size,
+        );
+        for (doc_id, &(row_id, freq)) in docs.iter().enumerate() {
+            posting.add(doc_id as u32, PositionRecorder::Count(freq));
+            builder.docs.append(row_id, doc_length);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(store.as_ref()).await.unwrap();
+        write_test_metadata(&store, vec![partition_id], params.clone()).await;
+        indices.push(InvertedIndex::load(store, None, cache).await.unwrap());
+    }
+
+    let query = FtsQuery::Match(MatchQuery::new("needle".into()).with_column(Some("text".into())));
+    let scorer = Arc::new(MemBM25Scorer::new(
+        3 * u64::from(doc_length),
+        3,
+        HashMap::from([("needle".into(), 3)]),
+    ));
+    let query_weight = scorer.query_weight("needle");
+    let winning_score = query_weight * scorer.doc_weight(3733, 3584);
+    let other_score = query_weight * scorer.doc_weight(3734, 3584);
+    assert!(winning_score > other_score);
+    let exhaustive = compound_search_with_base_scorer(
+        &indices,
+        &query,
+        &FtsSearchParams::new().with_limit(None),
+        Arc::new(NoFilter),
+        Arc::new(NoOpMetricsCollector),
+        scorer.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exhaustive,
+        (
+            vec![1000, 2000, 1001],
+            vec![winning_score, winning_score, other_score]
+        )
+    );
+
+    let top_one = FtsSearchParams::new().with_limit(Some(1));
+    let bounded = if initial_floor {
+        compound_search_with_base_scorer_and_score_floor(
+            &indices,
+            &query,
+            &top_one,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            scorer,
+            winning_score,
+        )
+        .await
+    } else {
+        compound_search_with_base_scorer(
+            &indices,
+            &query,
+            &top_one,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            scorer,
+        )
+        .await
+    }
+    .unwrap();
+    assert_eq!(bounded, (vec![1000], vec![winning_score]));
+}
+
+#[rstest::rstest]
 #[case::v1(InvertedListFormatVersion::V1, LEGACY_BLOCK_SIZE, 514, 7)]
 #[case::v2(InvertedListFormatVersion::V2, LEGACY_BLOCK_SIZE, 8, 4)]
 #[case::v3(InvertedListFormatVersion::V3, 256, 6, 4)]
@@ -1311,6 +1544,51 @@ async fn test_posting_builder_remap() {
             .zip(expected_entries.iter().map(|(_, freq, _)| freq))
             .all(|(a, b)| a == b)
     );
+}
+
+// Sparse gaps must shift document IDs without changing frequencies or positions.
+#[rstest::rstest]
+#[case::empty(Vec::new(), vec![1, 2])]
+#[case::no_deletions(vec![0, 17, 100_000], Vec::new())]
+#[case::all_deleted(vec![0, 17, 100_000], vec![0, 17, 100_000])]
+#[case::deletions_after(vec![0, 1, 2], vec![3, 4, 5])]
+#[case::long_prefix(vec![90_001, 99_999, 100_000], (0..90_000).collect())]
+#[case::large_gaps(vec![0, 100, 1000, 10_000, 99_999], (0..100_000).step_by(3).collect())]
+#[case::block_boundaries((0..800).collect(), (0..800).step_by(3).collect())]
+#[case::max_id(vec![0, 1, u32::MAX - 1, u32::MAX], vec![0, 9, u32::MAX])]
+fn test_posting_builder_remap_preserves_entries(
+    #[case] docs: Vec<u32>,
+    #[case] removed: Vec<u32>,
+    #[values(false, true)] with_positions: bool,
+    #[values(PostingTailCodec::Fixed32, PostingTailCodec::VarintDelta)] codec: PostingTailCodec,
+) {
+    let mut builder =
+        PostingListBuilder::new_with_posting_tail_codec_and_block_size(with_positions, codec, 256);
+    for (index, &doc) in docs.iter().enumerate() {
+        let count = (index % 4 + 1) as u32;
+        let positions = if with_positions {
+            PositionRecorder::Position((0..count).map(|i| i * 3 + 1).collect())
+        } else {
+            PositionRecorder::Count(count)
+        };
+        builder.add(doc, positions);
+    }
+    // Independent oracle: filter and count over the complete removal list.
+    let expected = builder
+        .iter()
+        .filter_map(|(doc, freq, positions)| {
+            if removed.contains(&doc) {
+                return None;
+            }
+            let shift = removed.iter().filter(|&&removed| removed < doc).count() as u32;
+            Some((doc - shift, freq, positions))
+        })
+        .collect::<Vec<_>>();
+    builder.remap(&removed);
+    assert_eq!(builder.iter().collect::<Vec<_>>(), expected);
+    assert_eq!(builder.posting_tail_codec, codec);
+    assert_eq!(builder.block_size_log2, 8);
+    assert_eq!(builder.has_positions(), with_positions);
 }
 
 /// Doc id gaps and frequencies that exercise one- to five-byte varints in the
@@ -1849,7 +2127,9 @@ async fn test_remap_to_empty_posting_list() {
         Arc::new(LanceCache::no_cache()),
     ));
 
-    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let source_format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), source_format);
 
     // index of docs:
     // 0: lance
@@ -1876,7 +2156,7 @@ async fn test_remap_to_empty_posting_list() {
     )
     .await
     .unwrap();
-    let mut builder = index.into_builder().await.unwrap();
+    let mut builder = index.into_builder_for_format(source_format).await.unwrap();
 
     let mapping = HashMap::from([(0, None), (2, Some(3))]);
     builder.remap(&RowAddrRemap::direct(mapping)).await.unwrap();
@@ -1891,6 +2171,12 @@ async fn test_remap_to_empty_posting_list() {
     assert_eq!(builder.docs.row_id(1), 3);
 
     builder.write(store.as_ref()).await.unwrap();
+
+    let posting_file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    assert_eq!(
+        parse_format_version_from_metadata(&posting_file.schema().metadata).unwrap(),
+        source_format
+    );
 
     // remap to delete all docs
     let mapping = HashMap::from([(1, None), (3, None)]);
@@ -2039,7 +2325,10 @@ async fn test_token_dictionary_keeps_loaded_token_ids(#[case] format: TokenSetFo
 #[test]
 fn test_token_dictionary_rejects_sparse_token_ids() {
     let mut tokens = TokenSet::default();
-    tokens.tokens = TokenMap::HashMap(HashMap::from([("a".to_owned(), 0), ("b".to_owned(), 5)]));
+    tokens.tokens = TokenBacking::Owned(TokenMap::HashMap(HashMap::from([
+        ("a".to_owned(), 0),
+        ("b".to_owned(), 5),
+    ])));
     let err = TokenDictionary::try_from_token_set(tokens).unwrap_err();
     assert!(err.to_string().contains("distinct ids below 2"), "{err}");
 }

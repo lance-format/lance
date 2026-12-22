@@ -47,9 +47,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use lance_core::storage::path::Path;
 use lance_core::{Error, Result};
 use lance_index::mem_wal::{ShardManifest, ShardStatus};
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::format::pb;
 use log::{info, warn};
@@ -461,7 +461,11 @@ impl ShardManifestStore {
 
         match serde_json::to_vec(&hint) {
             Ok(bytes) => {
-                if let Err(e) = self.storage.put_payload(&path, bytes.into()).await {
+                if let Err(e) = self
+                    .storage
+                    .put_payload(&path, Bytes::from(bytes).into())
+                    .await
+                {
                     warn!(
                         "Failed to write version hint for shard {}: {}",
                         self.shard_id, e
@@ -540,8 +544,7 @@ impl ShardManifestStore {
         let count = pruned.len();
         for path in pruned {
             match self.storage.delete(&path).await {
-                Ok(()) => {}
-                Err(error) if error.is_not_found() => {}
+                Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => {}
                 Err(e) => {
                     return Err(Error::io(format!(
                         "Failed to prune manifest version {path} for shard {}: {e}",
@@ -685,6 +688,26 @@ impl ShardManifestStore {
         // position can never show us.
         let current = self.refresh_latest().await?;
         Self::check_fenced_against(&current, local_epoch, self.shard_id)
+    }
+
+    /// Require positive evidence of epoch ownership before recovering a WAL append.
+    pub(super) async fn verify_writer_epoch(&self, local_epoch: u64) -> Result<()> {
+        let current = self.refresh_latest().await.map_err(|error| {
+            Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {}: {error}; reopen to replay",
+                self.shard_id
+            ))
+        })?;
+        Self::check_fenced_against(&current, local_epoch, self.shard_id)?;
+        let stored_epoch = current.map(|manifest| manifest.writer_epoch);
+        if stored_epoch != Some(local_epoch) {
+            return Err(Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {} from manifest epoch \
+                 {stored_epoch:?}; reopen to replay",
+                self.shard_id
+            )));
+        }
+        Ok(())
     }
 
     /// Check fencing against a pre-read manifest (avoids redundant read).
@@ -1393,7 +1416,7 @@ mod tests {
         );
         let mut proxied = store.clone();
         proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
-            |backend| Arc::new(ProxyBackend::new(backend, policy.clone())),
+            move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
         ));
         Arc::new(proxied)
     }
@@ -1612,8 +1635,9 @@ mod tests {
             }),
         );
         let mut proxied = (*store).clone();
+        let policy_for_wrap = policy.clone();
         proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
-            |backend| Arc::new(ProxyBackend::new(backend, policy.clone())),
+            move |inner| Arc::new(ProxyBackend::new(inner, policy_for_wrap.clone())),
         ));
         let ours = ShardManifestStore::new(Arc::new(proxied), &base_path, "", shard_id, 2);
 

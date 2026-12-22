@@ -8,7 +8,6 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use futures::{FutureExt, StreamExt};
-use lance_core::storage::path::Path;
 use lance_core::utils::{tempfile::TempDir, tokio::get_num_compute_intensive_cpus};
 use lance_datagen::ArrayGeneratorExt;
 use lance_encoding::decoder::{DecoderConfig, DecoderPlugins, FilterExpression};
@@ -19,6 +18,7 @@ use lance_file::{
     versions as file_versions,
     writer::FileWriterOptions,
 };
+use lance_io::storage::Path;
 use lance_io::{
     scheduler::{ScanScheduler, SchedulerConfig},
     storage::Storage,

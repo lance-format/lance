@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use lance_core::Result;
-use lance_core::storage::path::Path;
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use serde::{Deserialize, Serialize};
 

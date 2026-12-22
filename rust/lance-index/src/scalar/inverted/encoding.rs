@@ -5,10 +5,12 @@ use std::io::Write;
 
 use super::builder::BLOCK_SIZE;
 use super::index::{PositionStreamCodec, PostingTailCodec};
+use super::search_memory::reserve_vec;
 #[cfg(test)]
 use super::tokenizer::LEGACY_BLOCK_SIZE;
 use super::tokenizer::validate_block_size;
 use arrow::array::LargeBinaryBuilder;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_bitpacking::{BitPacker, BitPacker4x, BitPacker8x};
 use lance_core::{Error, Result};
 
@@ -189,31 +191,46 @@ fn u32_bits(value: u32) -> usize {
     (32 - value.leading_zeros()) as usize
 }
 
-#[inline]
-fn varint_u32_len(value: u32) -> usize {
-    u32_bits(value).max(1).div_ceil(7)
-}
-
 fn compress_pfor_block_with<P: BitPacker>(
     data: &[u32],
     buffer: &mut [u8],
     builder: &mut impl Write,
 ) -> Result<()> {
     debug_assert_eq!(data.len(), P::BLOCK_LEN);
-    let max_bits = data.iter().map(|&v| u32_bits(v)).max().unwrap_or(0);
+    // Build a 33-bucket bit-width histogram in a single pass instead of
+    // rescanning all 256 values for every candidate width.
+    let mut bit_hist = [0u16; 33];
+    let mut max_bits = 0usize;
+    for &value in data {
+        let bits = u32_bits(value);
+        bit_hist[bits] += 1;
+        if bits > max_bits {
+            max_bits = bits;
+        }
+    }
+
     let mut best_width = max_bits;
     let mut best_cost = P::BLOCK_LEN * max_bits / 8;
+    let mut exceptions = 0usize;
     for width in (0..max_bits).rev() {
-        let mut exceptions = 0usize;
-        let mut exception_bytes = 0usize;
-        for &value in data {
-            if u32_bits(value) > width {
-                exceptions += 1;
-                exception_bytes += 1 + varint_u32_len(value >> width);
-            }
-        }
+        exceptions += bit_hist[width + 1] as usize;
         if exceptions > PFOR_MAX_EXCEPTIONS {
             break;
+        }
+        // Compute exact varint exception bytes from the histogram of values
+        // with bit-width > width: a value with `b` bits shifted right by
+        // `width` has `b - width` bits, needing `ceil((b - width) / 7)` bytes.
+        let mut exception_bytes = exceptions; // 1 index byte per exception
+        for (b, &count) in bit_hist
+            .iter()
+            .enumerate()
+            .take(max_bits + 1)
+            .skip(width + 1)
+        {
+            if count > 0 {
+                let shifted_bits = b - width;
+                exception_bytes += (count as usize) * shifted_bits.div_ceil(7);
+            }
         }
         let cost = P::BLOCK_LEN * width / 8 + exception_bytes;
         if cost < best_cost {
@@ -228,13 +245,27 @@ fn compress_pfor_block_with<P: BitPacker>(
         (1u32 << best_width) - 1
     };
     let mut body = [0u32; MAX_POSTING_BLOCK_SIZE];
-    let mut exception_buf = Vec::new();
+    // At most PFOR_MAX_EXCEPTIONS entries, each 1 index byte + up to 5 varint bytes.
+    let mut exception_buf = [0u8; PFOR_MAX_EXCEPTIONS * 6];
+    let mut exception_len = 0usize;
     let mut exception_count = 0u8;
     for (index, &value) in data.iter().enumerate() {
         body[index] = value & mask;
         if u32_bits(value) > best_width {
-            exception_buf.push(index as u8);
-            encode_varint_u32(&mut exception_buf, value >> best_width);
+            exception_buf[exception_len] = index as u8;
+            exception_len += 1;
+            let mut v = value >> best_width;
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    exception_buf[exception_len] = byte;
+                    exception_len += 1;
+                    break;
+                }
+                exception_buf[exception_len] = byte | 0x80;
+                exception_len += 1;
+            }
             exception_count += 1;
         }
     }
@@ -242,30 +273,26 @@ fn compress_pfor_block_with<P: BitPacker>(
     let num_bytes = compressor.compress(&body[..P::BLOCK_LEN], buffer, best_width as u8);
     let _ = builder.write(&[best_width as u8, exception_count])?;
     let _ = builder.write(&buffer[..num_bytes])?;
-    let _ = builder.write(&exception_buf)?;
+    let _ = builder.write(&exception_buf[..exception_len])?;
     Ok(())
 }
 
-fn decompress_pfor_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_pfor_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let width = block[0];
     let exception_count = block[1] as usize;
     let compressor = P::new();
-    let num_bytes = compressor.decompress(&block[2..], buffer, width);
+    let num_bytes = compressor.decompress(&block[2..], out, width);
     let mut offset = 2 + num_bytes;
     for _ in 0..exception_count {
         let index = block[offset] as usize;
         offset += 1;
         let high = decode_varint_u32(block, &mut offset)
             .expect("pfor exception high bits should be a valid varint");
-        buffer[index] |= high << width;
+        out[index] |= high << width;
     }
-    res.extend_from_slice(buffer);
     offset
 }
 
@@ -446,6 +473,123 @@ impl PositionBlockBuilder {
 
     pub(super) fn size(&self) -> usize {
         self.encoded_bytes.capacity() + self.pending_deltas.capacity() * std::mem::size_of::<u32>()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.encoded_bytes.is_empty() && self.pending_deltas.is_empty()
+    }
+
+    pub(super) fn append_deltas(&mut self, deltas: &[u32]) -> Result<()> {
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                for &delta in deltas {
+                    encode_varint_u32(&mut self.encoded_bytes, delta);
+                }
+            }
+            PositionStreamCodec::PackedDelta => {
+                let mut rest = deltas;
+                let mut packed_buffer = [0u8; BLOCK_SIZE * 4 + 1];
+                if !self.pending_deltas.is_empty() {
+                    let need = BLOCK_SIZE - self.pending_deltas.len();
+                    if rest.len() < need {
+                        self.pending_deltas.extend_from_slice(rest);
+                        return Ok(());
+                    }
+                    self.pending_deltas.extend_from_slice(&rest[..need]);
+                    compress_block(
+                        self.pending_deltas.as_slice(),
+                        &mut packed_buffer,
+                        &mut self.encoded_bytes,
+                    )?;
+                    self.pending_deltas.clear();
+                    rest = &rest[need..];
+                }
+                while rest.len() >= BLOCK_SIZE {
+                    compress_block(
+                        &rest[..BLOCK_SIZE],
+                        &mut packed_buffer,
+                        &mut self.encoded_bytes,
+                    )?;
+                    rest = &rest[BLOCK_SIZE..];
+                }
+                if !rest.is_empty() {
+                    self.pending_deltas.extend_from_slice(rest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_from_builder(&mut self, other: Self) -> Result<()> {
+        if self.codec != other.codec {
+            return Err(Error::index(format!(
+                "cannot merge position streams with mismatched codecs: {:?} vs {:?}",
+                self.codec, other.codec
+            )));
+        }
+        if other.is_empty() {
+            return Ok(());
+        }
+        if self.is_empty() {
+            *self = other;
+            return Ok(());
+        }
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                self.encoded_bytes.extend_from_slice(&other.encoded_bytes);
+            }
+            PositionStreamCodec::PackedDelta => {
+                if self.pending_deltas.is_empty() {
+                    self.encoded_bytes.extend_from_slice(&other.encoded_bytes);
+                    self.pending_deltas = other.pending_deltas;
+                } else {
+                    if !other.encoded_bytes.is_empty() {
+                        let compressor = BitPacker4x::new();
+                        let mut offset = 0usize;
+                        let mut packed_values = [0u32; BLOCK_SIZE];
+                        while offset < other.encoded_bytes.len() {
+                            let (num_bits, payload, next_offset) =
+                                packed_position_group(&other.encoded_bytes, offset)?;
+                            let consumed =
+                                compressor.decompress(payload, &mut packed_values, num_bits);
+                            debug_assert_eq!(consumed, payload.len());
+                            offset = next_offset;
+                            self.append_deltas(&packed_values)?;
+                        }
+                    }
+                    self.append_deltas(&other.pending_deltas)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_deltas_into(&self, dst: &mut Vec<u32>) -> Result<()> {
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                let mut offset = 0usize;
+                while offset < self.encoded_bytes.len() {
+                    dst.push(decode_varint_u32(&self.encoded_bytes, &mut offset)?);
+                }
+            }
+            PositionStreamCodec::PackedDelta => {
+                if !self.encoded_bytes.is_empty() {
+                    let compressor = BitPacker4x::new();
+                    let mut offset = 0usize;
+                    let mut packed_values = [0u32; BLOCK_SIZE];
+                    while offset < self.encoded_bytes.len() {
+                        let (num_bits, payload, next_offset) =
+                            packed_position_group(&self.encoded_bytes, offset)?;
+                        let consumed = compressor.decompress(payload, &mut packed_values, num_bits);
+                        debug_assert_eq!(consumed, payload.len());
+                        offset = next_offset;
+                        dst.extend_from_slice(&packed_values);
+                    }
+                }
+                dst.extend_from_slice(&self.pending_deltas);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn append_doc_positions(&mut self, positions: &[u32]) -> Result<()> {
@@ -695,49 +839,140 @@ fn decode_position_stream_packed_block(
 
     let full_delta_blocks = total_positions / BLOCK_SIZE;
     let tail_len = total_positions % BLOCK_SIZE;
+    // Each full packed group is at least 1 byte (num_bits == 0 header) and each
+    // tail varint is at least 1 byte.
+    if full_delta_blocks + tail_len > src.len() {
+        return Err(Error::index(format!(
+            "position stream truncated: need at least {} bytes for {total_positions} positions, got {}",
+            full_delta_blocks + tail_len,
+            src.len()
+        )));
+    }
+
+    let orig_len = dst.len();
+    dst.reserve(total_positions);
 
     let compressor = BitPacker4x::new();
     let mut packed_offset = 0usize;
     let mut packed_values = [0u32; BLOCK_SIZE];
-    let mut deltas = Vec::with_capacity(total_positions);
+    let mut group_pos = BLOCK_SIZE;
+    let mut remaining_full = full_delta_blocks;
+    let mut remaining_tail = tail_len;
 
-    for _ in 0..full_delta_blocks {
-        let (num_bits, payload, next_offset) = packed_position_group(src, packed_offset)?;
-        let consumed = compressor.decompress(payload, &mut packed_values, num_bits);
-        debug_assert_eq!(consumed, payload.len());
-        packed_offset = next_offset;
-        deltas.extend_from_slice(&packed_values);
+    let result: Result<()> = (|| {
+        for &frequency in frequencies {
+            let mut previous = 0u32;
+            let mut remaining_doc = frequency as usize;
+            let mut is_first = true;
+            while remaining_doc > 0 {
+                if remaining_full > 0 {
+                    if group_pos == BLOCK_SIZE {
+                        let (num_bits, payload, next_offset) =
+                            packed_position_group(src, packed_offset)?;
+                        let consumed = compressor.decompress(payload, &mut packed_values, num_bits);
+                        debug_assert_eq!(consumed, payload.len());
+                        packed_offset = next_offset;
+                        group_pos = 0;
+                    }
+                    let take = remaining_doc.min(BLOCK_SIZE - group_pos);
+                    for &delta in &packed_values[group_pos..group_pos + take] {
+                        let position = if is_first {
+                            is_first = false;
+                            delta
+                        } else {
+                            previous.checked_add(delta).ok_or_else(|| {
+                                Error::index("position stream overflow while decoding".to_owned())
+                            })?
+                        };
+                        dst.push(position);
+                        previous = position;
+                    }
+                    group_pos += take;
+                    remaining_doc -= take;
+                    if group_pos == BLOCK_SIZE {
+                        remaining_full -= 1;
+                    }
+                } else {
+                    debug_assert!(remaining_tail >= remaining_doc);
+                    for _ in 0..remaining_doc {
+                        let delta = decode_varint_u32(src, &mut packed_offset)?;
+                        let position = if is_first {
+                            is_first = false;
+                            delta
+                        } else {
+                            previous.checked_add(delta).ok_or_else(|| {
+                                Error::index("position stream overflow while decoding".to_owned())
+                            })?
+                        };
+                        dst.push(position);
+                        previous = position;
+                    }
+                    remaining_tail -= remaining_doc;
+                    remaining_doc = 0;
+                }
+            }
+        }
+
+        if packed_offset != src.len() {
+            return Err(Error::index(format!(
+                "position stream has {} trailing bytes after decoding block",
+                src.len() - packed_offset
+            )));
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        dst.truncate(orig_len);
     }
+    result
+}
 
-    for _ in 0..tail_len {
-        deltas.push(decode_varint_u32(src, &mut packed_offset)?);
-    }
-
-    if packed_offset != src.len() {
-        return Err(Error::index(format!(
-            "position stream has {} trailing bytes after decoding block",
-            src.len() - packed_offset
-        )));
-    }
-
-    let mut delta_offset = 0usize;
-    for &frequency in frequencies {
-        let mut previous = 0u32;
-        for index in 0..frequency as usize {
-            let delta = deltas[delta_offset];
-            delta_offset += 1;
-            let position = if index == 0 {
-                delta
-            } else {
-                previous.checked_add(delta).ok_or_else(|| {
-                    Error::index("position stream overflow while decoding".to_owned())
-                })?
-            };
-            dst.push(position);
-            previous = position;
+pub(super) fn decode_position_stream_deltas_into(
+    src: &[u8],
+    total_positions: usize,
+    codec: PositionStreamCodec,
+    dst: &mut Vec<u32>,
+) -> Result<()> {
+    match codec {
+        PositionStreamCodec::VarintDocDelta => {
+            let mut offset = 0usize;
+            dst.reserve(total_positions);
+            for _ in 0..total_positions {
+                dst.push(decode_varint_u32(src, &mut offset)?);
+            }
+            if offset != src.len() {
+                return Err(Error::index(format!(
+                    "position stream has {} trailing bytes after decoding block",
+                    src.len() - offset
+                )));
+            }
+        }
+        PositionStreamCodec::PackedDelta => {
+            let full_delta_blocks = total_positions / BLOCK_SIZE;
+            let tail_len = total_positions % BLOCK_SIZE;
+            let compressor = BitPacker4x::new();
+            let mut packed_offset = 0usize;
+            let mut packed_values = [0u32; BLOCK_SIZE];
+            dst.reserve(total_positions);
+            for _ in 0..full_delta_blocks {
+                let (num_bits, payload, next_offset) = packed_position_group(src, packed_offset)?;
+                let consumed = compressor.decompress(payload, &mut packed_values, num_bits);
+                debug_assert_eq!(consumed, payload.len());
+                packed_offset = next_offset;
+                dst.extend_from_slice(&packed_values);
+            }
+            for _ in 0..tail_len {
+                dst.push(decode_varint_u32(src, &mut packed_offset)?);
+            }
+            if packed_offset != src.len() {
+                return Err(Error::index(format!(
+                    "position stream has {} trailing bytes after decoding block",
+                    src.len() - packed_offset
+                )));
+            }
         }
     }
-    debug_assert_eq!(delta_offset, deltas.len());
     Ok(())
 }
 
@@ -797,6 +1032,7 @@ pub(super) fn seek_packed_doc_positions(
     unpacked_group_idx: &mut Option<usize>,
     tail_cache: &mut Vec<u32>,
     dst: &mut Vec<u32>,
+    memory: Option<&MemoryReservation>,
 ) -> Result<()> {
     dst.clear();
     if delta_range.start > delta_range.end || delta_range.end > total_deltas {
@@ -818,6 +1054,9 @@ pub(super) fn seek_packed_doc_positions(
     } else {
         (delta_range.end - 1) / BLOCK_SIZE
     };
+    reserve_vec(dst, delta_range.len(), memory)?;
+    let additional_offsets = (last_needed_group + 1).saturating_sub(group_offsets.len());
+    reserve_vec(group_offsets, additional_offsets, memory)?;
     while group_offsets.len() <= last_needed_group {
         let last = *group_offsets
             .last()
@@ -874,6 +1113,7 @@ pub(super) fn seek_packed_doc_positions(
         let tail_len = total_deltas - packed_deltas_end;
         if tail_cache.len() != tail_len {
             tail_cache.clear();
+            reserve_vec(tail_cache, tail_len, memory)?;
             tail_cache.reserve(tail_len);
             let mut offset = *group_offsets.get(num_full_groups).ok_or_else(|| {
                 Error::index(format!(
@@ -989,23 +1229,29 @@ pub fn decompress_posting_list_with_tail_codec_and_block_size(
 }
 
 pub fn decompress_positions(compressed: &arrow::array::LargeBinaryArray) -> Vec<u32> {
-    let num_positions = read_num_positions(compressed);
-    let mut positions: Vec<u32> = Vec::with_capacity(num_positions as usize);
+    let mut positions = Vec::with_capacity(read_num_positions(compressed) as usize);
+    decompress_positions_into(compressed, &mut positions);
+    positions
+}
 
+pub(super) fn decompress_positions_into(
+    compressed: &arrow::array::LargeBinaryArray,
+    positions: &mut Vec<u32>,
+) {
+    positions.clear();
+    let num_positions = read_num_positions(compressed);
     let mut buffer = [0u32; BLOCK_SIZE];
     let num_blocks = num_positions as usize / BLOCK_SIZE;
     for compressed in compressed.iter().skip(1).take(num_blocks) {
         let compressed = compressed.unwrap();
-        decompress_sorted_block(compressed, &mut buffer, &mut positions);
+        decompress_sorted_block(compressed, &mut buffer, positions);
     }
 
     let remainder = num_positions as usize % BLOCK_SIZE;
     if remainder > 0 {
         let compressed_block = compressed.value(num_blocks + 1);
-        decompress_raw_remainder(compressed_block, remainder, &mut positions);
+        decompress_raw_remainder(compressed_block, remainder, positions);
     }
-
-    positions
 }
 
 pub fn read_num_positions(compressed: &arrow::array::LargeBinaryArray) -> u32 {
@@ -1023,48 +1269,51 @@ pub fn decompress_posting_block(
     decompress_posting_block_frequencies(block, frequency_offset, buffer, frequencies, block_size);
 }
 
-/// Decode only the document-id stream of a full posting block and return the
-/// byte offset at which the frequency stream starts.
-pub(super) fn decompress_posting_block_doc_ids(
+/// Decode only the document-id stream of a full posting block directly into
+/// `doc_ids` and return the byte offset at which the frequency stream starts.
+pub(super) fn decompress_posting_block_doc_ids_direct(
     block: &[u8],
-    buffer: &mut [u32],
     doc_ids: &mut Vec<u32>,
     block_size: usize,
 ) -> usize {
     debug_assert!(validate_block_size(block_size).is_ok());
-    debug_assert!(buffer.len() >= block_size);
     let prefix_len = posting_block_score_prefix_len(block_size);
     let payload = &block[prefix_len..];
     prefix_len
         + match block_size {
-            BitPacker4x::BLOCK_LEN => {
-                decompress_sorted_block_with::<BitPacker4x>(payload, buffer, doc_ids)
-            }
-            BitPacker8x::BLOCK_LEN => {
-                decompress_sorted_block_with::<BitPacker8x>(payload, buffer, doc_ids)
-            }
+            BitPacker4x::BLOCK_LEN => decompress_sorted_block_with::<BitPacker4x>(payload, doc_ids),
+            BitPacker8x::BLOCK_LEN => decompress_sorted_block_with::<BitPacker8x>(payload, doc_ids),
             _ => unreachable!("validated posting block size should be supported"),
         }
 }
 
-/// Decode the frequency stream of a full posting block from the offset
-/// returned by [`decompress_posting_block_doc_ids`].
-pub(super) fn decompress_posting_block_frequencies(
+/// Decode only the document-id stream of a full posting block and return the
+/// byte offset at which the frequency stream starts.
+pub(super) fn decompress_posting_block_doc_ids(
+    block: &[u8],
+    _buffer: &mut [u32],
+    doc_ids: &mut Vec<u32>,
+    block_size: usize,
+) -> usize {
+    decompress_posting_block_doc_ids_direct(block, doc_ids, block_size)
+}
+
+/// Decode the frequency stream of a full posting block directly into
+/// `frequencies` from the offset returned by [`decompress_posting_block_doc_ids_direct`].
+pub(super) fn decompress_posting_block_frequencies_direct(
     block: &[u8],
     frequency_offset: usize,
-    buffer: &mut [u32],
     frequencies: &mut Vec<u32>,
     block_size: usize,
 ) {
     debug_assert!(validate_block_size(block_size).is_ok());
-    debug_assert!(buffer.len() >= block_size);
     let frequency_block = &block[frequency_offset..];
     let num_bytes = match block_size {
         BitPacker4x::BLOCK_LEN => {
-            decompress_block_with::<BitPacker4x>(frequency_block, buffer, frequencies)
+            decompress_block_with::<BitPacker4x>(frequency_block, frequencies)
         }
         BitPacker8x::BLOCK_LEN => {
-            decompress_pfor_block_with::<BitPacker8x>(frequency_block, buffer, frequencies)
+            decompress_pfor_block_with::<BitPacker8x>(frequency_block, frequencies)
         }
         _ => unreachable!("validated posting block size should be supported"),
     };
@@ -1073,6 +1322,18 @@ pub(super) fn decompress_posting_block_frequencies(
         "posting block has {} trailing bytes after decoding",
         block.len().saturating_sub(frequency_offset + num_bytes)
     );
+}
+
+/// Decode the frequency stream of a full posting block from the offset
+/// returned by [`decompress_posting_block_doc_ids`].
+pub(super) fn decompress_posting_block_frequencies(
+    block: &[u8],
+    frequency_offset: usize,
+    _buffer: &mut [u32],
+    frequencies: &mut Vec<u32>,
+    block_size: usize,
+) {
+    decompress_posting_block_frequencies_direct(block, frequency_offset, frequencies, block_size)
 }
 
 pub fn decompress_posting_remainder(
@@ -1169,38 +1430,30 @@ pub fn decode_full_posting_block(
 
 pub fn decompress_sorted_block(
     block: &[u8],
-    buffer: &mut [u32; BLOCK_SIZE],
+    _buffer: &mut [u32; BLOCK_SIZE],
     res: &mut Vec<u32>,
 ) -> usize {
-    decompress_sorted_block_with::<BitPacker4x>(block, buffer, res)
+    decompress_sorted_block_with::<BitPacker4x>(block, res)
 }
 
-fn decompress_sorted_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_sorted_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let compressor = P::new();
     let initial = u32::from_le_bytes(block[0..4].try_into().unwrap());
     let num_bits = block[4];
-    let num_bytes = compressor.decompress_sorted(initial, &block[5..], buffer, num_bits);
-    res.extend_from_slice(&buffer[..]);
+    let num_bytes = compressor.decompress_sorted(initial, &block[5..], out, num_bits);
     5 + num_bytes
 }
 
-fn decompress_block_with<P: BitPacker>(
-    block: &[u8],
-    buffer: &mut [u32],
-    res: &mut Vec<u32>,
-) -> usize {
-    debug_assert!(buffer.len() >= P::BLOCK_LEN);
-    let buffer = &mut buffer[..P::BLOCK_LEN];
+fn decompress_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
+    let start = res.len();
+    res.resize(start + P::BLOCK_LEN, 0);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let compressor = P::new();
     let num_bits = block[0];
-    let num_bytes = compressor.decompress(&block[1..], buffer, num_bits);
-    res.extend_from_slice(&buffer[..]);
+    let num_bytes = compressor.decompress(&block[1..], out, num_bits);
     1 + num_bytes
 }
 
@@ -1530,6 +1783,7 @@ mod tests {
                     &mut unpacked_group_idx,
                     &mut tail_cache,
                     &mut scratch,
+                    None,
                 )?;
                 assert_eq!(
                     scratch,
@@ -1572,6 +1826,7 @@ mod tests {
                     &mut unpacked_group_idx,
                     &mut tail_cache,
                     &mut scratch,
+                    None,
                 )
                 .is_err()
             );
@@ -1619,5 +1874,211 @@ mod tests {
         )?;
         assert_eq!(incremental, batch);
         Ok(())
+    }
+
+    #[test]
+    fn test_packed_position_decode_shapes_and_edge_values() -> Result<()> {
+        let test_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            // Empty stream
+            (vec![], vec![]),
+            (vec![0, 0, 0], vec![]),
+            // Tail-only (< BLOCK_SIZE)
+            (vec![1], vec![42]),
+            (vec![2, 2, 3], vec![0, 5, 1, 1, 0, 3, 10]),
+            (vec![127], (0..127u32).map(|i| i * 3).collect()),
+            // Exact multiples of BLOCK_SIZE
+            (vec![128], vec![0; 128]),
+            (vec![128], (0..128u32).collect()),
+            (vec![128, 128], (0..256u32).map(|i| (i % 128) * 2).collect()),
+            // Zero frequencies interspersed across full block + tail
+            (
+                vec![0, 128, 0, 1, 0],
+                (0..129u32).map(|i| if i < 128 { i } else { 999 }).collect(),
+            ),
+            // Multi-block + tail with docs crossing block boundaries
+            (
+                vec![50, 100, 100, 50],
+                [50, 100, 100, 50]
+                    .into_iter()
+                    .flat_map(|f| (0..f).map(|i| i * 7))
+                    .collect(),
+            ),
+            // Max bit-width (32-bit delta in packed group)
+            (
+                vec![128],
+                (0..128u32)
+                    .map(|i| {
+                        if i == 0 {
+                            0
+                        } else if i == 1 {
+                            u32::MAX - 200
+                        } else {
+                            u32::MAX - 200 + (i - 1)
+                        }
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (frequencies, positions) in test_cases {
+            let mut encoded = Vec::new();
+            encode_position_stream_block_into(
+                &positions,
+                &frequencies,
+                PositionStreamCodec::PackedDelta,
+                &mut encoded,
+            )?;
+
+            // Verify decoding into empty Vec
+            let mut decoded = Vec::new();
+            decode_position_stream_block(
+                &encoded,
+                &frequencies,
+                PositionStreamCodec::PackedDelta,
+                &mut decoded,
+            )?;
+            assert_eq!(
+                decoded, positions,
+                "empty dst mismatch for freqs={frequencies:?}"
+            );
+
+            // Verify decoding into non-empty Vec preserves existing prefix
+            let prefix = vec![111u32, 222, 333];
+            let mut with_prefix = prefix.clone();
+            decode_position_stream_block(
+                &encoded,
+                &frequencies,
+                PositionStreamCodec::PackedDelta,
+                &mut with_prefix,
+            )?;
+            assert_eq!(&with_prefix[..prefix.len()], &prefix[..]);
+            assert_eq!(
+                &with_prefix[prefix.len()..],
+                &positions[..],
+                "prefix dst mismatch for freqs={frequencies:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_packed_position_decode_error_atomicity() {
+        let prefix = vec![10u32, 20, 30];
+
+        // 1. Trailing corrupt bytes on empty frequencies
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(&[0u8], &[], PositionStreamCodec::PackedDelta, &mut dst,)
+                .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 2. Truncated stream (frequencies require more elements than bytes available)
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &[0u8],
+                &[129],
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 3. Invalid num_bits (> 32)
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &[33u8; 2],
+                &[128],
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 4. Trailing corrupt byte after valid full block + tail
+        let freqs = vec![129u32];
+        let positions: Vec<u32> = (0..129).collect();
+        let mut encoded = Vec::new();
+        encode_position_stream_block_into(
+            &positions,
+            &freqs,
+            PositionStreamCodec::PackedDelta,
+            &mut encoded,
+        )
+        .unwrap();
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0x42);
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &with_trailing,
+                &freqs,
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 5. Truncated varint tail after valid full block
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &encoded[..encoded.len() - 1],
+                &freqs,
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 6. u32 prefix-sum overflow inside a full packed block
+        let compressor = BitPacker4x::new();
+        let mut deltas = [0u32; BLOCK_SIZE];
+        deltas[0] = u32::MAX;
+        deltas[1] = 1;
+        let mut buf = [0u8; BLOCK_SIZE * 4];
+        let num_bits = compressor.num_bits(&deltas);
+        let len = compressor.compress(&deltas, &mut buf, num_bits);
+        let mut overflow_stream = Vec::with_capacity(1 + len);
+        overflow_stream.push(num_bits);
+        overflow_stream.extend_from_slice(&buf[..len]);
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &overflow_stream,
+                &[BLOCK_SIZE as u32],
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
+
+        // 7. u32 prefix-sum overflow inside the varint tail (after valid full block)
+        let mut tail_overflow = Vec::new();
+        let zeros = [0u32; BLOCK_SIZE];
+        let num_bits = compressor.num_bits(&zeros);
+        let len = compressor.compress(&zeros, &mut buf, num_bits);
+        tail_overflow.push(num_bits);
+        tail_overflow.extend_from_slice(&buf[..len]);
+        encode_varint_u32(&mut tail_overflow, u32::MAX);
+        encode_varint_u32(&mut tail_overflow, 1);
+        let mut dst = prefix.clone();
+        assert!(
+            decode_position_stream_block(
+                &tail_overflow,
+                &[BLOCK_SIZE as u32, 2],
+                PositionStreamCodec::PackedDelta,
+                &mut dst,
+            )
+            .is_err()
+        );
+        assert_eq!(dst, prefix);
     }
 }

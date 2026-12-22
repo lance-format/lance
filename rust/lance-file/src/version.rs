@@ -299,7 +299,7 @@ fn unknown_version(value: impl Display) -> Error {
 mod tests {
     use std::str::FromStr;
 
-    use lance_core::storage::path::Path;
+    use lance_io::storage::Path;
     use lance_io::storage::Storage;
 
     use super::*;

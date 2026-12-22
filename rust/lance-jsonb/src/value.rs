@@ -225,16 +225,44 @@ impl Display for Value<'_> {
 
 impl<'a> Value<'a> {
     /// Serializes this value into JSONB bytes, appending to `buf`.
-    pub(crate) fn write_to_vec(&self, buf: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    ///
+    /// The value is too large for the format: a payload of 2^28 bytes or more,
+    /// or a container of 2^29 entries or more. `buf` then holds a partial
+    /// encoding, for the caller to discard.
+    pub(crate) fn write_to_vec(&self, buf: &mut Vec<u8>) -> crate::error::Result<()> {
         let mut encoder = Encoder::new(buf);
-        encoder.encode(self);
+        encoder.encode(self)
     }
 
     /// Serializes this value into JSONB bytes and returns the buffer.
+    ///
+    /// A value too large for the format cannot be encoded; this panics on it.
+    /// Use [`Self::try_to_vec`] to get it as an error.
+    ///
+    /// # Panics
+    ///
+    /// If the value holds a payload of 2^28 bytes or more, or a container of
+    /// 2^29 entries or more.
     pub fn to_vec(&self) -> Vec<u8> {
+        match self.try_to_vec() {
+            Ok(buf) => buf,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Serializes this value into JSONB bytes and returns the buffer.
+    ///
+    /// # Errors
+    ///
+    /// The value is too large for the format: a payload of 2^28 bytes or more,
+    /// or a container of 2^29 entries or more. Such a value cannot be stored
+    /// and is never written with a truncated length.
+    pub fn try_to_vec(&self) -> crate::error::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        self.write_to_vec(&mut buf);
-        buf
+        self.write_to_vec(&mut buf)?;
+        Ok(buf)
     }
 
     fn jsonb_item_type(&self) -> JsonbItemType {

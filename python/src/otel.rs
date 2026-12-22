@@ -46,6 +46,7 @@ use pyo3::prelude::*;
 const DEFAULT_BOUNDS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
+const MANIFEST_COMMIT_RETRIES: &str = "lance_manifest_commit_retries";
 
 /// The kind of a metric, mirroring the three `metrics` instrument types.
 #[derive(Clone, Copy)]
@@ -264,6 +265,12 @@ fn register_bounds() {
     for (name, values) in lance_core::memory::histogram_bounds() {
         bounds.insert((*name).to_string(), Arc::from(*values));
     }
+    bounds.insert(
+        MANIFEST_COMMIT_RETRIES.to_string(),
+        Arc::from([
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 16.0, 32.0, 64.0,
+        ]),
+    );
 }
 
 /// Describe every metric-emitting subsystem so the catalog is populated. Must
@@ -273,6 +280,12 @@ fn describe_all() {
     lance_io::storage::metrics::describe_metrics();
     lance_core::cache::describe_metrics();
     lance_core::memory::describe_metrics();
+    lance_io::spill::describe_metrics();
+    metrics::describe_histogram!(
+        MANIFEST_COMMIT_RETRIES,
+        Unit::Count,
+        "Manifest submissions after the first for each completed attached commit, by outcome"
+    );
 }
 
 enum MetricValue {
@@ -421,24 +434,112 @@ pub fn lance_metrics_catalog() -> Vec<PyMetricDescription> {
 
 /// A point-in-time snapshot of every recorded metric. Empty until the recorder
 /// is installed. The read is lock-free but walks every series and allocates, so
-/// it runs with the GIL released.
+/// it runs with the GIL released. `refresh_heap` controls whether the allocator
+/// statistics are refreshed or only previously recorded points are collected.
 #[pyfunction]
-pub fn snapshot_lance_metrics(py: Python<'_>) -> Vec<PyMetricPoint> {
+#[pyo3(signature = (refresh_heap = true))]
+pub fn snapshot_lance_metrics(py: Python<'_>, refresh_heap: bool) -> Vec<PyMetricPoint> {
     let Some(registry) = REGISTRY.get() else {
         return Vec::new();
     };
     let points = py.detach(|| {
         lance_core::cache::refresh_metrics();
-        lance_core::memory::refresh_metrics();
+        if refresh_heap {
+            lance_core::memory::refresh_metrics_with_heap(lance_core::memory::read_glibc_heap);
+        } else {
+            lance_core::memory::refresh_metrics();
+        }
         collect_points(registry)
     });
     points.into_iter().map(PyMetricPoint::from).collect()
 }
 
+/// Switch memory observation on or off; see `lance_core::memory::set_observation`.
+#[pyfunction]
+pub fn set_memory_observation(enabled: bool) {
+    lance_core::memory::set_observation(enabled);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_io::spill::{LocalSpillStore, SpillStore};
     use metrics::HistogramFn;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn scratch_traffic_is_exported() {
+        // The recorder is process-global; isolate it from every other bridge test.
+        if std::env::var_os("LANCE_SPILL_EXPORT_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "otel::tests::scratch_traffic_is_exported"])
+                .env("LANCE_SPILL_EXPORT_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let registry = Arc::new(Registry::new(LanceStorage));
+        assert!(
+            metrics::set_global_recorder(LanceRecorder {
+                registry: registry.clone()
+            })
+            .is_ok()
+        );
+        describe_all();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = LocalSpillStore::with_cap(6).unwrap();
+                let (mut writer, spill) = store.new_spill().await.unwrap();
+                writer.write_all(b"hello").await.unwrap();
+                writer.flush().await.unwrap();
+                let error = writer.write_all(b"xx").await.unwrap_err();
+                assert!(matches!(
+                    lance_core::Error::from(error),
+                    lance_core::Error::DiskCapExceeded { .. }
+                ));
+                writer.shutdown().await.unwrap();
+                drop(writer);
+                let reader = spill.reader().await.unwrap();
+                assert_eq!(reader.get_all().await.unwrap().as_ref(), b"hello");
+                assert_eq!(reader.get_all().await.unwrap().as_ref(), b"hello");
+                drop(reader);
+                drop(spill);
+                assert_eq!(store.metrics().snapshot().charged_bytes, 0);
+            });
+        let points = collect_points(&registry);
+        for (name, expected) in [
+            ("lance_spill_accepted_bytes_total", 5.0),
+            ("lance_spill_write_bytes_total", 5.0),
+            ("lance_spill_read_bytes_total", 10.0),
+            ("lance_spill_quota_failures_total", 1.0),
+            ("lance_spill_charged_bytes", 0.0),
+            ("lance_spill_live_files", 0.0),
+        ] {
+            let point = points.iter().find(|point| point.name == name).unwrap();
+            assert!(
+                matches!(point.value, MetricValue::Scalar(value) if value == expected),
+                "{name}"
+            );
+            assert!(point.attributes.is_empty());
+        }
+        let histograms: Vec<_> = points
+            .iter()
+            .filter(|point| point.name == "lance_spill_io_duration_seconds")
+            .collect();
+        assert_eq!(histograms.len(), 2);
+        for point in histograms {
+            assert_eq!(point.attributes.len(), 1);
+            assert!(matches!(
+                point.attributes["operation"].as_str(),
+                "read" | "write"
+            ));
+            assert!(matches!(point.value, MetricValue::Histogram { count, .. } if count > 0));
+        }
+    }
 
     fn bucket_count(buckets: &[(String, u64)], le: &str) -> u64 {
         buckets
@@ -650,6 +751,18 @@ mod tests {
         assert!(matches!(kind(os::METRIC_RETRYABLE), MetricKind::Counter));
         assert!(matches!(kind(os::METRIC_IN_FLIGHT), MetricKind::Gauge));
         assert!(matches!(kind(os::METRIC_DURATION), MetricKind::Histogram));
+        assert!(matches!(
+            kind("lance_spill_write_bytes_total"),
+            MetricKind::Counter
+        ));
+        assert!(matches!(
+            kind("lance_spill_charged_bytes"),
+            MetricKind::Gauge
+        ));
+        assert_eq!(
+            catalog["lance_spill_charged_bytes"].unit.as_deref(),
+            Some("B")
+        );
         assert!(matches!(kind(cache::METRIC_LOOKUPS), MetricKind::Counter));
         assert!(matches!(kind(cache::METRIC_LOADS), MetricKind::Counter));
         assert!(matches!(
@@ -666,6 +779,8 @@ mod tests {
             memory::METRIC_RSS_PEAK,
             memory::METRIC_CGROUP,
             memory::METRIC_CGROUP_LIMIT,
+            memory::METRIC_HEAP_IN_USE,
+            memory::METRIC_HEAP_FREE,
         ] {
             assert!(matches!(kind(gauge), MetricKind::Gauge), "{gauge}");
         }

@@ -37,7 +37,6 @@ pub struct DelayConfig {
 ///
 /// ```
 /// use std::{sync::Arc, time::Duration};
-/// use lance_io::storage::Storage;
 /// use lance_io::utils::testing::{DelayConfig, DelayedBackend};
 ///
 /// let backend = DelayedBackend::new(lance_io::storage::backend::object_store::from_object_store(Arc::new(object_store::memory::InMemory::new())), DelayConfig {

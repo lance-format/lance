@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::backend::MultipartUpload;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::storage::path::Path;
-use crate::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, StorageBackend,
-};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
+};
 use tokio::sync::RwLock;
 
 use crate::storage::StorageOptionsAccessor;
@@ -38,6 +38,7 @@ pub(in crate::storage) struct DynamicOpenDalStore {
     build_store: BuildStoreFn,
     protected_keys: Vec<&'static str>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
+    is_directory_view: bool,
 }
 
 impl fmt::Debug for DynamicOpenDalStore {
@@ -65,7 +66,13 @@ impl DynamicOpenDalStore {
             build_store,
             protected_keys: Vec::new(),
             cache: Arc::new(RwLock::new(None)),
+            is_directory_view: false,
         }
+    }
+
+    pub(in crate::storage) fn with_directory_view(mut self) -> Self {
+        self.is_directory_view = true;
+        self
     }
 
     pub(in crate::storage) fn with_protected_keys(
@@ -118,6 +125,34 @@ impl DynamicOpenDalStore {
         });
         Ok(store)
     }
+
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        let this = self.clone();
+        stream::once(async move {
+            this.current_store()
+                .await
+                .map_err(|e| this.map_store_error(e))
+        })
+        .map_ok(move |store| match offset.as_ref() {
+            Some(offset) => store.list_with_offset(prefix.as_ref(), offset),
+            None => store.list(prefix.as_ref()),
+        })
+        .try_flatten()
+        .boxed()
+    }
+
+    fn map_store_error(&self, error: lance_core::Error) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "DynamicOpenDalStore",
+            source: Box::new(error),
+        }
+    }
 }
 
 impl fmt::Display for DynamicOpenDalStore {
@@ -126,44 +161,17 @@ impl fmt::Display for DynamicOpenDalStore {
     }
 }
 
-#[async_trait::async_trait]
-impl StorageBackend for DynamicOpenDalStore {
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _options: crate::storage::PaginatedListOptions,
-    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
-        Err(crate::storage::Error::NotSupported {
-            source: "OpenDAL pagination is unavailable".into(),
-        })
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, crate::storage::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let offset = offset.clone();
-        let this = self.clone();
-        stream::once(async move {
-            this.current_store()
-                .await
-                .map_err(crate::storage::Error::from)
-        })
-        .map_ok(move |store| store.list_with_offset(prefix.as_ref(), &offset))
-        .try_flatten()
-        .boxed()
-    }
-
+#[lance_derive::async_trait]
+impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> crate::storage::Result<PutResult> {
+    ) -> object_store::Result<PutResult> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .put_opts(location, payload, opts)
             .await
     }
@@ -172,9 +180,10 @@ impl StorageBackend for DynamicOpenDalStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> crate::storage::Result<Box<dyn MultipartUpload>> {
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .put_multipart_opts(location, opts)
             .await
     }
@@ -183,9 +192,10 @@ impl StorageBackend for DynamicOpenDalStore {
         &self,
         location: &Path,
         options: GetOptions,
-    ) -> crate::storage::Result<GetResult> {
+    ) -> object_store::Result<GetResult> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .get_opts(location, options)
             .await
     }
@@ -194,52 +204,54 @@ impl StorageBackend for DynamicOpenDalStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> crate::storage::Result<Vec<Bytes>> {
+    ) -> object_store::Result<Vec<Bytes>> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .get_ranges(location, ranges)
             .await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, crate::storage::Result<Path>>,
-    ) -> BoxStream<'static, crate::storage::Result<Path>> {
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
         let this = self.clone();
+        let is_directory_view = self.is_directory_view;
         stream::once(async move {
             let store = this
                 .current_store()
                 .await
-                .map_err(crate::storage::Error::from)?;
-            Ok::<_, crate::storage::Error>((store, locations))
+                .map_err(|e| this.map_store_error(e))?;
+            Ok::<_, object_store::Error>((store, locations))
         })
-        .map_ok(|(store, locations)| store.delete_stream(locations))
+        .map_ok(move |(store, locations)| {
+            if is_directory_view {
+                store.directory_view().delete_stream(locations)
+            } else {
+                store.delete_stream(locations)
+            }
+        })
         .try_flatten()
         .boxed()
     }
 
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> BoxStream<'static, crate::storage::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let this = self.clone();
-        stream::once(async move {
-            this.current_store()
-                .await
-                .map_err(crate::storage::Error::from)
-        })
-        .map_ok(move |store| store.list(prefix.as_ref()))
-        .try_flatten()
-        .boxed()
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(prefix, None)
     }
 
-    async fn list_with_delimiter(
+    fn list_with_offset(
         &self,
         prefix: Option<&Path>,
-    ) -> crate::storage::Result<ListResult> {
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(prefix, Some(offset))
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .list_with_delimiter(prefix)
             .await
     }
@@ -249,8 +261,12 @@ impl StorageBackend for DynamicOpenDalStore {
         from: &Path,
         to: &Path,
         opts: CopyOptions,
-    ) -> crate::storage::Result<()> {
-        self.current_store().await?.copy_opts(from, to, opts).await
+    ) -> object_store::Result<()> {
+        self.current_store()
+            .await
+            .map_err(|e| self.map_store_error(e))?
+            .copy_opts(from, to, opts)
+            .await
     }
 
     async fn rename_opts(
@@ -258,9 +274,10 @@ impl StorageBackend for DynamicOpenDalStore {
         from: &Path,
         to: &Path,
         opts: RenameOptions,
-    ) -> crate::storage::Result<()> {
+    ) -> object_store::Result<()> {
         self.current_store()
-            .await?
+            .await
+            .map_err(|e| self.map_store_error(e))?
             .rename_opts(from, to, opts)
             .await
     }
@@ -268,19 +285,21 @@ impl StorageBackend for DynamicOpenDalStore {
 
 #[cfg(test)]
 mod tests {
+    use mock_instant::thread_local::MockClock;
     use std::collections::HashMap;
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
-    use async_trait::async_trait;
-
+    use lance_derive::async_trait;
+    use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 
     use super::*;
     use crate::storage::Storage;
-    use crate::storage::providers::opendal::finish_opendal_operator;
+    use crate::storage::providers::opendal::finish_opendal_store;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
     use crate::storage::{StorageOptions, StorageOptionsProvider};
 
@@ -289,29 +308,10 @@ mod tests {
         let operator = Operator::new(Memory::default()).map_err(|e| {
             lance_core::Error::invalid_input(format!("Failed to create memory operator: {e:?}"))
         })?;
-        Ok(OpendalStore::new(finish_opendal_operator(
+        Ok(finish_opendal_store(
             operator,
             storage_options.client_max_retries(),
-        )))
-    }
-
-    #[tokio::test]
-    async fn invalid_dynamic_configuration_keeps_core_io_boundary() {
-        let store = DynamicOpenDalStore::new(
-            "memory",
-            HashMap::new(),
-            Arc::new(StorageOptionsAccessor::with_static_options(HashMap::new())),
-            |_| Err(lance_core::Error::invalid_input("invalid endpoint")),
-            |_| panic!("invalid configuration must not build a backend"),
-        );
-        let error = (&store as &dyn StorageBackend)
-            .head(&Path::from("data"))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::storage::Error::Generic { .. }));
-        let error = lance_core::Error::from(error);
-        assert!(matches!(error, lance_core::Error::IO { .. }));
-        assert!(error.to_string().contains("invalid endpoint"));
+        ))
     }
 
     #[tokio::test]
@@ -343,10 +343,8 @@ mod tests {
         let dynamic = Arc::new(store);
         let (mut storage, _) = Storage::from_uri("memory://").await.unwrap();
         let storage_mut = Arc::get_mut(&mut storage).unwrap();
-        storage_mut.apply_wrapper(&crate::utils::testing::TestBackendWrapper::new(
-            |_backend| dynamic.clone(),
-        ));
-        (first.as_ref() as &dyn StorageBackend)
+        storage_mut.inner = crate::storage::backend::object_store::from_object_store(dynamic);
+        first
             .put(
                 &Path::from("dataset/file"),
                 Bytes::from_static(b"test").into(),
@@ -355,10 +353,8 @@ mod tests {
             .unwrap();
         storage.remove_dir_all("dataset").await.unwrap();
         assert!(matches!(
-            (first.as_ref() as &dyn StorageBackend)
-                .head(&Path::from("dataset/file"))
-                .await,
-            Err(crate::storage::Error::NotFound { .. })
+            first.head(&Path::from("dataset/file")).await,
+            Err(object_store::Error::NotFound { .. })
         ));
     }
 
@@ -440,5 +436,86 @@ mod tests {
         assert_eq!(merged.get("bucket").unwrap(), "url-bucket");
         assert_eq!(merged.get("root").unwrap(), "/");
         assert_eq!(merged.get("token").unwrap(), "provider-token");
+    }
+
+    #[derive(Debug, Default)]
+    struct InitiallyAbsentProvider {
+        calls: AtomicUsize,
+        available: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageOptionsProvider for InitiallyAbsentProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.available.load(Ordering::SeqCst).then(|| {
+                HashMap::from([
+                    ("token".into(), "shared".into()),
+                    ("base_7.token".into(), "seven".into()),
+                ])
+            }))
+        }
+
+        fn provider_id(&self) -> String {
+            "initially-absent".into()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::default_scope(None, "shared")]
+    #[case::numbered_scope(Some(7), "seven")]
+    #[tokio::test]
+    async fn operations_refresh_scoped_absence_without_repeated_provider_calls(
+        #[case] base_id: Option<u32>,
+        #[case] expected_token: &str,
+    ) {
+        MockClock::set_system_time(Duration::from_secs(100_000));
+        let provider = Arc::new(InitiallyAbsentProvider::default());
+        let parent = Arc::new(StorageOptionsAccessor::with_provider(provider.clone()));
+        assert!(parent.get_storage_options().await.unwrap().0.is_empty());
+        provider.available.store(true, Ordering::SeqCst);
+        MockClock::advance(Duration::from_secs(1));
+        MockClock::advance_system_time(Duration::from_secs(1));
+        let store = DynamicOpenDalStore::new(
+            "memory",
+            HashMap::new(),
+            parent.scoped_to_base(base_id),
+            |options| Ok(options.clone()),
+            build_memory_store,
+        );
+        let path = Path::from("file");
+        store
+            .put(&path, Bytes::from_static(b"before").into())
+            .await
+            .unwrap();
+        let before = store.current_store().await.unwrap();
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"before")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        MockClock::advance(Duration::from_secs(59));
+        MockClock::advance_system_time(Duration::from_secs(59));
+        store
+            .put(&path, Bytes::from_static(b"after").into())
+            .await
+            .unwrap();
+        let after = store.current_store().await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            store.cache.read().await.as_ref().unwrap().config["token"],
+            expected_token
+        );
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"after")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 }

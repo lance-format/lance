@@ -3,8 +3,23 @@
 
 use super::*;
 use crate::dataset::NewColumnTransform;
-use crate::dataset::optimize::execution::can_use_binary_copy;
-use arrow_array::{Decimal128Array, UInt64Array};
+use crate::dataset::transaction::TransactionBuilder;
+use crate::dataset::write::CommitBuilder;
+use crate::utils::test::FailingProxyStore;
+use arrow_array::{Decimal128Array, StringArray, UInt64Array};
+use arrow_ipc::reader::FileReader as IpcReader;
+use arrow_schema::Fields;
+use bytes::Bytes;
+use lance_file::reader::CachedFileMetadata;
+use lance_file::versions as file_versions;
+use lance_file::writer::FileWriterOptions;
+use lance_index::scalar::zonemap::ZoneMapSeedWriter;
+use lance_io::scheduler::FileScheduler;
+use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
+use lance_table::format::DataFile;
+use lance_table::format::index_seed::{IndexSeedWriter, SEED_META_KEY_PREFIX};
+use std::io::Cursor;
 
 const NON_LEGACY_VERSIONS: [LanceFileVersion; 4] = [
     LanceFileVersion::V2_0,
@@ -548,11 +563,18 @@ async fn do_test_binary_copy_with_defer_remap(version: LanceFileVersion) {
 #[case(LanceFileVersion::V2_2)]
 #[case(LanceFileVersion::V2_3)]
 #[tokio::test]
-async fn test_binary_copy_preserves_stable_row_ids(#[case] version: LanceFileVersion) {
-    Box::pin(do_binary_copy_preserves_stable_row_ids(version)).await;
+async fn test_binary_copy_preserves_stable_row_ids(
+    #[case] version: LanceFileVersion,
+    #[values(false, true)] row_addr_domain: bool,
+) {
+    Box::pin(do_binary_copy_preserves_stable_row_ids(
+        version,
+        row_addr_domain,
+    ))
+    .await;
 }
 
-async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
+async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion, row_addr_domain: bool) {
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
     let mut data_gen = BatchGenerator::new()
         .col(Box::new(
@@ -573,6 +595,15 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 4);
+    if row_addr_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+    }
 
     dataset
         .create_index(
@@ -646,28 +677,36 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
     };
     let _metrics = compact_files(&mut dataset, options, None).await.unwrap();
 
-    // The vector index is row-id-domain: stable row ids survive the rewrite
-    // on their own, so it follows its data for free and keeps its uuid. The
-    // scalar index defaults to BTree, which is address-domain under stable
-    // row ids and supports remap, so eager compaction remaps it in place (a
-    // new uuid, but full coverage of the live fragments).
+    // An address-domain index under stable row ids (BTree for the scalar
+    // one, and the vector one when the dataset opts in) supports remap, so
+    // eager compaction remaps it in place: a new uuid, but full coverage of
+    // the live fragments.
+    // Without the opt-in the vector index stays in the row-id domain: stable
+    // row ids survive the rewrite on their own, so it follows its data for
+    // free and keeps its uuid.
     let current_indices = index_by_name(&dataset).await;
-    assert_eq!(current_indices["vector"], indices["vector"]);
+    if row_addr_domain {
+        assert_ne!(current_indices["vector"], indices["vector"]);
+    } else {
+        assert_eq!(current_indices["vector"], indices["vector"]);
+    }
     assert_ne!(current_indices["scalar"], indices["scalar"]);
 
     let live_fragments: RoaringBitmap = dataset.fragments().iter().map(|f| f.id as u32).collect();
-    let scalar_index = dataset
-        .load_indices()
-        .await
-        .unwrap()
-        .iter()
-        .find(|index| index.name == "scalar")
-        .unwrap()
-        .clone();
-    assert_eq!(
-        scalar_index.effective_fragment_bitmap(&live_fragments),
-        Some(live_fragments)
-    );
+    let loaded = dataset.load_indices().await.unwrap();
+    let remapped: &[&str] = if row_addr_domain {
+        &["scalar", "vector"]
+    } else {
+        &["scalar"]
+    };
+    for &name in remapped {
+        let index = loaded.iter().find(|index| index.name == name).unwrap();
+        assert_eq!(
+            index.effective_fragment_bitmap(&live_fragments),
+            Some(live_fragments.clone()),
+            "{name} must still cover every live fragment"
+        );
+    }
 
     let after_vec_result = vector_query(&dataset).await;
     assert_eq!(before_vec_result, after_vec_result);
@@ -1641,106 +1680,423 @@ async fn test_binary_copy_splits_only_at_source_boundaries() {
     );
 }
 
-/// Hand-writes a data file with extra global buffers and appends it, then
-/// checks the gate: an unclaimed extra buffer or a `lance.seed.*` key whose
-/// payload is not a zone map seed must keep disqualifying binary copy.
-#[tokio::test]
-async fn test_binary_copy_gate_rejects_unrecognized_extra_buffers() {
-    use crate::dataset::transaction::{Operation, TransactionBuilder};
-    use crate::dataset::write::CommitBuilder;
-    use lance_file::versions as file_versions;
-    use lance_file::writer::FileWriterOptions;
-    use lance_table::format::DataFile;
+const SEED_FIXTURE_ROWS_PER_ZONE: u64 = 8192;
 
-    for (claim_key, expect_copyable) in [
-        (None, false),
-        (Some("lance.seed.val"), false),
-        (Some("lance.seed.ghost"), false),
-    ] {
-        let dataset = Dataset::write(
-            RecordBatchIterator::new([Ok(seed_test_batch(0, 10))], seed_test_schema()),
-            "memory://",
-            None,
+fn seed_fixture_batch(offset: i64, rows: usize) -> RecordBatch {
+    // Use distinct value ranges and enough encoded data to avoid whole-file reads.
+    let values = |start: i64| {
+        (0..rows as u64)
+            .map(|row| start + ((row.wrapping_mul(0x9e3779b97f4a7c15) >> 20) as i64))
+            .collect::<Vec<_>>()
+    };
+    arrow_array::record_batch!(
+        ("val", Int64, values(offset)),
+        ("other", Int64, values(offset + (1 << 45)))
+    )
+    .unwrap()
+}
+
+fn seed_fixture_buffer(batch: &RecordBatch, column: &str) -> Bytes {
+    let values = batch.column_by_name(column).unwrap();
+    let mut writer = ZoneMapSeedWriter::new(
+        column,
+        SEED_FIXTURE_ROWS_PER_ZONE,
+        values.data_type().clone(),
+    )
+    .unwrap();
+    writer.observe_batch(values).unwrap();
+    writer.finish().unwrap().unwrap()
+}
+
+async fn append_seed_fixture_file(
+    dataset: Dataset,
+    batch: &RecordBatch,
+    buffers: Vec<Bytes>,
+    locators: &[(&str, &str)],
+    rows_between_seeds: usize,
+) -> Dataset {
+    let version = dataset.manifest.data_storage_format.lance_file_format();
+    let schema = dataset.schema().clone();
+    let filename = format!("seed-fixture-{}.lance", dataset.manifest.version);
+    let path = dataset.data_dir().join(filename.as_str());
+    let store = &dataset.table_state.storage;
+    let mut writer = file_versions::create_writer(
+        version,
+        store.create(&path).await.unwrap(),
+        schema.clone(),
+        FileWriterOptions {
+            // Flush the small batch between seeds before writing the second buffer.
+            data_cache_bytes: (rows_between_seeds > 0).then_some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Place the seeds before the main page data so metadata tail reads do not cover them.
+    for (index, bytes) in buffers.into_iter().enumerate() {
+        if index == 1 && rows_between_seeds > 0 {
+            writer
+                .write_batch(&batch.slice(0, rows_between_seeds))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            writer.add_global_buffer(bytes).await.unwrap(),
+            index as u32 + 1
+        );
+    }
+    for (column, locator) in locators {
+        writer.add_schema_metadata(format!("{SEED_META_KEY_PREFIX}{column}"), *locator);
+    }
+    writer
+        .write_batch(&batch.slice(rows_between_seeds, batch.num_rows() - rows_between_seeds))
+        .await
+        .unwrap();
+    writer.finish().await.unwrap();
+
+    let (field_ids, column_indices) = file_versions::data_file_columns(version, &schema);
+    let mut file = DataFile::new_unstarted(filename, version);
+    file.fields = field_ids.into();
+    file.column_indices = column_indices.into();
+    file.file_size_bytes = CachedFileSize::new(store.size(&path).await.unwrap());
+    let mut fragment = Fragment::new(0);
+    fragment.files.push(file);
+    fragment.physical_rows = Some(batch.num_rows());
+    let transaction = TransactionBuilder::new(
+        dataset.manifest.version,
+        Operation::Append {
+            fragments: vec![fragment],
+        },
+    )
+    .build();
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(transaction)
+        .await
+        .unwrap()
+}
+
+enum SeedFixturePayload {
+    Absent,
+    InvalidIpc,
+    ShortSeed,
+}
+
+#[rstest]
+#[case::unclaimed(&[], SeedFixturePayload::InvalidIpc)]
+#[case::malformed(&[("val", "1")], SeedFixturePayload::InvalidIpc)]
+#[case::missing_buffer(&[("val", "1:8192")], SeedFixturePayload::Absent)]
+#[case::schema_buffer(&[("val", "0:8192")], SeedFixturePayload::InvalidIpc)]
+#[case::out_of_bounds(&[("val", "2:8192")], SeedFixturePayload::InvalidIpc)]
+#[case::duplicate_claim(&[("val", "1:8192"), ("other", "1:8192")], SeedFixturePayload::InvalidIpc)]
+#[case::unknown_column(&[("ghost", "1:8192")], SeedFixturePayload::InvalidIpc)]
+#[case::invalid_ipc(&[("val", "1:8192")], SeedFixturePayload::InvalidIpc)]
+#[case::wrong_row_coverage(&[("val", "1:8192")], SeedFixturePayload::ShortSeed)]
+#[tokio::test]
+async fn test_binary_copy_gate_rejects_invalid_seeds(
+    #[case] locators: &[(&str, &str)],
+    #[case] payload: SeedFixturePayload,
+) {
+    let batch = seed_fixture_batch(0, 10);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let batch = seed_fixture_batch(10, 10);
+    let buffers = match payload {
+        SeedFixturePayload::Absent => vec![],
+        SeedFixturePayload::InvalidIpc => vec![Bytes::from_static(b"not a zone map seed")],
+        SeedFixturePayload::ShortSeed => vec![seed_fixture_buffer(&batch.slice(0, 9), "val")],
+    };
+    let mut dataset = append_seed_fixture_file(dataset, &batch, buffers, locators, 0).await;
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let mut options = CompactionOptions {
+        target_rows_per_fragment: 1_000_000,
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        ..Default::default()
+    };
+    assert!(!can_use_binary_copy(&dataset, &options, &dataset.manifest.fragments).await);
+    let version = dataset.manifest.version;
+    let error = compact_files(&mut dataset, options.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("binary copy"), "{error}");
+    assert_eq!(dataset.manifest.version, version);
+
+    options.compaction_mode = Some(CompactionMode::TryBinaryCopy);
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+}
+
+async fn open_seed_fixture_file(
+    dataset: &Dataset,
+    file: &DataFile,
+) -> (FileScheduler, CachedFileMetadata) {
+    let store = &dataset.table_state.storage;
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+    let scheduler = scheduler
+        .open_file(
+            &dataset.data_dir().join(file.path.as_str()),
+            &file.file_size_bytes,
         )
         .await
         .unwrap();
-        let version = dataset.manifest.data_storage_format.lance_file_format();
-        let schema = dataset.schema().clone();
+    let metadata = LFReader::read_all_metadata(&scheduler).await.unwrap();
+    (scheduler, metadata)
+}
 
-        // A second data file with one extra global buffer that is not a seed.
-        let filename = "doctored.lance".to_string();
-        let path = dataset
-            .base
-            .clone()
-            .join(crate::dataset::DATA_DIR)
-            .join(filename.as_str());
-        let object_writer = dataset.storage.create(&path).await.unwrap();
-        let mut writer = file_versions::create_writer(
-            version,
-            object_writer,
-            schema.clone(),
-            FileWriterOptions::default(),
-        )
-        .unwrap();
-        writer.write_batch(&seed_test_batch(10, 10)).await.unwrap();
-        let buf_index = writer
-            .add_global_buffer(bytes::Bytes::from_static(b"not a zone map seed"))
-            .await
-            .unwrap();
-        if let Some(key) = claim_key {
-            writer.add_schema_metadata(key, format!("{}", buf_index));
-        }
-        writer.finish().await.unwrap();
-
-        let mut fragment = Fragment::new(0);
-        let (field_ids, column_indices) = file_versions::data_file_columns(version, &schema);
-        let mut data_file = DataFile::new_unstarted(filename, version);
-        data_file.fields = field_ids.into();
-        data_file.column_indices = column_indices.into();
-        fragment.files.push(data_file);
-        fragment.physical_rows = Some(10);
-        let transaction = TransactionBuilder::new(
-            dataset.manifest.version,
-            Operation::Append {
-                fragments: vec![fragment],
-            },
-        )
-        .build();
-        let mut dataset = CommitBuilder::new(Arc::new(dataset))
-            .execute(transaction)
-            .await
-            .unwrap();
-
-        let options = CompactionOptions {
-            target_rows_per_fragment: 1_000_000,
-            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+#[tokio::test]
+async fn test_binary_copy_rejects_zero_rows_per_zone_before_seed_read() {
+    let dir = TempStrDir::default();
+    let slash = if dir.as_str().starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    let uri = format!("file-object-store://{slash}{}", dir.as_str());
+    let batch = seed_fixture_batch(0, 8192);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let dataset = append_seed_fixture_file(
+        dataset,
+        &batch,
+        vec![seed_fixture_buffer(&batch, "val")],
+        &[("val", "1:0")],
+        0,
+    )
+    .await;
+
+    let store = &dataset.table_state.storage;
+    let file = &dataset.fragments()[1].files[0];
+    let (_, meta) = open_seed_fixture_file(&dataset, file).await;
+    let buffer = &meta.file_buffers[1];
+    let seed_range = buffer.position..buffer.position + buffer.size;
+    assert!(seed_range.end + store.block_size() as u64 <= meta.file_size());
+    let path = dataset.data_dir().join(file.path.as_str());
+    let options = CompactionOptions {
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        ..Default::default()
+    };
+
+    store.io_stats_incremental();
+    assert!(!can_use_binary_copy(&dataset, &options, &dataset.manifest.fragments).await);
+    let stats = store.io_stats_incremental();
+    assert!(
+        !stats.requests.iter().any(|request| {
+            request.path == path
+                && request.method == "get_opts"
+                && request.range.as_ref().is_none_or(|range| {
+                    range.start < seed_range.end && seed_range.start < range.end
+                })
+        }),
+        "seed interval {seed_range:?} was fetched from {path}: {stats}"
+    );
+}
+
+#[rstest]
+#[case::adjacent(0)]
+#[case::separated_by_page_data(64)]
+#[tokio::test]
+async fn test_binary_copy_batches_seed_reads(#[case] rows_between_seeds: usize) {
+    let dir = TempStrDir::default();
+    let slash = if dir.as_str().starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    let uri = format!("file-object-store://{slash}{}", dir.as_str());
+    let batches = [
+        seed_fixture_batch(0, 8192),
+        seed_fixture_batch(1 << 46, 8192),
+    ];
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([], batches[0].schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_VERSION_KEY, "1")])
+        .await
+        .unwrap();
+    for batch in &batches {
+        dataset = append_seed_fixture_file(
+            dataset,
+            batch,
+            vec![
+                seed_fixture_buffer(batch, "other"),
+                seed_fixture_buffer(batch, "val"),
+            ],
+            &[("val", "2:8192"), ("other", "1:8192")],
+            rows_between_seeds,
+        )
+        .await;
+    }
+
+    let store = dataset.table_state.storage.clone();
+    let source_version = dataset.manifest.version;
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let mut sources = Vec::with_capacity(batches.len());
+    for fragment in dataset.fragments().iter() {
+        let file = &fragment.files[0];
+        let (_, meta) = open_seed_fixture_file(&dataset, file).await;
+        assert!(meta.file_size() > store.block_size() as u64);
+        let first = &meta.file_buffers[1];
+        let second = &meta.file_buffers[2];
+        let first_range = first.position..first.position + first.size;
+        let second_range = second.position..second.position + second.size;
+        let gap = second_range.start - first_range.end;
+        let padding = lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT - 1;
+        assert!(gap < store.block_size() as u64);
+        assert_eq!(gap <= padding, rows_between_seeds == 0);
+        let ranges = if rows_between_seeds == 0 {
+            [Some(first_range.start..second_range.end), None]
+        } else {
+            [Some(first_range), Some(second_range)]
         };
+        sources.push((dataset.data_dir().join(file.path.as_str()), ranges));
+    }
+
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1_000_000,
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        num_threads: Some(1),
+        ..Default::default()
+    };
+    store.io_stats_incremental();
+    let metrics = compact_files(&mut dataset, options.clone(), None)
+        .await
+        .unwrap();
+    let stats = store.io_stats_incremental();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+
+    let mut second_seed_read = None;
+    for (path, ranges) in &sources {
+        let reads = stats
+            .requests
+            .iter()
+            .filter(|read| read.path == *path && matches!(read.method, "get_opts" | "head"));
+        for range in ranges.iter().flatten() {
+            let matching = reads
+                .clone()
+                .enumerate()
+                .filter_map(|(index, read)| (read.range.as_ref() == Some(range)).then_some(index))
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 2, "seed range {range:?} in {path}: {stats}");
+            if rows_between_seeds == 0 {
+                let covering_reads = reads
+                    .clone()
+                    .filter(|read| {
+                        read.range.as_ref().is_some_and(|actual| {
+                            actual.start < range.end && range.start < actual.end
+                        })
+                    })
+                    .count();
+                assert_eq!(
+                    covering_reads, 2,
+                    "seed interval {range:?} in {path}: {stats}"
+                );
+            }
+            second_seed_read.get_or_insert(matching[1]);
+        }
+    }
+
+    let output = &dataset.fragments()[0].files[0];
+    let (scheduler, meta) = open_seed_fixture_file(&dataset, output).await;
+    assert_eq!(meta.file_buffers.len(), 3);
+    for column in ["val", "other"] {
+        let locator = &meta.file_schema.metadata[&format!("{SEED_META_KEY_PREFIX}{column}")];
+        let (index, _) = locator.split_once(':').unwrap();
+        let buffer = &meta.file_buffers[index.parse::<usize>().unwrap()];
+        let bytes = scheduler
+            .submit_single(buffer.position..buffer.position + buffer.size, 0)
+            .await
+            .unwrap();
+        let records = IpcReader::try_new(Cursor::new(bytes), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let values = batches
+            .iter()
+            .map(|batch| batch[column].as_primitive::<Int64Type>());
+        let mins = values
+            .clone()
+            .map(|values| arrow::compute::min(values).unwrap())
+            .collect::<Vec<_>>();
+        let maxes = values
+            .map(|values| arrow::compute::max(values).unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(
-            can_use_binary_copy(&dataset, &options, &dataset.manifest.fragments).await,
-            expect_copyable,
-            "claim {claim_key:?}"
+            records["min"].as_primitive::<Int64Type>().values().as_ref(),
+            mins
         );
+        assert_eq!(
+            records["max"].as_primitive::<Int64Type>().values().as_ref(),
+            maxes
+        );
+    }
+
+    if rows_between_seeds == 0 {
+        let mut source = dataset.checkout_version(source_version).await.unwrap();
+        source.restore().await.unwrap();
+        let failing = Arc::new(FailingProxyStore::new());
+        let filename = sources[0].0.filename().unwrap().to_owned().leak();
+        let message = "injected binary-copy seed read failure";
+        // Count requests to this object up to the seed read in the copy phase.
+        failing.fail_after_n("get_opts", filename, second_seed_read.unwrap(), message);
+        let mut dataset = Dataset::open(&uri)
+            .await
+            .unwrap()
+            .with_backend_wrappers([failing as Arc<_>]);
+        let version = dataset.manifest.version;
         let error = compact_files(&mut dataset, options, None)
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{claim_key:?}");
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(dataset.manifest.version, version);
+        assert_eq!(Dataset::open(&uri).await.unwrap().manifest.version, version);
     }
 }
 
-/// Binary copy carries seeds exactly when every input had them, and copies
-/// the pages either way.
+/// Binary copy carries version 1 seeds when every input had them, drops
+/// version 0 seeds without activating `FLAG_ZONE_WRITE_SEEDS`, and copies the
+/// pages in all cases.
 #[tokio::test]
 async fn test_binary_copy_seed_carry_follows_inputs() {
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_table::feature_flags::{FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY};
 
     let rows_per_file = 2_048usize;
     let files = 8usize;
-    for seeded in [false, true] {
-        // Both runs copy `files` inputs of `rows_per_file` rows. The seeded
-        // run appends them after a zone map index exists (the covered
-        // training fragment forms its own bin and stays put).
+    for (seeded, activate_v1, expect_carried) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        // Every run copies `files` inputs of `rows_per_file` rows. Seeded runs
+        // append them after a zone map index exists (the covered training
+        // fragment forms its own bin and stays put).
         let mut dataset = Dataset::write(
             RecordBatchIterator::new([Ok(seed_test_batch(0, 16))], seed_test_schema()),
             "memory://",
@@ -1748,6 +2104,12 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
         )
         .await
         .unwrap();
+        if activate_v1 {
+            dataset
+                .update_config([(ZONE_WRITE_SEEDS_VERSION_KEY, "1")])
+                .await
+                .unwrap();
+        }
         if seeded {
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
                 .with_params(&serde_json::json!({"use_seeds": true}));
@@ -1784,7 +2146,14 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
         )
         .await
         .unwrap();
-        assert_eq!(metrics.fragments_added, 1, "seeded={seeded}");
+        assert_eq!(
+            metrics.fragments_added, 1,
+            "seeded={seeded} activate_v1={activate_v1}"
+        );
+        assert_eq!(
+            dataset.manifest.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS != 0,
+            activate_v1
+        );
 
         for fragment in dataset.fragments().iter() {
             if fragment.id <= max_before {
@@ -1792,11 +2161,12 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
             }
             for file in &fragment.files {
                 let path = dataset
+                    .table_state
                     .base
                     .clone()
                     .join(crate::dataset::DATA_DIR)
                     .join(file.path.as_str());
-                let store = dataset.storage.clone();
+                let store = dataset.table_state.storage.clone();
                 let scheduler = lance_io::scheduler::ScanScheduler::new(
                     store.clone(),
                     lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
@@ -1810,10 +2180,106 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
                     .unwrap();
                 assert_eq!(
                     meta.file_buffers.len() > 1,
-                    seeded,
-                    "seeds must be carried exactly when inputs had them"
+                    expect_carried,
+                    "seeded={seeded} activate_v1={activate_v1}"
                 );
             }
         }
     }
+}
+
+fn nested_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("nested", DataType::Struct(struct_fields.clone()), false),
+    ]));
+    let struct_arr = StructArray::new(
+        struct_fields,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(labels.to_vec())),
+        ],
+        None,
+    );
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(struct_arr),
+        ],
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[case::v2_1(LanceFileVersion::V2_1, ConcreteFileVersion::V2_1)]
+#[case::v2_2(LanceFileVersion::V2_2, ConcreteFileVersion::V2_2)]
+#[tokio::test]
+async fn test_binary_copy_mixed_version_nested_columns(
+    #[case] target_version: LanceFileVersion,
+    #[case] expected_concrete: ConcreteFileVersion,
+) {
+    let b1 = nested_batch(&[1, 2], &["x", "y"]);
+    let b2 = nested_batch(&[3, 4], &["z", "w"]);
+    let schema = b1.schema();
+
+    // Dataset default storage format is V2_0 (empty initial write).
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_0),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Append two fragments using V2_1/V2_2. Struct column_indices differ from V2_0.
+    for batch in [b1, b2] {
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                Some(WriteParams {
+                    data_storage_version: Some(target_version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            data_storage_version: Some(target_version),
+            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(
+        dataset.manifest().fragments[0].files[0]
+            .file_version()
+            .unwrap(),
+        expected_concrete
+    );
+    dataset.validate().await.unwrap();
+
+    let out = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        out["id"].as_primitive::<Int32Type>().values(),
+        &[1, 2, 3, 4]
+    );
 }

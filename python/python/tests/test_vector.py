@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import subprocess
+import sys
+
 import lance
 import numpy as np
 import pyarrow as pa
@@ -558,6 +561,19 @@ def test_duplicate_pairs_partition_scope(tmp_path):
     )
 
 
+def test_vec_to_table_without_tqdm():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['tqdm'] = None; "
+            "from lance.vector import vec_to_table; "
+            "assert vec_to_table([[1, 2]])['vector'].to_pylist() == [[1., 2.]]",
+        ],
+        check=True,
+    )
+
+
 def test_dict():
     ids, vectors = _create_data()
     dd = dict(zip(ids, vectors))
@@ -594,6 +610,24 @@ def test_ndarray():
     with pytest.raises(ValueError):
         _, vectors = _create_bad_dims()
         vec_to_table(np.array(vectors))
+
+
+def test_ndarray_explicit_width():
+    vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    expected = vectors.tolist()
+    table = vec_to_table(vectors, ndim=3)
+    vectors[:] = -1
+    assert table["vector"].to_pylist() == expected
+    with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):
+        vec_to_table(vectors, ndim=2)
+
+
+@pytest.mark.parametrize("check_ndim", [True, False])
+def test_empty_ndarray(check_ndim):
+    vectors = np.empty((0, 3), dtype=np.float32)
+    table = vec_to_table(vectors, check_ndim=check_ndim)
+    assert table.num_rows == 0
+    assert table.schema == pa.schema([("vector", pa.list_(pa.float32(), 3))])
 
 
 def assert_table(tbl, expected_arrays, names=None):

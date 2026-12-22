@@ -9,18 +9,18 @@ mod test {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ::object_store::local::LocalFileSystem;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use futures::stream::BoxStream;
     use futures::{StreamExt, TryStreamExt, future::join_all};
     use lance_core::{Error, Result};
-    use lance_io::storage::backend::MultipartUpload;
+    use lance_derive::async_trait;
+    use lance_io::storage::Storage;
     use lance_io::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, path::Path,
+        CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
     };
-    use lance_io::storage::{Storage, StorageBackend};
+    use lance_io::utils::testing::TestBackendWrapper;
     use lance_table::io::commit::external_manifest::{
         ExternalManifestCommitHandler, ExternalManifestStore,
     };
@@ -143,7 +143,7 @@ mod test {
     #[derive(Debug)]
     struct StaticExternalManifestStore {
         location: ManifestLocation,
-        verify_store: Option<Storage>,
+        verify_store: Option<Arc<Storage>>,
     }
 
     #[async_trait]
@@ -371,11 +371,11 @@ mod test {
 
     #[tokio::test]
     async fn external_manifest_store_put_returns_destination_etag() {
-        let storage = Storage::memory();
+        let storage = Arc::new(Storage::memory());
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         storage
-            .put(&staging_path, b"manifest body")
+            .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
         let staging_meta = storage
@@ -402,7 +402,7 @@ mod test {
                 &staging_path,
                 staging_meta.size,
                 staging_meta.e_tag.clone(),
-                &storage,
+                storage.as_ref(),
                 ManifestNamingScheme::V2,
             )
             .await
@@ -449,7 +449,7 @@ mod test {
                     identity: None,
                     last_modified: None,
                 },
-                verify_store: Some(storage.clone()),
+                verify_store: Some(Arc::new(storage.clone())),
             }),
         };
 
@@ -576,7 +576,7 @@ mod test {
         assert_eq!(target.version().version, 3);
 
         let latest = external
-            .get_latest_version(target.base.as_ref())
+            .get_latest_version(target.table_state.base.as_ref())
             .await
             .unwrap()
             .unwrap();
@@ -712,9 +712,7 @@ mod test {
         }
 
         // manually simulate last version is out of sync
-        let localfs = lance_io::storage::backend::object_store::from_object_store(Arc::new(
-            LocalFileSystem::new(),
-        ));
+        let localfs = Storage::local();
         // Move version 6 to a temporary location, put that in the store.
         let base_path = Path::parse(ds_uri).unwrap();
         let version_six_staging_location = base_path
@@ -722,20 +720,20 @@ mod test {
             .join(format!("6.manifest-{}", uuid::Uuid::new_v4()));
         localfs
             .rename(
-                &ManifestNamingScheme::V1.manifest_path(&ds.base, 6),
+                &ManifestNamingScheme::V1.manifest_path(&ds.table_state.base, 6),
                 &version_six_staging_location,
             )
             .await
             .unwrap();
         {
             inner_store.lock().await.insert(
-                (ds.base.to_string(), 6),
+                (ds.table_state.base.to_string(), 6),
                 version_six_staging_location.to_string(),
             );
         }
         // set the store back to dataset path with -{uuid} suffix
         let mut version_six = localfs
-            .list(Some(&ds.base))
+            .list(Some(ds.table_state.base.clone()))
             .try_filter(|p| {
                 let p = p.clone();
                 async move { p.location.filename().unwrap().starts_with("6.manifest-") }
@@ -747,7 +745,7 @@ mod test {
         let version_six_staging_location = version_six.pop().unwrap().unwrap().location;
         {
             inner_store.lock().await.insert(
-                (ds.base.to_string(), 6),
+                (ds.table_state.base.to_string(), 6),
                 version_six_staging_location.to_string(),
             );
         }
@@ -767,14 +765,17 @@ mod test {
         assert_eq!(ds.count_rows(None).await.unwrap(), 60);
 
         {
-            inner_store.lock().await.remove(&(ds.base.to_string(), 6));
+            inner_store
+                .lock()
+                .await
+                .remove(&(ds.table_state.base.to_string(), 6));
         }
         assert!(
             handler
                 .version_exists(
-                    &ds.base,
+                    &ds.table_state.base,
                     6,
-                    &ds.storage,
+                    ds.table_state.storage.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -783,9 +784,9 @@ mod test {
         assert!(
             !handler
                 .version_exists(
-                    &ds.base,
+                    &ds.table_state.base,
                     7,
-                    &ds.storage,
+                    ds.table_state.storage.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -850,17 +851,22 @@ mod test {
         let orphan_staging_manifest =
             Path::parse(format!("{}-{}", canonical_manifest, uuid::Uuid::new_v4())).unwrap();
         dataset
+            .table_state
             .storage
             .copy(&canonical_manifest, &authoritative_staging_manifest)
             .await
             .unwrap();
         dataset
+            .table_state
             .storage
             .copy(&canonical_manifest, &orphan_staging_manifest)
             .await
             .unwrap();
         manifest_records.lock().await.insert(
-            (dataset.base.to_string(), dataset.version().version),
+            (
+                dataset.table_state.base.to_string(),
+                dataset.version().version,
+            ),
             authoritative_staging_manifest.to_string(),
         );
 
@@ -876,6 +882,7 @@ mod test {
 
         assert!(
             dataset
+                .table_state
                 .storage
                 .exists(&authoritative_staging_manifest)
                 .await
@@ -884,6 +891,7 @@ mod test {
         );
         assert!(
             !dataset
+                .table_state
                 .storage
                 .exists(&orphan_staging_manifest)
                 .await
@@ -895,7 +903,7 @@ mod test {
     /// S3's `CopyObject` API has a hard 5 GB cap on the source object size.
     /// Above that, callers must use multipart copy (`UploadPartCopy`) instead.
     /// `lance-table::io::commit::external_manifest` calls
-    /// `object_store.copy(staging, final)` unconditionally on the manifest
+    /// `storage.copy(staging, final)` unconditionally on the manifest
     /// commit path — which fails for manifests >5 GB.
     ///
     /// This wrapper enforces that S3-side cap on top of any inner store, so
@@ -912,29 +920,27 @@ mod test {
         /// path → fake size returned by head(); overrides the inner store.
         head_size_overrides: Arc<Mutex<HashMap<String, u64>>>,
         /// Counts calls to `copy_opts` (the fast path). Tests use this to
-        /// assert which branch of `Storage::copy_with_size` was taken — succeeding
+        /// assert which branch of `copy_size_aware` was taken — succeeding
         /// alone is not enough, since the slow path can also succeed for
         /// small files.
-        copy_calls: AtomicUsize,
+        copy_calls: Arc<AtomicUsize>,
         /// Counts calls to `put_multipart_opts` (the slow read+rewrite path).
-        put_multipart_calls: AtomicUsize,
+        put_multipart_calls: Arc<AtomicUsize>,
     }
 
     impl CopyCapStore {
-        fn new(inner: Arc<dyn StorageBackend>) -> Self {
+        fn new(
+            inner: Arc<dyn StorageBackend>,
+            head_size_overrides: Arc<Mutex<HashMap<String, u64>>>,
+            copy_calls: Arc<AtomicUsize>,
+            put_multipart_calls: Arc<AtomicUsize>,
+        ) -> Self {
             Self {
                 inner,
-                head_size_overrides: Arc::new(Mutex::new(HashMap::new())),
-                copy_calls: AtomicUsize::new(0),
-                put_multipart_calls: AtomicUsize::new(0),
+                head_size_overrides,
+                copy_calls,
+                put_multipart_calls,
             }
-        }
-
-        async fn override_size(&self, path: &Path, size: u64) {
-            self.head_size_overrides
-                .lock()
-                .await
-                .insert(path.to_string(), size);
         }
 
         async fn effective_size(&self, location: &Path, real: u64) -> u64 {
@@ -944,14 +950,6 @@ mod test {
                 .get(&location.to_string())
                 .copied()
                 .unwrap_or(real)
-        }
-
-        fn copy_calls(&self) -> usize {
-            self.copy_calls.load(Ordering::SeqCst)
-        }
-
-        fn put_multipart_calls(&self) -> usize {
-            self.put_multipart_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -963,17 +961,6 @@ mod test {
 
     #[async_trait]
     impl StorageBackend for CopyCapStore {
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: lance_io::storage::PaginatedListOptions,
-        ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
-            let _ = (prefix, options);
-            Err(lance_io::storage::Error::NotSupported {
-                source: "native pagination is unavailable".into(),
-            })
-        }
-
         async fn put_opts(
             &self,
             location: &Path,
@@ -993,7 +980,7 @@ mod test {
         }
 
         async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            // `head()` on `dyn StorageBackend` delegates to
+            // `head()` is a default method on `Storage` that delegates to
             // `get_opts(location, GetOptions { head: true, .. })`. To make a
             // staging file *appear* to be 14 GB without holding 14 GB in
             // memory, we override the size in the returned ObjectMeta here.
@@ -1007,6 +994,10 @@ mod test {
             self.inner.get_ranges(location, ranges).await
         }
 
+        // `head` and `delete` are default methods on `Storage`, derived
+        // from `get_opts`/`delete_stream`. We override `head` indirectly by
+        // overriding `get_opts` below — it returns size based on the
+        // overrides table for the chosen path.
         fn delete_stream(
             &self,
             locations: BoxStream<'static, OSResult<Path>>,
@@ -1030,12 +1021,20 @@ mod test {
             self.inner.list_with_delimiter(prefix).await
         }
 
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
         async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
             // Mimic S3's CopyObject 5 GB hard cap: read the (possibly-overridden)
             // size of the source via head() and reject if it crosses the cap.
             let meta = (self as &dyn StorageBackend).head(from).await?;
             if meta.size >= S3_COPY_OBJECT_CAP_BYTES {
-                return Err(lance_io::storage::Error::Generic {
+                return Err(StorageError::Generic {
                     store: "S3",
                     source: format!(
                         "EntityTooLarge: ProposedSize {} exceeds CopyObject 5GB cap",
@@ -1057,21 +1056,28 @@ mod test {
     ///
     /// Drives `ExternalManifestStore::put` (the default impl) against a
     /// staging file whose `head().size` is reported as 14 GB. That `put`
-    /// calls `object_store.copy(staging, final)` unconditionally — which
+    /// calls `storage.copy(staging, final)` unconditionally — which
     /// our `CopyCapStore` wrapper rejects with the same `EntityTooLarge`
     /// error S3 returns in production.
     ///
-    /// The regression verifies that `Storage::copy_with_size` falls back to the
+    /// The regression verifies that `copy_size_aware` falls back to the
     /// multipart-equivalent read+rewrite path instead of calling CopyObject.
     #[tokio::test]
     async fn manifest_commit_succeeds_when_staging_exceeds_5gb_copy_cap() {
-        let inner = lance_io::storage::backend::object_store::from_object_store(Arc::new(
-            object_store::memory::InMemory::new(),
-        ));
-        let capped = Arc::new(CopyCapStore::new(inner));
-        let mut lance_store = Storage::memory();
-        lance_store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(|_| {
-            capped.clone()
+        let head_size_overrides = Arc::new(Mutex::new(HashMap::new()));
+        let copy_calls = Arc::new(AtomicUsize::new(0));
+        let put_multipart_calls = Arc::new(AtomicUsize::new(0));
+        let mut store = Storage::memory();
+        let overrides_for_wrap = head_size_overrides.clone();
+        let copy_for_wrap = copy_calls.clone();
+        let multipart_for_wrap = put_multipart_calls.clone();
+        store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+            Arc::new(CopyCapStore::new(
+                inner,
+                overrides_for_wrap.clone(),
+                copy_for_wrap.clone(),
+                multipart_for_wrap.clone(),
+            ))
         }));
 
         // Write a small staging file, then lie about its size so the
@@ -1079,24 +1085,28 @@ mod test {
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         let body = b"fake manifest body";
-        lance_store
+        store
             .put_payload(&staging_path, PutPayload::from_static(body))
             .await
             .expect("seed staging file");
-        capped
-            .override_size(&staging_path, 14_961_429_442) // matches the production failure
-            .await;
+        head_size_overrides
+            .lock()
+            .await
+            .insert(staging_path.to_string(), 14_961_429_442); // matches the production failure
 
         // Spin up an ExternalManifestStore and drive `put` (the same code
         // path the failing CTAS hits via ExternalManifestCommitHandler).
         let external = TestExternalManifestStore::new();
-        let head_meta = lance_store.stat(&staging_path).await.unwrap();
+        let head_meta = store.stat(&staging_path).await.unwrap();
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
         // The fixture stores only a tiny body, so its source-size override must
         // also apply to the destination metadata. This keeps the fake object
         // store internally consistent with the real 14 GB object it models
         // when finalization verifies that the copy preserved size.
-        capped.override_size(&final_path, head_meta.size).await;
+        head_size_overrides
+            .lock()
+            .await
+            .insert(final_path.to_string(), head_meta.size);
 
         let location = external
             .put(
@@ -1105,7 +1115,7 @@ mod test {
                 &staging_path,
                 head_meta.size,
                 head_meta.e_tag,
-                &lance_store,
+                &store,
                 ManifestNamingScheme::V2,
             )
             .await
@@ -1115,32 +1125,25 @@ mod test {
 
         // Branch-taken assertions: the slow read+rewrite path was used.
         assert_eq!(
-            capped.copy_calls(),
+            copy_calls.load(Ordering::SeqCst),
             0,
             "CopyObject must not be attempted for >5 GiB sources"
         );
         assert!(
-            capped.put_multipart_calls() >= 1,
+            put_multipart_calls.load(Ordering::SeqCst) >= 1,
             "read+rewrite path must initiate a multipart upload"
         );
 
         // End-state assertions: final manifest exists with the original
         // bytes, and the staging file was deleted.
-        let final_get = capped
-            .inner
-            .get(&location.path)
+        let final_get = store
+            .read_one_all(&location.path)
             .await
-            .expect("final manifest must exist on the inner store")
-            .bytes()
-            .await
-            .unwrap();
+            .expect("final manifest must exist on the inner store");
         assert_eq!(final_get.as_ref(), body);
-        let staging_after = capped.inner.head(&staging_path).await;
+        let staging_after = store.stat(&staging_path).await;
         assert!(
-            matches!(
-                staging_after,
-                Err(lance_io::storage::Error::NotFound { .. })
-            ),
+            matches!(staging_after, Err(StorageError::NotFound { .. })),
             "staging file must be cleaned up after commit, got: {:?}",
             staging_after
         );
@@ -1152,18 +1155,25 @@ mod test {
     /// regressed every commit to read+rewrite.
     #[tokio::test]
     async fn manifest_commit_uses_fast_copy_for_small_staging() {
-        let inner = lance_io::storage::backend::object_store::from_object_store(Arc::new(
-            object_store::memory::InMemory::new(),
-        ));
-        let capped = Arc::new(CopyCapStore::new(inner));
-        let mut lance_store = Storage::memory();
-        lance_store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(|_| {
-            capped.clone()
+        let head_size_overrides = Arc::new(Mutex::new(HashMap::new()));
+        let copy_calls = Arc::new(AtomicUsize::new(0));
+        let put_multipart_calls = Arc::new(AtomicUsize::new(0));
+        let mut store = Storage::memory();
+        let overrides_for_wrap = head_size_overrides.clone();
+        let copy_for_wrap = copy_calls.clone();
+        let multipart_for_wrap = put_multipart_calls.clone();
+        store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+            Arc::new(CopyCapStore::new(
+                inner,
+                overrides_for_wrap.clone(),
+                copy_for_wrap.clone(),
+                multipart_for_wrap.clone(),
+            ))
         }));
 
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
-        lance_store
+        store
             .put_payload(
                 &staging_path,
                 PutPayload::from_static(b"small manifest body"),
@@ -1171,11 +1181,11 @@ mod test {
             .await
             .expect("seed staging file");
         // No size override — the staging file's real size is ~20 bytes,
-        // well below the 5 GB cap, so copy_with_size must take the fast
+        // well below the 5 GB cap, so copy_size_aware must take the fast
         // path.
 
         let external = TestExternalManifestStore::new();
-        let head_meta = lance_store.stat(&staging_path).await.unwrap();
+        let head_meta = store.stat(&staging_path).await.unwrap();
 
         external
             .put(
@@ -1184,7 +1194,7 @@ mod test {
                 &staging_path,
                 head_meta.size,
                 head_meta.e_tag,
-                &lance_store,
+                &store,
                 ManifestNamingScheme::V2,
             )
             .await
@@ -1192,11 +1202,11 @@ mod test {
 
         // The branch-taken assertion: fast path was used, slow path was not.
         assert!(
-            capped.copy_calls() >= 1,
+            copy_calls.load(Ordering::SeqCst) >= 1,
             "small-file commit must use server-side CopyObject"
         );
         assert_eq!(
-            capped.put_multipart_calls(),
+            put_multipart_calls.load(Ordering::SeqCst),
             0,
             "small-file commit must NOT initiate a multipart upload"
         );

@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
     AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode, WriteParams,
-    progress::WriteFragmentProgress,
+    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
+    WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
@@ -26,10 +26,10 @@ use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyMapping};
 
 use crate::Scanner;
 use crate::dataset::commit::PyCommitLock;
@@ -114,14 +114,29 @@ impl PyWriteDest {
 }
 
 #[pyfunction(name = "_write_dataset")]
-pub fn write_dataset(
-    reader: &Bound<'_, PyAny>,
+#[pyo3(signature = (reader, dest, options, *, additional_readers = None))]
+pub fn write_dataset<'py>(
+    reader: &Bound<'py, PyAny>,
     dest: PyWriteDest,
-    options: &Bound<'_, PyDict>,
+    options: &Bound<'py, PyDict>,
+    additional_readers: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Dataset> {
     let params = get_write_params(options, &dest.table_root_uri()?)?;
     let py = options.py();
-    let ds = if reader.is_instance_of::<Scanner>() {
+    let result = if let Some(additional_readers) = additional_readers {
+        let first = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let remaining = additional_readers
+            .iter()
+            .map(ArrowArrayStreamReader::from_pyarrow_bound)
+            .collect::<PyResult<Vec<_>>>()?;
+        let params = params.unwrap_or_default();
+        rt().block_on(
+            Some(py),
+            InsertBuilder::new(dest.as_dest())
+                .with_params(&params)
+                .execute_overwrite_partitions(first, remaining),
+        )?
+    } else if reader.is_instance_of::<Scanner>() {
         let scanner: Scanner = reader.extract()?;
         let batches = rt()
             .block_on(Some(py), scanner.to_reader())?
@@ -131,15 +146,14 @@ pub fn write_dataset(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     } else {
         let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
         rt().block_on(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     };
+    let ds = result.map_err(|err| PyIOError::new_err(err.to_string()))?;
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),
@@ -165,6 +179,35 @@ pub fn get_commit_handler(options: &Bound<'_, PyDict>) -> PyResult<Option<Arc<dy
     } else {
         None
     })
+}
+
+/// The value of `key` in `auto_cleanup_options`, or `None` when it is absent or None.
+fn auto_cleanup_value<'py>(
+    options: &Bound<'py, PyMapping>,
+    key: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if !options.contains(key)? {
+        return Ok(None);
+    }
+    let value = options.get_item(key)?;
+    Ok((!value.is_none()).then_some(value))
+}
+
+/// Prefixes pyo3's TypeError or OverflowError with the option name. Any other error,
+/// including a subclass raised by a user's `__index__`, is returned unchanged.
+fn auto_cleanup_error(py: Python<'_>, key: &str, err: PyErr) -> PyErr {
+    let error_type = err.get_type(py);
+    if !error_type.is(py.get_type::<PyTypeError>())
+        && !error_type.is(py.get_type::<PyOverflowError>())
+    {
+        return err;
+    }
+    let renamed = PyErr::from_type(
+        error_type,
+        format!("auto_cleanup_options['{key}']: {}", err.value(py)),
+    );
+    renamed.set_cause(py, Some(err));
+    renamed
 }
 
 /// `table_uri` is the destination table's root uri; it roots the namespace
@@ -246,27 +289,52 @@ pub fn get_write_params(
         {
             p.enable_stable_row_ids = enable_stable_row_ids;
         }
+        if let Some(enabled) = get_dict_opt::<bool>(options, "enable_table_uuid")? {
+            p.enable_table_uuid = enabled;
+        }
+        if let Some(enable_non_reusable_field_ids) =
+            get_dict_opt::<bool>(options, "enable_non_reusable_field_ids")?
+        {
+            p.enable_non_reusable_field_ids = enable_non_reusable_field_ids;
+        }
         if let Some(enable_v2_manifest_paths) =
             get_dict_opt::<bool>(options, "enable_v2_manifest_paths")?
         {
             p.enable_v2_manifest_paths = enable_v2_manifest_paths;
         }
+        if let Some(disable_transaction_file) =
+            get_dict_opt::<bool>(options, "disable_transaction_file")?
+        {
+            p.disable_transaction_file = disable_transaction_file;
+        }
 
-        if let Some(auto_cleanup) = get_dict_opt::<Bound<PyAny>>(options, "auto_cleanup_options")? {
+        if let Some(auto_cleanup) =
+            get_dict_opt::<Bound<PyMapping>>(options, "auto_cleanup_options")?
+        {
+            let py = auto_cleanup.py();
             let mut auto_cleanup_params = AutoCleanupParams::default();
 
-            auto_cleanup_params.interval = auto_cleanup
-                .get_item("interval")
-                .and_then(|i| i.extract::<usize>())
-                .ok()
-                .unwrap_or(auto_cleanup_params.interval);
-
-            auto_cleanup_params.older_than = auto_cleanup
-                .get_item("older_than_seconds")
-                .and_then(|i| i.extract::<i64>())
-                .ok()
-                .map(TimeDelta::seconds)
-                .unwrap_or(auto_cleanup_params.older_than);
+            // A key that is absent or None keeps its default. A key that is present must
+            // be valid: falling back to the default would install a retention policy the
+            // caller never asked for.
+            if let Some(interval) = auto_cleanup_value(&auto_cleanup, "interval")? {
+                auto_cleanup_params.interval = interval
+                    .extract::<usize>()
+                    .map_err(|e| auto_cleanup_error(py, "interval", PyErr::from(e)))?;
+            }
+            if let Some(older_than_seconds) =
+                auto_cleanup_value(&auto_cleanup, "older_than_seconds")?
+            {
+                let seconds = older_than_seconds
+                    .extract::<i64>()
+                    .map_err(|e| auto_cleanup_error(py, "older_than_seconds", PyErr::from(e)))?;
+                auto_cleanup_params.older_than =
+                    TimeDelta::try_seconds(seconds).ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "auto_cleanup_options['older_than_seconds'] is out of range: {seconds}"
+                        ))
+                    })?;
+            }
 
             p.auto_cleanup = Some(auto_cleanup_params);
         } else {

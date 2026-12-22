@@ -125,12 +125,66 @@ impl Drop for LateReadGuard {
 }
 
 impl EncodingsIo for LateReadGuard {
+    fn has_payload_read_budget(&self) -> bool {
+        self.batch.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.batch.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.batch.with_decode_budget(bytes)
+    }
+
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.batch.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         self.batch.submit_request(ranges, priority)
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_bypass_backpressure()
+    }
+
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_io_stats(stats)
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_coalesce_gap(gap)
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_request_planner(planner)
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_cloud_burst_coalescing()
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.batch.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.batch.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.batch.coalesce_gap()
     }
 }
 
@@ -227,10 +281,11 @@ impl BatchShared {
         let should_reserve = self.outer.is_none();
         state.reads.retain(|read| !read.tx.is_canceled());
         let bytes = RequestBatch::queued_bytes(&state.reads);
+        state.queued_bytes = bytes;
         if state.reads.is_empty() || !window.admit(bytes, should_reserve, self) {
             return Vec::new();
         }
-        let mut reads = std::mem::take(&mut state.reads);
+        let mut reads = state.take_reads();
         if should_reserve {
             for read in &mut reads {
                 read.charge = Some(Charge {
@@ -250,22 +305,23 @@ impl BatchShared {
     pub(super) fn submit_queued(self: &Arc<Self>, is_nested_step: bool) {
         let mut state = self.state.lock().unwrap();
         if !is_nested_step {
-            let reads = std::mem::take(&mut state.reads);
+            let reads = state.take_reads();
             drop(state);
             RequestBatch::submit_batch(&self.inner, reads);
             return;
         }
         let reads = if state.is_scheduling_finished && self.window().is_full_size() {
-            let (mut steps, late): (Vec<_>, Vec<_>) = std::mem::take(&mut state.reads)
+            let (mut steps, late): (Vec<_>, Vec<_>) = state
+                .take_reads()
                 .into_iter()
                 .partition(|read| read.is_nested_step);
-            state.reads = late;
+            state.replace_reads(late);
             if self.outer.is_none() {
                 steps.extend(self.take_admitted(&mut state));
             }
             steps
         } else {
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         drop(state);
         RequestBatch::submit_batch(&self.step_io(), reads);
@@ -301,12 +357,66 @@ impl RequestBatch {
 struct NestedSteps(RequestBatch);
 
 impl EncodingsIo for NestedSteps {
+    fn has_payload_read_budget(&self) -> bool {
+        self.0.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.0.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.0.with_decode_budget(bytes)
+    }
+
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.0.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         self.0.queue(ranges, priority, true)
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_bypass_backpressure()
+    }
+
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_io_stats(stats)
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_coalesce_gap(gap)
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_request_planner(planner)
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_cloud_burst_coalescing()
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.0.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.0.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.0.coalesce_gap()
     }
 }
 

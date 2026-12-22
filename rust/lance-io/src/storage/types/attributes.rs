@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.2) `src/attributes.rs`.
+
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -48,7 +53,7 @@ pub enum Attribute {
     ///
     /// See [AWS](https://aws.amazon.com/s3/storage-classes/),
     /// [GCP](https://cloud.google.com/storage/docs/storage-classes), and
-    /// [Azure](https://learn.microsoft.com/en-us/rest/api/storageservices/set-blob-tier).  
+    /// [Azure](https://learn.microsoft.com/en-us/rest/api/storageservices/set-blob-tier).
     /// `StorageClass` is used as the name for this attribute because 2 of the 3 storage providers
     /// use that name
     StorageClass,

@@ -45,7 +45,6 @@ use arrow_array::{
 use arrow_schema::{Field, Schema};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::ROW_ID_FIELD;
-use lance_core::storage::path::Path;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::create_writer;
@@ -61,6 +60,7 @@ use lance_index::vector::sq::{
 };
 use lance_index::vector::storage::{StorageBuilder, VectorStore};
 use lance_index::vector::v3::subindex::IvfSubIndex;
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_testing::datagen::generate_random_array_with_seed;
@@ -228,6 +228,7 @@ fn search(
                 upper_bound: None,
                 dist_q_c: 0.0,
                 use_acorn: false,
+                rq_graph_scoring: Default::default(),
             };
             let batch = hnsw
                 .search(

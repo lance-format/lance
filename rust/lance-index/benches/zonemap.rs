@@ -12,7 +12,6 @@ use futures::stream;
 use itertools::Itertools;
 use lance_core::ROW_ADDR;
 use lance_core::cache::LanceCache;
-use lance_core::storage::path::Path;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -20,6 +19,7 @@ use lance_index::scalar::zonemap::{
     ZoneMapIndexBuilder, ZoneMapIndexBuilderParams, ZoneMapIndexPlugin,
 };
 use lance_index::scalar::{SargableQuery, registry::ScalarIndexPlugin};
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};

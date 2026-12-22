@@ -20,7 +20,7 @@ The FTS index consists of multiple files storing the token dictionary, document 
 
 An FTS index may contain multiple partitions. Each partition has its own set of token, document, and posting list files, prefixed with the partition ID (e.g. `part_0_tokens.lance`, `part_0_docs.lance`, `part_0_invert.lance`). The `metadata.lance` file lists all partition IDs in the index. At query time, every partition must be searched and the results combined to produce the final ranked output. Fewer partitions generally means better query performance, since each partition requires its own token dictionary lookup and posting list scan. The number of partitions is controlled by the training configuration -- specifically `LANCE_FTS_TARGET_SIZE` determines how large each merged partition can grow (see [Training Process](#training-process) for details).
 
-From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead.
+From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
 
 ### Token Dictionary File Schema
 
@@ -46,6 +46,98 @@ the key from the same document table in the same file commit. A present value
 that cannot be parsed, or that differs when `_num_tokens` is subsequently
 loaded, is file corruption.
 
+### Optional covering columns
+
+An FTS segment that indexes each dataset row as a single document
+(`InvertedIndexDetails.document_granularity = ROW`) can carry additional columns.
+The segment declares their dataset field IDs in `IndexMetadata.covering_fields`.
+The manifest must use [independent covering declarations](../index.md#activating-independent-declarations).
+
+Eligible fields are top-level Arrow numeric and temporal primitives, Boolean,
+Utf8, LargeUtf8, Binary, LargeBinary and FixedSizeBinary. Writers must exclude
+blob fields and readers must take their values from the table.
+
+In `part_<id>_docs.lance`, the document address and token count remain the
+first two columns. Each trailing column has the same data type as its dataset
+field and one value per document ordinal. A merge may retain an ordinal for a
+document deleted since indexing. Its carried value may be null even when the
+dataset field is non-nullable. Readers must apply the queried version's
+[fragment and deletion metadata](../index.md#handling-deleted-and-invalidated-rows)
+before serving values. For every visible document, a stored null must be the
+field's actual value.
+
+The schema metadata key `covering_field_ids` is present exactly when the file
+holds carried columns. It lists one distinct dataset field ID per trailing
+column, in physical column order, separated by single commas. Each ID is a
+nonnegative signed 32-bit integer in decimal, with no sign, leading zeros
+or whitespace (`0` represents zero). Eligible fields have no child IDs.
+
+Each physical column name must be unique. The reserved names in this file are
+`_rowid`, `_rowaddr`, `_rowoffset`, `_row_created_at_version`,
+`_row_last_updated_at_version`, `_num_tokens`, `_score`, `_doc_index` and
+every name starting with `_doc_index_`.
+
+If a dataset field has a reserved name, the writer gives the physical column
+an alias and records its original field ID. For example, the following document
+file carries field 3 (`id`) and field 7 (a dataset field named `_doc_index_0`).
+
+```python
+pa.schema(
+    [
+        pa.field("_rowid", pa.uint64(), nullable=False),
+        pa.field("_num_tokens", pa.uint32(), nullable=False),
+        pa.field("id", pa.string()),
+        pa.field("__covering_7", pa.uint32()),
+    ],
+    metadata={"covering_field_ids": "3,7"},
+)
+```
+
+Scoring and row-ID retrieval must project only the required system columns.
+A reader uses the hit's document ordinal as the row number in its segment's
+partition file. Before serving a carried value, it must verify the two system
+columns and the file's complete mapping. Every ID must occur in the segment's
+`covering_fields`, and every trailing column must have a distinct, nonreserved
+name. If any check fails, all carried columns in that file are unavailable.
+This includes a missing or malformed list, a wrong ID count, duplicate IDs
+or names, an undeclared ID and a reserved payload name. Ordinary FTS reads
+still follow the document file rules above, including the corruption checks
+for `total_tokens`.
+
+For the requested field, the reader must verify that the ID still identifies
+the same eligible field in the queried version and that its data type matches,
+including type parameters. The physical name and top-level nullability may
+differ from the dataset field's. A rename preserves field identity.
+On a table that permits [field ID reuse](../../table/schema.md#field-ids),
+matching the current ID and type alone cannot establish identity. From the
+snapshot that supplied the values to the queried snapshot, the reader may
+rely on non-reusable IDs in effect throughout that lineage or verify that the
+field survived every intervening schema change. Copying the column to a new
+file does not establish a new source snapshot. If the reader cannot establish
+the binding, it must take the value from the queried snapshot. Values for
+unindexed hits also come from that snapshot. The combined hits must retain
+their rank order.
+
+A writer merging partitions must align each carried value with the output
+ordinal used in its document's postings. For each visible document it must
+either copy an input value whose binding is valid for that row and field in
+the snapshot being indexed, or read the value from that snapshot's table
+using the document's verified row identity.
+If neither source supplies a value for a visible document, the writer must
+omit that column and its ID from the output file. When compaction removes a
+document, it must remove the corresponding value from every retained column.
+A change of row address alone preserves the document's values.
+
+A manifest that removes or replaces a declared field must drop the affected
+FTS segment in the same commit, even if a replacement has the same ID and
+type. A writer may instead reject the schema change. Before publishing,
+rebasing or reusing staged files, a writer must establish that each dependency
+still identifies the field it did at build time. If it cannot, it must rebuild
+the affected data or discard it. A restore must pair the index section with
+the schema of the restored version. For updates, overlays and withdrawal of
+physical columns, the [common serving rules](../index.md#serving-carried-columns)
+apply. A withdrawn field may remain in `covering_fields`.
+
 ### FTS List File Schema
 
 | Column                 | Type                    | Nullable | Description                                                      |
@@ -68,20 +160,30 @@ The metadata file contains JSON-serialized configuration and partition informati
 
 #### InvertedIndexParams Structure
 
-| Field               | Type    | Default   | Description                                                    |
-|---------------------|---------|-----------|----------------------------------------------------------------|
-| `base_tokenizer`    | String  | "simple"  | Base tokenizer type (see Tokenizers section)                   |
-| `language`          | String  | "English" | Language for stemming and stop words                           |
-| `with_position`     | Boolean | false     | Store term positions for phrase queries (increases index size) |
-| `max_token_length`  | UInt32? | None      | Maximum token length (tokens longer than this are removed)     |
-| `lower_case`        | Boolean | true      | Convert tokens to lowercase                                    |
-| `stem`              | Boolean | false     | Apply language-specific stemming                               |
-| `remove_stop_words` | Boolean | false     | Remove common stop words for the specified language            |
-| `ascii_folding`     | Boolean | true      | Convert accented characters to ASCII equivalents               |
-| `min_gram`          | UInt32  | 2         | Minimum n-gram length (only for ngram tokenizer)               |
-| `max_gram`          | UInt32  | 15        | Maximum n-gram length (only for ngram tokenizer)               |
-| `prefix_only`       | Boolean | false     | Generate only prefix n-grams (only for ngram tokenizer)        |
-| `block_size`        | UInt32  | 128       | Documents per compressed posting block. Must be 128 or 256. Missing values from older indexes read as 128. `256` is experimental and may introduce breaking changes. |
+| Field                | Type           | Default            | Description                                                    |
+|----------------------|----------------|--------------------|----------------------------------------------------------------|
+| `lance_tokenizer`    | String?        | null               | Document-level tokenizer: `text` for string documents, `json` for JSON string documents. When absent, it is inferred from the Arrow field type during index build. |
+| `base_tokenizer`     | String         | "simple"           | Lexical tokenizer type (see Tokenizers section)                |
+| `language`           | String         | "English"          | Language for stemming and non-ICU built-in stop words           |
+| `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size) |
+| `max_token_length`   | UInt32?        | 40                 | Remove tokens whose UTF-8 byte length is greater than or equal to this value. Null disables the limit. |
+| `lower_case`         | Boolean        | true               | Convert tokens to lowercase                                    |
+| `stem`               | Boolean        | true (code: false) | Apply language-specific stemming                               |
+| `remove_stop_words`  | Boolean        | true (code: false) | Remove stop words using the custom or built-in list             |
+| `custom_stop_words`  | Array<String>? | null               | Replace the built-in stop word list when `remove_stop_words` is true. Null uses the multilingual built-in list for `icu` and `icu/split`, or the list for `language` for other tokenizers. |
+| `ascii_folding`      | Boolean        | true               | Convert accented characters to ASCII equivalents               |
+| `min_ngram_length`   | UInt32         | 3                  | Minimum n-gram length (only for ngram tokenizer)               |
+| `max_ngram_length`   | UInt32         | 3                  | Maximum n-gram length (only for ngram tokenizer)               |
+| `prefix_only`        | Boolean        | false              | Generate only prefix n-grams (only for ngram tokenizer)        |
+| `block_size`         | UInt32         | 128                | Documents per compressed posting block. Must be 128 or 256. Missing values from older indexes read as 128. `256` is experimental and may introduce breaking changes. |
+| `split_identifiers`  | Boolean        | false              | Split code identifiers into subwords (code tokenizer only)     |
+| `split_on_numerics`  | Boolean        | false (code: true) | Split identifier subwords at letter/number boundaries (code tokenizer only) |
+| `preserve_original`  | Boolean        | false (code: true) | Index the complete identifier in addition to its subwords (code tokenizer only) |
+| `index_operators`    | Boolean        | false              | Index operator tokens such as `::`, `->`, and `!=` (code tokenizer only) |
+
+The defaults above are for the text analyzer profile (`base_tokenizer = "simple"`); entries marked `(code: ...)` show the `code` profile's values. The `ngram` tokenizer disables stemming and stop word removal unless they are set explicitly. The `analyzer` key (`"text"` or `"code"`) is an input-only preset that is expanded into `base_tokenizer` and the flags above before params are persisted.
+
+The `document_granularity` field is persisted in the index details, not in this params object. `memory_limit` (build memory cap in MiB), `num_workers` (build worker count), and the input `format_version` are creation-time fields accepted for builds but omitted from the params object. Creation resolves `format_version` as: explicit value, then the `LANCE_FTS_FORMAT_VERSION` environment variable, then the configuration default -- code analysis writes format version 3; text analysis writes version 2 with block size 128 and version 3 with block size 256. The resolved value is persisted in `metadata.lance` schema metadata and in `InvertedIndexDetails.posting_format_version`. Code analysis always requires format version 3. Existing indexes keep their format version when they are updated or optimized.
 
 ## Tokenizers
 
@@ -94,6 +196,7 @@ The full text search index supports multiple tokenizer types for different text 
 | **simple**     | Splits on whitespace and punctuation, removes non-alphanumeric characters | General text (default) |
 | **whitespace** | Splits only on whitespace characters                                      | Preserve punctuation   |
 | **raw**        | No tokenization, treats entire text as single token                       | Exact matching         |
+| **code**       | Code-aware tokenization of identifiers, with optional subword splitting   | Source code search     |
 | **ngram**      | Breaks text into overlapping character sequences                          | Substring/fuzzy search |
 | **icu**        | ICU dictionary-based Unicode word segmentation                            | Mixed-language text    |
 | **icu/split**  | ICU segmentation with simple-style delimiter splitting                    | Mixed-language identifiers |
@@ -112,6 +215,18 @@ By default, Lance preserves ICU word segments as returned by ICU. Use `base_toke
   - Unicode-aware word boundary detection
   - Dictionary-based segmentation for Chinese, Japanese, Khmer, Lao, Myanmar, and Thai
   - No external language model download required
+
+#### Code Tokenizer (Source code)
+
+The `code` tokenizer lexes source code instead of natural language: whitespace and punctuation delimit tokens, identifiers are kept whole by default, and identifiers can optionally be split into subwords. Select it with `base_tokenizer: "code"`, or with the `analyzer: "code"` preset in client SDKs, which also applies the code profile defaults. Stemming and stop word removal are disabled by default for this tokenizer.
+
+- **Flags** (only valid for the `code` tokenizer):
+  - `split_identifiers` (default `false`): split each identifier into subwords, e.g. `getUserName` becomes `get`, `user`, and `name`.
+  - `split_on_numerics` (default `true` for the code tokenizer): split subwords at letter/number boundaries, e.g. `HTML2JSON` becomes `html`, `2`, and `json`.
+  - `preserve_original` (default `true` for the code tokenizer): also index the complete identifier, e.g. `getUserName` in addition to its subwords.
+  - `index_operators` (default `false`): also index operator tokens such as `::`, `->`, and `!=`.
+- **Word delimiter stage**: when `split_identifiers` is enabled, a word-delimiter filter splits identifiers at case, digit, and delimiter boundaries. A preserved original shares the position of its first subword, and the remaining subwords follow at consecutive positions.
+- **Format version**: the `code` tokenizer requires on-disk FTS format version 3. Creating a code index with an explicit lower `format_version`, or while `LANCE_FTS_FORMAT_VERSION` is set to `1` or `2`, fails; without an override, code indexes default to version 3.
 
 #### Jieba Tokenizer (Chinese)
 
@@ -150,7 +265,8 @@ Token filters are applied in sequence after the base tokenizer:
 
 | Filter           | Description                                 | Configuration                   |
 |------------------|---------------------------------------------|---------------------------------|
-| **RemoveLong**   | Removes tokens exceeding max_token_length   | `max_token_length`              |
+| **WordDelimiter** | Splits identifier tokens into subwords at case, digit, and delimiter boundaries (`code` tokenizer only; applied before the filters below) | `split_identifiers`, `split_on_numerics`, `preserve_original` |
+| **RemoveLong**   | Removes tokens whose UTF-8 byte length is greater than or equal to `max_token_length` | `max_token_length`              |
 | **LowerCase**    | Converts tokens to lowercase                | `lower_case` (default: true)    |
 | **Stemmer**      | Reduces words to their root form            | `stem`, `language`              |
 | **StopWords**    | Removes common words like "the", "is", "at" | `remove_stop_words`, `language` |

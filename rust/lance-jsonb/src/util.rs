@@ -75,132 +75,138 @@ fn parse_escaped_string<'a>(
         b'r' => str_buf.push(RR),
         b't' => str_buf.push(TT),
         b'u' => {
-            let mut numbers = [0u8; UNICODE_LEN];
-            // Parse the first Unicode escape sequence
-            data = parse_unicode_escape(data, idx, &mut numbers)?;
-            let hex = decode_hex_escape(&numbers, idx)?;
-
-            let c = match hex {
+            let escape = parse_unicode_escape(data, idx)?;
+            // What follows once the character, and a low surrogate after it,
+            // have been consumed.
+            let mut rest = escape.rest;
+            let c = match escape.value {
                 0xDC00..=0xDFFF => {
                     // Low surrogate without preceding high surrogate
-                    encode_invalid_unicode(&numbers, str_buf);
-                    return Ok(data);
+                    escape.keep_written(str_buf);
+                    return Ok(escape.rest);
                 }
 
                 // Non-BMP characters are encoded as a sequence of two hex
                 // escapes, representing UTF-16 surrogates.
                 n1 @ 0xD800..=0xDBFF => {
                     // High surrogate - check for following low surrogate
-                    if data.len() < 2 {
-                        encode_invalid_unicode(&numbers, str_buf);
-                        return Ok(data);
-                    }
-
-                    // Check for \u sequence
-                    if data[0] == b'\\' && data[1] == b'u' {
-                        *idx += 2;
-                        data = &data[2..];
-                    } else {
-                        encode_invalid_unicode(&numbers, str_buf);
-                        return Ok(data);
-                    }
-
-                    let mut lower_numbers = [0u8; UNICODE_LEN];
-                    // Parse the second Unicode escape sequence
-                    data = parse_unicode_escape(data, idx, &mut lower_numbers)?;
-                    let n2 = decode_hex_escape(&lower_numbers, idx)?;
+                    let Some(after) = escape.rest.strip_prefix(b"\\u") else {
+                        escape.keep_written(str_buf);
+                        return Ok(escape.rest);
+                    };
+                    *idx += 2;
+                    let low = parse_unicode_escape(after, idx)?;
+                    let n2 = low.value;
+                    rest = low.rest;
                     if !(0xDC00..=0xDFFF).contains(&n2) {
-                        encode_invalid_unicode(&numbers, str_buf);
-                        encode_invalid_unicode(&lower_numbers, str_buf);
-                        return Ok(data);
+                        escape.keep_written(str_buf);
+                        low.keep_written(str_buf);
+                        return Ok(low.rest);
                     }
 
                     #[allow(clippy::precedence)]
-                    let n = (((n1 - 0xD800) as u32) << 10 | (n2 - 0xDC00) as u32) + 0x1_0000;
+                    let n = (((n1 - 0xD800) << 10) | (n2 - 0xDC00)) + 0x1_0000;
 
                     match char::from_u32(n) {
                         Some(ch) => ch,
                         None => {
-                            // Handle invalid Unicode code points gracefully
-                            // If we somehow got an invalid code point, preserve the original escape sequence
-                            encode_invalid_unicode(&numbers, str_buf);
-                            encode_invalid_unicode(&lower_numbers, str_buf);
-                            return Ok(data);
+                            // Preserve the original escape sequences
+                            escape.keep_written(str_buf);
+                            low.keep_written(str_buf);
+                            return Ok(low.rest);
                         }
                     }
                 }
 
                 // Regular Unicode code points
-                n => match char::from_u32(n as u32) {
+                n => match char::from_u32(n) {
                     Some(ch) => ch,
                     None => {
-                        // Handle invalid code points gracefully
-                        encode_invalid_unicode(&numbers, str_buf);
-                        return Ok(data);
+                        escape.keep_written(str_buf);
+                        return Ok(escape.rest);
                     }
                 },
             };
             str_buf.push(c);
+            data = rest;
         }
         other => return Err(Error::Syntax(ParseErrorCode::InvalidEscaped(other), *idx)),
     }
     Ok(data)
 }
 
-/// Parse a Unicode escape sequence and return the updated data slice
+/// One `u` escape: the text after its `\u`, the value that text denotes and
+/// the input that follows it.
+struct UnicodeEscape<'a> {
+    /// A UTF-16 code unit for `\uXXXX`; a code point for `\u{X}`.
+    value: u32,
+    /// What follows the escape.
+    rest: &'a [u8],
+    /// The escape as written, without the leading `\u`.
+    written: &'a [u8],
+}
+
+impl UnicodeEscape<'_> {
+    /// Keeps an escape that denotes no character as it was written.
+    #[inline]
+    fn keep_written(&self, str_buf: &mut String) {
+        str_buf.push('\\');
+        str_buf.push('u');
+        str_buf.extend(self.written.iter().map(|byte| char::from(*byte)));
+    }
+}
+
+/// Parse the text after the `u` of one unicode escape sequence.
 ///
-/// This helper function handles both standard \uXXXX and extended \u{XXXX} formats,
-/// extracting the hex digits into the provided buffer.
+/// This helper function handles both standard `\uXXXX` and extended
+/// `\u{X}` to `\u{XXXXXX}` formats. A braced escape that is empty, longer
+/// than six digits or not closed is an error; a value that is no character
+/// is left to the caller, as with the four-digit form.
 #[inline]
-fn parse_unicode_escape<'a>(
-    mut data: &'a [u8],
-    idx: &mut usize,
-    numbers: &mut [u8; UNICODE_LEN],
-) -> Result<&'a [u8], Error> {
+fn parse_unicode_escape<'a>(data: &'a [u8], idx: &mut usize) -> Result<UnicodeEscape<'a>, Error> {
+    if data.first() == Some(&b'{') {
+        let body = &data[1..data.len().min(MAX_UNICODE_ESCAPE_DIGITS + 2)];
+        let Some(digits) = body.iter().position(|&byte| byte == b'}') else {
+            return Err(Error::Syntax(
+                ParseErrorCode::UnexpectedEndOfHexEscape,
+                *idx,
+            ));
+        };
+        if digits == 0 {
+            return Err(Error::Syntax(
+                ParseErrorCode::UnexpectedEndOfHexEscape,
+                *idx,
+            ));
+        }
+        let written = &data[..digits + 2];
+        let mut value = 0u32;
+        for &digit in &body[..digits] {
+            let Some(hex) = decode_hex_val(digit) else {
+                return Err(Error::Syntax(ParseErrorCode::InvalidHex(digit), *idx));
+            };
+            value = (value << 4) | u32::from(hex);
+        }
+        *idx += written.len();
+        return Ok(UnicodeEscape {
+            value,
+            rest: &data[written.len()..],
+            written,
+        });
+    }
     if data.len() < UNICODE_LEN {
         return Err(Error::Syntax(
             ParseErrorCode::UnexpectedEndOfHexEscape,
             *idx,
         ));
     }
-    // Handle \u{XXXX} format (with braces)
-    if data[0] == b'{' {
-        if data.len() < UNICODE_LEN + 2 {
-            return Err(Error::Syntax(
-                ParseErrorCode::UnexpectedEndOfHexEscape,
-                *idx,
-            ));
-        }
-
-        numbers.copy_from_slice(&data[1..UNICODE_LEN + 1]);
-        if data[UNICODE_LEN + 1] != b'}' {
-            return Err(Error::Syntax(
-                ParseErrorCode::UnexpectedEndOfHexEscape,
-                *idx,
-            ));
-        }
-
-        data = &data[UNICODE_LEN + 2..];
-        *idx += UNICODE_LEN + 2;
-    } else {
-        // Standard \uXXXX format
-        numbers.copy_from_slice(&data[..UNICODE_LEN]);
-        data = &data[UNICODE_LEN..];
-        *idx += UNICODE_LEN;
-    }
-
-    Ok(data)
-}
-
-// https://datatracker.ietf.org/doc/html/rfc8259#section-8.2
-// RFC8259 allow invalid Unicode
-#[inline]
-fn encode_invalid_unicode(numbers: &[u8], str_buf: &mut String) {
-    str_buf.push('\\');
-    str_buf.push('u');
-    for n in numbers {
-        str_buf.push((*n).into());
-    }
+    let written = &data[..UNICODE_LEN];
+    let value = u32::from(decode_hex_escape(written, idx)?);
+    *idx += UNICODE_LEN;
+    Ok(UnicodeEscape {
+        value,
+        rest: &data[UNICODE_LEN..],
+        written,
+    })
 }
 
 #[inline]

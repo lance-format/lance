@@ -7,23 +7,23 @@ use crate::datatypes::Schema as LanceSchema;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
-    PARTS_LOADED_METRIC, REQUESTS_METRIC,
+    PARTS_LOADED_METRIC, REQUESTS_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
+use lance_io::read_budget::{BudgetReader, QueryId};
 use lance_io::scheduler::{IoStats, ScanScheduler, ScanStats};
 use lance_table::format::IndexMetadata;
 use pin_project::pin_project;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -34,7 +34,7 @@ use datafusion::physical_plan::metrics::{
 };
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
-    SendableRecordBatchStream,
+    SendableRecordBatchStream, coalesce_partitions::CoalescePartitionsExec,
 };
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning};
 use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -45,13 +45,17 @@ use lance_arrow::DataTypeExt as _;
 use lance_core::error::{CloneableResult, Error};
 use lance_core::utils::futures::{Capacity, SharedStreamExt};
 use lance_core::{ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::prefilter::FilterLoader;
-use lance_select::{RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
 
-use super::row_addr_mask::MaskAndLoader;
+use super::prefilter_union::PrefilterUnionExec;
+use super::scalar_index::{ScalarIndexExec, prefilter_upper_in_coverage};
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::session::Session;
 
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
@@ -85,17 +89,80 @@ pub enum PreFilterSource {
     None,
 }
 
-type SharedPreFilterFuture = Shared<BoxFuture<'static, CloneableResult<Arc<RowAddrMask>>>>;
+type SharedPreFilterFuture = Shared<BoxFuture<'static, CloneableResult<(DomainMask, bool)>>>;
+
+/// A shared source's mask, whether it is exact, and the translations its
+/// consumers share.
+type SharedSourceMask = (DomainMask, bool, Arc<SharedTranslations>);
+
+type SharedMaskFuture = Shared<BoxFuture<'static, CloneableResult<Arc<RowAddrMask>>>>;
+
+/// The masks consumers of one shared prefilter source derived from it by
+/// translating it into another domain.
+///
+/// The source is materialized once per query, but its consumers each need it
+/// in the domain their own index searches in, intersected with their external
+/// mask. Those are nearly always the same for every consumer, so the lookup
+/// is done once and shared rather than repeated per MultiMatch field or
+/// boolean leaf.
+#[derive(Default, Debug)]
+struct SharedTranslations {
+    // A query has one or two distinct entries, so a scan is enough. Holding the
+    // external mask keeps its allocation alive, which is what makes comparing
+    // it by pointer sound.
+    entries: Mutex<Vec<(MaskDomain, Option<DomainMask>, SharedMaskFuture)>>,
+}
+
+impl SharedTranslations {
+    /// The mask for `target` and `external`, computed by `translate` unless a
+    /// consumer has already asked for the same one.
+    async fn get_or_translate(
+        &self,
+        target: MaskDomain,
+        external: Option<&DomainMask>,
+        translate: impl FnOnce() -> BoxFuture<'static, Result<Arc<RowAddrMask>>>,
+    ) -> Result<Arc<RowAddrMask>> {
+        let same_external = |cached: &Option<DomainMask>| match (cached, external) {
+            (Some(cached), Some(external)) => {
+                cached.domain == external.domain && Arc::ptr_eq(&cached.mask, &external.mask)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let future = {
+            let mut entries = self
+                .entries
+                .lock()
+                .map_err(|_| Error::internal("shared prefilter translation lock was poisoned"))?;
+            let cached = entries
+                .iter()
+                .find(|(domain, cached, _)| *domain == target && same_external(cached));
+            if let Some((_, _, future)) = cached {
+                future.clone()
+            } else {
+                let translate = translate();
+                let future = async move { CloneableResult::from(translate.await) }
+                    .boxed()
+                    .shared();
+                entries.push((target, external.cloned(), future.clone()));
+                future
+            }
+        };
+        let CloneableResult(result) = future.await;
+        result.map_err(|error| error.into_inner())
+    }
+}
 
 struct SharedPreFilterEntry {
     context: std::sync::Weak<datafusion::execution::TaskContext>,
     future: SharedPreFilterFuture,
+    translations: Arc<SharedTranslations>,
     waiters: usize,
     is_complete: bool,
     generation: u64,
 }
 
-/// Query-plan-local materialization state for a MultiMatch base prefilter.
+/// Query-plan-local materialization state for a prefilter shared by FTS consumers.
 ///
 /// Entries are keyed by task-context identity and partition. This prevents a
 /// reused physical plan from carrying a mask into a later query and keeps an
@@ -158,7 +225,7 @@ impl SharedPreFilterExec {
 
 impl DisplayAs for SharedPreFilterExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "SharedMultiMatchPrefilter")
+        write!(f, "SharedPrefilter")
     }
 }
 
@@ -191,13 +258,11 @@ impl ExecutionPlan for SharedPreFilterExec {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let source = match children.len() {
             1 => children.pop().ok_or_else(|| {
-                DataFusionError::Internal(
-                    "shared MultiMatch prefilter lost its source child".to_string(),
-                )
+                DataFusionError::Internal("shared prefilter lost its source child".to_string())
             })?,
             count => {
                 return Err(DataFusionError::Internal(format!(
-                    "shared MultiMatch prefilter expected one child, got {count}"
+                    "shared prefilter expected one child, got {count}"
                 )));
             }
         };
@@ -210,7 +275,7 @@ impl ExecutionPlan for SharedPreFilterExec {
         _context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         Err(DataFusionError::Internal(
-            "shared MultiMatch prefilter must be materialized by its FTS consumer".to_string(),
+            "shared prefilter must be materialized by its FTS consumer".to_string(),
         ))
     }
 
@@ -219,23 +284,51 @@ impl ExecutionPlan for SharedPreFilterExec {
     }
 }
 
+/// The masks a search node was planned with, beside its prefilter source.
+/// Each carries its own domain; [`build_prefilter`] brings them into the
+/// domain the index searches in.
 #[derive(Default)]
 pub(crate) struct PreFilterMasks {
-    pub overlay_block: Option<RowAddrMask>,
-    pub external_mask: Option<Arc<RowAddrMask>>,
+    pub overlay_block: Option<DomainMask>,
+    pub external_mask: Option<DomainMask>,
+}
+
+impl PreFilterMasks {
+    /// Masks the planner built in the row-id domain: the overlay block from
+    /// `IndexVisibility::block_mask` and the mask a caller passed to
+    /// `Scanner::with_row_id_prefilter`.
+    pub(crate) fn row_ids(
+        overlay_block: Option<RowAddrMask>,
+        external_mask: Option<Arc<RowAddrMask>>,
+    ) -> Self {
+        Self {
+            overlay_block: overlay_block.map(|mask| DomainMask::row_ids(Arc::new(mask))),
+            external_mask: external_mask.map(DomainMask::row_ids),
+        }
+    }
 }
 
 impl PreFilterSource {
-    /// Return a plan-local shared form for a MultiMatch with multiple fields.
+    /// Return one plan-local shared source per consumer, e.g. per MultiMatch
+    /// field or per boolean/boost leaf. The source then runs once per query
+    /// instead of once per consumer, which also matters for correctness: the
+    /// executions of one `FilteredReadExec` attach to a single running stream
+    /// and would split its row IDs between the consumers.
     /// No-filter and already-shared sources retain their existing identity.
-    pub(crate) fn shared_for_multimatch_fields(&self, field_count: usize) -> Vec<Self> {
-        if field_count <= 1 {
-            return vec![self.clone(); field_count];
+    pub(crate) fn shared_for_consumers(&self, consumer_count: usize) -> Vec<Self> {
+        if consumer_count <= 1 {
+            return vec![self.clone(); consumer_count];
         }
         match self {
+            // A compound nested in another compound inherits its parent's sharing.
+            Self::FilteredRowIds(source) | Self::ScalarIndexQuery(source)
+                if source.downcast_ref::<SharedPreFilterExec>().is_some() =>
+            {
+                vec![self.clone(); consumer_count]
+            }
             Self::FilteredRowIds(source) | Self::ScalarIndexQuery(source) => {
                 let materialization = Arc::new(SharedPreFilterMaterialization::new());
-                (0..field_count)
+                (0..consumer_count)
                     .map(|_| {
                         let shared = Arc::new(SharedPreFilterExec::new(
                             source.clone(),
@@ -249,7 +342,7 @@ impl PreFilterSource {
                     })
                     .collect()
             }
-            Self::None => vec![self.clone(); field_count],
+            Self::None => vec![self.clone(); consumer_count],
         }
     }
 
@@ -314,64 +407,98 @@ impl Drop for SharedPreFilterWaiter {
     }
 }
 
+// Whether `node` is a `PrefilterUnionExec`, seeing through a single
+// `CoalescePartitionsExec` wrapper (the generic single-partition normalization
+// a caller may apply before handing the node off as a prefilter source).
+// Untagged batches from a prefilter union already contain row IDs.
+fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
+    let node = match node.downcast_ref::<CoalescePartitionsExec>() {
+        Some(coalesce) => coalesce.input(),
+        None => node,
+    };
+    node.downcast_ref::<PrefilterUnionExec>().is_some()
+}
+
 fn shared_prefilter_future(
     materialization: Arc<SharedPreFilterMaterialization>,
     source: Arc<dyn ExecutionPlan>,
     is_scalar_index_query: bool,
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
-) -> BoxFuture<'static, Result<Arc<RowAddrMask>>> {
+    dataset: Arc<Dataset>,
+) -> BoxFuture<'static, Result<SharedSourceMask>> {
     async move {
         let context_id = Arc::as_ptr(&context) as usize;
         let key = (context_id, partition);
-        let (future, generation) = {
+        let (future, translations, generation) = {
             let mut queries = materialization.queries.lock().map_err(|_| {
-                Error::internal("MultiMatch prefilter materialization lock was poisoned")
+                Error::internal("shared prefilter materialization lock was poisoned")
             })?;
             queries.retain(|_, entry| entry.context.strong_count() > 0);
             if let Some(entry) = queries.get_mut(&key) {
-                entry.waiters = entry.waiters.checked_add(1).ok_or_else(|| {
-                    Error::internal("MultiMatch prefilter waiter count overflowed")
-                })?;
-                (entry.future.clone(), entry.generation)
+                entry.waiters = entry
+                    .waiters
+                    .checked_add(1)
+                    .ok_or_else(|| Error::internal("shared prefilter waiter count overflowed"))?;
+                (
+                    entry.future.clone(),
+                    entry.translations.clone(),
+                    entry.generation,
+                )
             } else {
                 let generation = materialization
                     .next_generation
-                    .fetch_update(
+                    .try_update(
                         std::sync::atomic::Ordering::Relaxed,
                         std::sync::atomic::Ordering::Relaxed,
                         |generation| generation.checked_add(1),
                     )
                     .map_err(|_| {
-                        Error::internal("MultiMatch prefilter generation counter overflowed")
+                        Error::internal("shared prefilter generation counter overflowed")
                     })?;
                 let entry = SharedPreFilterEntry {
                     context: Arc::downgrade(&context),
                     future: {
                         async move {
                             let result = async move {
-                                let stream = source.execute(partition, context)?;
                                 if is_scalar_index_query {
-                                    Box::new(SelectionVectorToPrefilter(stream)).load().await
+                                    let exact_flag =
+                                        Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                    let mask = scalar_index_prefilter_mask(
+                                        &source,
+                                        partition,
+                                        context,
+                                        dataset,
+                                        Some(exact_flag.clone()),
+                                    )?
+                                    .await?;
+                                    Ok((
+                                        mask,
+                                        exact_flag.load(std::sync::atomic::Ordering::Acquire),
+                                    ))
                                 } else {
-                                    Box::new(FilteredRowIdsToPrefilter::new(stream))
+                                    let stream = source.execute(partition, context)?;
+                                    let mask = Box::new(FilteredRowIdsToPrefilter::new(stream))
                                         .load()
-                                        .await
+                                        .await?;
+                                    Ok((DomainMask::row_ids(mask), true))
                                 }
                             }
                             .await;
-                            CloneableResult::from(result.map(Arc::new))
+                            CloneableResult::from(result)
                         }
                         .boxed()
                         .shared()
                     },
+                    translations: Arc::default(),
                     waiters: 1,
                     is_complete: false,
                     generation,
                 };
                 let future = entry.future.clone();
+                let translations = entry.translations.clone();
                 queries.insert(key, entry);
-                (future, generation)
+                (future, translations, generation)
             }
         };
         let waiter = SharedPreFilterWaiter {
@@ -381,24 +508,37 @@ fn shared_prefilter_future(
         };
         let CloneableResult(result) = future.await;
         waiter.mark_complete();
-        result.map_err(|error| error.into_inner())
+        let (mask, is_exact) = result.map_err(|error| error.into_inner())?;
+        Ok((mask, is_exact, translations))
     }
     .boxed()
 }
 
-/// Resolve a prefilter source into the future that yields its mask, ANDing in
-/// the external row-address mask when the scan carries one.
+/// A prefilter source's mask, and where its consumers share translations of
+/// it when the source itself is shared.
+struct SourceMask {
+    mask: DomainMask,
+    translations: Option<Arc<SharedTranslations>>,
+}
+
+type SourceMaskFuture = BoxFuture<'static, Result<SourceMask>>;
+pub(crate) type MaskFuture = BoxFuture<'static, Result<Arc<RowAddrMask>>>;
+
+/// Resolve a prefilter source into the future that yields its mask, tagged
+/// with the domain the source produced it in.
 ///
-/// The external mask restricts index-side scoring to the masked rows (mirroring
-/// the ANN path). It is independent of `overlay_block`, which the prefilter
-/// applies separately to drop index entries staled by a data overlay.
-fn prefilter_mask_future(
+/// `has_external_mask` says the caller will intersect the result with an
+/// external mask. The source's exactness is then not reported: the combined
+/// mask is no longer the one the source proved exact.
+fn source_mask_future(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     prefilter_source: &PreFilterSource,
-    external_mask: Option<Arc<RowAddrMask>>,
+    has_external_mask: bool,
     metrics: &ExecutionPlanMetricsSet,
-) -> Result<Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>> {
+    dataset: Arc<Dataset>,
+) -> Result<(Option<SourceMaskFuture>, Arc<std::sync::atomic::AtomicBool>)> {
+    let exact_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut shared_filter = None;
     let prefilter_loader = match &prefilter_source {
         PreFilterSource::FilteredRowIds(src_node) => {
@@ -409,15 +549,21 @@ fn prefilter_mask_future(
                     false,
                     context,
                     partition,
+                    dataset,
                 ));
                 None
             } else {
+                if !has_external_mask {
+                    exact_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 let stream = src_node.execute(partition, context)?;
                 // Attribute physical materialization to this FTS node. Shared loaders
                 // need a separate owner so racing consumers do not receive arbitrary metrics.
-                Some(Box::new(
+                let loader = Box::new(
                     FilteredRowIdsToPrefilter::new(stream).with_metrics(metrics, partition),
-                ) as Box<dyn FilterLoader>)
+                );
+                // This loader reads the `_rowid` column.
+                Some(async move { loader.load().await.map(DomainMask::row_ids) }.boxed())
             }
         }
         PreFilterSource::ScalarIndexQuery(src_node) => {
@@ -428,40 +574,68 @@ fn prefilter_mask_future(
                     true,
                     context,
                     partition,
+                    dataset,
                 ));
                 None
             } else {
-                let stream = src_node.execute(partition, context)?;
-                Some(Box::new(SelectionVectorToPrefilter(stream)) as Box<dyn FilterLoader>)
+                let target_flag = (!has_external_mask).then(|| exact_flag.clone());
+                Some(scalar_index_prefilter_mask(
+                    src_node,
+                    partition,
+                    context,
+                    dataset,
+                    target_flag,
+                )?)
             }
         }
         PreFilterSource::None => None,
     };
     if let Some(shared_filter) = shared_filter {
-        let shared_filter = match external_mask {
-            Some(mask) => async move {
-                Ok(Arc::new(
-                    mask.as_ref().clone() & shared_filter.await?.as_ref().clone(),
-                ))
+        let flag_for_task = exact_flag.clone();
+        let shared_filter = async move {
+            let (loaded, is_exact, translations) = shared_filter.await?;
+            if !has_external_mask {
+                flag_for_task.store(is_exact, std::sync::atomic::Ordering::Release);
             }
-            .boxed(),
-            None => shared_filter,
-        };
-        return Ok(Some(shared_filter));
-    }
-    let prefilter_loader = match external_mask {
-        Some(mask) => {
-            Some(Box::new(MaskAndLoader::new(mask, prefilter_loader)) as Box<dyn FilterLoader>)
+            Ok(SourceMask {
+                mask: loaded,
+                translations: Some(translations),
+            })
         }
-        None => prefilter_loader,
-    };
-    Ok(prefilter_loader.map(|loader| {
-        async move { loader.load().await.map(Arc::new) }
-            .in_current_span()
-            .boxed()
-    }))
+        .boxed();
+        return Ok((Some(shared_filter), exact_flag));
+    }
+    let filter = prefilter_loader.map(|mask| {
+        async move {
+            Ok(SourceMask {
+                mask: mask.await?,
+                translations: None,
+            })
+        }
+        .in_current_span()
+        .boxed()
+    });
+    Ok((filter, exact_flag))
 }
 
+/// Build the prefilter an index search consults, in the domain that index's
+/// own stored identifiers are in.
+///
+/// `address_domain` asks for a filter keyed by physical row address rather
+/// than by stable row id. An index that checks the mask against its own
+/// stored identifiers while it searches -- FTS against a posting, a vector
+/// search against a partition's rows -- needs this whenever its segments
+/// store addresses, since nothing has translated those to row ids yet. The
+/// deletion mask is built in that domain, and the prefilter source, the
+/// external mask and the overlay block are each translated into it unless
+/// they are in it already (see [`filter_in_domain`]).
+///
+/// `address_domain: false` is the other convention, used by every index whose
+/// results reach `ScalarIndexExec`: there the index's addresses are turned
+/// into row ids before any mask is consulted, so the mask belongs in row-id
+/// domain. On a dataset without stable row ids the two coincide and this
+/// parameter changes nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_prefilter(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -470,24 +644,162 @@ pub(crate) fn build_prefilter(
     index_meta: &[IndexMetadata],
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
+    address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
+    let (source, exact_flag) = source_mask_future(
         context,
         partition,
         prefilter_source,
-        masks.external_mask,
+        masks.external_mask.is_some(),
         metrics,
+        ds.clone(),
     )?;
-    let mut prefilter = DatasetPreFilter::new_with_filter_future(ds, index_meta, filter);
-    if let Some(overlay_block) = masks.overlay_block {
+    let (filter, overlay_block) =
+        filter_in_domain(source, masks, ds.clone(), prefilter_domain(address_domain));
+    let mut prefilter =
+        DatasetPreFilter::new_with_filter_future(ds, index_meta, filter, address_domain)
+            .with_exact_mask(exact_flag);
+    if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
     Ok(Arc::new(prefilter))
 }
 
+fn prefilter_domain(address_domain: bool) -> MaskDomain {
+    if address_domain {
+        MaskDomain::RowAddress
+    } else {
+        MaskDomain::RowId
+    }
+}
+
+/// The mask a prefilter source selects, in `domain`, for a caller that builds
+/// its own prefilters from it.
+pub(crate) fn source_mask_in_domain(
+    context: Arc<datafusion::execution::TaskContext>,
+    partition: usize,
+    prefilter_source: &PreFilterSource,
+    metrics: &ExecutionPlanMetricsSet,
+    dataset: Arc<Dataset>,
+    domain: MaskDomain,
+) -> Result<Option<MaskFuture>> {
+    let (source, _) = source_mask_future(
+        context,
+        partition,
+        prefilter_source,
+        false,
+        metrics,
+        dataset.clone(),
+    )?;
+    let (mask, _) = filter_in_domain(source, PreFilterMasks::default(), dataset, domain);
+    Ok(mask)
+}
+
+/// Combine a prefilter source's mask with the external mask and the overlay
+/// block, in the `target` domain.
+///
+/// Each input is translated only if its domain differs from `target` on a
+/// dataset where the two domains differ at all. Two inputs that already share
+/// a domain are intersected before they are translated, so the lookup covers
+/// the rows that survive both rather than each mask in full.
+///
+/// An overlay block already in `target` is returned for the caller to attach
+/// with `DatasetPreFilter::with_overlay_block`. One that needs translating is
+/// folded into the returned future instead, since translating may do I/O and
+/// every caller's `execute()` is synchronous. The two are intersected into the
+/// same final mask either way, and a prefilter with an overlay block already
+/// reports itself as more than deletions.
+fn filter_in_domain(
+    source: Option<SourceMaskFuture>,
+    masks: PreFilterMasks,
+    ds: Arc<Dataset>,
+    target: MaskDomain,
+) -> (Option<MaskFuture>, Option<RowAddrMask>) {
+    let PreFilterMasks {
+        overlay_block,
+        external_mask,
+    } = masks;
+    let domains_differ = ds.manifest.uses_stable_row_ids();
+    let needs_translation = move |mask: &DomainMask| domains_differ && mask.domain != target;
+    let (overlay_to_translate, overlay_block) = match overlay_block {
+        Some(overlay) if needs_translation(&overlay) => (Some(overlay), None),
+        Some(overlay) => (None, Some(Arc::unwrap_or_clone(overlay.mask))),
+        None => (None, None),
+    };
+    let filter: Option<MaskFuture> = match (source, external_mask) {
+        (Some(source), external) => {
+            let ds = ds.clone();
+            Some(
+                async move {
+                    let SourceMask { mask, translations } = source.await?;
+                    let translates = needs_translation(&mask)
+                        || external.as_ref().is_some_and(&needs_translation);
+                    match translations {
+                        Some(translations) if translates => {
+                            let combine = {
+                                let external = external.clone();
+                                move || source_in_domain(mask, external, ds, target).boxed()
+                            };
+                            translations
+                                .get_or_translate(target, external.as_ref(), combine)
+                                .await
+                        }
+                        _ => source_in_domain(mask, external, ds, target).await,
+                    }
+                }
+                .boxed(),
+            )
+        }
+        (None, Some(external)) => {
+            let ds = ds.clone();
+            Some(async move { external.into_domain(&ds, target).await }.boxed())
+        }
+        (None, None) => None,
+    };
+    let overlay: Option<MaskFuture> = overlay_to_translate
+        .map(|overlay| async move { overlay.into_domain(&ds, target).await }.boxed());
+    let filter = match (filter, overlay) {
+        (Some(filter), Some(overlay)) => Some(
+            async move {
+                let filter = filter.await?;
+                let overlay = overlay.await?;
+                Ok(Arc::new(filter.intersect_ref(&overlay)))
+            }
+            .boxed(),
+        ),
+        (filter, overlay) => filter.or(overlay),
+    };
+    (filter, overlay_block)
+}
+
+/// A source's mask intersected with the external mask, in `target`.
+async fn source_in_domain(
+    source: DomainMask,
+    external: Option<DomainMask>,
+    ds: Arc<Dataset>,
+    target: MaskDomain,
+) -> Result<Arc<RowAddrMask>> {
+    let Some(external) = external else {
+        return source.into_domain(&ds, target).await;
+    };
+    if source.domain == external.domain {
+        let both = DomainMask {
+            mask: Arc::new(external.mask.intersect_ref(&source.mask)),
+            domain: source.domain,
+        };
+        both.into_domain(&ds, target).await
+    } else {
+        let source = source.into_domain(&ds, target).await?;
+        let external = external.into_domain(&ds, target).await?;
+        Ok(Arc::new(external.intersect_ref(&source)))
+    }
+}
+
 /// Build a prefilter restricted to `fragments` rather than to the union of
-/// `index_meta`'s fragment bitmaps. See
+/// `index_meta`'s fragment bitmaps, with the same `address_domain` meaning as
+/// [`build_prefilter`]. See
 /// [`DatasetPreFilter::new_restricted_to_fragments`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_prefilter_restricted_to_fragments(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
@@ -496,16 +808,21 @@ pub(crate) fn build_prefilter_restricted_to_fragments(
     fragments: RoaringBitmap,
     masks: PreFilterMasks,
     metrics: &ExecutionPlanMetricsSet,
+    address_domain: bool,
 ) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
+    let (source, _) = source_mask_future(
         context,
         partition,
         prefilter_source,
-        masks.external_mask,
+        masks.external_mask.is_some(),
         metrics,
+        ds.clone(),
     )?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter);
-    if let Some(overlay_block) = masks.overlay_block {
+    let (filter, overlay_block) =
+        filter_in_domain(source, masks, ds.clone(), prefilter_domain(address_domain));
+    let mut prefilter =
+        DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter, address_domain);
+    if let Some(overlay_block) = overlay_block {
         prefilter = prefilter.with_overlay_block(overlay_block);
     }
     Ok(Arc::new(prefilter))
@@ -557,7 +874,7 @@ impl FilteredRowIdsToPrefilter {
 
 #[async_trait]
 impl FilterLoader for FilteredRowIdsToPrefilter {
-    async fn load(mut self: Box<Self>) -> Result<RowAddrMask> {
+    async fn load(mut self: Box<Self>) -> Result<Arc<RowAddrMask>> {
         let metrics = self.metrics.as_ref();
         let _load_timer = metrics.map(|m| m.load_time.timer());
         if let Some(metrics) = metrics {
@@ -593,29 +910,155 @@ impl FilterLoader for FilteredRowIdsToPrefilter {
         {
             metrics.row_ids.add(row_ids as usize);
         }
-        Ok(mask)
+        Ok(Arc::new(mask))
     }
 }
 
 // Utility to convert a serialized selection vector into a prefilter
-pub(crate) struct SelectionVectorToPrefilter(pub SendableRecordBatchStream);
+pub(crate) struct SelectionVectorToPrefilter {
+    stream: SendableRecordBatchStream,
+    dataset: Arc<Dataset>,
+    is_union: bool,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
 
-#[async_trait]
-impl FilterLoader for SelectionVectorToPrefilter {
-    async fn load(mut self: Box<Self>) -> Result<RowAddrMask> {
-        let batch = self.0.try_next().await?.ok_or_else(|| {
+impl SelectionVectorToPrefilter {
+    pub(crate) fn try_new(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        dataset: Arc<Dataset>,
+    ) -> Result<Self> {
+        Self::try_new_with_exactness(source, partition, context, dataset, None)
+    }
+
+    pub(crate) fn try_new_with_exactness(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        dataset: Arc<Dataset>,
+        exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            stream: source.execute(partition, context)?,
+            dataset,
+            is_union: is_prefilter_union(source),
+            exact_flag,
+        })
+    }
+}
+
+/// Resolves the read-budget [`QueryId`] for `context`.
+///
+/// Uses an inherited [`QueryId`] attached to `context.session_config()` when
+/// present so derived [`TaskContext`](datafusion::execution::TaskContext)s
+/// created during one query execution share one overdraft identity. Falls back
+/// to [`QueryId::of`] on `context` when unset.
+pub(crate) fn query_id_for_context(context: &Arc<datafusion::execution::TaskContext>) -> QueryId {
+    context
+        .session_config()
+        .get_extension::<QueryId>()
+        .map(|query| (*query).clone())
+        .unwrap_or_else(|| QueryId::of(context))
+}
+
+/// A reader of `session`'s read memory budget for the query `context` runs,
+/// `None` when the session has no budget.
+pub(crate) fn query_read_budget(
+    session: &Session,
+    context: &Arc<datafusion::execution::TaskContext>,
+) -> Option<BudgetReader> {
+    session
+        .read_budget()
+        .map(|budget| budget.reader(query_id_for_context(context)))
+}
+
+/// The mask of a scalar-index prefilter source, in the domain the source
+/// produced it in, with `exact_flag` set to whether it is an exact candidate
+/// set.
+///
+/// Preserve the physical input boundary: only a direct scalar-index node may
+/// hand off an owned mask. Wrappers can recheck data or restrict coverage and
+/// therefore must execute and decode their original stream.
+pub(crate) fn scalar_index_prefilter_mask(
+    source: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    dataset: Arc<Dataset>,
+    exact_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<BoxFuture<'static, Result<DomainMask>>> {
+    if let Some(scalar) = source.downcast_ref::<ScalarIndexExec>() {
+        let mask = scalar.prefilter_mask_with_exactness_future(&context);
+        Ok(async move {
+            let (mask, is_exact) = mask.await?;
+            if let Some(flag) = exact_flag {
+                flag.store(is_exact, std::sync::atomic::Ordering::Release);
+            }
+            Ok(DomainMask::row_addrs(Arc::new(mask)))
+        }
+        .boxed())
+    } else {
+        let loader = SelectionVectorToPrefilter::try_new_with_exactness(
+            source, partition, context, dataset, exact_flag,
+        )?;
+        Ok(loader.load().boxed())
+    }
+}
+
+/// A scalar-index prefilter source's mask as a row-id consumer receives it.
+#[cfg(test)]
+pub(crate) async fn scalar_index_prefilter_row_ids(
+    source: Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<datafusion::execution::TaskContext>,
+    dataset: Arc<Dataset>,
+) -> Result<Arc<RowAddrMask>> {
+    scalar_index_prefilter_mask(&source, partition, context, dataset.clone(), None)?
+        .await?
+        .into_domain(&dataset, MaskDomain::RowId)
+        .await
+}
+
+impl SelectionVectorToPrefilter {
+    /// The source's upper bound, in the domain the source emitted it in.
+    pub(crate) async fn load(mut self) -> Result<DomainMask> {
+        let batch = self.stream.try_next().await?.ok_or_else(|| {
             Error::internal("Selection vector source for prefilter did not yield any batches")
         })?;
         // The vector-search prefilter wants the set of rows the search is
         // allowed to consider — the `upper` bound of the index expression
         // result. Rows outside the upper bound are guaranteed not to match,
         // so the vector search can skip them.
-        //
-        // Use deserialize() here (rather than indexing "upper" directly) to
-        // support both the TwoMask and the legacy ThreeVariant wire formats
-        // that ScalarIndexExec may emit.
-        let (result, _) = IndexExprResult::deserialize(&batch)?;
-        Ok(result.upper)
+        let legacy_domain = if self.is_union {
+            MaskDomain::RowId
+        } else {
+            MaskDomain::RowAddress
+        };
+        let (result, covered) =
+            IndexExprResult::deserialize_with_legacy_domain(&batch, legacy_domain)?;
+        let is_exact = result.is_exact();
+        let upper = match result.domain {
+            MaskDomain::RowAddress => prefilter_upper_in_coverage(result.upper, &covered),
+            // Match prefilter_upper_in_coverage: restrict only allow lists.
+            // Block lists keep all exclusions, even outside the covered fragments.
+            MaskDomain::RowId
+                if !self.is_union
+                    && result.upper.allow_list().is_some()
+                    && covered != *self.dataset.table_state.fragment_bitmap =>
+            {
+                let selection =
+                    PrefilterUnionExec::selection(self.dataset, covered, MaskDomain::RowId).await?;
+                result.upper.intersect_with(&selection)
+            }
+            MaskDomain::RowId => result.upper,
+        };
+        if let Some(flag) = self.exact_flag {
+            flag.store(is_exact, std::sync::atomic::Ordering::Release);
+        }
+        Ok(DomainMask {
+            mask: Arc::new(upper),
+            domain: result.domain,
+        })
     }
 }
 
@@ -1026,8 +1469,13 @@ impl IoMetrics {
 
 #[derive(Clone)]
 pub struct IndexMetrics {
+    selected_segments: Option<Arc<Mutex<BTreeSet<String>>>>,
     timings: [Time; IndexTiming::ALL.len()],
     indices_loaded: Count,
+    /// Registered lazily, so only a plan that searched a scalar index reports it.
+    scalar_index_evaluations: Arc<OnceLock<Count>>,
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
     parts_loaded: Count,
     index_comparisons: Count,
     index_cache_hits: Count,
@@ -1038,20 +1486,41 @@ pub struct IndexMetrics {
     /// to `io_metrics` for display via [`IndexMetrics::flush_io`].
     io_stats: IoStats,
     io_metrics: IoMetrics,
+    read_budget: Option<BudgetReader>,
 }
 
 impl IndexMetrics {
+    pub(crate) fn partitions_loaded(&self) -> usize {
+        self.parts_loaded.value()
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),
+            selected_segments: None,
             indices_loaded: metrics.new_count(INDICES_LOADED_METRIC, partition),
+            scalar_index_evaluations: Default::default(),
+            metrics: metrics.clone(),
+            partition,
             parts_loaded: metrics.new_count(PARTS_LOADED_METRIC, partition),
             index_comparisons: metrics.new_count(INDEX_COMPARISONS_METRIC, partition),
             index_cache_hits: metrics.new_count(INDEX_CACHE_HITS_METRIC, partition),
             index_cache_misses: metrics.new_count(INDEX_CACHE_MISSES_METRIC, partition),
             io_stats: IoStats::new(),
             io_metrics: IoMetrics::new(metrics, partition),
+            read_budget: None,
         }
+    }
+
+    /// Loads index data under `session`'s read memory budget, if it has one,
+    /// as part of the query `context` runs.
+    pub fn with_read_budget(
+        mut self,
+        session: &Session,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> Self {
+        self.read_budget = query_read_budget(session, context);
+        self
     }
 
     /// Publish the I/O accumulated in the per-query sink to the displayed
@@ -1061,9 +1530,34 @@ impl IndexMetrics {
     pub fn flush_io(&self) {
         self.io_metrics.record_stats(self.io_stats.snapshot());
     }
+
+    pub(crate) fn with_segment_tracking(mut self, segments: Arc<Mutex<BTreeSet<String>>>) -> Self {
+        self.selected_segments = Some(segments);
+        self
+    }
 }
 
 impl MetricsCollector for IndexMetrics {
+    fn record_scalar_index_evaluation(&self) {
+        let evaluations = self.scalar_index_evaluations.get_or_init(|| {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, self.partition)
+        });
+        evaluations.add(1);
+    }
+
+    fn records_index_segments(&self) -> bool {
+        self.selected_segments.is_some()
+    }
+
+    fn record_index_segments(&self, segments: &[String]) {
+        if let Some(selected) = &self.selected_segments {
+            selected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(segments.iter().cloned());
+        }
+    }
     fn record_timing(&self, stage: IndexTiming, duration: std::time::Duration) {
         self.timings[stage as usize].add_duration(duration);
     }
@@ -1085,6 +1579,11 @@ impl MetricsCollector for IndexMetrics {
     }
     fn io_stats(&self) -> Option<IoStats> {
         Some(self.io_stats.clone())
+    }
+    fn read_budget(&self) -> Option<BudgetReader> {
+        // A fresh reader holds nothing, so a load never waits behind memory
+        // its own query's other loads hold.
+        self.read_budget.as_ref().map(BudgetReader::sibling)
     }
 }
 
@@ -1169,28 +1668,40 @@ fn carried(emitted: &DataType, lance: &LanceField) -> bool {
 /// times as its values are.
 const ASSUMED_LIST_LENGTH: f64 = 5.0;
 
-/// Values per row the decoder's estimate would charge, with dictionaries counted
-/// as their keys rather than expanded to what they decode to.
-///
-/// Unlike the decoder's estimate, this charges only dictionary keys. Shared
-/// dictionary values are omitted because their cardinality and size are unknown.
-fn seeded_value_bytes_per_row(data_type: &DataType) -> Option<f64> {
+#[derive(Clone, Copy)]
+enum DictionarySizing {
+    /// Cold dictionaries have unknown shared value size; measured ones report
+    /// `get_array_memory_size` (keys plus shared values).
+    SharedValues,
+    /// Count only dictionary keys, even after a scan has cached `get_array_memory_size`.
+    KeysOnly,
+}
+
+impl DictionarySizing {
+    fn width(self, key: &DataType) -> Option<f64> {
+        match self {
+            Self::SharedValues => None,
+            Self::KeysOnly => key.primitive_width().map(|bytes| bytes as f64),
+        }
+    }
+}
+
+/// Values per row using the decoder's seeds for variable-sized containers.
+fn seeded_value_bytes_per_row(data_type: &DataType, dictionary: DictionarySizing) -> Option<f64> {
     match data_type {
-        // The keys are bounded but the values buffer they index is not, and Arrow
-        // counts it. A container cannot seed past that, so the unknown propagates.
-        DataType::Dictionary(_, _) => None,
+        DataType::Dictionary(key, _) => dictionary.width(key),
         DataType::List(child) | DataType::LargeList(child) => {
-            Some(ASSUMED_LIST_LENGTH * seeded_value_bytes_per_row(child.data_type())?)
+            Some(ASSUMED_LIST_LENGTH * seeded_value_bytes_per_row(child.data_type(), dictionary)?)
         }
         DataType::FixedSizeList(child, dim) => {
-            Some(*dim as f64 * seeded_value_bytes_per_row(child.data_type())?)
+            Some(*dim as f64 * seeded_value_bytes_per_row(child.data_type(), dictionary)?)
         }
         DataType::Map(entries, _) => {
-            Some(ASSUMED_LIST_LENGTH * seeded_value_bytes_per_row(entries.data_type())?)
+            Some(ASSUMED_LIST_LENGTH * seeded_value_bytes_per_row(entries.data_type(), dictionary)?)
         }
         DataType::Struct(fields) => fields
             .iter()
-            .map(|field| seeded_value_bytes_per_row(field.data_type()))
+            .map(|field| seeded_value_bytes_per_row(field.data_type(), dictionary))
             .sum(),
         other => Some(estimate_bytes_per_row(other)),
     }
@@ -1228,7 +1739,7 @@ fn arrow_overhead_bytes_per_row(field: &arrow_schema::Field) -> f64 {
 }
 
 /// Whether every leaf under `data_type` has a width the schema fixes.
-fn schema_fixes_width(data_type: &DataType) -> bool {
+pub(crate) fn schema_fixes_width(data_type: &DataType) -> bool {
     match data_type {
         DataType::Null | DataType::Boolean => true,
         DataType::Struct(fields) => fields.iter().all(|f| schema_fixes_width(f.data_type())),
@@ -1241,12 +1752,30 @@ fn schema_fixes_width(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether `data_type` contains a dictionary leaf whose shared values buffer is
+/// counted in `get_array_memory_size` and cannot be shrunk by splitting rows.
+pub(crate) fn contains_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::Map(child, _) => contains_dictionary(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| contains_dictionary(f.data_type())),
+        _ => false,
+    }
+}
+
 /// Estimated Arrow bytes per row of one field.
 ///
 /// Uses schema widths for fixed-size values and assumes a validity bitmap for
 /// nullable fields. Allocation padding and per-batch overhead are omitted.
 /// Variable-width values use a width a scan measured, and decoder seeds otherwise.
-fn arrow_bytes_per_row(field: &arrow_schema::Field, measured: &MeasuredWidths) -> Option<f64> {
+fn arrow_bytes_per_row(
+    field: &arrow_schema::Field,
+    measured: &MeasuredWidths,
+    dictionary: DictionarySizing,
+) -> Option<f64> {
     // A `NullArray` is a row count and nothing else: no values buffer and no
     // validity bitmap whatever the field's nullability says.
     if matches!(field.data_type(), DataType::Null) {
@@ -1254,11 +1783,12 @@ fn arrow_bytes_per_row(field: &arrow_schema::Field, measured: &MeasuredWidths) -
     }
     // A measurement covers the whole column, nested children included, and those
     // children were never cached under their own identities. Take it wherever the
-    // schema leaves a leaf unbounded; a fixed layout keeps its exact arithmetic so
-    // one batch's padding cannot displace it.
-    if !schema_fixes_width(field.data_type())
-        && let Some(width) = measured.get(field)
-    {
+    // schema leaves a leaf unbounded, except under `KeysOnly` where a cached
+    // measurement includes shared dictionary values that row splitting cannot shrink.
+    let use_measured = !schema_fixes_width(field.data_type())
+        && !(matches!(dictionary, DictionarySizing::KeysOnly)
+            && contains_dictionary(field.data_type()));
+    if use_measured && let Some(width) = measured.get(field) {
         return Some(width);
     }
     let validity = if field.is_nullable() { 1.0 / 8.0 } else { 0.0 };
@@ -1268,25 +1798,29 @@ fn arrow_bytes_per_row(field: &arrow_schema::Field, measured: &MeasuredWidths) -
             validity
                 + fields
                     .iter()
-                    .map(|field| arrow_bytes_per_row(field, measured))
+                    .map(|field| arrow_bytes_per_row(field, measured, dictionary))
                     .sum::<Option<f64>>()?,
         ),
         // Fixed-size lists store child values without an offset buffer.
         DataType::FixedSizeList(child, dim) => {
-            Some(validity + *dim as f64 * arrow_bytes_per_row(child, measured)?)
+            Some(validity + *dim as f64 * arrow_bytes_per_row(child, measured, dictionary)?)
         }
-        // The shared values buffer is not bounded by the schema and Arrow counts it
-        // in `get_array_memory_size`, so only a measurement sizes a dictionary: a
-        // thousand rows keyed into one 100 KB value cost ~102 bytes a row, not 2.
-        DataType::Dictionary(_, _) => measured.get(field),
+        // An observed width (when `SharedValues` is active) already returned above.
+        DataType::Dictionary(key, _) => dictionary.width(key).map(|width| validity + width),
         // Arrow covers fixed-width types missing from `byte_width_opt`.
         other => match other.byte_width_opt().or_else(|| other.primitive_width()) {
             Some(width) => Some(validity + width as f64),
             // The schema is silent here. A width a scan measured beats the seed;
             // `arrow_overhead_bytes_per_row` carries the validity term for both.
-            None => measured.get(field).or_else(|| {
-                Some(seeded_value_bytes_per_row(other)? + arrow_overhead_bytes_per_row(field))
-            }),
+            None => use_measured
+                .then(|| measured.get(field))
+                .flatten()
+                .or_else(|| {
+                    Some(
+                        seeded_value_bytes_per_row(other, dictionary)?
+                            + arrow_overhead_bytes_per_row(field),
+                    )
+                }),
         },
     }
 }
@@ -1301,13 +1835,106 @@ pub(crate) fn estimated_bytes_per_row(
     dataset_schema: &LanceSchema,
     measured: &MeasuredWidths,
 ) -> Option<f64> {
+    projection_width(
+        schema,
+        dataset_schema,
+        measured,
+        DictionarySizing::SharedValues,
+    )
+}
+
+/// For automatic batching, dictionary values are shared across rows even after a
+/// scan caches `get_array_memory_size`. Use key widths for dictionary columns and
+/// measured widths (when available) for the rest of the projection. A materialized
+/// blob still requires the byte target regardless of size.
+pub(crate) fn estimated_batching_bytes_per_row(
+    schema: &arrow_schema::Schema,
+    dataset_schema: &LanceSchema,
+    measured: &MeasuredWidths,
+) -> Option<f64> {
+    projection_width(schema, dataset_schema, measured, DictionarySizing::KeysOnly)
+}
+
+/// A decoded width estimate for an unaliased projection. Unknown columns, such
+/// as materialized blob payloads, do not count toward admission. Their presence
+/// does not erase the contribution of other projected columns.
+pub(crate) fn estimated_projected_bytes_per_row(
+    schema: &arrow_schema::Schema,
+    dataset_schema: &LanceSchema,
+    measured: &MeasuredWidths,
+) -> f64 {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let dataset_field = dataset_schema
+                .fields
+                .iter()
+                .find(|candidate| candidate.name == *field.name());
+            known_arrow_bytes_per_row(field, dataset_field, Some(measured))
+        })
+        .sum()
+}
+
+fn known_arrow_bytes_per_row(
+    field: &arrow_schema::Field,
+    dataset_field: Option<&LanceField>,
+    measured: Option<&MeasuredWidths>,
+) -> f64 {
+    let has_blob_payload = dataset_field.is_some_and(|f| carried(field.data_type(), f));
+    if !has_blob_payload {
+        // A cached width describes this top-level layout only. Use the shared
+        // estimator with an empty cache for schema-based sizing of its children.
+        let measured_width = measured
+            .filter(|_| !schema_fixes_width(field.data_type()))
+            .and_then(|widths| widths.get(field));
+        if let Some(width) = measured_width.or_else(|| {
+            arrow_bytes_per_row(
+                field,
+                &MeasuredWidths::default(),
+                DictionarySizing::SharedValues,
+            )
+        }) {
+            return width;
+        }
+    }
+
+    // A whole struct can have an unknown width while its siblings still have
+    // useful estimates. Cached widths apply only to full top-level layouts.
+    match field.data_type() {
+        DataType::Struct(children) => children
+            .iter()
+            .map(|child| {
+                let dataset_child = dataset_field
+                    .and_then(|field| field.children.iter().find(|f| f.name == *child.name()));
+                known_arrow_bytes_per_row(child, dataset_child, None)
+            })
+            .sum(),
+        DataType::FixedSizeList(child, length) => {
+            *length as f64
+                * known_arrow_bytes_per_row(
+                    child,
+                    dataset_field.and_then(|field| field.children.first()),
+                    None,
+                )
+        }
+        _ => 0.0,
+    }
+}
+
+fn projection_width(
+    schema: &arrow_schema::Schema,
+    dataset_schema: &LanceSchema,
+    measured: &MeasuredWidths,
+    dictionary: DictionarySizing,
+) -> Option<f64> {
     if carries_blob_payload(schema.fields(), &dataset_schema.fields) {
         return None;
     }
     let bytes_per_row: f64 = schema
         .fields()
         .iter()
-        .map(|field| arrow_bytes_per_row(field, measured))
+        .map(|field| arrow_bytes_per_row(field, measured, dictionary))
         .sum::<Option<f64>>()?;
     if bytes_per_row <= 0.0 {
         return None;
@@ -1338,13 +1965,15 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME};
 
     use lance_index::metrics::{IndexTiming, LocalMetricsCollector, MetricsCollector};
+    use std::ops::Bound;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use arrow_array::{
-        ArrayRef, RecordBatch, RecordBatchReader, UInt64Array,
+        ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array,
         cast::AsArray,
+        record_batch,
         types::{UInt32Type, UInt64Type},
     };
     use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
@@ -1359,25 +1988,238 @@ mod tests {
         logical_expr::JoinType,
         physical_expr::expressions::Column,
         physical_plan::{
-            ExecutionPlan, SendableRecordBatchStream, joins::SortMergeJoinExec,
-            stream::RecordBatchStreamAdapter,
+            ExecutionPlan, SendableRecordBatchStream, coalesce_partitions::CoalescePartitionsExec,
+            joins::SortMergeJoinExec, stream::RecordBatchStreamAdapter,
         },
+        scalar::ScalarValue,
     };
     use futures::{StreamExt, TryStreamExt, stream};
-    use lance_core::{ROW_ID, utils::futures::Capacity};
+    use lance_core::{
+        ROW_ID,
+        utils::{futures::Capacity, tempfile::TempStrDir},
+    };
     use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
-    use lance_datagen::{BatchCount, RowCount, array};
-    use lance_index::prefilter::FilterLoader;
+    use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_index::{
+        IndexType,
+        prefilter::FilterLoader,
+        scalar::{
+            SargableQuery, ScalarIndexParams,
+            expression::{ScalarIndexExpr, ScalarIndexSearch},
+        },
+    };
+    use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
+    use lance_table::io::deletion::relative_deletion_file_path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
     use super::{
         FilteredRowIdsToPrefilter, InstrumentedChildInputStream, PreFilterSource, ReplayExec,
-        SharedPreFilterExec, SharedPreFilterMaterialization, prefilter_mask_future,
-        shared_prefilter_future,
+        SharedPreFilterExec, SharedPreFilterMaterialization, scalar_index_prefilter_row_ids,
+        shared_prefilter_future, source_mask_future,
     };
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use crate::{
+        Dataset,
+        dataset::{ReadParams, WriteParams, builder::DatasetBuilder},
+        index::DatasetIndexExt,
+    };
+
+    // A minimal non-stable-row-id dataset, purely to satisfy
+    // `shared_prefilter_future`/`SelectionVectorToPrefilter`'s dataset
+    // parameter in tests that don't otherwise need a real one — the
+    // row-id -> row-address finalization it does is then a guaranteed no-op.
+    async fn test_dataset() -> Arc<Dataset> {
+        Arc::new(
+            gen_batch()
+                .col("i", array::step::<arrow_array::types::Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1))
+                .await
+                .unwrap(),
+        )
+    }
+
+    // A wrapped union has already applied its scope and produces row IDs
+    // even when reading an untagged batch.
+    #[tokio::test]
+    async fn test_is_prefilter_union_sees_through_coalesce_wrapper() {
+        use super::super::prefilter_union::PrefilterUnionExec;
+
+        let dataset = test_dataset().await;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                ROW_ID,
+                DataType::UInt64,
+                false,
+            )])),
+            vec![Arc::new(UInt64Array::from_iter_values(0_u64..1))],
+        )
+        .unwrap();
+        let scalar = Arc::new(OneShotExec::from_batch(batch.clone())) as Arc<dyn ExecutionPlan>;
+        let union = Arc::new(PrefilterUnionExec::new(
+            dataset,
+            scalar,
+            None,
+            RoaringBitmap::new(),
+            RoaringBitmap::new(),
+            IndexExprResultWireFormat::default(),
+        )) as Arc<dyn ExecutionPlan>;
+
+        assert!(super::is_prefilter_union(&union));
+        let wrapped =
+            Arc::new(CoalescePartitionsExec::new(union.clone())) as Arc<dyn ExecutionPlan>;
+        assert!(
+            super::is_prefilter_union(&wrapped),
+            "must see through a CoalescePartitionsExec wrapper"
+        );
+
+        let unrelated = Arc::new(OneShotExec::from_batch(batch)) as Arc<dyn ExecutionPlan>;
+        assert!(!super::is_prefilter_union(&unrelated));
+        let unrelated_wrapped =
+            Arc::new(CoalescePartitionsExec::new(unrelated)) as Arc<dyn ExecutionPlan>;
+        assert!(!super::is_prefilter_union(&unrelated_wrapped));
+    }
+
+    /// A shared index segment can list matches from fragments outside the
+    /// scan's scope. Both prefilter paths must restrict the matches before
+    /// resolving physical addresses to live stable row IDs.
+    #[rstest]
+    #[case::direct(false)]
+    #[case::wrapped_stream(true)]
+    #[tokio::test]
+    async fn scoped_scalar_prefilter_reads_only_scoped_deletions(#[case] wrapped: bool) {
+        let tmp = TempStrDir::default();
+        let path = tmp.as_str();
+        let prefix = if path.starts_with('/') { "" } else { "/" };
+        let uri = format!("file-object-store://{prefix}{path}");
+        let batch = record_batch!(("id", Int64, (0..12).collect::<Vec<_>>())).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("id IN (0, 5, 9)").await.unwrap();
+
+        let io = Arc::new(IOTracker::default());
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(&uri)
+                .with_read_params(ReadParams {
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![io.clone()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .load()
+                .await
+                .unwrap(),
+        );
+        let fragment = &dataset.fragments()[1];
+        let allowed_deletion =
+            relative_deletion_file_path(fragment.id, fragment.deletion_file.as_ref().unwrap());
+
+        let expression = |query: SargableQuery| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "id".into(),
+                index_name: "id_idx".into(),
+                index_type: "BTree".into(),
+                query: Arc::new(query),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            })
+        };
+        let load = |expr| {
+            let scalar: Arc<dyn ExecutionPlan> = Arc::new(
+                super::ScalarIndexExec::new(
+                    dataset.clone(),
+                    expr,
+                    IndexExprResultWireFormat::TwoMask,
+                )
+                .with_fragment_scope([1].into_iter().collect()),
+            );
+            let source = if wrapped {
+                Arc::new(CoalescePartitionsExec::new(scalar)) as Arc<dyn ExecutionPlan>
+            } else {
+                scalar
+            };
+            scalar_index_prefilter_row_ids(
+                source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+        };
+
+        // One shared BTree segment contains all fragments, including addresses
+        // for rows deleted after indexing. Only fragment 1 is in scope.
+        io.incremental_stats();
+        let prefilter = load(expression(SargableQuery::Range(
+            Bound::Included(ScalarValue::Int64(Some(0))),
+            Bound::Included(ScalarValue::Int64(Some(11))),
+        )))
+        .await
+        .unwrap();
+        // Fragment 1 holds rows 4..8 with id=5 deleted, so only its live
+        // stable ids survive the conversion.
+        assert_eq!(
+            *prefilter,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([4, 6, 7]))
+        );
+
+        let reads = io.incremental_stats();
+        let deletion_reads = reads
+            .requests
+            .iter()
+            .filter(|request| request.path.as_ref().contains("/_deletions/"))
+            .collect::<Vec<_>>();
+        assert!(!deletion_reads.is_empty());
+        assert!(
+            deletion_reads
+                .iter()
+                .all(|request| request.path.as_ref().ends_with(allowed_deletion.as_str())),
+            "scoped prefilter read another fragment's deletion file: {deletion_reads:?}"
+        );
+        // A block list's exclusions stay effective even outside the scope.
+        let negated = ScalarIndexExpr::Not(Box::new(expression(SargableQuery::IsIn(Arc::new(
+            arrow_array::Int64Array::from(vec![2, 4, 10]),
+        )))));
+        let blocked = load(negated.clone()).await.unwrap();
+        assert_eq!(
+            *blocked,
+            RowAddrMask::BlockList([2, 4, 10].into_iter().collect())
+        );
+
+        // A positive sibling can also change exclusions outside the scope.
+        let include_two = expression(SargableQuery::Equals(ScalarValue::Int64(Some(2))));
+        let blocked = load(ScalarIndexExpr::Or(
+            Box::new(negated),
+            Box::new(include_two),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            *blocked,
+            RowAddrMask::BlockList([4, 10].into_iter().collect())
+        );
+    }
 
     #[test]
     fn test_index_stage_timings() {
@@ -1435,6 +2277,40 @@ mod tests {
             "prefilter_build_time",
         ] {
             assert!(collected.sum_by_name(name).unwrap().as_usize() > 0);
+        }
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::legacy_three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    #[tokio::test]
+    async fn scalar_prefilter_unknown_plan_preserves_upper(
+        #[case] wire_format: IndexExprResultWireFormat,
+    ) {
+        let dataset = test_dataset().await;
+        let allowed = || RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(1_u64..4));
+        let definite = || RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([2_u64]));
+        for result in [
+            IndexExprResult::exact(allowed()),
+            IndexExprResult::at_least(definite()),
+            IndexExprResult::new(definite(), allowed()),
+        ] {
+            let batch = result
+                .serialize(&RoaringBitmap::from_iter([0]), wire_format)
+                .unwrap();
+            let expected = result.upper;
+            // This unknown physical node must execute its stream. In particular,
+            // legacy refined results decode as AtMost(upper), not lower.
+            let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+            let actual = scalar_index_prefilter_row_ids(
+                source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(*actual, expected);
         }
     }
 
@@ -1513,8 +2389,8 @@ mod tests {
         #[values(false, true)] is_scalar_index_query: bool,
         #[values(false, true)] is_empty: bool,
     ) {
-        let shared_sources = prefilter_source(is_scalar_index_query, is_empty)
-            .shared_for_multimatch_fields(field_count);
+        let shared_sources =
+            prefilter_source(is_scalar_index_query, is_empty).shared_for_consumers(field_count);
         assert_eq!(
             shared_sources
                 .iter()
@@ -1524,6 +2400,7 @@ mod tests {
             "every field must declare its shared source dependency"
         );
         let context = Arc::new(datafusion::execution::TaskContext::default());
+        let dataset = test_dataset().await;
         let masks = futures::future::try_join_all(shared_sources.iter().map(|source| {
             shared_prefilter_future(
                 shared_materialization(source),
@@ -1531,29 +2408,47 @@ mod tests {
                 is_scalar_index_query,
                 context.clone(),
                 0,
+                dataset.clone(),
             )
         }))
         .await
         .unwrap();
 
-        assert!(masks.windows(2).all(|pair| Arc::ptr_eq(&pair[0], &pair[1])));
-        assert_eq!(masks[0].allow_list().unwrap().is_empty(), is_empty);
+        assert!(
+            masks
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0].0.mask, &pair[1].0.mask))
+        );
+        assert_eq!(masks[0].0.mask.allow_list().unwrap().is_empty(), is_empty);
     }
 
     #[test]
     fn no_filter_and_single_field_do_not_install_sharing() {
-        let no_filter = PreFilterSource::None.shared_for_multimatch_fields(8);
+        let no_filter = PreFilterSource::None.shared_for_consumers(8);
         assert!(
             no_filter
                 .iter()
                 .all(|source| matches!(source, PreFilterSource::None))
         );
 
-        let single = prefilter_source(false, false).shared_for_multimatch_fields(1);
+        let single = prefilter_source(false, false).shared_for_consumers(1);
         assert!(matches!(
             single.as_slice(),
             [PreFilterSource::FilteredRowIds(_)]
         ));
+    }
+
+    #[test]
+    fn nested_compound_keeps_parent_sharing() {
+        let parent = prefilter_source(false, false).shared_for_consumers(2);
+        let parent_source = parent[0].execution_plan().unwrap();
+        let nested = parent[0].shared_for_consumers(3);
+        assert_eq!(nested.len(), 3);
+        // Wrapping again would execute the parent's shared node as a source.
+        assert!(nested.iter().all(|source| {
+            matches!(source, PreFilterSource::FilteredRowIds(_))
+                && Arc::ptr_eq(source.execution_plan().unwrap(), parent_source)
+        }));
     }
 
     #[tokio::test]
@@ -1570,14 +2465,16 @@ mod tests {
             ))]),
         ));
         let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
-        let shared_sources = source.shared_for_multimatch_fields(2);
+        let shared_sources = source.shared_for_consumers(2);
         let context = Arc::new(datafusion::execution::TaskContext::default());
+        let dataset = test_dataset().await;
         let left = shared_prefilter_future(
             shared_materialization(&shared_sources[0]),
             shared_source(&shared_sources[0]),
             false,
             context.clone(),
             0,
+            dataset.clone(),
         );
         let right = shared_prefilter_future(
             shared_materialization(&shared_sources[1]),
@@ -1585,6 +2482,7 @@ mod tests {
             false,
             context,
             0,
+            dataset,
         );
         let (left, right) = tokio::join!(left, right);
 
@@ -1632,15 +2530,17 @@ mod tests {
             }),
         ));
         let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
-        let shared_sources = source.shared_for_multimatch_fields(2);
+        let shared_sources = source.shared_for_consumers(2);
         let materialization = shared_materialization(&shared_sources[0]);
         let context = Arc::new(datafusion::execution::TaskContext::default());
+        let dataset = test_dataset().await;
         let first = tokio::spawn(shared_prefilter_future(
             materialization.clone(),
             shared_source(&shared_sources[0]),
             false,
             context.clone(),
             0,
+            dataset.clone(),
         ));
         tokio::time::timeout(std::time::Duration::from_secs(5), has_started)
             .await
@@ -1652,6 +2552,7 @@ mod tests {
             false,
             context,
             0,
+            dataset,
         ));
         loop {
             let waiters = materialization
@@ -1673,7 +2574,7 @@ mod tests {
             .expect("replacement waiter should resume the shared source")
             .unwrap()
             .unwrap();
-        assert_eq!(mask.allow_list().unwrap().len(), Some(4));
+        assert_eq!(mask.0.mask.allow_list().unwrap().len(), Some(4));
     }
 
     #[tokio::test]
@@ -1696,7 +2597,7 @@ mod tests {
             }),
         ));
         let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
-        let shared_sources = source.shared_for_multimatch_fields(2);
+        let shared_sources = source.shared_for_consumers(2);
         let materialization = shared_materialization(&shared_sources[0]);
         let waiter = tokio::spawn(shared_prefilter_future(
             materialization.clone(),
@@ -1704,6 +2605,7 @@ mod tests {
             false,
             Arc::new(datafusion::execution::TaskContext::default()),
             0,
+            test_dataset().await,
         ));
         tokio::time::timeout(std::time::Duration::from_secs(5), has_started)
             .await
@@ -1753,6 +2655,7 @@ mod tests {
     struct MultiMatchPrefilterConsumer {
         field_sources: Vec<PreFilterSource>,
         schema: SchemaRef,
+        dataset: Arc<Dataset>,
     }
 
     impl PartitionStream for MultiMatchPrefilterConsumer {
@@ -1765,20 +2668,21 @@ mod tests {
                 .field_sources
                 .iter()
                 .map(|source| {
-                    prefilter_mask_future(
+                    source_mask_future(
                         ctx.clone(),
                         0,
                         source,
-                        None,
+                        false,
                         &ExecutionPlanMetricsSet::new(),
+                        self.dataset.clone(),
                     )
-                    .map(|mask| mask.expect("a filtered MultiMatch field loads a prefilter"))
+                    .map(|(mask, _)| mask.expect("a filtered MultiMatch field loads a prefilter"))
                 })
                 .collect::<lance_core::Result<Vec<_>>>();
             let schema = self.schema.clone();
             let batch = async move {
                 let masks = futures::future::try_join_all(masks?).await?;
-                let allowed_rows = masks[0].allow_list().and_then(|rows| rows.len());
+                let allowed_rows = masks[0].mask.mask.allow_list().and_then(|rows| rows.len());
                 RecordBatch::try_new(
                     schema,
                     vec![Arc::new(UInt64Array::from(vec![allowed_rows]))],
@@ -1813,15 +2717,23 @@ mod tests {
         )
         .unwrap();
         let field_sources =
-            PreFilterSource::FilteredRowIds(Arc::new(source_plan)).shared_for_multimatch_fields(2);
+            PreFilterSource::FilteredRowIds(Arc::new(source_plan)).shared_for_consumers(2);
         let output_schema = Arc::new(Schema::new(vec![Field::new(
             "allowed_rows",
             DataType::UInt64,
             true,
         )]));
+        let dataset = Arc::new(
+            gen_batch()
+                .col("i", array::step::<arrow_array::types::Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1))
+                .await
+                .unwrap(),
+        );
         let consumer = Arc::new(MultiMatchPrefilterConsumer {
             field_sources,
             schema: output_schema.clone(),
+            dataset,
         });
         let plan: Arc<dyn ExecutionPlan> = Arc::new(
             StreamingTableExec::try_new(
@@ -2130,6 +3042,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn batching_sizes_nested_dictionary_keys_and_their_siblings() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8));
+        let keys = Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", dictionary, false))),
+            false,
+        );
+        let mixed = Field::new(
+            "record",
+            DataType::Struct(Fields::from(vec![
+                keys,
+                Field::new("wide", DataType::FixedSizeBinary(4096), false),
+            ])),
+            false,
+        );
+        let schema = Schema::new(vec![mixed.clone()]);
+        let ds = LanceSchema::try_from(&schema).unwrap();
+        let measured = MeasuredWidths::from_iter([(mixed, 999_999.0)]);
+        // One 4-byte list offset and five 2-byte keys, plus the wide sibling,
+        // even after a cached measurement includes shared dictionary values.
+        assert_eq!(
+            super::estimated_batching_bytes_per_row(&schema, &ds, &MeasuredWidths::default()),
+            Some(4110.0)
+        );
+        assert_eq!(
+            super::estimated_batching_bytes_per_row(&schema, &ds, &measured),
+            Some(4110.0)
+        );
+        assert_eq!(
+            super::estimated_bytes_per_row(&schema, &ds, &MeasuredWidths::default()),
+            None
+        );
+    }
+
     /// Nested blob payloads must suppress the whole output estimate.
     #[test]
     fn a_blob_nested_in_a_list_is_still_carried() {
@@ -2145,6 +3092,10 @@ mod tests {
 
         assert_eq!(
             super::estimated_bytes_per_row(&emitted, &dataset, &MeasuredWidths::default()),
+            None
+        );
+        assert_eq!(
+            super::estimated_batching_bytes_per_row(&emitted, &dataset, &MeasuredWidths::default()),
             None
         );
     }
@@ -2167,16 +3118,25 @@ mod tests {
         let array = DictionaryArray::<Int16Type>::try_new(keys, values).unwrap();
         let actual = array.get_array_memory_size() as f64 / 1_000.0;
         let measured = MeasuredWidths::from_iter([(field.clone(), actual)]);
-        let reported = super::arrow_bytes_per_row(&field, &measured)
-            .expect("a measured dictionary reports its measurement");
+        let reported =
+            super::arrow_bytes_per_row(&field, &measured, super::DictionarySizing::SharedValues)
+                .expect("a measured dictionary reports its measurement");
         assert!(
             reported >= actual / 2.0,
             "actual={actual}, reported={reported}"
         );
+        assert_eq!(
+            super::arrow_bytes_per_row(&field, &measured, super::DictionarySizing::KeysOnly),
+            Some(2.0)
+        );
 
         // Cold, there is no width to report rather than a key-only under-estimate.
         assert_eq!(
-            super::arrow_bytes_per_row(&field, &MeasuredWidths::default()),
+            super::arrow_bytes_per_row(
+                &field,
+                &MeasuredWidths::default(),
+                super::DictionarySizing::SharedValues
+            ),
             None
         );
     }
@@ -2250,6 +3210,59 @@ mod tests {
         assert_eq!(
             super::carries_blob_payload(emitted.fields(), std::slice::from_ref(&lance)),
             expected
+        );
+    }
+
+    #[test]
+    fn projected_width_counts_nested_vector_beside_an_unknown_blob() {
+        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        );
+        let vector = Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 768),
+            false,
+        );
+        let nested = |blob: Field| {
+            Schema::new(vec![Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![blob, vector.clone()])),
+                false,
+            )])
+        };
+        let payload = nested(blob);
+        let dataset = LanceSchema::try_from(&payload).unwrap();
+        let descriptor = nested(Field::new(
+            "blob.with.dot",
+            DataType::Struct(Fields::from(vec![
+                Field::new("position", DataType::UInt64, false),
+                Field::new("size", DataType::UInt64, false),
+            ])),
+            false,
+        ));
+        let measured = MeasuredWidths::from_iter([(payload.field(0).clone(), 4_096.0)]);
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&payload, &dataset, &measured),
+            3072.0
+        );
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&descriptor, &dataset, &measured),
+            3088.0
+        );
+    }
+
+    #[test]
+    fn projected_width_does_not_reuse_a_top_level_measurement_for_a_nested_field() {
+        let name = Field::new("name", DataType::Utf8, false);
+        let schema = Schema::new(vec![Field::new(
+            "nested",
+            DataType::Struct(Fields::from(vec![name.clone()])),
+            false,
+        )]);
+        let measured = MeasuredWidths::from_iter([(name, 4_096.0)]);
+        assert_eq!(
+            super::estimated_projected_bytes_per_row(&schema, &LanceSchema::default(), &measured),
+            68.0
         );
     }
 
@@ -2382,7 +3395,11 @@ mod tests {
     )]
     fn width_includes_schema_sizes_and_seeds(#[case] field: Field, #[case] expected: Option<f64>) {
         assert_eq!(
-            super::arrow_bytes_per_row(&field, &MeasuredWidths::default()),
+            super::arrow_bytes_per_row(
+                &field,
+                &MeasuredWidths::default(),
+                super::DictionarySizing::SharedValues
+            ),
             expected
         );
     }
@@ -2521,5 +3538,347 @@ mod tests {
             Some(16.0),
             "two int64s, not the 999 measured"
         );
+    }
+}
+
+#[cfg(test)]
+mod row_addr_domain_tests {
+    use super::*;
+    use crate::dataset::{UpdateBuilder, WriteParams};
+    use arrow_array::{RecordBatchIterator, record_batch};
+    use datafusion::execution::TaskContext;
+    use lance_core::utils::address::RowAddress;
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::exec::OneShotExec;
+    use lance_select::result::IndexExprResultWireFormat;
+    use rstest::rstest;
+
+    /// Four rows over two fragments under stable row ids, so a row id and its
+    /// row address are two different numbers for every row past the first
+    /// fragment.
+    async fn two_fragment_dataset(uri: &str) -> Dataset {
+        let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn treemap(rows: impl IntoIterator<Item = u64>) -> RowAddrTreeMap {
+        let mut map = RowAddrTreeMap::new();
+        for row in rows {
+            map.insert(row);
+        }
+        map
+    }
+
+    fn addr(fragment: u32, offset: u32) -> u64 {
+        u64::from(RowAddress::new_from_parts(fragment, offset))
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    #[tokio::test]
+    async fn partial_prefilter_coverage_preserves_candidates(
+        #[case] format: IndexExprResultWireFormat,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] domain: MaskDomain,
+    ) {
+        let dataset = Arc::new(two_fragment_dataset("memory://").await);
+        let load = |mask| {
+            let batch = IndexExprResult::exact(mask)
+                .with_domain(domain)
+                .serialize(&RoaringBitmap::from_iter([1]), format)
+                .unwrap();
+            let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+            scalar_index_prefilter_row_ids(
+                source,
+                0,
+                Arc::new(TaskContext::default()),
+                dataset.clone(),
+            )
+        };
+
+        // Only fragment 1 is covered. ID 0 is outside it and ID 3 is inside.
+        let row = match domain {
+            MaskDomain::RowAddress => addr(1, 1),
+            MaskDomain::RowId => 3,
+        };
+        let entries = treemap([0, row]);
+        let allowed = load(RowAddrMask::from_allowed(entries.clone()))
+            .await
+            .unwrap();
+        assert_eq!(*allowed, RowAddrMask::from_allowed(treemap([3])));
+
+        let all = load(RowAddrMask::all_rows()).await.unwrap();
+        assert_eq!(*all, RowAddrMask::all_rows());
+
+        let blocked = load(RowAddrMask::from_block(entries)).await.unwrap();
+        assert_eq!(*blocked, RowAddrMask::from_block(treemap([0, 3])));
+    }
+
+    async fn to_row_addrs(dataset: &Dataset, mask: RowAddrMask) -> Arc<RowAddrMask> {
+        DomainMask::row_ids(Arc::new(mask))
+            .into_domain(dataset, MaskDomain::RowAddress)
+            .await
+            .unwrap()
+    }
+
+    /// Row ids 0..4 lie in fragments 0 and 1, so the second fragment's ids and
+    /// addresses disagree. Translating has to move exactly those.
+    #[tokio::test]
+    async fn translates_row_ids_in_every_fragment() {
+        let dir = TempStrDir::default();
+        let dataset = two_fragment_dataset(&dir).await;
+
+        let translated = to_row_addrs(&dataset, RowAddrMask::from_allowed(treemap(0..4))).await;
+        let expected = treemap([addr(0, 0), addr(0, 1), addr(1, 0), addr(1, 1)]);
+        assert_eq!(translated.allow_list(), Some(&expected));
+
+        // The ids of the second fragment really do differ from their
+        // addresses, or this test would pass without translating anything.
+        assert_ne!(treemap(0..4), expected);
+    }
+
+    /// Both mask shapes carry the same translation, in both directions: an
+    /// allow-list and a block-list of the same rows must name the same rows.
+    #[rstest]
+    #[case::to_row_addrs(MaskDomain::RowId)]
+    #[case::to_row_ids(MaskDomain::RowAddress)]
+    #[tokio::test]
+    async fn translates_allow_lists_and_block_lists_alike(#[case] from: MaskDomain) {
+        let dir = TempStrDir::default();
+        let dataset = two_fragment_dataset(&dir).await;
+        let row_ids = treemap([2, 3]);
+        let row_addrs = treemap([addr(1, 0), addr(1, 1)]);
+        let (rows, expected, to) = match from {
+            MaskDomain::RowId => (row_ids, row_addrs, MaskDomain::RowAddress),
+            MaskDomain::RowAddress => (row_addrs, row_ids, MaskDomain::RowId),
+        };
+        let translate = |mask| {
+            DomainMask {
+                mask: Arc::new(mask),
+                domain: from,
+            }
+            .into_domain(&dataset, to)
+        };
+
+        let allow = translate(RowAddrMask::from_allowed(rows.clone()))
+            .await
+            .unwrap();
+        assert_eq!(allow.allow_list(), Some(&expected));
+        assert!(allow.block_list().is_none());
+
+        let block = translate(RowAddrMask::from_block(rows)).await.unwrap();
+        assert_eq!(block.block_list(), Some(&expected));
+        assert!(block.allow_list().is_none());
+    }
+
+    /// A mask already in the wanted domain is handed back, not rebuilt. So is
+    /// any mask on a dataset without stable row ids, where a row id is its
+    /// address -- including a whole-fragment entry, which only an
+    /// address-domain mask can hold and translation would reject.
+    #[rstest]
+    #[case::same_domain(true, MaskDomain::RowAddress)]
+    #[case::no_stable_row_ids(false, MaskDomain::RowId)]
+    #[tokio::test]
+    async fn leaves_a_mask_that_needs_no_translation(
+        #[case] enable_stable_row_ids: bool,
+        #[case] from: MaskDomain,
+    ) {
+        let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids,
+            ..Default::default()
+        };
+        let dataset = Dataset::write(reader, "memory://", Some(params))
+            .await
+            .unwrap();
+        let mut fragments = RowAddrTreeMap::new();
+        fragments.insert_fragment(1);
+        let mask = Arc::new(RowAddrMask::from_allowed(fragments));
+
+        let translated = DomainMask {
+            mask: mask.clone(),
+            domain: from,
+        }
+        .into_domain(&dataset, MaskDomain::RowAddress)
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&mask, &translated));
+    }
+
+    /// An update rewrites a row into a new fragment while it keeps its row id.
+    /// The translation has to follow it there -- taking the id for an address
+    /// would name whatever now sits at the old location.
+    #[tokio::test]
+    async fn follows_a_row_moved_by_an_update() {
+        let dir = TempStrDir::default();
+        let dataset = two_fragment_dataset(&dir).await;
+        let before = to_row_addrs(&dataset, RowAddrMask::from_allowed(treemap([0]))).await;
+        assert_eq!(before.allow_list(), Some(&treemap([addr(0, 0)])));
+
+        let dataset = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 0")
+            .unwrap()
+            .set("id", "100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        // Row id 0 survives the update; its address does not.
+        let after = to_row_addrs(&dataset, RowAddrMask::from_allowed(treemap([0]))).await;
+        assert_ne!(after, before, "the row moved, so its address must change");
+        assert_eq!(after.max_len(), Some(1));
+    }
+
+    /// A row id that no longer resolves contributes no address rather than
+    /// leaking through untranslated.
+    #[tokio::test]
+    async fn drops_row_ids_that_no_longer_resolve() {
+        let dir = TempStrDir::default();
+        let dataset = two_fragment_dataset(&dir).await;
+        let translated =
+            to_row_addrs(&dataset, RowAddrMask::from_allowed(treemap([0, 9_999]))).await;
+        assert_eq!(translated.allow_list(), Some(&treemap([addr(0, 0)])));
+    }
+
+    /// The source allows rows 1, 2 and 3, the external mask rows 0, 2 and 3,
+    /// and the overlay blocks row 3, so only row 2 may be searched. That has
+    /// to hold whichever domain each of the three arrives in and whichever
+    /// one the index wants -- row 2 is id 2 but address (1, 0), so a mask
+    /// combined across domains without translation selects something else.
+    #[rstest]
+    #[tokio::test]
+    async fn combines_masks_from_either_domain(
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] source_domain: MaskDomain,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] external_domain: MaskDomain,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] overlay_domain: MaskDomain,
+        #[values(MaskDomain::RowAddress, MaskDomain::RowId)] target: MaskDomain,
+    ) {
+        let dataset = Arc::new(two_fragment_dataset("memory://").await);
+        let rows = |row_ids: &[u64], domain| {
+            treemap(row_ids.iter().map(|row_id| match domain {
+                MaskDomain::RowId => *row_id,
+                MaskDomain::RowAddress => addr((row_id / 2) as u32, (row_id % 2) as u32),
+            }))
+        };
+        let tagged = |mask, domain| DomainMask {
+            mask: Arc::new(mask),
+            domain,
+        };
+        let source = tagged(
+            RowAddrMask::from_allowed(rows(&[1, 2, 3], source_domain)),
+            source_domain,
+        );
+        let masks = PreFilterMasks {
+            external_mask: Some(tagged(
+                RowAddrMask::from_allowed(rows(&[0, 2, 3], external_domain)),
+                external_domain,
+            )),
+            overlay_block: Some(tagged(
+                RowAddrMask::from_block(rows(&[3], overlay_domain)),
+                overlay_domain,
+            )),
+        };
+
+        let (filter, overlay_block) = filter_in_domain(
+            Some(
+                async move {
+                    Ok(SourceMask {
+                        mask: source,
+                        translations: None,
+                    })
+                }
+                .boxed(),
+            ),
+            masks,
+            dataset,
+            target,
+        );
+
+        // Only an overlay block that needed translating is folded into the
+        // filter; one already in the target domain stays the caller's to attach.
+        assert_eq!(overlay_block.is_some(), overlay_domain == target);
+        let mut selected = filter.unwrap().await.unwrap();
+        if let Some(overlay_block) = overlay_block {
+            selected = Arc::new(selected.intersect_ref(&overlay_block));
+        }
+        for row_id in 0..4 {
+            let row = rows(&[row_id], target).row_addrs().unwrap().next().unwrap();
+            assert_eq!(
+                selected.selected(u64::from(row)),
+                row_id == 2,
+                "row {row_id}"
+            );
+        }
+    }
+
+    /// Consumers of one shared source that want the same translation get the
+    /// same mask rather than each looking the rows up again. A consumer with
+    /// a different external mask, or a different domain, cannot reuse it.
+    #[tokio::test]
+    async fn shared_source_is_translated_once_per_distinct_consumer() {
+        let dataset = Arc::new(two_fragment_dataset("memory://").await);
+        let source = Arc::new(RowAddrMask::from_allowed(treemap([1, 2, 3])));
+        let translations = Arc::new(SharedTranslations::default());
+        let external = DomainMask::row_ids(Arc::new(RowAddrMask::from_allowed(treemap([2, 3]))));
+        let other_external =
+            DomainMask::row_ids(Arc::new(RowAddrMask::from_allowed(treemap([2, 3]))));
+        let filter = |external_mask: Option<&DomainMask>, target| {
+            let source = SourceMask {
+                mask: DomainMask::row_ids(source.clone()),
+                translations: Some(translations.clone()),
+            };
+            let masks = PreFilterMasks {
+                external_mask: external_mask.cloned(),
+                overlay_block: None,
+            };
+            let (filter, _) = filter_in_domain(
+                Some(async move { Ok(source) }.boxed()),
+                masks,
+                dataset.clone(),
+                target,
+            );
+            filter.unwrap()
+        };
+
+        let first = filter(Some(&external), MaskDomain::RowAddress)
+            .await
+            .unwrap();
+        let second = filter(Some(&external), MaskDomain::RowAddress)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.allow_list(), Some(&treemap([addr(1, 0), addr(1, 1)])));
+
+        let other = filter(Some(&other_external), MaskDomain::RowAddress)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        let unmasked = filter(None, MaskDomain::RowAddress).await.unwrap();
+        assert_eq!(
+            unmasked.allow_list(),
+            Some(&treemap([addr(0, 1), addr(1, 0), addr(1, 1)]))
+        );
+
+        // Nothing to translate: the source's own mask is used as it is.
+        let untranslated = filter(None, MaskDomain::RowId).await.unwrap();
+        assert!(Arc::ptr_eq(&untranslated, &source));
+        assert_eq!(translations.entries.lock().unwrap().len(), 3);
     }
 }

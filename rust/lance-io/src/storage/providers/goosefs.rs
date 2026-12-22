@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::BackendConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,14 +12,13 @@ use goosefs_sdk as _;
 use opendal_service_goosefs as _;
 use url::Url;
 
-use crate::storage::opendal_store::OpendalStore;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions, StorageParams,
-    StorageProvider,
+    StorageProvider, providers::BackendConfig,
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 /// Default GooseFS Master gRPC port.
 const DEFAULT_GOOSEFS_PORT: u16 = 9200;
@@ -414,8 +412,13 @@ impl GooseFsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageProvider for GooseFsStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::GooseFs,
+        ))
+    }
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -482,28 +485,27 @@ impl StorageProvider for GooseFsStoreProvider {
         let operator = Operator::from_iter::<GooseFs>(config_map).map_err(|e| {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let directory_store: Arc<dyn object_store::ObjectStore> = Arc::new(store.directory_view());
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(store);
 
-        // Wrap as object_store::ObjectStore via OpendalStore bridge
-        let opendal_store = Arc::new(OpendalStore::new(operator));
-
-        Ok(BackendConfig {
-            store_prefix: None,
-            scheme: "goosefs".to_string(),
-            backend: opendal_store,
-            local_dir_operations: None,
-            local_fsync: false,
-            direct_local_io: false,
-            local_io: crate::storage::LocalIo::Backend,
-            is_local: false,
-            is_remote: true,
-            max_single_copy_size: None,
-            block_size,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(false),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-        })
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(inner),
+            "goosefs",
+        );
+        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
+            directory_store,
+        ));
+        config.store_prefix =
+            Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(false);
+        config.opendal_path_encoding = true;
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::GooseFs);
+        Ok(config)
     }
 
     // `extract_path` uses the default `StorageProvider` trait implementation:
@@ -625,9 +627,9 @@ mod tests {
 
     #[test]
     fn test_goosefs_extract_path_percent_decoded() {
-        let provider = GooseFsStoreProvider;
         // The URL contains a percent-encoded space; extract_path must decode
         // it once so the Storage layer does not double-encode later.
+        let provider = GooseFsStoreProvider;
         let url = Url::parse("goosefs://master:9200/dir/with%20space/f.lance").unwrap();
         let path = provider.extract_path(&url).unwrap();
         assert_eq!(path.to_string(), "dir/with space/f.lance");
@@ -772,9 +774,10 @@ mod tests {
         let _config_file = RestoreEnv::set("GOOSEFS_CONFIG_FILE", &site);
         let _clear_addr = RestoreEnv::unset("GOOSEFS_MASTER_ADDR");
 
+        let provider = GooseFsStoreProvider;
         let url = Url::parse("goosefs:///data/foo.lance").unwrap();
-        let store = crate::storage::StorageRegistry::default()
-            .new_store(url, &StorageParams::default())
+        let store = provider
+            .new_backend(url, &StorageParams::default())
             .await
             .unwrap();
         assert_eq!(store.scheme, "goosefs");

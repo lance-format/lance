@@ -1,5 +1,5 @@
-torch
-tdqm
+torch>=2.0
+tqdm
 pylance
 pandas
 ml_dtypes

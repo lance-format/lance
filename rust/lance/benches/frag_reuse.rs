@@ -21,11 +21,11 @@ use std::time::Instant;
 
 use lance::dataset::optimize::remapping::transpose_row_ids_from_digest;
 use lance_core::deepsize::{Context, DeepSizeOf};
-use lance_core::storage::path::Path;
 use lance_core::utils::address::RowAddress;
 use lance_index::frag_reuse::{
     CompactFragReuseIndex, FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
 use prost::Message;
@@ -573,7 +573,7 @@ impl StorageTarget {
             .open(path)
             .await
             .unwrap_or_else(|error| panic!("failed to open {} object {path}: {error}", self.kind))
-            .get_range(0..encoded_len)
+            .get_range_u64(0..encoded_len as u64)
             .await
             .unwrap_or_else(|error| panic!("failed to read {} object {path}: {error}", self.kind));
         let content = InlineContent::decode(data).unwrap_or_else(|error| {

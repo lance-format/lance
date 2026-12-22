@@ -28,6 +28,7 @@ use lance_index::scalar::zonemap::{
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 use lance_table::format::{DataFile, Fragment};
 
 use crate::Dataset;
@@ -65,9 +66,8 @@ fn rows(start: i64, count: i64) -> RecordBatch {
     .unwrap()
 }
 
-/// A table whose ZoneMap indices on `columns` request seeds; the index
-/// commits activate the seed feature flags, so later writes carry version 1
-/// seeds.
+/// A table opted into version 1 zone write seeds whose ZoneMap indices on
+/// `columns` request seeds, so later writes carry version 1 seeds.
 async fn seeded_dataset(uri: &str, columns: &[&str]) -> Dataset {
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(rows(0, TRAINING_ROWS))], schema()),
@@ -76,6 +76,10 @@ async fn seeded_dataset(uri: &str, columns: &[&str]) -> Dataset {
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_VERSION_KEY, "1")])
+        .await
+        .unwrap();
     for column in columns {
         dataset
             .create_index(
@@ -140,8 +144,13 @@ async fn commit_crafted_fragment(
     let version = dataset.manifest.data_storage_format.lance_file_format();
     let schema = dataset.schema().clone();
     let filename = format!("crafted-{}.lance", dataset.manifest.version);
-    let path = dataset.base.clone().join(DATA_DIR).join(filename.as_str());
-    let object_writer = dataset.storage.create(&path).await.unwrap();
+    let path = dataset
+        .table_state
+        .base
+        .clone()
+        .join(DATA_DIR)
+        .join(filename.as_str());
+    let object_writer = dataset.table_state.storage.create(&path).await.unwrap();
     let mut writer = file_versions::create_writer(
         version,
         object_writer,
@@ -183,10 +192,10 @@ async fn commit_crafted_fragment(
 /// global buffers beyond the schema descriptor.
 async fn file_seeds(dataset: &Dataset, path: &str) -> (usize, HashMap<String, Bytes>) {
     let scheduler = ScanScheduler::new(
-        dataset.storage.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.storage),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
-    let path = dataset.base.clone().join(DATA_DIR).join(path);
+    let path = dataset.table_state.base.clone().join(DATA_DIR).join(path);
     let file_scheduler = scheduler
         .open_file(&path, &CachedFileSize::unknown())
         .await
@@ -195,7 +204,10 @@ async fn file_seeds(dataset: &Dataset, path: &str) -> (usize, HashMap<String, By
         file_scheduler,
         None,
         Default::default(),
-        &dataset.metadata_cache.file_metadata_cache(&path),
+        &dataset
+            .table_state
+            .metadata_cache
+            .file_metadata_cache(&path),
         FileReaderOptions::default(),
     )
     .await
@@ -414,7 +426,7 @@ async fn test_index_update_scans_invalid_version_0_seed() {
     assert_eq!(indices[0].index_version, 1);
     assert_eq!(
         indices[0].fragment_bitmap.as_ref().unwrap(),
-        reopened.fragment_bitmap.as_ref(),
+        reopened.table_state.fragment_bitmap.as_ref(),
         "the scanned fragment is covered"
     );
     for filter in ["val > 20", "val = 70", "val < 100 AND val > 30"] {
@@ -460,9 +472,14 @@ async fn test_seed_harvest_uses_the_manifest_file_size() {
                 .filter(|r| r.method == method && r.path.to_string().ends_with(&path))
                 .count()
         };
+    // A file no larger than the store's block size is read whole through
+    // `get_opts` rather than in ranges, so either method counts as a read.
+    let reads_on = |io: &lance_io::utils::tracking_store::IoStats, fragment: &Fragment| {
+        requests_on(io, fragment, "get_range") + requests_on(io, fragment, "get_opts")
+    };
 
     // The build: both seeds reused, no size probe on either data file.
-    dataset.storage.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let reports = SEED_REUSE_REPORTS
         .scope(std::sync::Mutex::new(Vec::new()), async {
             dataset
@@ -472,7 +489,7 @@ async fn test_seed_harvest_uses_the_manifest_file_size() {
             SEED_REUSE_REPORTS.with(|reports| reports.lock().unwrap().clone())
         })
         .await;
-    let io = dataset.storage.io_stats_incremental();
+    let io = dataset.table_state.storage.io_stats_incremental();
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(
         reports[0].reused_fragments,
@@ -487,7 +504,7 @@ async fn test_seed_harvest_uses_the_manifest_file_size() {
             io.requests
         );
         assert!(
-            requests_on(&io, fragment, "get_range") >= 1,
+            reads_on(&io, fragment) >= 1,
             "the seed is read from the file: {:?}",
             io.requests
         );
@@ -498,13 +515,13 @@ async fn test_seed_harvest_uses_the_manifest_file_size() {
     let mut without_size = fragments[1].clone();
     without_size.files[0].file_size_bytes = CachedFileSize::unknown();
     let harvester = SeedHarvester::for_column(&dataset, "val").unwrap();
-    dataset.storage.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let seed = harvester
         .harvest(&without_size)
         .await
         .unwrap()
         .expect("the seed is harvested through the size probe");
-    let io = dataset.storage.io_stats_incremental();
+    let io = dataset.table_state.storage.io_stats_incremental();
     assert_eq!(seed.physical_rows, ROWS_PER_FILE as u64);
     assert_eq!(
         requests_on(&io, &without_size, "head"),
@@ -512,10 +529,10 @@ async fn test_seed_harvest_uses_the_manifest_file_size() {
         "an unknown size is probed once: {:?}",
         io.requests
     );
-    assert!(requests_on(&io, &without_size, "get_range") >= 1);
-    dataset.storage.io_stats_incremental();
+    assert!(reads_on(&io, &without_size) >= 1);
+    dataset.table_state.storage.io_stats_incremental();
     assert!(harvester.harvest(&fragments[1]).await.unwrap().is_some());
-    let io = dataset.storage.io_stats_incremental();
+    let io = dataset.table_state.storage.io_stats_incremental();
     assert_eq!(requests_on(&io, &fragments[1], "head"), 0);
 
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
@@ -733,7 +750,7 @@ async fn test_mixed_version_seeds_build_one_complete_version_1_segment() {
     assert_eq!(segment.index_version, 1);
     assert_eq!(
         segment.fragment_bitmap.as_ref().unwrap(),
-        reopened.fragment_bitmap.as_ref()
+        reopened.table_state.fragment_bitmap.as_ref()
     );
     let store = LanceIndexStore::from_dataset_for_existing(&reopened, segment)
         .await
@@ -914,7 +931,7 @@ async fn test_index_update_scans_unsupported_seed_version() {
     assert_eq!(indices[0].index_version, 1);
     assert_eq!(
         indices[0].fragment_bitmap.as_ref().unwrap(),
-        reopened.fragment_bitmap.as_ref(),
+        reopened.table_state.fragment_bitmap.as_ref(),
         "every fragment is covered after the update"
     );
     for filter in ["val > 20", "val = 70", "val < 100 AND val > 30"] {
@@ -947,12 +964,12 @@ async fn test_append_beside_unsupported_seed_version_writes_version_1() {
     // read is behind them) before the compared appends.
     append(&mut beside, TRAINING_ROWS + ROWS_PER_FILE).await;
 
-    plain.storage.io_stats_incremental();
-    beside.storage.io_stats_incremental();
+    plain.table_state.storage.io_stats_incremental();
+    beside.table_state.storage.io_stats_incremental();
     append(&mut plain, TRAINING_ROWS + ROWS_PER_FILE).await;
     append(&mut beside, TRAINING_ROWS + 2 * ROWS_PER_FILE).await;
-    let plain_io = plain.storage.io_stats_incremental();
-    let beside_io = beside.storage.io_stats_incremental();
+    let plain_io = plain.table_state.storage.io_stats_incremental();
+    let beside_io = beside.table_state.storage.io_stats_incremental();
     assert_eq!(
         (beside_io.read_iops, beside_io.write_iops),
         (plain_io.read_iops, plain_io.write_iops),

@@ -162,6 +162,43 @@ def test_commit_index_round_trips_object_metadata(
     assert plain.clustering_id is None
 
 
+def test_commit_index_round_trips_local_fragment_aliases(
+    dataset_with_index, test_table, tmp_path
+):
+    from lance._dataset.index import Index
+
+    index_id = dataset_with_index.describe_indices()[0].segments[0].uuid
+    dataset = lance.write_dataset(test_table, tmp_path / "dataset_aliases")
+    dataset = lance.write_dataset(test_table, dataset.uri, mode="append")
+    shutil.copytree(
+        Path(dataset_with_index.uri) / "_indices" / index_id,
+        Path(dataset.uri) / "_indices" / index_id,
+    )
+    field_id = _get_field_id_by_name(dataset.lance_schema, "meta")
+    frag_ids = sorted(f.fragment_id for f in dataset.get_fragments())
+    aliases = {0: frag_ids[1]}
+    index = Index(
+        uuid=index_id,
+        name="meta_idx",
+        fields=[field_id],
+        dataset_version=dataset.version,
+        fragment_ids={frag_ids[1]},
+        index_version=0,
+        local_fragment_aliases=aliases,
+    )
+
+    dataset = lance.LanceDataset.commit(
+        dataset.uri,
+        lance.LanceOperation.CreateIndex(new_indices=[index], removed_indices=[]),
+        read_version=dataset.version,
+    )
+
+    reopened = lance.dataset(dataset.uri)
+    committed = reopened.read_transaction(reopened.version).operation.new_indices[0]
+    assert committed.uuid == index_id
+    assert committed.local_fragment_aliases == aliases
+
+
 def test_commit_index_with_files(dataset_with_index, test_table, tmp_path):
     """Test that the files field on Index round-trips through commit."""
     from lance._dataset.index import Index, IndexFile
@@ -302,7 +339,6 @@ def test_index_covering_fields_roundtrip(dataset_with_index, test_table, tmp_pat
     meta_id = _get_field_id_by_name(dataset_without_index.lance_schema, "meta")
     price_id = _get_field_id_by_name(dataset_without_index.lance_schema, "price")
 
-    # `covering_fields` must be a non-empty, non-total suffix of `fields`:
     # [price_id] is the trailing entry of [meta_id, price_id], leaving
     # meta_id as the column the index is keyed on.
     index = Index(
@@ -357,7 +393,7 @@ def test_commit_index_rejects_invalid_covering_fields(dataset_with_index, tmp_pa
         dataset_version=dataset_with_index.version,
         fragment_ids=set([f.fragment_id for f in dataset_with_index.get_fragments()]),
         index_version=0,
-        covering_fields=[field_id],  # covers the only field -- degenerate
+        covering_fields=[field_id, field_id],
     )
 
     create_index_op = lance.LanceOperation.CreateIndex(
@@ -365,7 +401,7 @@ def test_commit_index_rejects_invalid_covering_fields(dataset_with_index, tmp_pa
         removed_indices=[],
     )
 
-    with pytest.raises(OSError, match="at least one field must remain indexed"):
+    with pytest.raises(OSError, match="more than once"):
         lance.LanceDataset.commit(
             dataset_with_index.uri,
             create_index_op,

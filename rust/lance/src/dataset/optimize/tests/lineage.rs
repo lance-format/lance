@@ -3,13 +3,15 @@
 
 //! Compaction tests for the lineage contract area.
 
+use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
+
 use super::*;
-use crate::dataset::optimize::execution::{
-    PlannedRowLineage, append_row_lineage_columns, can_use_binary_copy, place_planned_row_lineage,
+use crate::dataset::rowids::{RowLineage, RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
+use lance_table_runtime::optimize::execution::{
+    PlannedRowLineage, append_row_lineage_columns, place_planned_row_lineage,
     place_row_lineage_in_files,
 };
-use crate::dataset::optimize::planning::pins_dead_user_columns_for_lineage;
-use crate::dataset::rowids::{RowLineage, RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
+use lance_table_runtime::optimize::planning::pins_dead_user_columns_for_lineage;
 
 #[tokio::test]
 async fn test_compaction_balances_non_divisible_stable_task() {
@@ -46,7 +48,7 @@ async fn test_compaction_balances_non_divisible_stable_task() {
         dataset
             .get_fragments()
             .iter()
-            .map(|fragment| fragment.metadata.physical_rows.unwrap())
+            .map(|fragment| fragment.metadata().physical_rows.unwrap())
             .collect::<Vec<_>>(),
         [vec![11], vec![10; 9]].concat()
     );
@@ -123,7 +125,7 @@ async fn per_fragment_plan_spills_only_the_fragments_over_budget() {
         .collect::<Vec<_>>();
 
     place_planned_row_lineage(
-        &dataset,
+        &dataset.table_view().to_table(),
         &mut fragments,
         PlannedRowLineage {
             lineages,
@@ -172,9 +174,7 @@ async fn per_fragment_plan_spills_only_the_fragments_over_budget() {
 async fn append_row_lineage_columns_gives_each_batch_its_own_buffer() {
     let batch = arrow_array::record_batch!(("i", Int32, [0, 1, 2, 3])).unwrap();
     let schema = batch.schema();
-    let batches = vec![batch; 3]
-        .into_iter()
-        .map(Ok::<_, datafusion::error::DataFusionError>);
+    let batches = [batch.clone(), batch.clone(), batch].into_iter().map(Ok);
     let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
         schema,
         futures::stream::iter(batches),
@@ -267,11 +267,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
         ..Default::default()
     };
     let original_indices = dataset.load_indices().await.unwrap();
-    let task = TaskData {
-        fragments: dataset.fragments().as_ref().clone(),
-        output_clustering_id: None,
-        output_metadata: HashMap::new(),
-    };
+    let task = TaskData::rewrite_fragments(dataset.fragments().as_ref().clone());
     let mut result = rewrite_files(Cow::Borrowed(&dataset), task, &options)
         .await
         .unwrap();
@@ -320,7 +316,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
             assert_eq!(current.fragment_bitmap, original.fragment_bitmap);
             assert!(
                 current
-                    .effective_fragment_bitmap(dataset.fragment_bitmap.as_ref())
+                    .effective_fragment_bitmap(dataset.table_state.fragment_bitmap.as_ref())
                     .unwrap()
                     .is_empty()
             );
@@ -345,7 +341,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(
             indices[0].fragment_bitmap.as_ref(),
-            Some(dataset.fragment_bitmap.as_ref())
+            Some(dataset.table_state.fragment_bitmap.as_ref())
         );
     }
 }
@@ -354,7 +350,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
 /// can remap in place (see `commit_compaction`'s `needs_remapping`).
 /// A dataset with no index, only row-id-domain ones (whose ids survive
 /// the rewrite on their own), or only an address-domain index whose type
-/// can never remap (ZoneMap, BloomFilter, FM) must not pay for a capture
+/// can never remap (e.g. ZoneMap or BloomFilter) must not pay for a capture
 /// nothing will use -- on a large compaction, that capture is an
 /// old-to-new move for every rewritten row.
 #[rstest::rstest]
@@ -684,7 +680,7 @@ async fn test_distributed_compaction_with_stable_row_ids(
         let row_id_index = RowIdIndexKey {
             version: worker.manifest.version,
             with_deletions: true,
-            e_tag: worker.manifest_location.e_tag.as_deref(),
+            e_tag: worker.table_state.manifest_location.e_tag.as_deref(),
         };
         assert!(
             worker
@@ -916,4 +912,210 @@ fn compaction_reclaims_lineage_carriers_of_dead_user_columns(
         pins_dead_user_columns_for_lineage(&fragment, &schema_field_ids),
         expected
     );
+}
+
+async fn project_lineage(dataset: &Dataset) -> BTreeMap<i32, (i32, u64, u64, u64)> {
+    use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
+
+    let batches = dataset
+        .scan()
+        .project(&[
+            "id",
+            "val",
+            ROW_ID,
+            ROW_CREATED_AT_VERSION,
+            ROW_LAST_UPDATED_AT_VERSION,
+        ])
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for batch in batches {
+        let keys = batch["id"].as_primitive::<Int32Type>();
+        let vals = batch["val"].as_primitive::<Int32Type>();
+        let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+        let created = batch[ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+        let updated = batch[ROW_LAST_UPDATED_AT_VERSION].as_primitive::<UInt64Type>();
+        for row in 0..batch.num_rows() {
+            let prev = out.insert(
+                keys.value(row),
+                (
+                    vals.value(row),
+                    ids.value(row),
+                    created.value(row),
+                    updated.value(row),
+                ),
+            );
+            assert!(prev.is_none(), "duplicate key {}", keys.value(row));
+        }
+    }
+    out
+}
+
+async fn cold_reopen(uri: &str) -> Dataset {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::session::Session;
+    use lance_io::storage::StorageRegistry;
+
+    let session = Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())));
+    DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap()
+}
+
+fn make_lineage_batch(start: i32, len: i32) -> RecordBatch {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("val", DataType::Int32, false),
+    ]));
+    let ids = Int32Array::from_iter_values(start..(start + len));
+    let vals = Int32Array::from_iter_values((start..(start + len)).map(|i| i * 10));
+    RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(vals)]).unwrap()
+}
+
+#[tokio::test]
+async fn test_compaction_splits_compressed_stable_ids() {
+    // Single masked fragment split into 8 equal 24-row fragments.
+    let test_dir = TempStrDir::default();
+    let batch = make_lineage_batch(0, 256);
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        &test_dir,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 256,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id % 4 = 0").await.unwrap();
+
+    let before = project_lineage(&dataset).await;
+    assert_eq!(before.len(), 192);
+
+    let options = CompactionOptions {
+        target_rows_per_fragment: 24,
+        materialize_deletions: true,
+        materialize_deletions_threshold: 0.0,
+        ..Default::default()
+    };
+    let metrics = Box::pin(compact_files(&mut dataset, options, None))
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 1);
+    assert_eq!(metrics.fragments_added, 8);
+    assert_eq!(
+        dataset
+            .get_fragments()
+            .iter()
+            .map(|f| f.metadata().physical_rows.unwrap())
+            .collect::<Vec<_>>(),
+        vec![24; 8]
+    );
+
+    let reopened = cold_reopen(&test_dir).await;
+    let after = project_lineage(&reopened).await;
+    assert_eq!(after, before);
+
+    // Take shuffled boundary survivors, repeated requests, and deleted IDs.
+    let sample_keys = [1, 31, 33, 63, 65, 95, 191, 255, 31];
+    let mut take_ids: Vec<u64> = sample_keys.iter().map(|k| before[k].1).collect();
+    assert!(!before.values().any(|v| v.1 == 0));
+    take_ids.push(0); // deleted id (0 % 4 == 0), skipped by default ignore policy
+    let projection = reopened.schema().project(&["id", "val"]).unwrap();
+    let taken = reopened.take_rows(&take_ids, projection).await.unwrap();
+    let taken_ids = taken["id"].as_primitive::<Int32Type>();
+    let taken_vals = taken["val"].as_primitive::<Int32Type>();
+    assert_eq!(taken.num_rows(), sample_keys.len());
+    for (row, &key) in sample_keys.iter().enumerate() {
+        assert_eq!(taken_ids.value(row), key);
+        assert_eq!(taken_vals.value(row), key * 10);
+    }
+}
+
+#[tokio::test]
+async fn test_compaction_merges_and_splits_multi_input_history() {
+    // Two 128-row writes plus an update on [32, 224) and id % 4 = 0 delete
+    // leave three fragments with [24, 24, 144] live rows. With target 49, the
+    // planner emits one 3-fragment task that splits into three 64-row files.
+    let history_dir = TempStrDir::default();
+    let first = make_lineage_batch(0, 128);
+    let _history = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
+        &history_dir,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 128,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let second = make_lineage_batch(128, 128);
+    let history = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(second.clone())], second.schema()),
+        &history_dir,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            enable_stable_row_ids: true,
+            max_rows_per_file: 128,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let updated = Box::pin(
+        UpdateBuilder::new(Arc::new(history))
+            .update_where("id >= 32 AND id < 224")
+            .unwrap()
+            .set("val", "id * 10 + 1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute(),
+    )
+    .await
+    .unwrap();
+    let mut history = (*updated.new_dataset).clone();
+    history.delete("id % 4 = 0").await.unwrap();
+
+    let history_before = project_lineage(&history).await;
+    assert_eq!(history_before.len(), 192);
+    let options = CompactionOptions {
+        target_rows_per_fragment: 49,
+        materialize_deletions: true,
+        materialize_deletions_threshold: 0.0,
+        ..Default::default()
+    };
+    let plan = plan_compaction(&history, &options).await.unwrap();
+    assert_eq!(plan.num_tasks(), 1);
+    assert_eq!(plan.tasks[0].fragments.len(), 3);
+
+    let history_metrics = Box::pin(compact_files(&mut history, options, None))
+        .await
+        .unwrap();
+    assert_eq!(history_metrics.fragments_removed, 3);
+    assert_eq!(history_metrics.fragments_added, 3);
+    assert_eq!(
+        history
+            .get_fragments()
+            .iter()
+            .map(|f| f.metadata().physical_rows.unwrap())
+            .collect::<Vec<_>>(),
+        vec![64; 3]
+    );
+    let history_reopened = cold_reopen(&history_dir).await;
+    let history_after = project_lineage(&history_reopened).await;
+    assert_eq!(history_after, history_before);
 }

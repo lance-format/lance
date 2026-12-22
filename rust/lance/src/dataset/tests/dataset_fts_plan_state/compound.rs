@@ -7,7 +7,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use lance_index::scalar::inverted::build_global_bm25_scorer;
 use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, Occur};
 
-fn restore(exec: &CompoundQueryExec) -> CompoundQueryExec {
+pub(super) fn restore(exec: &CompoundQueryExec) -> CompoundQueryExec {
     let mut rebuilt = match exec.preset_segments() {
         Some(segments) => CompoundQueryExec::new_with_segments(
             exec.dataset().clone(),
@@ -28,6 +28,9 @@ fn restore(exec: &CompoundQueryExec) -> CompoundQueryExec {
         exec.external_mask()
             .map(|mask| Arc::new(mask.as_ref().clone())),
     );
+    if let Some(index_name) = exec.index_name() {
+        rebuilt = rebuilt.with_index_name(index_name).unwrap();
+    }
     if let Some(scorer) = exec.base_scorer() {
         rebuilt = rebuilt.with_base_scorer(Arc::new(MemBM25Scorer::new(
             scorer.total_tokens,
@@ -171,7 +174,7 @@ async fn compound_leaf_state_masks_and_scorer(
     assert_eq!(actual, results(Arc::new(original)).await);
     assert_eq!(
         actual.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![row_id(2, is_stable), row_id(5, is_stable)]
+        vec![row_addr(2), row_addr(5)]
     );
 
     // Compose independent leaf scores over the selected domain using the same

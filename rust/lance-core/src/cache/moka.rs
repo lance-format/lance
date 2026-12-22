@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 
 use crate::Result;
 use crate::deepsize::Context;
@@ -59,6 +59,7 @@ pub struct MokaCacheBackend {
     capacity: usize,
     weight_unit: usize,
     metrics: Arc<BackendCounters>,
+    clear_epoch: AtomicU64,
 }
 
 /// Configuration for a [`MokaCacheBackend`].
@@ -112,6 +113,7 @@ impl MokaCacheBackendBuilder {
             capacity: self.capacity,
             weight_unit,
             metrics,
+            clear_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -372,6 +374,11 @@ impl CacheBackend for MokaCacheBackend {
     async fn clear(&self) {
         self.cache.invalidate_all();
         self.cache.run_pending_tasks().await;
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn clear_epoch(&self) -> Option<u64> {
+        Some(self.clear_epoch.load(Ordering::Acquire))
     }
 
     async fn num_entries(&self) -> usize {

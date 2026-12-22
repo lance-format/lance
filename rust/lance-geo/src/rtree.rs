@@ -9,29 +9,29 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use async_trait::async_trait;
 use datafusion_common::DataFusionError;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use geo_types::Coord;
+use geoarrow_array::GeoArrowArray;
 use geoarrow_array::array::{RectArray, from_arrow_array};
 use geoarrow_array::builder::RectBuilder;
-use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor};
 use geoarrow_schema::{Dimension, RectType};
 use lance_arrow::RecordBatchExt;
-use lance_core::cache::{
-    CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
-    CacheLoadOrigin, KeyBuilder, LanceCache, WeakLanceCache,
-};
+use lance_core::cache::{CacheLoadOrigin, LanceCache, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempDir;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::chunker::chunk_concat_stream;
+use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::progress::{
+    IndexBuildProgress, NoopIndexBuildProgress, noop_progress, stage_until_first_batch,
+};
 use lance_index::scalar::expression::ScalarQueryParser;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{
@@ -43,10 +43,10 @@ use lance_index::scalar::{
     UpdateCriteria,
 };
 use lance_index::{Index, IndexType, pb};
-use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_record_batch_async, remap_row_addrs_tree_map_async,
 };
+use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use lance_io::storage::Storage;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
@@ -57,11 +57,209 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
+mod cache;
 mod sort;
 
+pub use cache::{RTreeCacheKey, RTreeCacheValue};
+
 pub const DEFAULT_RTREE_PAGE_SIZE: u32 = 4096;
-const RTREE_INDEX_VERSION: u32 = 0;
+/// RTree index format version 0: the index stores row ids (`_rowid`).
+///
+/// A row id and a row address are the same value on a dataset that does not
+/// use stable row ids, so a freshly built index is still labeled this version
+/// there even though training always scans addresses -- see
+/// `build_scalar_index`'s override of the trained version. That keeps a user
+/// who never turns on stable row ids from seeing any forward-compatibility
+/// impact from the address-domain migration: old builds already understand
+/// this version.
+pub const RTREE_ROW_ID_DOMAIN_VERSION: u32 = 0;
+/// RTree index format version 1: the index stores physical row addresses
+/// (`_rowaddr`).
+pub const RTREE_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
+/// The latest index format version
+const RTREE_INDEX_VERSION: u32 = RTREE_ROW_ADDR_DOMAIN_VERSION;
+
+/// The format version that records `results_are_row_addresses`.
+fn rtree_index_version(results_are_row_addresses: bool) -> u32 {
+    if results_are_row_addresses {
+        RTREE_ROW_ADDR_DOMAIN_VERSION
+    } else {
+        RTREE_ROW_ID_DOMAIN_VERSION
+    }
+}
 const RTREE_PAGES_NAME: &str = "page_data.lance";
+
+/// Footer and schema facts from a native RTree segment.
+#[derive(Debug)]
+pub struct RTreeScanSummary {
+    pub num_items: Option<u64>,
+    pub num_pages: Option<u64>,
+    pub page_size: Option<u64>,
+    pub bounds: Option<([f64; 2], [f64; 2])>,
+}
+
+#[derive(Debug)]
+struct PageLayout {
+    page_size: Option<u32>,
+    num_items: Option<usize>,
+}
+
+// Every page except the root has one entry in its parent.
+fn packed_pages(items: usize, rows: usize) -> u64 {
+    if items == 0 {
+        0
+    } else {
+        (rows - items) as u64 + 1
+    }
+}
+
+fn packed_rows(mut items: usize, page_size: usize) -> Option<usize> {
+    if page_size == 0 || (page_size == 1 && items > 1) {
+        return None;
+    }
+    let mut rows = items;
+    while items > page_size {
+        items = items.div_ceil(page_size);
+        rows = rows.checked_add(items)?;
+    }
+    Some(rows)
+}
+
+fn lower_bound(mut low: usize, mut high: usize, reached: impl Fn(usize) -> bool) -> usize {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if reached(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
+fn page_layout(metadata: &HashMap<String, String>, rows: usize) -> Result<PageLayout> {
+    let corrupt = |message| Error::corrupt_file_named(RTREE_PAGES_NAME, message);
+    let parse = |key| -> Result<Option<u64>> {
+        metadata
+            .get(key)
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|error| corrupt(format!("invalid {key}: {error}")))
+            })
+            .transpose()
+    };
+    let page_size = parse("page_size")?;
+    let num_items = parse("num_items")?;
+    if page_size.is_some_and(|size| size == 0 || size > u64::from(u32::MAX))
+        || num_items.is_some_and(|items| items > rows as u64 || (items == 0 && rows != 0))
+    {
+        return Err(corrupt(format!(
+            "invalid RTree item count {num_items:?} or page size {page_size:?} for {rows} rows"
+        )));
+    }
+    let num_items = num_items.map(|n| n as usize);
+    // Older writers could overcount num_pages. Use the actual packed length instead.
+    let (items, size) = match (num_items, page_size.map(|p| p as usize)) {
+        (Some(items), Some(size)) => (items, size),
+        (None, Some(size)) => {
+            // Each additional leaf item strictly increases the packed row count.
+            let items = lower_bound(rows.min(size), rows, |n| {
+                packed_rows(n, size).is_none_or(|total| total >= rows)
+            });
+            (items, size)
+        }
+        (Some(items), None) if items < rows => {
+            // Larger pages never increase the row count. Two adjacent matches
+            // mean the file length alone cannot determine page boundaries.
+            let max_size = items.min(u32::MAX as usize);
+            let size = lower_bound(2, max_size, |p| {
+                packed_rows(items, p).is_some_and(|total| total <= rows)
+            });
+            if size < max_size && packed_rows(items, size + 1) == Some(rows) {
+                return Ok(PageLayout {
+                    page_size: None,
+                    num_items,
+                });
+            }
+            (items, size)
+        }
+        (_, None) => {
+            // The smallest tree with a branch has three leaf entries and two child pointers.
+            return Ok(PageLayout {
+                page_size: None,
+                num_items: num_items.or((rows < 5).then_some(rows)),
+            });
+        }
+    };
+    if packed_rows(items, size) != Some(rows) {
+        return Err(corrupt(format!(
+            "invalid packed RTree with {rows} rows, page_size {page_size:?} and num_items {num_items:?}"
+        )));
+    }
+    Ok(PageLayout {
+        page_size: Some(size as u32),
+        num_items: Some(items),
+    })
+}
+
+/// Inspect stored RTree structure without reading nodes or leaf items.
+pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
+    let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
+    let metadata = &reader.schema().metadata;
+    let corrupt = |message| Error::corrupt_file_named(RTREE_PAGES_NAME, message);
+    let expected = lance_core::datatypes::Schema::try_from(RTREE_PAGE_SCHEMA.as_ref())?;
+    reader
+        .schema()
+        .check_compatible(&expected, &Default::default())
+        .map_err(|error| corrupt(format!("invalid RTree page schema: {error}")))?;
+    let rows = reader.num_rows();
+    let layout = page_layout(metadata, rows)?;
+    let bounds = metadata
+        .get("bbox")
+        .filter(|_| rows != 0)
+        .map(|encoded| {
+            let bbox: serde_json::Value = serde_json::from_str(encoded)
+                .map_err(|error| corrupt(format!("invalid bbox: {error}")))?;
+            let mut coords = [None; 4];
+            for (key, coord) in ["minx", "miny", "maxx", "maxy"]
+                .into_iter()
+                .zip(&mut coords)
+            {
+                match bbox.get(key) {
+                    // JSON serializes non-finite floating point coordinates as null.
+                    Some(serde_json::Value::Null) => {}
+                    Some(value) if value.is_number() => *coord = value.as_f64(),
+                    _ => {
+                        return Err(corrupt(format!(
+                            "invalid bbox coordinate {key} in {encoded}"
+                        )));
+                    }
+                }
+            }
+            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] = coords else {
+                return Ok(None);
+            };
+            let lower = [minx, miny];
+            let upper = [maxx, maxy];
+            if lower
+                .iter()
+                .zip(upper)
+                .any(|(&min, max)| !min.is_finite() || !max.is_finite() || min > max)
+            {
+                return Err(corrupt(format!("invalid bbox {encoded}")));
+            }
+            Ok(Some((lower, upper)))
+        })
+        .transpose()?
+        .flatten();
+    Ok(RTreeScanSummary {
+        num_items: layout.num_items.map(|n| n as u64),
+        num_pages: layout.num_items.map(|n| packed_pages(n, rows)),
+        page_size: layout.page_size.map(u64::from),
+        bounds,
+    })
+}
 const RTREE_NULLS_NAME: &str = "nulls.lance";
 
 fn validate_page_size(page_size: u32) -> Result<()> {
@@ -73,24 +271,15 @@ fn validate_page_size(page_size: u32) -> Result<()> {
     Ok(())
 }
 
-fn validate_stored_page_size(page_size: u32, num_items: usize) -> Result<()> {
-    if page_size == 0 || (page_size == 1 && num_items > 1) {
-        return Err(Error::invalid_input(format!(
-            "stored RTree page_size {page_size} cannot represent {num_items} items"
-        )));
-    }
-    Ok(())
-}
-
 static BBOX_FIELD: LazyLock<Arc<ArrowField>> = LazyLock::new(|| {
     let bbox_type = RectType::new(Dimension::XY, Default::default());
     Arc::new(bbox_type.to_field("bbox", false))
 });
-static BBOX_ROWID_SCHEMA: LazyLock<Arc<ArrowSchema>> = LazyLock::new(|| {
-    let rowid_field = ArrowField::new(ROW_ID, DataType::UInt64, false);
+static BBOX_ROWADDR_SCHEMA: LazyLock<Arc<ArrowSchema>> = LazyLock::new(|| {
+    let rowaddr_field = ArrowField::new(ROW_ADDR, DataType::UInt64, false);
     Arc::new(ArrowSchema::new(vec![
         BBOX_FIELD.clone(),
-        rowid_field.into(),
+        rowaddr_field.into(),
     ]))
 });
 static RTREE_PAGE_SCHEMA: LazyLock<Arc<ArrowSchema>> = LazyLock::new(|| {
@@ -158,7 +347,7 @@ impl Stream for IndexReaderStream {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RTreeMetadata {
-    pub(crate) page_size: u32,
+    pub(crate) page_size: Option<u32>,
     pub(crate) num_pages: u64,
     pub(crate) num_items: usize,
     pub(crate) bbox: BoundingBox,
@@ -172,7 +361,7 @@ impl RTreeMetadata {
             debug_assert_eq!(page_offsets.len(), num_pages as usize);
         }
         Self {
-            page_size,
+            page_size: Some(page_size),
             num_pages,
             num_items,
             bbox,
@@ -181,7 +370,7 @@ impl RTreeMetadata {
     }
 
     fn calculate_page_offsets(num_items: usize, page_size: u32) -> Vec<usize> {
-        if page_size < 2 {
+        if page_size == 0 || (page_size == 1 && num_items > 1) {
             return Vec::new();
         }
         let mut page_offsets = vec![];
@@ -203,12 +392,15 @@ impl RTreeMetadata {
     }
 
     fn into_map(self) -> HashMap<String, String> {
-        HashMap::from_iter(vec![
-            ("page_size".to_owned(), self.page_size.to_string()),
+        let mut metadata = HashMap::from([
             ("num_pages".to_owned(), self.num_pages.to_string()),
             ("num_items".to_owned(), self.num_items.to_string()),
             ("bbox".to_owned(), serde_json::json!(self.bbox).to_string()),
-        ])
+        ]);
+        if let Some(size) = self.page_size {
+            metadata.insert("page_size".to_owned(), size.to_string());
+        }
+        metadata
     }
 }
 
@@ -222,23 +414,27 @@ impl From<&HashMap<String, String>> for RTreeMetadata {
             .get("num_items")
             .map(|bs| bs.parse().unwrap_or(0))
             .unwrap_or(0);
-        // The page walk starts at `num_pages - 1`, so the count has to agree with
-        // the layout derived from `num_items` and `page_size`. The format leaves
-        // the key optional, and older writers stored one page per sorter batch
-        // for a tree that fits in a single page. A legacy `page_size` 1 index
-        // has no derived layout and keeps its stored count.
-        let num_pages = if page_size >= 2 {
-            Self::calculate_page_offsets(num_items, page_size).len() as u64
-        } else {
-            metadata
-                .get("num_pages")
-                .map(|bs| bs.parse().unwrap_or(0))
-                .unwrap_or(0)
-        };
+        Self::from_layout(metadata, page_size, num_items)
+    }
+}
+
+impl RTreeMetadata {
+    fn from_layout(metadata: &HashMap<String, String>, page_size: u32, num_items: usize) -> Self {
+        let page_offsets = Self::calculate_page_offsets(num_items, page_size);
+        Self {
+            page_size: Some(page_size),
+            num_pages: page_offsets.len() as u64,
+            num_items,
+            bbox: Self::stored_bbox(metadata),
+            page_offsets,
+        }
+    }
+
+    fn stored_bbox(metadata: &HashMap<String, String>) -> BoundingBox {
         // Search uses the total bbox only to skip the tree. serde_json writes an
         // infinite bound as null, which does not parse back, so a bbox that
         // cannot be read must cover every query instead of none.
-        let bbox = metadata
+        metadata
             .get("bbox")
             .and_then(|bs| serde_json::from_str(bs).ok())
             .unwrap_or_else(|| {
@@ -252,8 +448,7 @@ impl From<&HashMap<String, String>> for RTreeMetadata {
                         y: f64::INFINITY,
                     },
                 ])
-            });
-        Self::new(page_size, num_pages, num_items, bbox)
+            })
     }
 }
 
@@ -280,69 +475,6 @@ struct BboxStreamStats {
     num_items: usize,
 }
 
-#[derive(Debug, Clone)]
-pub enum RTreeCacheKey {
-    Page(u64),
-    Nulls,
-}
-
-#[derive(Debug)]
-pub struct RTreeCacheValue(Arc<RecordBatch>);
-
-impl DeepSizeOf for RTreeCacheValue {
-    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.0.deep_size_of_children(context)
-    }
-}
-
-impl CacheCodecImpl for RTreeCacheValue {
-    const TYPE_ID: &'static str = "lance.scalar.RTreeCacheValue";
-    const CURRENT_VERSION: u32 = 1;
-
-    fn serialize(&self, writer: &mut CacheEntryWriter<'_>) -> Result<()> {
-        // Preserve the GeoArrow field metadata on pages and the binary bitmap
-        // column on the null entry using the same Arrow IPC representation.
-        writer.write_ipc(&self.0)
-    }
-
-    fn deserialize(reader: &mut CacheEntryReader<'_>) -> Result<Self> {
-        Ok(Self(Arc::new(reader.read_ipc()?)))
-    }
-}
-
-impl CacheKey for RTreeCacheKey {
-    type ValueType = RTreeCacheValue;
-
-    fn key(&self) -> std::borrow::Cow<'_, str> {
-        match self {
-            Self::Page(page_id) => format!("page-{}", page_id).into(),
-            Self::Nulls => "nulls".into(),
-        }
-    }
-
-    fn type_name() -> &'static str {
-        "RTree"
-    }
-
-    fn codec() -> Option<CacheCodec> {
-        Some(CacheCodec::from_impl::<RTreeCacheValue>())
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.scalar.rtree-entry-key", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        match self {
-            Self::Page(page_id) => {
-                builder.write_variant(0);
-                builder.write_u64(*page_id);
-            }
-            Self::Nulls => builder.write_variant(1),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct RTreeIndex {
     pub(crate) metadata: Arc<RTreeMetadata>,
@@ -355,6 +487,11 @@ pub struct RTreeIndex {
     index_cache: WeakLanceCache,
     pages_reader: Arc<dyn IndexReader>,
     nulls_reader: Arc<dyn IndexReader>,
+    /// Whether this segment stores physical row addresses (`true`) or row ids
+    /// directly (`false`, a segment persisted before
+    /// [`RTREE_ROW_ADDR_DOMAIN_VERSION`]). See
+    /// [`ScalarIndex::results_are_row_addresses`].
+    results_are_row_addresses: bool,
 }
 
 impl std::fmt::Debug for RTreeIndex {
@@ -367,12 +504,23 @@ impl std::fmt::Debug for RTreeIndex {
 }
 
 impl RTreeIndex {
+    /// Load a segment written in the current format
+    /// ([`RTREE_ROW_ADDR_DOMAIN_VERSION`]), which stores physical row
+    /// addresses.
+    ///
+    /// This does not inspect the segment's `index_version`, so the result
+    /// always reports [`ScalarIndex::results_are_row_addresses`] as `true`.
+    /// A segment written before [`RTREE_ROW_ADDR_DOMAIN_VERSION`] stores row
+    /// ids; load it through [`RTreeIndexPlugin`]'s
+    /// [`ScalarIndexPlugin::load_index`] with the manifest's `index_version`
+    /// so its results are not misread as row addresses on a dataset with
+    /// stable row ids.
     pub async fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        Self::load_inner(store, frag_reuse_index, None, index_cache).await
+        Self::load_inner(store, frag_reuse_index, None, index_cache, true).await
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
@@ -381,9 +529,17 @@ impl RTreeIndex {
         store: Arc<dyn IndexStore>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
+        results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        Self::load_inner(store, None, remapping, index_cache).await
+        Self::load_inner(
+            store,
+            None,
+            remapping,
+            index_cache,
+            results_are_row_addresses,
+        )
+        .await
     }
 
     async fn load_inner(
@@ -391,14 +547,41 @@ impl RTreeIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
+        results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
         debug_assert!(
             frag_reuse_index.is_none() || batch_remapper.is_none(),
             "RTree legacy and batch remappers are mutually exclusive"
         );
         let pages_reader = store.open_index_file(RTREE_PAGES_NAME).await?;
-        let metadata = RTreeMetadata::from(&pages_reader.schema().metadata);
-        validate_stored_page_size(metadata.page_size, metadata.num_items)?;
+        let rows = pages_reader.num_rows();
+        let stored = &pages_reader.schema().metadata;
+        let layout = page_layout(stored, rows)?;
+        let num_items = layout.num_items.ok_or_else(|| {
+            Error::not_supported(format!(
+                "cannot identify RTree leaves without num_items and page_size for {rows} rows"
+            ))
+        })?;
+        let metadata = match layout.page_size {
+            Some(size) => RTreeMetadata::from_layout(stored, size, num_items),
+            // Leaves always occupy the prefix. Read it in bounded chunks instead
+            // of using an assumed fanout to interpret branch pointers.
+            None => RTreeMetadata {
+                page_size: None,
+                num_pages: packed_pages(num_items, rows),
+                num_items,
+                bbox: RTreeMetadata::stored_bbox(stored),
+                page_offsets: Vec::new(),
+            },
+        };
+        let mut index_cache = WeakLanceCache::from(index_cache);
+        if layout.page_size.is_none() {
+            index_cache =
+                index_cache.with_key_prefix(&format!("leaf-scan-{DEFAULT_RTREE_PAGE_SIZE}"));
+        } else if layout.page_size == Some(1) || !stored.contains_key("page_size") {
+            // Older readers cached different page ranges for these layouts.
+            index_cache = index_cache.with_key_prefix("recovered-layout");
+        }
         let nulls_reader = store.open_index_file(RTREE_NULLS_NAME).await?;
 
         Ok(Arc::new(Self {
@@ -406,13 +589,29 @@ impl RTreeIndex {
             store,
             frag_reuse_index,
             batch_remapper,
-            index_cache: WeakLanceCache::from(index_cache),
+            index_cache,
             pages_reader,
             nulls_reader,
+            results_are_row_addresses,
         }))
     }
 
+    fn read_page_count(&self) -> u64 {
+        if self.metadata.page_size.is_none() {
+            self.metadata
+                .num_items
+                .div_ceil(DEFAULT_RTREE_PAGE_SIZE as usize) as u64
+        } else {
+            self.metadata.num_pages
+        }
+    }
+
     async fn page_range(&self, page_idx: u64) -> Result<Range<usize>> {
+        if self.metadata.page_size.is_none() {
+            let size = DEFAULT_RTREE_PAGE_SIZE as usize;
+            let start = page_idx as usize * size;
+            return Ok(start..start.saturating_add(size).min(self.metadata.num_items));
+        }
         let start = match self.metadata.page_offsets.get(page_idx as usize) {
             None => self.pages_reader.num_rows(),
             Some(start) => *start,
@@ -434,82 +633,95 @@ impl RTreeIndex {
         }
 
         let mut row_addrs = RowAddrTreeMap::new();
-        let mut stack = vec![self.metadata.num_pages - 1];
+        // Siblings found in a scanned parent are fetched with bounded
+        // concurrency instead of one awaited page at a time; the
+        // root-to-leaf chain stays serial because a page is only enqueued
+        // once its parent batch has been scanned. Results accumulate into a
+        // set, so completion order does not matter. Popping the most recently
+        // found page walks depth-first, so the queue holds the unvisited
+        // siblings along the current paths rather than every intersecting page
+        // of a level.
+        let io_parallelism = self.store.io_parallelism().max(1);
+        let mut deferred_pages: Vec<u64> = Vec::new();
+        let mut pending_pages = stream::FuturesUnordered::new();
+        let pages = self.read_page_count();
+        let mut roots = if self.metadata.page_size.is_some() {
+            pages - 1..pages
+        } else {
+            0..pages
+        };
 
-        while let Some(page_idx) = stack.pop() {
-            let range = self.page_range(page_idx).await?;
-            let is_leaf = range.start < self.metadata.num_items;
-            let result = self
-                .index_cache
-                .get_or_insert_with_key_hit(RTreeCacheKey::Page(page_idx), move || async move {
-                    let batch = self.pages_reader.read_range(range, None).await?;
-                    metrics.record_part_load();
-                    Ok(RTreeCacheValue(Arc::new(batch)))
-                })
-                .await;
-            match &result {
-                Ok((_, true)) => metrics.record_index_cache_hit(),
-                _ => metrics.record_index_cache_miss(),
+        loop {
+            while pending_pages.len() < io_parallelism {
+                let Some(page_id) = deferred_pages.pop().or_else(|| roots.next()) else {
+                    break;
+                };
+                pending_pages.push(self.fetch_page(page_id, metrics));
             }
-            let batch = result.map(|(v, _)| v.0.clone())?;
-
-            let bbox_array =
-                extract_bounding_boxes(batch.column(0).as_ref(), batch.schema().field(0))?;
-            let rowaddr_or_pageid_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-
-            for i in 0..bbox_array.len() {
-                let rect = bbox_array.value(i).unwrap();
-                if bbox.rect_intersects(&rect) {
-                    if is_leaf {
-                        let row_addr = rowaddr_or_pageid_array.value(i);
-                        row_addrs.insert(row_addr);
-                    } else {
-                        let page_id = rowaddr_or_pageid_array.value(i);
-                        stack.push(page_id);
-                    }
-                }
+            let Some(result) = pending_pages.next().await else {
+                break;
+            };
+            let (is_leaf, cached) = result?;
+            let page = cached.as_page()?;
+            if is_leaf {
+                page.scan_intersects(&bbox, |row_addr| {
+                    row_addrs.insert(row_addr);
+                });
+            } else {
+                page.scan_intersects(&bbox, |page_id| {
+                    deferred_pages.push(page_id);
+                });
             }
         }
 
         Ok(row_addrs)
     }
 
-    async fn search_null(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
+    /// Fetch one page through the per-page cache, recording the part-load and
+    /// cache hit/miss metrics every visited page owes. Returns the page's
+    /// leaf flag alongside the cached decoded entry.
+    async fn fetch_page(
+        &self,
+        page_idx: u64,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(bool, Arc<RTreeCacheValue>)> {
+        let range = self.page_range(page_idx).await?;
+        let is_leaf = range.start < self.metadata.num_items;
         let result = self
             .index_cache
-            .get_or_insert_with_key_hit(RTreeCacheKey::Nulls, move || async move {
-                // Only one row
-                let batch = self.nulls_reader.read_range(0..1, None).await?;
+            .get_or_insert_with_key_hit(RTreeCacheKey::Page(page_idx), move || async move {
+                let batch = self.pages_reader.read_range(range, None).await?;
                 metrics.record_part_load();
-                Ok(RTreeCacheValue(Arc::new(batch)))
+                RTreeCacheValue::from_page_batch(&batch)
             })
             .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
-        let batch = result.map(|(v, _)| v.0.clone())?;
+        Ok((is_leaf, result?.0))
+    }
 
-        let null_map = match batch.num_rows() {
-            0 => RowAddrTreeMap::default(),
-            1 => {
-                let bytes = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap()
-                    .value(0);
-                RowAddrTreeMap::deserialize_from(bytes)?
-            }
-            _ => {
-                unreachable!()
-            }
-        };
-        Ok(null_map)
+    async fn search_null_arc(&self, metrics: &dyn MetricsCollector) -> Result<Arc<RowAddrTreeMap>> {
+        let result = self
+            .index_cache
+            .get_or_insert_with_key_hit(RTreeCacheKey::Nulls, move || async move {
+                // Only one row
+                let batch = self.nulls_reader.read_range(0..1, None).await?;
+                metrics.record_part_load();
+                RTreeCacheValue::from_nulls_batch(&batch)
+            })
+            .await;
+        match &result {
+            Ok((_, true)) => metrics.record_index_cache_hit(),
+            _ => metrics.record_index_cache_miss(),
+        }
+        result?.0.as_nulls().map(Arc::clone)
+    }
+
+    async fn search_null(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
+        let null_map = self.search_null_arc(metrics).await?;
+        Ok(Arc::unwrap_or_clone(null_map))
     }
 
     async fn remap_row_addrs(&self, row_addrs: RowAddrTreeMap) -> Result<RowAddrTreeMap> {
@@ -520,6 +732,151 @@ impl RTreeIndex {
         } else {
             Ok(row_addrs)
         }
+    }
+
+    async fn remap_row_addrs_ref(&self, row_addrs: &RowAddrTreeMap) -> Result<RowAddrTreeMap> {
+        if let Some(remapper) = &self.frag_reuse_index {
+            Ok(remapper.remap_row_addrs_tree_map(row_addrs))
+        } else if let Some(remapper) = &self.batch_remapper {
+            remap_row_addrs_tree_map_async(remapper.as_ref(), row_addrs).await
+        } else {
+            Ok(row_addrs.clone())
+        }
+    }
+
+    /// Merge caller-selected RTree segments into one self-contained segment.
+    ///
+    /// With `new_data = None`, only the stored entries are merged.
+    /// Source filters and remapping apply only to stored entries. New data must contain
+    /// geometry and row addresses, as for [`ScalarIndex::update`], in the sources' row
+    /// identifier domain: if the sources store row IDs, the new row addresses must equal
+    /// their row IDs.
+    ///
+    /// Sources may be laid out with different `page_size`s. Page size controls only the
+    /// output layout, so the merged segment is repacked with the first source's
+    /// `page_size`, which must be at least 2.
+    ///
+    /// Every source must store the same kind of row identifier (see
+    /// [`ScalarIndex::results_are_row_addresses`]); the merged index keeps it.
+    ///
+    /// `progress` reports when merging starts and when the output has been written.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use datafusion_execution::SendableRecordBatchStream;
+    /// use lance_core::Result;
+    /// use lance_geo::rtree::RTreeIndex;
+    /// use lance_index::progress::noop_progress;
+    /// use lance_index::scalar::{IndexStore, OldIndexDataFilter};
+    ///
+    /// async fn append(
+    ///     sources: &[Arc<RTreeIndex>],
+    ///     new_data: SendableRecordBatchStream,
+    ///     destination: &dyn IndexStore,
+    ///     filters: &[Option<OldIndexDataFilter>],
+    /// ) -> Result<()> {
+    ///     RTreeIndex::merge_segments(sources, Some(new_data), destination, filters, noop_progress()).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn merge_segments(
+        source_indices: &[Arc<Self>],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        old_data_filters: &[Option<OldIndexDataFilter>],
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        if source_indices.is_empty() {
+            return Err(Error::invalid_input(
+                "RTree merge requires at least one source index",
+            ));
+        }
+        if source_indices.len() != old_data_filters.len() {
+            return Err(Error::invalid_input(format!(
+                "RTree merge received {} source indices but {} filters",
+                source_indices.len(),
+                old_data_filters.len()
+            )));
+        }
+
+        // Page size controls only the output layout, not the meaning of a leaf entry.
+        let page_size = source_indices[0]
+            .metadata
+            .page_size
+            .unwrap_or(DEFAULT_RTREE_PAGE_SIZE);
+        validate_page_size(page_size)?;
+        // This function is public, so a direct caller -- not just the one
+        // in-repo wrapper, which already enforces this via `shared_segment_domain`
+        // before opening any segment -- could supply sources that disagree.
+        // Each source already carries its own `results_are_row_addresses`; check
+        // them here too, rather than silently combining row ids and row
+        // addresses in the same column.
+        let results_are_row_addresses = source_indices[0].results_are_row_addresses;
+        if source_indices
+            .iter()
+            .any(|source| source.results_are_row_addresses != results_are_row_addresses)
+        {
+            return Err(Error::invalid_input(
+                "cannot merge RTree segments that disagree on whether they store row ids or row \
+                 addresses -- rebuild them into one segment first",
+            ));
+        }
+        progress
+            .stage_start("merge_rtree_segments", None, "")
+            .await?;
+        let mut data_streams =
+            Vec::with_capacity(source_indices.len() + usize::from(new_data.is_some()));
+        let mut null_map = RowAddrTreeMap::new();
+
+        for (source, filter) in source_indices.iter().zip(old_data_filters) {
+            if filter_keeps_nothing(filter) {
+                continue;
+            }
+            let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
+            data_streams.push(data);
+            null_map |= &source_nulls;
+        }
+
+        if let Some(new_data) = new_data {
+            data_streams.push(RTreeIndexPlugin::convert_bbox_stream(new_data)?);
+        }
+
+        let combined = Box::pin(RecordBatchStreamAdapter::new(
+            BBOX_ROWADDR_SCHEMA.clone(),
+            stream::select_all(data_streams),
+        ));
+        let tmpdir = Arc::new(TempDir::default());
+        let spill_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let (bbox_data, mut stats) =
+            RTreeIndexPlugin::process_and_analyze_bbox_stream(combined, page_size, spill_store)
+                .await?;
+        stats.null_map |= &null_map;
+        // `merge_rtree_segments` is open, and only one stage may be active at a time.
+        let files = RTreeIndexPlugin::train_rtree_index(
+            bbox_data,
+            stats,
+            page_size,
+            dest_store,
+            &NoopIndexBuildProgress,
+        )
+        .await?;
+        progress.stage_complete("merge_rtree_segments").await?;
+
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pb::RTreeIndexDetails::default())?,
+            // Preserve the sources' own domain rather than the latest version this
+            // build can write: merging row-id-domain segments (valid without
+            // stable row ids) must not silently flip the result to address domain.
+            index_version: rtree_index_version(results_are_row_addresses),
+            files,
+        })
     }
 
     /// Prepare old entries in the current row-ID domain before filtering either
@@ -551,23 +908,163 @@ impl RTreeIndex {
         let reader = self.store.open_index_file(RTREE_PAGES_NAME).await?;
         let reader_stream = IndexReaderStream::new_with_limit(
             reader,
-            self.metadata.page_size as u64,
+            self.metadata.page_size.unwrap_or(DEFAULT_RTREE_PAGE_SIZE) as u64,
             self.metadata.num_items as u64,
         )
         .await;
         let batches = reader_stream
             .map(|fut| {
                 fut.map_ok(|batch| {
-                    RecordBatch::try_new(BBOX_ROWID_SCHEMA.clone(), batch.columns().into()).unwrap()
+                    RecordBatch::try_new(BBOX_ROWADDR_SCHEMA.clone(), batch.columns().into())
+                        .unwrap()
                 })
             })
             .map(|fut| fut.map_err(DataFusionError::from))
             .buffered(self.store.io_parallelism())
             .boxed();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             batches,
         )))
+    }
+}
+
+impl RTreeIndex {
+    /// The one remap implementation: the legacy `remap` (an in-memory
+    /// mapping, borrowed as a synchronous translator) and `remap_streaming`
+    /// both come here, so neither copies a map nor delegates to the other.
+    ///
+    /// Moving a row changes neither its bounding box nor whether it is null,
+    /// so the stored entries are translated as they are and deleted rows are
+    /// dropped. The tree is then rebuilt, because dropping rows can shrink the
+    /// total bounds and the leaf layout.
+    async fn remap_with(
+        &self,
+        mapping: RowAddrTranslatorRef<'_>,
+        dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        // A legacy segment may store a page size of 1, which is only valid
+        // while it holds at most one item. Such a tree is a single page at any
+        // page size, so repack it with the smallest one the writer accepts
+        // rather than failing the compaction that remaps it.
+        let page_size = self
+            .metadata
+            .page_size
+            .unwrap_or(DEFAULT_RTREE_PAGE_SIZE)
+            .max(2);
+        let null_map =
+            remap_null_map(&self.search_null(&NoOpMetricsCollector).await?, mapping).await?;
+
+        // The translator is borrowed, so the remapped entries are spilled and
+        // read back as the owned stream the tree builder consumes.
+        let tmpdir = Arc::new(TempDir::default());
+        let spill_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let mut writer = spill_store
+            .new_index_file("remap.tmp", BBOX_ROWADDR_SCHEMA.clone())
+            .await?;
+        let mut total_bbox = BoundingBox::new();
+        let mut num_items = 0;
+        let mut data = self.clone().into_data_stream().await?;
+        while let Some(batch) = data.try_next().await? {
+            let row_addrs = batch
+                .column_by_name(ROW_ADDR)
+                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+                .ok_or_else(|| Error::internal("expected UInt64Array for RTree row addresses"))?;
+            let remapped = mapping.remap_row_addrs(row_addrs.values()).await?;
+            let mut retained = Vec::with_capacity(remapped.len());
+            let mut new_row_addrs = Vec::with_capacity(remapped.len());
+            for (position, row_addr) in remapped.into_iter().enumerate() {
+                if let Some(row_addr) = row_addr {
+                    retained.push(position as u32);
+                    new_row_addrs.push(row_addr);
+                }
+            }
+            if retained.is_empty() {
+                continue;
+            }
+            let bboxes = if retained.len() == batch.num_rows() {
+                batch.column(0).clone()
+            } else {
+                arrow_select::take::take(batch.column(0), &UInt32Array::from(retained), None)?
+            };
+            let remapped_batch = RecordBatch::try_new(
+                BBOX_ROWADDR_SCHEMA.clone(),
+                vec![bboxes, Arc::new(UInt64Array::from(new_row_addrs))],
+            )?;
+            total_bbox.add_geo_arrow_array(&extract_bounding_boxes(
+                remapped_batch.column(0).as_ref(),
+                BBOX_ROWADDR_SCHEMA.field(0),
+            )?)?;
+            num_items += remapped_batch.num_rows();
+            writer.write_record_batch(remapped_batch).await?;
+        }
+        writer.finish().await?;
+
+        let reader = spill_store.open_index_file("remap.tmp").await?;
+        let stream = IndexReaderStream::new(reader, page_size as u64)
+            .await
+            .map(|fut| fut.map_err(DataFusionError::from))
+            .buffered(spill_store.io_parallelism())
+            .boxed();
+        let remapped_data = Box::pin(RecordBatchStreamAdapter::new(
+            BBOX_ROWADDR_SCHEMA.clone(),
+            stream,
+        ));
+        let stats = BboxStreamStats {
+            null_map,
+            total_bbox,
+            num_items,
+        };
+        let files = RTreeIndexPlugin::train_rtree_index(
+            remapped_data,
+            stats,
+            page_size,
+            dest_store,
+            &NoopIndexBuildProgress,
+        )
+        .await?;
+
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pb::RTreeIndexDetails::default())?,
+            // Preserve this segment's own domain: remapping a row-id-domain
+            // segment (valid without stable row ids, where a row id already
+            // is a row address) must not silently flip it to address domain.
+            index_version: rtree_index_version(self.results_are_row_addresses),
+            files,
+        })
+    }
+}
+
+/// Translate a stored null map through `mapping`, dropping deleted rows.
+///
+/// Addresses are translated in bounded slices, so the temporary storage does
+/// not grow with the number of null rows.
+async fn remap_null_map(
+    null_map: &RowAddrTreeMap,
+    mapping: RowAddrTranslatorRef<'_>,
+) -> Result<RowAddrTreeMap> {
+    const TRANSLATION_SLICE: usize = 64 * 1024;
+    let Some(row_addrs) = null_map.row_addrs() else {
+        return Err(Error::invalid_input(
+            "RTree null map selects whole fragments, so it cannot be remapped row by row",
+        ));
+    };
+    let mut row_addrs = row_addrs.map(u64::from);
+    let mut remapped = RowAddrTreeMap::new();
+    let mut slice = Vec::with_capacity(TRANSLATION_SLICE.min(null_map.len().unwrap_or(0) as usize));
+    loop {
+        slice.clear();
+        slice.extend(row_addrs.by_ref().take(TRANSLATION_SLICE));
+        if slice.is_empty() {
+            return Ok(remapped);
+        }
+        for row_addr in mapping.remap_row_addrs(&slice).await?.into_iter().flatten() {
+            remapped.insert(row_addr);
+        }
     }
 }
 
@@ -590,9 +1087,9 @@ fn filter_rtree_data(
     let filtered = data.map(move |batch_result| {
         let batch = batch_result?;
         let row_ids = batch
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| Error::internal("expected UInt64Array for RTree row ids"))?;
+            .ok_or_else(|| Error::internal("expected UInt64Array for RTree row addresses"))?;
         let mask = filter.filter_row_ids(row_ids);
         Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?)
     });
@@ -606,7 +1103,7 @@ fn remap_rtree_data(
     let schema = data.schema();
     let remapped = data.map(move |batch_result| {
         let batch = batch_result?;
-        // The row ID is column 1 in BBOX_ROWID_SCHEMA.
+        // The row address is column 1 in BBOX_ROWADDR_SCHEMA.
         Ok(remapper.remap_row_ids_record_batch(batch, 1)?)
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, remapped))
@@ -619,7 +1116,7 @@ fn remap_rtree_data_async(
     let schema = data.schema();
     let remapped = data.and_then(move |batch| {
         let remapper = remapper.clone();
-        // The row ID is column 1 in BBOX_ROWID_SCHEMA.
+        // The row address is column 1 in BBOX_ROWADDR_SCHEMA.
         async move { Ok(remap_record_batch_async(remapper.as_ref(), batch, 1).await?) }
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, remapped))
@@ -627,99 +1124,21 @@ fn remap_rtree_data_async(
 
 /// Merge caller-selected RTree segments into one self-contained segment.
 ///
-/// Each source may supply a filter for rows that are still live. The merged index recomputes its
-/// bounding box from the retained, remapped rows and preserves retained null row IDs.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::sync::Arc;
-///
-/// use lance_core::Result;
-/// use lance_index::scalar::OldIndexDataFilter;
-/// use lance_index::scalar::lance_format::LanceIndexStore;
-/// use lance_geo::rtree::{RTreeIndex, merge_rtree_indices};
-///
-/// async fn merge(
-///     segments: &[Arc<RTreeIndex>],
-///     destination: &LanceIndexStore,
-///     filters: &[Option<OldIndexDataFilter>],
-/// ) -> Result<()> {
-///     merge_rtree_indices(segments, destination, filters).await?;
-///     Ok(())
-/// }
-/// ```
+/// Use [`RTreeIndex::merge_segments`] with `new_data = None` for the same operation.
+#[deprecated(note = "use RTreeIndex::merge_segments with new_data = None")]
 pub async fn merge_rtree_indices(
     source_indices: &[Arc<RTreeIndex>],
     dest_store: &dyn IndexStore,
     old_data_filters: &[Option<OldIndexDataFilter>],
 ) -> Result<CreatedIndex> {
-    if source_indices.is_empty() {
-        return Err(Error::invalid_input(
-            "merge_rtree_indices requires at least one source index",
-        ));
-    }
-    if source_indices.len() != old_data_filters.len() {
-        return Err(Error::invalid_input(format!(
-            "merge_rtree_indices received {} source indices but {} filters",
-            source_indices.len(),
-            old_data_filters.len()
-        )));
-    }
-
-    let first_contributing = source_indices
-        .iter()
-        .zip(old_data_filters)
-        .find(|(source, filter)| source.metadata.num_items > 0 && !filter_keeps_nothing(filter))
-        .or_else(|| {
-            source_indices
-                .iter()
-                .zip(old_data_filters)
-                .find(|(_, filter)| !filter_keeps_nothing(filter))
-        })
-        .map(|(source, _)| source)
-        .unwrap_or(&source_indices[0]);
-    let page_size = first_contributing.metadata.page_size;
-    validate_page_size(page_size)?;
-    let mut data_streams = Vec::with_capacity(source_indices.len());
-    let mut null_map = RowAddrTreeMap::new();
-
-    for (source, filter) in source_indices.iter().zip(old_data_filters) {
-        if filter_keeps_nothing(filter) {
-            continue;
-        }
-        if source.metadata.num_items > 0 && source.metadata.page_size != page_size {
-            return Err(Error::invalid_input(format!(
-                "cannot merge RTree segments with different page sizes: {} and {}",
-                page_size, source.metadata.page_size
-            )));
-        }
-        let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
-        data_streams.push(data);
-        null_map |= &source_nulls;
-    }
-
-    let combined = Box::pin(RecordBatchStreamAdapter::new(
-        BBOX_ROWID_SCHEMA.clone(),
-        stream::select_all(data_streams),
-    ));
-    let tmpdir = Arc::new(TempDir::default());
-    let spill_store = Arc::new(LanceIndexStore::new(
-        Arc::new(Storage::local()),
-        tmpdir.obj_path(),
-        Arc::new(LanceCache::no_cache()),
-    ));
-    let (bbox_data, mut stats) =
-        RTreeIndexPlugin::process_and_analyze_bbox_stream(combined, page_size, spill_store).await?;
-    stats.null_map = null_map;
-    let files =
-        RTreeIndexPlugin::train_rtree_index(bbox_data, stats, page_size, dest_store).await?;
-
-    Ok(CreatedIndex {
-        index_details: prost_types::Any::from_msg(&pb::RTreeIndexDetails::default())?,
-        index_version: RTREE_INDEX_VERSION,
-        files,
-    })
+    RTreeIndex::merge_segments(
+        source_indices,
+        None,
+        dest_store,
+        old_data_filters,
+        noop_progress(),
+    )
+    .await
 }
 
 impl DeepSizeOf for RTreeIndex {
@@ -748,25 +1167,32 @@ impl Index for RTreeIndex {
     }
 
     async fn prewarm(&self) -> Result<()> {
-        for page_id in 0..self.metadata.num_pages {
-            let range = self.page_range(page_id).await?;
-            let batch = Arc::new(self.pages_reader.read_range(range, None).await?);
-            self.index_cache
-                .with_load_origin(CacheLoadOrigin::Warm)
-                .insert_with_key(
-                    &RTreeCacheKey::Page(page_id),
-                    Arc::new(RTreeCacheValue(batch.clone())),
-                )
-                .await;
+        // One awaited read per page serializes prewarm into num_pages round
+        // trips on remote storage. Buffer the per-page reads at the store's
+        // IO parallelism so the round trips overlap. Each future reads exactly
+        // its page's range, because uniform page_size batches would straddle
+        // level boundaries.
+        let mut page_reads = stream::iter(0..self.read_page_count())
+            .map(|page_id| async move {
+                let range = self.page_range(page_id).await?;
+                let batch = self.pages_reader.read_range(range, None).await?;
+                let entry = Arc::new(RTreeCacheValue::from_page_batch(&batch)?);
+                self.index_cache
+                    .with_load_origin(CacheLoadOrigin::Warm)
+                    .insert_with_key(&RTreeCacheKey::Page(page_id), entry)
+                    .await;
+                Ok::<(), Error>(())
+            })
+            .buffer_unordered(self.store.io_parallelism().max(1));
+        while let Some(result) = page_reads.next().await {
+            result?;
         }
 
         let batch = self.nulls_reader.read_range(0..1, None).await?;
+        let entry = Arc::new(RTreeCacheValue::from_nulls_batch(&batch)?);
         self.index_cache
             .with_load_origin(CacheLoadOrigin::Warm)
-            .insert_with_key(
-                &RTreeCacheKey::Nulls,
-                Arc::new(RTreeCacheValue(Arc::new(batch))),
-            )
+            .insert_with_key(&RTreeCacheKey::Nulls, entry)
             .await;
 
         Ok(())
@@ -780,6 +1206,11 @@ impl Index for RTreeIndex {
         let mut frag_ids = RoaringBitmap::default();
 
         let mut reader_stream = self.clone().into_data_stream().await?;
+        if let Some(remapper) = self.frag_reuse_index.clone() {
+            reader_stream = remap_rtree_data(reader_stream, remapper);
+        } else if let Some(remapper) = self.batch_remapper.clone() {
+            reader_stream = remap_rtree_data_async(reader_stream, remapper);
+        }
         while let Some(page) = reader_stream.try_next().await? {
             let mut page_frag_ids = page
                 .column(1)
@@ -810,16 +1241,16 @@ impl ScalarIndex for RTreeIndex {
                     extract_bounding_boxes(query.value.to_array()?.as_ref(), &query.field)?;
                 let bbox = total_bounds(&geo_array)?;
                 let rowids = self.search_bbox(bbox, metrics).await?;
-                let null_map = self.search_null(metrics).await?;
+                let null_map = self.search_null_arc(metrics).await?;
                 let rowids = self.remap_row_addrs(rowids).await?;
-                let null_map = self.remap_row_addrs(null_map).await?;
+                let null_map = self.remap_row_addrs_ref(null_map.as_ref()).await?;
                 Ok(SearchResult::AtMost(NullableRowAddrSet::new(
                     rowids, null_map,
                 )))
             }
             GeoQuery::IsNull => {
-                let null_map = self.search_null(metrics).await?;
-                let null_map = self.remap_row_addrs(null_map).await?;
+                let null_map = self.search_null_arc(metrics).await?;
+                let null_map = self.remap_row_addrs_ref(null_map.as_ref()).await?;
                 Ok(SearchResult::Exact(NullableRowAddrSet::new(
                     null_map,
                     RowAddrTreeMap::default(),
@@ -829,28 +1260,23 @@ impl ScalarIndex for RTreeIndex {
     }
 
     fn can_remap(&self) -> bool {
-        false
+        true
     }
 
     async fn remap(
         &self,
-        _mapping: &RowAddrRemap,
-        _dest_store: &dyn IndexStore,
+        mapping: &RowAddrRemap,
+        dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
-        Err(Error::invalid_input_source(
-            "RTree does not support remap".into(),
-        ))
+        self.remap_with(mapping.into(), dest_store).await
     }
 
     async fn remap_streaming(
         &self,
-        _translator: &RowAddrTranslator,
-        _dest_store: &dyn IndexStore,
+        translator: &RowAddrTranslator,
+        dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
-        // No mapping to materialize for an index that cannot be remapped.
-        Err(Error::invalid_input_source(
-            "RTree does not support remap".into(),
-        ))
+        self.remap_with(translator.as_ref(), dest_store).await
     }
 
     async fn update(
@@ -859,49 +1285,27 @@ impl ScalarIndex for RTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
-        let bbox_data = RTreeIndexPlugin::convert_bbox_stream(new_data)?;
-        let (old_data, null_map) = self.retained_data(old_data_filter.as_ref()).await?;
-        let combined_bbox_data = Box::pin(RecordBatchStreamAdapter::new(
-            BBOX_ROWID_SCHEMA.clone(),
-            stream::select(old_data, bbox_data),
-        ));
-        let tmpdir = Arc::new(TempDir::default());
-        let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(Storage::local()),
-            tmpdir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let (bbox_data, mut stats) = RTreeIndexPlugin::process_and_analyze_bbox_stream(
-            combined_bbox_data,
-            self.metadata.page_size,
-            spill_store.clone(),
-        )
-        .await?;
-
-        stats.null_map |= &null_map;
-
-        let files = RTreeIndexPlugin::train_rtree_index(
-            bbox_data,
-            stats,
-            self.metadata.page_size,
+        Self::merge_segments(
+            &[Arc::new(self.clone())],
+            Some(new_data),
             dest_store,
+            &[old_data_filter],
+            noop_progress(),
         )
-        .await?;
+        .await
+    }
 
-        Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pb::RTreeIndexDetails::default())?,
-            index_version: RTREE_INDEX_VERSION,
-            files,
-        })
+    fn results_are_row_addresses(&self) -> bool {
+        self.results_are_row_addresses
     }
 
     fn update_criteria(&self) -> UpdateCriteria {
-        UpdateCriteria::only_new_data(TrainingCriteria::new(TrainingOrdering::None).with_row_id())
+        UpdateCriteria::only_new_data(TrainingCriteria::new(TrainingOrdering::None).with_row_addr())
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(RTreeParameters {
-            page_size: Some(self.metadata.page_size),
+            page_size: self.metadata.page_size,
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::RTree).with_params(&params))
     }
@@ -923,7 +1327,9 @@ impl RTreeTrainingRequest {
     fn new(parameters: RTreeParameters) -> Self {
         Self {
             parameters,
-            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_id(),
+            // RTree indexes store physical row addresses rather than row ids,
+            // so an FRI can repair them after a rewrite.
+            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
         }
     }
 }
@@ -957,8 +1363,8 @@ impl RTreeIndexPlugin {
             ));
         }
 
-        let row_id_field = schema.field_with_name(ROW_ID)?;
-        if *row_id_field.data_type() != DataType::UInt64 {
+        let row_addr_field = schema.field_with_name(ROW_ADDR)?;
+        if *row_addr_field.data_type() != DataType::UInt64 {
             return Err(Error::invalid_input_source(
                 "Second field in RTree index schema must be of type UInt64".into(),
             ));
@@ -979,7 +1385,7 @@ impl RTreeIndexPlugin {
                     // Index bounds use a fixed schema; CRS metadata stays on the
                     // dataset's geometry field.
                     BBOX_FIELD.as_ref().clone().with_nullable(true),
-                    ArrowField::new(ROW_ID, DataType::UInt64, false),
+                    ArrowField::new(ROW_ADDR, DataType::UInt64, false),
                 ]));
                 RecordBatch::try_new(
                     bbox_schema,
@@ -989,7 +1395,7 @@ impl RTreeIndexPlugin {
             });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             bbox_stream,
         )))
     }
@@ -1008,7 +1414,7 @@ impl RTreeIndexPlugin {
         let schema = data.schema();
 
         let mut writer = spill_store
-            .new_index_file("analyze.tmp", BBOX_ROWID_SCHEMA.clone())
+            .new_index_file("analyze.tmp", BBOX_ROWADDR_SCHEMA.clone())
             .await?;
 
         while let Some(batch) = data.try_next().await? {
@@ -1196,11 +1602,18 @@ impl RTreeIndexPlugin {
         stats: BboxStreamStats,
         page_size: u32,
         store: &dyn IndexStore,
+        progress: &dyn IndexBuildProgress,
     ) -> Result<Vec<IndexFile>> {
+        // `write_index` checks this too, but only after the sort has run.
+        validate_page_size(page_size)?;
         // new sorted stream
         let sorter = HilbertSorter::new(stats.total_bbox);
         let sorted_data = sorter.sort(bbox_data).await?;
+        let sorted_data = stage_until_first_batch(progress, "sort_bboxes", sorted_data).await?;
 
+        progress
+            .stage_start("write_rtree_index", None, "files")
+            .await?;
         let page_file = Self::write_index(
             sorted_data,
             stats.num_items,
@@ -1211,6 +1624,7 @@ impl RTreeIndexPlugin {
         .await?;
 
         let nulls_file = Self::write_nulls(store, stats.null_map).await?;
+        progress.stage_complete("write_rtree_index").await?;
 
         Ok(vec![page_file, nulls_file])
     }
@@ -1236,7 +1650,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
         _fragment_ids: Option<Vec<u32>>,
-        _progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         Self::validate_schema(&data.schema())?;
 
@@ -1257,11 +1671,15 @@ impl BasicTrainer for RTreeIndexPlugin {
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
+        progress.stage_start("compute_bboxes", None, "rows").await?;
         let (bbox_data, stats) =
             Self::process_and_analyze_bbox_stream(bbox_data, page_size, spill_store.clone())
                 .await?;
+        progress.stage_complete("compute_bboxes").await?;
 
-        let files = Self::train_rtree_index(bbox_data, stats, page_size, index_store).await?;
+        let files =
+            Self::train_rtree_index(bbox_data, stats, page_size, index_store, progress.as_ref())
+                .await?;
 
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pb::RTreeIndexDetails::default())?,
@@ -1274,7 +1692,7 @@ impl BasicTrainer for RTreeIndexPlugin {
 #[async_trait]
 impl ScalarIndexPlugin for RTreeIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
-        Ok(false)
+        Ok(true)
     }
 
     fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
@@ -1287,6 +1705,14 @@ impl ScalarIndexPlugin for RTreeIndexPlugin {
 
     fn provides_exact_answer(&self) -> bool {
         false
+    }
+
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
     }
 
     fn version(&self) -> u32 {
@@ -1308,13 +1734,37 @@ impl ScalarIndexPlugin for RTreeIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         _index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        Ok(RTreeIndex::load(index_store, frag_reuse_index, cache).await? as Arc<dyn ScalarIndex>)
+        let results_are_row_addresses = index_version >= RTREE_ROW_ADDR_DOMAIN_VERSION;
+        Ok(RTreeIndex::load_inner(
+            index_store,
+            frag_reuse_index,
+            None,
+            cache,
+            results_are_row_addresses,
+        )
+        .await? as Arc<dyn ScalarIndex>)
     }
     fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(RTREE_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
         true
     }
 
@@ -1322,11 +1772,18 @@ impl ScalarIndexPlugin for RTreeIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         _index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        Ok(RTreeIndex::load_with_remapping(index_store, remapping, cache).await?)
+        let results_are_row_addresses = index_version >= RTREE_ROW_ADDR_DOMAIN_VERSION;
+        Ok(RTreeIndex::load_with_remapping(
+            index_store,
+            remapping,
+            cache,
+            results_are_row_addresses,
+        )
+        .await?)
     }
 }
 
@@ -1342,14 +1799,16 @@ mod tests {
     use arrow_array::ArrayRef;
     use arrow_schema::Schema;
     use geo_types::{LineString, Rect, coord, line_string};
+    use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::builder::{LineStringBuilder, PointBuilder, RectBuilder};
     use geoarrow_schema::{Dimension, LineStringType, PointType, RectType};
-    use lance_core::cache::{CacheDecode, CacheEntry, CacheMissReason};
+    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey, CacheMissReason};
     use lance_core::utils::tempfile::TempObjDir;
     use lance_index::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::registry::VALUE_COLUMN_NAME;
     use rand::Rng;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[rstest::rstest]
     #[case::leaf("leaf")]
@@ -1381,7 +1840,7 @@ mod tests {
                 if kind == "internal" {
                     RTREE_PAGE_SCHEMA.clone()
                 } else {
-                    BBOX_ROWID_SCHEMA.clone()
+                    BBOX_ROWADDR_SCHEMA.clone()
                 },
                 vec![
                     rects.finish().to_array_ref(),
@@ -1396,8 +1855,12 @@ mod tests {
         } else {
             batch
         };
-        let expected = Arc::new(batch);
-        let entry: CacheEntry = Arc::new(RTreeCacheValue(expected.clone()));
+        let expected = if kind.ends_with("nulls") {
+            Arc::new(RTreeCacheValue::from_nulls_batch(&batch).unwrap())
+        } else {
+            Arc::new(RTreeCacheValue::from_page_batch(&batch).unwrap())
+        };
+        let entry: CacheEntry = expected.clone();
         let dir = TempDir::default();
         let path = dir.std_path().join("rtree.cache");
         codec
@@ -1407,15 +1870,13 @@ mod tests {
         let bytes = bytes::Bytes::from(std::fs::read(path).unwrap());
         let restored = codec.deserialize(&bytes).hit().unwrap();
         let restored = restored.downcast_ref::<RTreeCacheValue>().unwrap();
-        assert_eq!(restored.0, expected);
+        assert_eq!(restored, expected.as_ref());
         if !kind.ends_with("nulls") {
-            let boxes =
-                extract_bounding_boxes(restored.0.column(0).as_ref(), restored.0.schema().field(0))
-                    .unwrap();
-            assert_eq!(boxes.len(), expected.num_rows());
+            assert_eq!(restored.as_page().unwrap().len(), batch.num_rows());
         }
-        // The complete envelope ends at byte 39; the IPC section starts at byte 64.
-        for len in (39..=64).chain(std::iter::once(bytes.len() / 2)) {
+        // The complete envelope ends at byte 39; truncating anywhere inside the
+        // body must fail as a BodyError cache miss.
+        for len in (39..bytes.len()).step_by((bytes.len().saturating_sub(39) / 16).max(1)) {
             assert!(
                 matches!(
                     codec.deserialize(&bytes.slice(..len)),
@@ -1441,18 +1902,61 @@ mod tests {
         assert!(error.to_string().contains("page_size must be at least 2"));
     }
 
+    #[rstest::rstest]
+    #[case::non_reducing(1, 2, None)]
+    #[case::zero_size(0, 0, None)]
+    #[case::impossible_total(2, 3, None)]
+    #[case::zero_count(2, 5, Some("0"))]
+    #[case::malformed(2, 5, Some("unknown"))]
+    #[case::wrong_count(2, 5, Some("4"))]
+    fn test_invalid_rtree_layout(
+        #[case] size: usize,
+        #[case] rows: usize,
+        #[case] items: Option<&str>,
+    ) {
+        let mut metadata = HashMap::from([("page_size".to_owned(), size.to_string())]);
+        if let Some(items) = items {
+            metadata.insert("num_items".to_owned(), items.to_owned());
+        }
+        let error = page_layout(&metadata, rows).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }));
+        let message = error.to_string();
+        if items == Some("unknown") {
+            assert!(message.contains("invalid num_items"));
+        } else {
+            assert!(message.contains(&format!("{rows} rows")));
+        }
+    }
+
     #[test]
-    fn test_stored_page_size_preserves_single_item_compatibility() {
-        assert!(validate_stored_page_size(1, 1).is_ok());
-        assert!(validate_stored_page_size(1, 0).is_ok());
-        assert!(validate_stored_page_size(1, 2).is_err());
-        assert!(validate_stored_page_size(0, 0).is_err());
+    fn test_rtree_without_page_size() {
+        let metadata = HashMap::new();
+        assert_eq!(page_layout(&metadata, 0).unwrap().num_items, Some(0));
+        assert_eq!(page_layout(&metadata, 4).unwrap().num_items, Some(4));
+        // Five rows may be a single leaf or three items plus two child pointers.
+        assert_eq!(page_layout(&metadata, 5).unwrap().num_items, None);
+        let legacy = HashMap::from([("page_size".to_owned(), "1".to_owned())]);
+        assert_eq!(page_layout(&legacy, 0).unwrap().num_items, Some(0));
+    }
+
+    #[rstest::rstest]
+    #[case::unique(3, 5, Some(2))]
+    #[case::default(16_773_121, 16_777_217, Some(DEFAULT_RTREE_PAGE_SIZE))]
+    #[case::ambiguous(5, 7, None)]
+    fn test_rtree_derive_page_size(
+        #[case] items: usize,
+        #[case] rows: usize,
+        #[case] expected: Option<u32>,
+    ) {
+        let metadata = HashMap::from([("num_items".to_owned(), items.to_string())]);
+        let layout = page_layout(&metadata, rows).unwrap();
+        assert_eq!(layout.page_size, expected);
+        assert_eq!(layout.num_items, Some(items));
     }
 
     /// Loading follows the layout derived from `num_items` and `page_size`, so an
     /// absent key and the page per sorter batch older writers stored both load as
-    /// one page. A legacy `page_size` 1 index has no derived layout and keeps its
-    /// stored count, or the page walk would start below page 0.
+    /// one page, including legacy single-item trees.
     #[rstest::rstest]
     #[case::absent(10_000, 9000, None)]
     #[case::one_page_per_sorter_batch(10_000, 9000, Some("2"))]
@@ -1472,13 +1976,55 @@ mod tests {
         assert_eq!(RTreeMetadata::from(&metadata).num_pages, 1);
     }
 
+    #[rstest::rstest]
+    #[case::missing(None, false)]
+    #[case::invalid(Some("two"), true)]
+    #[case::zero(Some("0"), true)]
+    #[tokio::test]
+    async fn test_rtree_scan_summary_page_size(
+        #[case] page_size: Option<&str>,
+        #[case] is_invalid: bool,
+    ) {
+        let tmpdir = TempObjDir::default();
+        let store = LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        let metadata = page_size
+            .map(|size| ("page_size".to_owned(), size.to_owned()))
+            .into_iter()
+            .collect();
+        writer.finish_with_metadata(metadata).await.unwrap();
+
+        match read_rtree_scan_summary(&store).await {
+            Ok(summary) => {
+                assert!(!is_invalid);
+                assert_eq!((summary.num_items, summary.num_pages), (Some(0), Some(0)));
+                assert_eq!((summary.page_size, summary.bounds), (None, None));
+            }
+            Err(error) => {
+                assert!(is_invalid);
+                assert!(matches!(error, Error::CorruptFile { .. }));
+                assert!(
+                    error.to_string().contains("page size")
+                        || error.to_string().contains("page_size")
+                );
+            }
+        }
+    }
+
     fn convert_bbox_rowid_batch_stream(
         geo_array: &dyn GeoArrowArray,
         row_id_array: ArrayRef,
     ) -> SendableRecordBatchStream {
         let schema = Arc::new(Schema::new(vec![
             geo_array.data_type().to_field(VALUE_COLUMN_NAME, true),
-            ArrowField::new(ROW_ID, DataType::UInt64, false),
+            ArrowField::new(ROW_ADDR, DataType::UInt64, false),
         ]));
 
         let batch =
@@ -1531,6 +2077,17 @@ mod tests {
         let stored = &pages_reader.schema().metadata;
         let metadata = RTreeMetadata::from(stored);
         assert_eq!(metadata.num_items, num_items);
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.num_items, Some(num_items as u64));
+        assert_eq!(
+            scan.num_pages,
+            Some(expected_num_pages(num_items, page_size))
+        );
+        assert_eq!(scan.page_size, Some(u64::from(page_size)));
+        assert_eq!(
+            scan.bounds.is_some(),
+            num_items != 0 && serde_json::from_str::<BoundingBox>(&stored["bbox"]).is_ok()
+        );
         // Loading derives the page count, so check the key the writer stored:
         // older readers still start their page walk from it.
         assert_eq!(
@@ -1715,7 +2272,7 @@ mod tests {
             Arc::new(LanceCache::no_cache()),
         ));
         let batch = RecordBatch::try_new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             vec![
                 bounds.into_array_ref(),
                 Arc::new(UInt64Array::from(vec![0])),
@@ -1723,7 +2280,7 @@ mod tests {
         )
         .unwrap();
         let stream = Box::pin(RecordBatchStreamAdapter::new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             stream::once(async move { Ok(batch) }),
         ));
 
@@ -1758,6 +2315,9 @@ mod tests {
         let (index, store, _tmpdir) = train_index(&bounds, Some(4)).await;
         let pages_reader = store.open_index_file(RTREE_PAGES_NAME).await.unwrap();
         assert!(pages_reader.schema().metadata["bbox"].contains("null"));
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.num_items, Some(2));
+        assert_eq!(scan.bounds, None);
 
         let query = BoundingBox::new_with_rect(&Rect::new(
             coord! { x: 9.0, y: 9.0 },
@@ -1799,7 +2359,7 @@ mod tests {
     #[case::all_filtered("none", "all_filtered")]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
-    async fn test_merge_rtree_indices_filters_rows_and_nulls(
+    async fn test_merge_segments_filters_rows_and_nulls(
         #[case] remapping: &str,
         #[case] filter_kind: &str,
     ) {
@@ -1885,7 +2445,7 @@ mod tests {
         let mut second_builder = PointBuilder::new(point_type);
         second_builder.push_point(Some(&geo_types::point!(x: 100.0, y: 100.0)));
         second_builder.push_null();
-        // A fully excluded source must not trigger a page-size mismatch.
+        // A fully excluded source contributes neither geometry nor nulls.
         let (second_index, _second_store, _second_tmpdir) =
             train_index(&second_builder.finish(), Some(8)).await;
         let merged_tmpdir = TempObjDir::default();
@@ -1894,14 +2454,16 @@ mod tests {
             merged_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
-        merge_rtree_indices(
+        RTreeIndex::merge_segments(
             &[empty_index, Arc::new(first_index), second_index],
+            None,
             merged_store.as_ref(),
             &[
                 None,
                 Some(filter),
                 Some(OldIndexDataFilter::RowIds(RowAddrTreeMap::new())),
             ],
+            noop_progress(),
         )
         .await
         .unwrap();
@@ -1954,7 +2516,7 @@ mod tests {
             Arc::new(LanceCache::no_cache()),
         ));
         let old_batch = RecordBatch::try_new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             vec![
                 empty_bounds.clone().into_array_ref(),
                 Arc::new(UInt64Array::from(vec![0])),
@@ -1962,7 +2524,7 @@ mod tests {
         )
         .unwrap();
         let old_stream = Box::pin(RecordBatchStreamAdapter::new(
-            BBOX_ROWID_SCHEMA.clone(),
+            BBOX_ROWADDR_SCHEMA.clone(),
             stream::once(async move { Ok(old_batch) }),
         ));
         RTreeIndexPlugin::train_rtree_index(
@@ -1974,6 +2536,7 @@ mod tests {
             },
             4,
             old_store.as_ref(),
+            &NoopIndexBuildProgress,
         )
         .await
         .unwrap();
@@ -2003,6 +2566,256 @@ mod tests {
             .unwrap();
         assert_eq!(updated.metadata.num_items, 0);
         assert_eq!(updated.metadata.num_pages, 0);
+    }
+
+    #[derive(Debug)]
+    struct MapRemapper(HashMap<u64, Option<u64>>);
+
+    #[async_trait]
+    impl BatchRowIdRemapper for MapRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids
+                .iter()
+                .map(|id| self.0.get(id).copied().unwrap_or(Some(*id)))
+                .collect())
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_remap(
+        #[values("legacy", "sync", "batch")] translator: &str,
+        #[values(false, true)] delete_all: bool,
+    ) {
+        let addr =
+            |fragment: u32, offset: u32| u64::from(RowAddress::new_from_parts(fragment, offset));
+        let point_type = PointType::new(Dimension::XY, Default::default());
+        let mut points = PointBuilder::new(point_type);
+        for id in 0..20 {
+            if id % 5 == 0 {
+                points.push_null();
+            } else {
+                let xy = id as f64;
+                points.push_point(Some(&geo_types::point!(x: xy, y: xy)));
+            }
+        }
+        // A small page size gives the stored tree several levels.
+        let (index, _store, _tmpdir) = train_index(&points.finish(), Some(4)).await;
+        assert!(
+            RTreeIndexPlugin
+                .can_remap(&prost_types::Any::default())
+                .unwrap()
+        );
+
+        // Rows 0..10 move to fragment 7, a point (1) and a NULL (5) among
+        // them are deleted, and so is the last point (19), so the bounds
+        // shrink. Rows the mapping does not name keep their address.
+        let mapping: HashMap<u64, Option<u64>> = if delete_all {
+            (0..20).map(|id| (id, None)).collect()
+        } else {
+            (0..10)
+                .map(|id| (id, Some(addr(7, id as u32))))
+                .chain([(1, None), (5, None), (19, None)])
+                .collect()
+        };
+        let remapped_tmpdir = TempObjDir::default();
+        let remapped_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            remapped_tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let created = match translator {
+            "legacy" => index
+                .remap(&RowAddrRemap::direct(mapping), remapped_store.as_ref())
+                .await
+                .unwrap(),
+            "sync" => index
+                .remap_streaming(
+                    &RowAddrTranslator::sync(RowAddrRemap::direct(mapping)),
+                    remapped_store.as_ref(),
+                )
+                .await
+                .unwrap(),
+            _ => index
+                .remap_streaming(
+                    &RowAddrTranslator::batch(Arc::new(MapRemapper(mapping))),
+                    remapped_store.as_ref(),
+                )
+                .await
+                .unwrap(),
+        };
+        assert_eq!(
+            created.index_version,
+            rtree_index_version(index.results_are_row_addresses)
+        );
+        let remapped = RTreeIndex::load(remapped_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert_eq!(remapped.metadata.page_size, Some(4));
+
+        let everything = BoundingBox::new_with_rect(&Rect::new(
+            coord! { x: -100.0, y: -100.0 },
+            coord! { x: 100.0, y: 100.0 },
+        ));
+        let geometry = remapped
+            .search_bbox(everything, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let nulls = remapped.search_null(&NoOpMetricsCollector).await.unwrap();
+        if delete_all {
+            assert_eq!(remapped.metadata.num_items, 0);
+            assert_eq!(remapped.metadata.num_pages, 0);
+            assert_eq!(geometry, RowAddrTreeMap::new());
+            assert_eq!(nulls, RowAddrTreeMap::new());
+            return;
+        }
+        let expected_geometry: RowAddrTreeMap = [2, 3, 4, 6, 7, 8, 9]
+            .into_iter()
+            .map(|id| addr(7, id))
+            .chain([11, 12, 13, 14, 16, 17, 18])
+            .collect();
+        assert_eq!(geometry, expected_geometry);
+        assert_eq!(nulls, RowAddrTreeMap::from_iter([addr(7, 0), 10, 15]));
+        assert_eq!(remapped.metadata.num_items, 14);
+        assert_eq!(remapped.metadata.num_pages, expected_num_pages(14, 4));
+        assert_eq!(remapped.metadata.bbox.minx(), 2.0);
+        assert_eq!(remapped.metadata.bbox.miny(), 2.0);
+        assert_eq!(remapped.metadata.bbox.maxx(), 18.0);
+        assert_eq!(remapped.metadata.bbox.maxy(), 18.0);
+
+        // A query narrower than the whole tree still finds the moved rows.
+        let narrow = BoundingBox::new_with_rect(&Rect::new(
+            coord! { x: 2.5, y: 2.5 },
+            coord! { x: 6.5, y: 6.5 },
+        ));
+        assert_eq!(
+            remapped
+                .search_bbox(narrow, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([addr(7, 3), addr(7, 4), addr(7, 6)])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::default(4096)]
+    #[case::even_split(2500)]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_rtree_ambiguous_page_size(#[case] page_size: u32) {
+        let mut points = PointBuilder::new(PointType::new(Dimension::XY, Default::default()));
+        for i in 0..5000 {
+            points.push_point(Some(&geo_types::point!(x: i as f64, y: i as f64)));
+        }
+        let (original, store, _dir) = train_index(&points.finish(), Some(page_size)).await;
+        let pages = original
+            .pages_reader
+            .read_range(0..5002, None)
+            .await
+            .unwrap();
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        writer.write_record_batch(pages).await.unwrap();
+        writer
+            .finish_with_metadata(HashMap::from([("num_items".to_owned(), "5000".to_owned())]))
+            .await
+            .unwrap();
+
+        let cache = LanceCache::with_capacity(1 << 20);
+        let index = RTreeIndex::load(store, None, &cache).await.unwrap();
+        let stats = index.statistics().unwrap();
+        assert_eq!(stats["num_pages"], 3);
+        assert!(stats["page_size"].is_null());
+        let metrics = lance_index::metrics::LocalMetricsCollector::default();
+        let query = BoundingBox::new_with_coords(&[Coord { x: 3000., y: 3000. }]);
+        assert_eq!(
+            index.search_bbox(query, &metrics).await.unwrap(),
+            RowAddrTreeMap::from_iter([3000])
+        );
+        assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 2);
+        cache.clear().await;
+        index.prewarm().await.unwrap();
+        assert_eq!(
+            index
+                .search_bbox(original.metadata.bbox, &metrics)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter(0..5000)
+        );
+        assert_eq!(metrics.index_cache_hits(), 2);
+        // The two branch pointers must never be decoded as row addresses.
+        let (_, last) = index.fetch_page(1, &metrics).await.unwrap();
+        assert_eq!(last.as_page().unwrap().len(), 904);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_remap_legacy_single_item_page_size() {
+        let point_type = PointType::new(Dimension::XY, Default::default());
+        let mut points = PointBuilder::new(point_type);
+        points.push_point(Some(&geo_types::point!(x: 1.0, y: 1.0)));
+        points.push_null();
+        let (index, store, _tmpdir) = train_index(&points.finish(), Some(2)).await;
+        // Older writers accepted a page size of 1 for a single item.
+        let page = index.pages_reader.read_range(0..1, None).await.unwrap();
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        writer.write_record_batch(page).await.unwrap();
+        writer
+            .finish_with_metadata(HashMap::from([("page_size".to_owned(), "1".to_owned())]))
+            .await
+            .unwrap();
+        let legacy = RTreeIndex::load(store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy
+                .search_bbox(index.metadata.bbox, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([0])
+        );
+
+        let moved = u64::from(RowAddress::new_from_parts(3, 0));
+        let moved_null = u64::from(RowAddress::new_from_parts(3, 1));
+        let remapped_tmpdir = TempObjDir::default();
+        let remapped_store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            remapped_tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        legacy
+            .remap(
+                &RowAddrRemap::direct(HashMap::from([(0, Some(moved)), (1, Some(moved_null))])),
+                remapped_store.as_ref(),
+            )
+            .await
+            .unwrap();
+        let remapped = RTreeIndex::load(remapped_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert_eq!(remapped.metadata.num_items, 1);
+        assert_eq!(remapped.metadata.num_pages, 1);
+        let everything = BoundingBox::new_with_rect(&Rect::new(
+            coord! { x: -100.0, y: -100.0 },
+            coord! { x: 100.0, y: 100.0 },
+        ));
+        assert_eq!(
+            remapped
+                .search_bbox(everything, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([moved])
+        );
+        assert_eq!(
+            remapped.search_null(&NoOpMetricsCollector).await.unwrap(),
+            RowAddrTreeMap::from_iter([moved_null])
+        );
     }
 
     #[derive(Debug)]
@@ -2297,19 +3110,36 @@ mod tests {
         let (_, store, _tmpdir) = train_index(&point_arr, Some(32)).await;
 
         let cache = LanceCache::with_capacity(10 << 20);
-        let rtree_index = RTreeIndex::load(store, None, &cache).await.unwrap();
+        let mut rtree_index = RTreeIndex::load(store, None, &cache)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        rtree_index.pages_reader = InFlightCountingReader::wrap(
+            rtree_index.pages_reader.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            peak_in_flight.clone(),
+            None,
+        );
 
-        // Call prewarm
         rtree_index.prewarm().await.unwrap();
 
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) > 1 || rtree_index.store.io_parallelism() == 1,
+            "prewarm issued its page reads strictly serially"
+        );
+        // Every page lands under its own key, sized to its row range.
         for page_id in 0..rtree_index.metadata.num_pages {
-            assert!(
-                rtree_index
-                    .index_cache
-                    .get_with_key(&RTreeCacheKey::Page(page_id))
-                    .await
-                    .is_some()
-            )
+            let cached = rtree_index
+                .index_cache
+                .get_with_key(&RTreeCacheKey::Page(page_id))
+                .await
+                .expect("prewarm must cache every page");
+            assert_eq!(
+                cached.as_page().unwrap().len(),
+                rtree_index.page_range(page_id).await.unwrap().len()
+            );
         }
 
         assert!(
@@ -2319,5 +3149,269 @@ mod tests {
                 .await
                 .is_some()
         )
+    }
+
+    /// Delegating reader that tracks how many `read_range` calls are in
+    /// flight at once, so tests can assert whether a caller overlaps its page
+    /// reads, and can fail the read of the range starting at `fail_at`. Each
+    /// read yields once before delegating so concurrent reads overlap.
+    struct InFlightCountingReader {
+        inner: Arc<dyn IndexReader>,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        fail_at: Option<usize>,
+    }
+
+    impl InFlightCountingReader {
+        fn wrap(
+            inner: Arc<dyn IndexReader>,
+            in_flight: Arc<AtomicUsize>,
+            peak_in_flight: Arc<AtomicUsize>,
+            fail_at: Option<usize>,
+        ) -> Arc<dyn IndexReader> {
+            Arc::new(Self {
+                inner,
+                in_flight,
+                peak_in_flight,
+                fail_at,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl IndexReader for InFlightCountingReader {
+        async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+            self.inner.read_record_batch(n, batch_size).await
+        }
+
+        async fn read_range(
+            &self,
+            range: std::ops::Range<usize>,
+            projection: Option<&[&str]>,
+        ) -> Result<RecordBatch> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            let result = if self.fail_at == Some(range.start) {
+                Err(Error::io("injected page read failure".to_string()))
+            } else {
+                self.inner.read_range(range, projection).await
+            };
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn num_batches(&self, batch_size: u64) -> u32 {
+            self.inner.num_batches(batch_size).await
+        }
+
+        fn num_rows(&self) -> usize {
+            self.inner.num_rows()
+        }
+
+        fn schema(&self) -> &lance_core::datatypes::Schema {
+            self.inner.schema()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_search_bbox_fans_out_sibling_page_reads() {
+        let point_type = PointType::new(Dimension::XY, Default::default());
+        let mut builder = PointBuilder::new(point_type.clone());
+        // Two spatially separated clusters: at page_size 2 the 8 items build
+        // 4 leaf pages, 2 interior pages (one per cluster) and a root, so a
+        // query spanning both clusters meets two intersecting root children.
+        for (x, y) in [(0.0, 0.0), (0.5, 0.5), (1.0, 0.0), (1.5, 0.5)] {
+            builder.push_point(Some(&geo_types::point!(x: x, y: y)));
+        }
+        for (x, y) in [
+            (100.0, 100.0),
+            (100.5, 100.5),
+            (101.0, 100.0),
+            (101.5, 100.5),
+        ] {
+            builder.push_point(Some(&geo_types::point!(x: x, y: y)));
+        }
+        let points = builder.finish();
+
+        let (_, store, _tmpdir) = train_index(&points, Some(2)).await;
+        let query = BoundingBox::new_with_rect(&Rect::new(
+            coord! { x: -1.0, y: -1.0 },
+            coord! { x: 200.0, y: 200.0 },
+        ));
+        let load = |fail_at: Option<usize>| {
+            let store = store.clone();
+            async move {
+                let cache = LanceCache::with_capacity(10 << 20);
+                let mut index = RTreeIndex::load(store, None, &cache)
+                    .await
+                    .unwrap()
+                    .as_ref()
+                    .clone();
+                let peak_in_flight = Arc::new(AtomicUsize::new(0));
+                index.pages_reader = InFlightCountingReader::wrap(
+                    index.pages_reader.clone(),
+                    Arc::new(AtomicUsize::new(0)),
+                    peak_in_flight.clone(),
+                    fail_at,
+                );
+                (index, peak_in_flight)
+            }
+        };
+
+        let (index, peak_in_flight) = load(None).await;
+        let hits = index
+            .search_bbox(query, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let mut expected = RowAddrTreeMap::new();
+        for row_id in 0..points.len() as u64 {
+            expected.insert(row_id);
+        }
+        assert_eq!(hits, expected);
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) > 1 || index.store.io_parallelism() == 1,
+            "search_bbox fetched sibling pages one at a time"
+        );
+
+        // A failed leaf read surfaces as the search error instead of being dropped.
+        let (index, _) = load(Some(0)).await;
+        let err = index
+            .search_bbox(query, &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected page read failure"),
+            "{err}"
+        );
+    }
+
+    /// `results_are_row_addresses` is stamped at train/merge time from the
+    /// segment's own domain and read back at load time from the caller's
+    /// `index_version`; pin that round trip, and that merging keeps (or
+    /// rejects) the sources' shared domain, without a full dataset-level
+    /// test -- the query-time translation itself is shared with BTree/Bitmap.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_version_domain_round_trip_and_merge() {
+        let point_type = PointType::new(Dimension::XY, Default::default());
+        let mut builder = PointBuilder::new(point_type);
+        builder.push_point(Some(&geo_types::point!(x: 1.0, y: 1.0)));
+        let (index, store, _tmpdir) = train_index(&builder.finish(), None).await;
+
+        // A freshly trained segment is address-domain.
+        assert!(index.results_are_row_addresses());
+
+        // Load the same store through the plugin at each manifest
+        // index_version: the plugin's version -> domain mapping is the only
+        // thing that tells a query whether to translate a segment's results.
+        let details = prost_types::Any::from_msg(&pb::RTreeIndexDetails::default()).unwrap();
+        let load_at = |index_version: u32| {
+            let store = store.clone();
+            let details = details.clone();
+            async move {
+                let index = RTreeIndexPlugin
+                    .load_index(
+                        store,
+                        &details,
+                        index_version,
+                        None,
+                        &LanceCache::no_cache(),
+                    )
+                    .await
+                    .unwrap();
+                Arc::new(index.as_any().downcast_ref::<RTreeIndex>().unwrap().clone())
+            }
+        };
+        let addr_domain = load_at(RTREE_ROW_ADDR_DOMAIN_VERSION).await;
+        assert!(addr_domain.results_are_row_addresses());
+        let id_domain = load_at(RTREE_ROW_ID_DOMAIN_VERSION).await;
+        assert!(!id_domain.results_are_row_addresses());
+
+        let merge = |sources: Vec<Arc<RTreeIndex>>| async move {
+            let tmpdir = TempObjDir::default();
+            let dest_store = Arc::new(LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                tmpdir.clone(),
+                Arc::new(LanceCache::no_cache()),
+            ));
+            let filters = vec![None; sources.len()];
+            let result = RTreeIndex::merge_segments(
+                &sources,
+                None,
+                dest_store.as_ref(),
+                &filters,
+                noop_progress(),
+            )
+            .await;
+            (result, tmpdir)
+        };
+
+        // Merging keeps the sources' shared domain, both ways.
+        let (created, _tmpdir) = merge(vec![id_domain.clone(), id_domain.clone()]).await;
+        assert_eq!(created.unwrap().index_version, RTREE_ROW_ID_DOMAIN_VERSION);
+        let (created, _tmpdir) = merge(vec![addr_domain.clone(), addr_domain.clone()]).await;
+        assert_eq!(
+            created.unwrap().index_version,
+            RTREE_ROW_ADDR_DOMAIN_VERSION
+        );
+
+        // Mixed domains are rejected rather than silently combined: this
+        // function is public, so a direct caller (not just the one in-repo
+        // wrapper that already checks this beforehand) could supply them.
+        let (result, _tmpdir) = merge(vec![id_domain, addr_domain]).await;
+        let Err(err) = result else {
+            panic!("merging mismatched domains must be rejected");
+        };
+        assert!(err.to_string().contains("disagree"), "{err}");
+    }
+
+    #[rstest::rstest]
+    #[case::sync("sync")]
+    #[case::async_batch("async")]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_rtree_calculate_included_frags_remaps_row_addresses(#[case] remapping: &str) {
+        let point_type = PointType::new(Dimension::XY, Default::default());
+        let mut builder = PointBuilder::new(point_type);
+        builder.push_point(Some(&geo_types::point!(x: 0.0, y: 0.0)));
+        builder.push_point(Some(&geo_types::point!(x: 1.0, y: 1.0)));
+        builder.push_point(Some(&geo_types::point!(x: 2.0, y: 2.0)));
+        builder.push_point(Some(&geo_types::point!(x: 3.0, y: 3.0)));
+        let (index, _store, _tmpdir) = train_index(&builder.finish(), Some(4)).await;
+        let mut index = index.as_ref().clone();
+
+        // Without a remapper, all four points live in fragment 0.
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([0])
+        );
+
+        match remapping {
+            "sync" => {
+                let mapped: Vec<Option<u64>> = (0..4)
+                    .map(|id| {
+                        Some(
+                            RowAddress::new_from_parts(2 + (id / 2) as u32, (id % 2) as u32).into(),
+                        )
+                    })
+                    .collect();
+                index.frag_reuse_index = Some(Arc::new(FragReuseIndexHandle(Arc::new(
+                    FragReuseIndex::new(
+                        uuid::Uuid::new_v4(),
+                        vec![(0..4).zip(mapped).collect()],
+                        FragReuseIndexDetails { versions: vec![] },
+                    ),
+                ))));
+            }
+            "async" => index.batch_remapper = Some(Arc::new(TestRemapper)),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([2, 3])
+        );
     }
 }

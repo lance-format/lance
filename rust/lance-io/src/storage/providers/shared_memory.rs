@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::BackendConfig;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
 };
 
-use crate::storage::path::Path;
-use crate::storage::{StorageParams, StorageProvider, providers::memory::MemoryStoreProvider};
-use ::object_store::memory::InMemory;
+use crate::storage::Path;
+use crate::storage::{
+    StorageParams, StorageProvider,
+    providers::{BackendConfig, memory::MemoryStoreProvider},
+};
 use lance_core::error::Result;
+use object_store::memory::InMemory;
 use url::Url;
 
 /// Process-global pool of in-memory backends keyed by URL authority.
@@ -47,16 +49,17 @@ pub struct SharedMemoryStoreProvider {
     inner: MemoryStoreProvider,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageProvider for SharedMemoryStoreProvider {
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
-        let mut store = self.inner.new_backend(base_path.clone(), params).await?;
-        store.backend = crate::storage::backend::object_store::from_object_store(
+        let mut config = self.inner.new_backend_with_in_memory(
+            &base_path,
+            params,
             shared_backend_for(&base_path),
-        );
-        store.scheme = String::from("shared-memory");
-
-        Ok(store)
+        )?;
+        config.scheme = String::from("shared-memory");
+        config.store_prefix = Some(self.calculate_storage_prefix(&base_path, None)?);
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -76,9 +79,8 @@ impl StorageProvider for SharedMemoryStoreProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::PutPayload;
-    use crate::storage::Storage;
-    use crate::storage::StorageRegistry;
+    use crate::storage::{BackendWrapper, PutPayload, StorageBackend};
+    use crate::storage::{Storage, StorageRegistry};
     use bytes::Bytes;
 
     async fn store_for(uri: &str) -> (Arc<Storage>, Path) {
@@ -93,26 +95,53 @@ mod tests {
     async fn same_authority_shares_bytes_across_registries() {
         let (writer, _) = store_for("shared-memory://bucket-a/").await;
         writer
-            .inner
-            .put(&Path::from("file"), PutPayload::from_static(b"hello"))
+            .put_payload(&Path::from("file"), PutPayload::from_static(b"hello"))
             .await
             .unwrap();
 
         // Build a *separate* registry — no shared state at the registry layer.
         let (reader, _) = store_for("shared-memory://bucket-a/").await;
-        let bytes = reader.inner.get(&Path::from("file")).await.unwrap();
-        assert_eq!(bytes.bytes().await.unwrap(), Bytes::from_static(b"hello"));
+        let bytes = reader.read_one_all(&Path::from("file")).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"hello"));
+    }
+
+    #[tokio::test]
+    async fn custom_wrapper_does_not_inherit_shared_memory_etag_support() {
+        #[derive(Debug)]
+        struct IdentityWrapper;
+        impl BackendWrapper for IdentityWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                original
+            }
+        }
+
+        let (store, _) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
+            "shared-memory://wrapped/",
+            &StorageParams {
+                backend_wrappers: vec![Arc::new(IdentityWrapper)],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let path = Path::from("tag");
+        store.put(&path, b"original").await.unwrap();
+        assert!(store.read_for_update(&path).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn different_authorities_are_isolated() {
         let (a, _) = store_for("shared-memory://iso-a/").await;
         let (b, _) = store_for("shared-memory://iso-b/").await;
-        a.inner
-            .put(&Path::from("k"), PutPayload::from_static(b"in-a"))
+        a.put_payload(&Path::from("k"), PutPayload::from_static(b"in-a"))
             .await
             .unwrap();
-        assert!(b.inner.get(&Path::from("k")).await.is_err());
+        assert!(b.read_object(&Path::from("k")).await.is_err());
     }
 
     #[tokio::test]
@@ -127,14 +156,13 @@ mod tests {
         let (store, path) = store_for("shared-memory://path-test/sub/dir/obj").await;
         assert_eq!(path, Path::from("sub/dir/obj"));
         store
-            .inner
-            .put(&path, PutPayload::from_static(b"payload"))
+            .put_payload(&path, PutPayload::from_static(b"payload"))
             .await
             .unwrap();
 
         let (peer, peer_path) = store_for("shared-memory://path-test/sub/dir/obj").await;
-        let bytes = peer.inner.get(&peer_path).await.unwrap();
-        assert_eq!(bytes.bytes().await.unwrap(), Bytes::from_static(b"payload"));
+        let bytes = peer.read_one_all(&peer_path).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"payload"));
     }
 
     #[test]
@@ -148,5 +176,32 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
         assert_eq!(a, "shared-memory$x");
+    }
+
+    #[tokio::test]
+    async fn test_shared_memory_new_backend_shares_state() {
+        let provider = SharedMemoryStoreProvider::default();
+        let params = StorageParams::default();
+        let url = Url::parse("shared-memory://backend-shared-test/").unwrap();
+        let writer = provider.new_backend(url.clone(), &params).await.unwrap();
+        let reader = provider.new_backend(url, &params).await.unwrap();
+        assert_eq!(writer.scheme, "shared-memory");
+        assert!(writer.prefers_lite_scheduler);
+
+        let key = crate::storage::Path::from("obj");
+        writer
+            .backend
+            .put(&key, crate::storage::PutPayload::from_static(b"shared"))
+            .await
+            .unwrap();
+        let bytes = reader
+            .backend
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"shared");
     }
 }

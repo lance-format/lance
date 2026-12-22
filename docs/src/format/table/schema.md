@@ -56,11 +56,41 @@ Decimal types support arbitrary-precision numeric values. The format is: `decima
 
 | Logical Type | Arrow Type | Precision | Example |
 |---|---|---|---|
+| `decimal:32:P:S` | `Decimal32` | Up to 9 digits | `decimal:32:9:2` |
+| `decimal:64:P:S` | `Decimal64` | Up to 18 digits | `decimal:64:18:4` |
 | `decimal:128:P:S` | `Decimal128` | Up to 38 digits | `decimal:128:10:2` (10 total digits, 2 after decimal) |
 | `decimal:256:P:S` | `Decimal256` | Up to 76 digits | `decimal:256:20:5` |
 
-- **Precision (P)**: Total number of digits (1-38 for Decimal128, up to 76 for Decimal256)
-- **Scale (S)**: Number of digits after the decimal point (0 ≤ S ≤ P)
+- **Precision (P)**: Total number of digits (1-9 for Decimal32, 1-18 for Decimal64, 1-38 for Decimal128, up to 76 for Decimal256)
+- **Scale (S)**: Number of digits after the decimal point. For `decimal:32` and `decimal:64`,
+  0 ≤ S ≤ P, so an Arrow `Decimal32` or `Decimal64` with a negative scale has no Lance logical type
+  and writers reject it. For `decimal:128` and `decimal:256`, -128 ≤ S ≤ P; a negative scale is
+  allowed, as in Arrow, and implementations must round-trip it.
+
+#### Decimal32 and Decimal64
+
+`decimal:32` and `decimal:64` require format version 2.3 or later. The rules below apply to any
+field, at any nesting depth, whose logical type is one of them or is a `fixed_size_list`, possibly
+nested, whose element type is one of them:
+
+- A Lance file whose schema contains such a field, including an index file, must use file version
+  2.3 or later.
+- A table whose schema contains such a field must have data storage version
+  (`Manifest.data_format.version`) 2.3 or later and must set `FLAG_DECIMAL32_AND_DECIMAL64` (`2^23`)
+  in both `reader_feature_flags` and `writer_feature_flags`; see
+  [Feature Flags](versioning.md#feature-flags). A writer sets both bits in every commit whose schema
+  contains such a field. Once set, dropping the field, overwriting the table, or restoring an older
+  version does not clear them, and a clone of a version that sets them also sets them.
+
+Readers reject as invalid a `decimal:32` or `decimal:64` type whose precision or scale is out of
+range, a file below version 2.3 whose schema contains such a field, and a manifest whose schema
+contains such a field but has a data storage version below 2.3 or does not set both bits.
+
+Lance releases that predate these logical types cannot parse them. A data storage version of 2.3
+alone does not tell a client whether it can read the table, and older releases do not reject a
+commit on that basis. The feature flag does both: a client that does not implement these types
+refuses to read or write a table that sets it, including an append that would leave the new fields
+null. This guarantee covers only clients that enforce feature flags.
 
 ### Date and Time Types
 
@@ -79,15 +109,15 @@ Decimal types support arbitrary-precision numeric values. The format is: `decima
 
 ### Timestamp Types
 
-Timestamp types represent a point in time and may include timezone information.
-Format: `timestamp:<unit>:<timezone>`
+A timestamp uses `timestamp:<unit>:<timezone>`. The unit is `s` (seconds), `ms` (milliseconds),
+`us` (microseconds), or `ns` (nanoseconds).
 
-- **Unit**: `s` (seconds), `ms` (milliseconds), `us` (microseconds), `ns` (nanoseconds)
-- **Timezone**: IANA timezone string (e.g., `UTC`, `America/New_York`) or `-` for no timezone
+The timezone is the entire suffix after the second colon. It can be a timezone name or a fixed
+offset. Use `-` when the timestamp has no timezone.
 
-Examples:
 - `timestamp:us:UTC` - Microsecond precision timestamp in UTC
 - `timestamp:ms:America/New_York` - Millisecond precision timestamp in America/New_York timezone
+- `timestamp:us:+08:00` - Microsecond precision timestamp with a fixed UTC offset of +08:00
 - `timestamp:ns:-` - Nanosecond precision timestamp with no timezone
 
 ### Complex Types
@@ -100,20 +130,8 @@ A struct is a container for named fields with heterogeneous types.
 |---|---|---|
 | `struct` | `Struct` | Composite type containing multiple named fields |
 
-Struct fields are represented as child fields in the schema.
-
-Example schema with a struct:
-```protobuf
-Field {
-    name: "address"
-    type: "struct"
-    children: [
-        Field { name: "street", type: "string" },
-        Field { name: "city", type: "string" },
-        Field { name: "zip", type: "int32" }
-    ]
-}
-```
+Each child follows the struct in the flat field list and references the struct's `id` through
+`parent_id`. See [Nested Structure](#nested-structure).
 
 #### List Types
 
@@ -265,7 +283,10 @@ must honor that state. A legacy manifest sets neither value. An activated manife
 that sets only one is invalid. The reader flag for non-reusable field IDs must remain unset because the
 feature does not change read behavior.
 
-A dataset changes to non-reusable field IDs only through an explicit migration commit. Before activation,
+A dataset changes to non-reusable field IDs through an explicit migration commit or atomically
+when allocating a clustering definition. The latter commit also sets `FLAG_OBJECT_METADATA`.
+Deployments that meet its [writer-compatibility requirement](clustering.md#reader-and-writer-compatibility)
+already satisfy the operator precondition for this implicit activation. Before activation,
 operators must ensure that all clients that can write to the dataset enforce writer feature flags,
 rejecting writes when they do not support a required flag. Clients that ignore these flags must no
 longer write to the dataset: they may discard the high-water mark and allow field IDs to be reused.
@@ -343,7 +364,9 @@ The schema is serialized using protobuf messages. Key messages include:
 %%% proto.message.lance.file.Field %%%
 ```
 
-The Field message contains:
+When `type` is omitted, it decodes as `PARENT` (0), even for scalar and list fields.
+Use `logical_type` for the data type and `parent_id` for nesting.
+
 - **id**: Unique field identifier (int32)
 - **name**: Field name (string)
 - **type**: Field type enum (PARENT, REPEATED, or LEAF)
@@ -430,7 +453,7 @@ dataset fields. The `blob_id` value identifies a stored Blob object; it is not a
 
 ## Example Schemas
 
-The examples below use a simplified representation of the field structure. In the actual protobuf format, `type` refers to the field type enum (PARENT/REPEATED/LEAF) and `logical_type` contains the data type string representation.
+The examples below omit `type` and show each field's data type in `logical_type`.
 
 ### Simple Table
 
@@ -550,6 +573,8 @@ When converting between logical types and Arrow types, Lance uses the following 
 | `Arrow::LargeUtf8` | `large_string` |
 | `Arrow::Binary`, `Arrow::BinaryView` | `binary` |
 | `Arrow::LargeBinary` | `large_binary` |
+| `Arrow::Decimal32(p, s)` | `decimal:32:p:s` |
+| `Arrow::Decimal64(p, s)` | `decimal:64:p:s` |
 | `Arrow::Decimal128(p, s)` | `decimal:128:p:s` |
 | `Arrow::Decimal256(p, s)` | `decimal:256:p:s` |
 | `Arrow::Date32` | `date32:day` |

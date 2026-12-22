@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, FixedSizeListArray, RecordBatchReader};
+use arrow_array::{Array, BooleanArray, FixedSizeListArray, RecordBatchReader};
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -38,6 +38,7 @@ use rand::seq::index::sample;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
+use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::index::{
     DatasetIndexExt, loading::DatasetIndexInternalExt, prewarm::filter_index_segments_by_ids,
 };
@@ -171,11 +172,20 @@ async fn open_hash_index_segments(
     };
 
     let fields = metadatas[0].fields.clone();
-    if let Some(mismatched) = metadatas.iter().find(|meta| meta.fields != fields) {
+    if let Some(mismatched) = metadatas
+        .iter()
+        .find(|meta| !meta.declares_same_fields(&metadatas[0]))
+    {
         return Err(Error::invalid_input(format!(
             "Index '{}' segments cover different fields: segment {} covers {:?} \
-             while segment {} covers {:?}",
-            index_name, metadatas[0].uuid, fields, mismatched.uuid, mismatched.fields
+             (carried {:?}) while segment {} covers {:?} (carried {:?})",
+            index_name,
+            metadatas[0].uuid,
+            fields,
+            metadatas[0].covering_fields,
+            mismatched.uuid,
+            mismatched.fields,
+            mismatched.covering_fields
         )));
     }
 
@@ -190,11 +200,13 @@ async fn open_hash_index_segments(
         ))
     })?;
     validate_hash_column(&field.name, &field.data_type())?;
+    // A nested hash column is only found by its full path, not its leaf name.
+    let column = schema.field_path(*field_id)?;
 
     let mut segments = Vec::with_capacity(metadatas.len());
     for metadata in metadatas {
         let index = dataset
-            .open_vector_index(&field.name, &metadata.uuid, &NoOpMetricsCollector)
+            .open_vector_index(&column, &metadata.uuid, &NoOpMetricsCollector)
             .await?;
         if index
             .as_any()
@@ -248,7 +260,17 @@ async fn hamming_clustering_for_ivf_partition_impl(
             .ivf_flat_bin()
             .load_partition_storage(partition_id, None)
             .await?;
-        all_row_ids.extend(storage.row_ids().copied());
+        // `representative` and `duplicates` are documented as row ids, so an
+        // address-domain segment's stored identities are translated here
+        // rather than handed back as if they were ids. A row that no longer
+        // resolves -- deleted, or moved by a rewrite this segment has not
+        // caught up with -- drops out with its hash, so it is neither
+        // clustered nor reported under whatever row now occupies its slot.
+        let to_row_ids =
+            vector_segments_row_addr_to_row_id(dataset, std::slice::from_ref(&segment.metadata))
+                .await?;
+        let stored_ids = storage.row_ids().copied().collect::<Vec<_>>();
+        let mut stored_consumed = 0;
         for batch in storage.to_batches()? {
             let vectors = batch
                 .column_by_name(FLAT_COLUMN)
@@ -256,17 +278,54 @@ async fn hamming_clustering_for_ivf_partition_impl(
                     Error::invalid_input(format!("Column '{}' not found in storage", FLAT_COLUMN))
                 })?
                 .as_fixed_size_list();
-            let hashes = extract_binary_hashes_from_fixed_list(vectors)?;
+            let window = stored_ids
+                .get(stored_consumed..stored_consumed + vectors.len())
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Index '{}' segment {} partition {}: row id count {} does not match hash count {}",
+                        index_name,
+                        segment.metadata.uuid,
+                        partition_id,
+                        stored_ids.len(),
+                        stored_consumed + vectors.len()
+                    ))
+                })?;
+            stored_consumed += vectors.len();
+            let vectors = match &to_row_ids {
+                None => {
+                    all_row_ids.extend_from_slice(window);
+                    vectors.clone()
+                }
+                Some(lookup) => {
+                    let keep = window
+                        .iter()
+                        .map(|addr| match lookup(*addr) {
+                            Some(row_id) => {
+                                all_row_ids.push(row_id);
+                                true
+                            }
+                            None => false,
+                        })
+                        .collect::<BooleanArray>();
+                    arrow::compute::filter(vectors, &keep)?
+                        .as_fixed_size_list()
+                        .clone()
+                }
+            };
+            if vectors.is_empty() {
+                continue;
+            }
+            let hashes = extract_binary_hashes_from_fixed_list(&vectors)?;
             num_hashes += hashes.len();
             hash_chunks.push(hashes);
         }
-        if all_row_ids.len() != num_hashes {
+        if stored_consumed != stored_ids.len() || all_row_ids.len() != num_hashes {
             return Err(Error::internal(format!(
                 "Index '{}' segment {} partition {}: row id count {} does not match hash count {}",
                 index_name,
                 segment.metadata.uuid,
                 partition_id,
-                all_row_ids.len(),
+                stored_ids.len(),
                 num_hashes
             )));
         }
@@ -472,10 +531,10 @@ pub async fn hamming_clustering_for_sample(
         let batch = dataset
             .take(
                 &indices,
-                crate::dataset::ProjectionRequest::from_columns(
+                crate::dataset::ProjectionRequest::try_from_columns(
                     [column, "_rowid"],
                     dataset.schema(),
-                ),
+                )?,
             )
             .await?;
 
@@ -936,6 +995,71 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(err.to_string().contains("not found"), "Error: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_hamming_clustering_for_ivf_partition_nested_hash_column() {
+        use arrow_array::{FixedSizeListArray, RecordBatchIterator, StructArray, UInt8Array};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::vector::ivf::IvfBuildParams;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // 50 hashes in 10 groups of 5 identical values, under `meta.hash`.
+        let num_rows = 50;
+        let hash_bytes = (0..num_rows)
+            .flat_map(|i| ((i / 5) as u64).to_le_bytes())
+            .collect::<Vec<_>>();
+        let hash_array =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(hash_bytes), 8).unwrap();
+        let hash_field = Field::new("hash", hash_array.data_type().clone(), false);
+        let meta = StructArray::new(
+            Fields::from(vec![hash_field]),
+            vec![Arc::new(hash_array)],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "meta",
+            DataType::Struct(meta.fields().clone()),
+            false,
+        )]));
+        let batch =
+            arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(meta)]).unwrap();
+
+        let temp_dir = tempdir().unwrap();
+        let uri = temp_dir.path().to_str().unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = crate::Dataset::write(reader, uri, None).await.unwrap();
+        let params = crate::index::vector::VectorIndexParams::with_ivf_flat_params(
+            lance_linalg::distance::MetricType::Hamming,
+            IvfBuildParams::new(1),
+        );
+        dataset
+            .create_index(
+                &["meta.hash"],
+                crate::index::IndexType::Vector,
+                Some("hash_idx".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // A fresh open has nothing cached, so the index is opened by its column.
+        let dataset = crate::Dataset::open(uri).await.unwrap();
+        let infos = get_ivf_partition_info(&dataset, "hash_idx").await.unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].size, num_rows);
+
+        let reader = hamming_clustering_for_ivf_partition(&dataset, "hash_idx", 0, 0)
+            .await
+            .unwrap();
+        let clusters = collect_clusters(reader);
+        assert_eq!(clusters.len(), 10);
+        for (_, dups) in &clusters {
+            assert_eq!(dups.len(), 4);
+        }
     }
 
     #[test]

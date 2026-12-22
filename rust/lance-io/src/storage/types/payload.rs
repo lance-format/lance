@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.2) `src/payload.rs`.
+
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -22,9 +27,8 @@ use std::sync::Arc;
 ///
 /// A [`PutPayload`] is fully materialized in memory. To upload large objects
 /// without buffering them entirely in memory, use the multipart API instead:
-/// [`StorageBackend::put_multipart_opts`], the Lance object writer
+/// multipart uploads, the Lance object writer
 ///
-/// [`StorageBackend::put_multipart_opts`]: crate::storage::backend::StorageBackend::put_multipart_opts
 #[derive(Debug, Clone, Default)]
 pub struct PutPayload(Arc<[Bytes]>);
 

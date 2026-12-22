@@ -26,7 +26,7 @@ async fn relative_uri_fails_cleanly_when_the_working_directory_is_gone() {
         .expect_err("a relative location cannot resolve without a working directory");
 
     assert!(
-        matches!(err, lance_core::Error::InvalidInput { .. }),
+        matches!(err, lance_io::storage::Error::InvalidInput { .. }),
         "got: {err:?}"
     );
     assert!(err.to_string().contains("dataset.lance"), "got: {err}");

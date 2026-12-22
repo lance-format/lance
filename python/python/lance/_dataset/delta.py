@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List
 
 if TYPE_CHECKING:
@@ -30,21 +31,58 @@ class DatasetDelta:
         """
         return self._delta.list_transactions()
 
-    def get_inserted_rows(self) -> pa.RecordBatchReader:
+    def get_inserted_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
         """
-        Return a streaming RecordBatchReader for inserted rows.
+        Stream rows inserted in the range and still present at the end version.
 
-        Raises ``ValueError`` if either nonzero endpoint lacks stable row IDs.
-        """
-        return self._delta.get_inserted_rows()
+        Pass user column names, e.g. ``delta.get_inserted_rows(columns=["id"])``,
+        to read only those columns from the end snapshot. By default all user
+        columns are read. The result always includes ``_rowid``,
+        ``_row_created_at_version``, and ``_row_last_updated_at_version``.
+        Pass ``columns=[]`` for just these three columns.
 
-    def get_updated_rows(self) -> pa.RecordBatchReader:
+        Raises ``ValueError`` if a column is unknown or either nonzero endpoint
+        lacks stable row IDs.
         """
-        Return a streaming RecordBatchReader for updated rows.
+        return self._delta.get_inserted_rows(columns=columns)
 
-        Raises ``ValueError`` if either nonzero endpoint lacks stable row IDs.
+    def get_updated_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
         """
-        return self._delta.get_updated_rows()
+        Stream rows that existed at the start, changed in the range, and are
+        still present at the end version.
+
+        Pass user column names, e.g. ``delta.get_updated_rows(columns=["id"])``,
+        to read those columns in the requested order from the end snapshot.
+        The default, ``None``, reads all user columns. The reader always appends
+        ``_rowid``, ``_row_created_at_version``, and
+        ``_row_last_updated_at_version``. Pass ``columns=[]`` for just these columns.
+
+        Raises ``ValueError`` when creating the reader if a column is unknown in
+        the end snapshot or either nonzero endpoint lacks stable row IDs.
+        """
+        return self._delta.get_updated_rows(columns=columns)
+
+    def get_upserted_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
+        """
+        Stream rows inserted or updated in the range and still present at the
+        end version. A row inserted and then updated in the range appears once.
+
+        Pass user column names, e.g. ``delta.get_upserted_rows(columns=["id"])``,
+        to read those columns in the requested order from the end snapshot.
+        The default, ``None``, reads all user columns. The reader always appends
+        ``_rowid``, ``_row_created_at_version``, and
+        ``_row_last_updated_at_version``. Pass ``columns=[]`` for just these columns.
+
+        Raises ``ValueError`` when creating the reader if a column is unknown in
+        the end snapshot or either nonzero endpoint lacks stable row IDs.
+        """
+        return self._delta.get_upserted_rows(columns=columns)
 
     def get_deleted_row_ids(self) -> pa.RecordBatchReader:
         """
@@ -76,5 +114,24 @@ class _DatasetDeltaBuilder:
         self._builder = self._builder.with_end_version(version)
         return self
 
+    def with_begin_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+        # `_as_utc` yields a microsecond datetime. The extension then covers
+        # that whole microsecond before the full-precision Rust comparison.
+        self._builder = self._builder.with_begin_date(_as_utc(timestamp))
+        return self
+
+    def with_end_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+        self._builder = self._builder.with_end_date(_as_utc(timestamp))
+        return self
+
     def build(self) -> DatasetDelta:
         return DatasetDelta(self._builder.build())
+
+
+def _as_utc(timestamp: datetime) -> datetime:
+    # versions() reports a naive local wall time. A tzinfo whose utcoffset()
+    # is None is still naive, matching asof: interpret it as local wall time.
+    # Aware values convert as instants. Rust still receives DateTime<Utc>.
+    if timestamp.utcoffset() is None:
+        timestamp = timestamp.replace(tzinfo=None)
+    return timestamp.astimezone(timezone.utc)

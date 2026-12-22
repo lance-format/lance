@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::arrow_compat::reject_java_narrow_decimals_in_type;
 use crate::utils::{extract_file_writer_options, to_rust_map};
 use crate::{
     JNIEnvExt, block_on,
@@ -206,6 +207,7 @@ fn inner_write_batch(
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
 
     let data_type = DataType::try_from(&c_schema)?;
+    reject_java_narrow_decimals_in_type(&data_type)?;
     let array_data = unsafe { from_ffi_and_data_type(c_array, data_type) }?;
     let record_batch = RecordBatch::from(StructArray::from(array_data));
 

@@ -24,6 +24,9 @@ use super::*;
 //   tx: .txn files under _transactions, including retained source versions
 //   delete: deletion files count under _deletions
 //   index: index files count under _indices
+// Each tiny optimized index is one consolidated partition: three partition
+// files plus metadata. Retaining two or three index snapshots therefore keeps
+// eight or twelve index files; cleanup must preserve every retained snapshot.
 //
 // Note: branch2 is stored as "dev/branch2"; comments may refer to it as branch2 for brevity.
 // Important: auto_cleanup_hook uses policy derived from manifest config; it does not flip
@@ -286,7 +289,7 @@ impl BranchDatasetFixture {
     // Update counters by listing authoritative branch directories instead of reading the latest manifest.
     async fn refresh(&mut self) -> Result<()> {
         use futures::TryStreamExt;
-        let branch_path = self.dataset.base.clone();
+        let branch_path = self.dataset.table_state.base.clone();
 
         // Count files in a directory, filtering by optional extension(s).
         async fn count_dir(os: &Storage, dir: &Path, exts: Option<&[&str]>) -> Result<usize> {
@@ -308,35 +311,46 @@ impl BranchDatasetFixture {
         }
 
         let manifest_dir = branch_path.clone().join("_versions");
-        self.counts.num_manifest_files =
-            count_dir(&self.dataset.storage, &manifest_dir, Some(&["manifest"]))
-                .await
-                .unwrap_or(0);
+        self.counts.num_manifest_files = count_dir(
+            &self.dataset.table_state.storage,
+            &manifest_dir,
+            Some(&["manifest"]),
+        )
+        .await
+        .unwrap_or(0);
 
         // Transactions: count files under _transactions (extension .txn)
         let txn_dir = branch_path.clone().join("_transactions");
-        self.counts.num_tx_files = count_dir(&self.dataset.storage, &txn_dir, Some(&["txn"]))
-            .await
-            .unwrap_or(0);
+        self.counts.num_tx_files =
+            count_dir(&self.dataset.table_state.storage, &txn_dir, Some(&["txn"]))
+                .await
+                .unwrap_or(0);
 
         // Indices: count files under _indices
         let idx_dir = branch_path.clone().join(crate::dataset::INDICES_DIR);
-        self.counts.num_index_files = count_dir(&self.dataset.storage, &idx_dir, None)
+        self.counts.num_index_files = count_dir(&self.dataset.table_state.storage, &idx_dir, None)
             .await
             .unwrap_or(0);
 
         // Deletions: count files under _deletions (extensions .arrow / .bin)
         let del_dir = branch_path.clone().join("_deletions");
-        self.counts.num_delete_files =
-            count_dir(&self.dataset.storage, &del_dir, Some(&["arrow", "bin"]))
-                .await
-                .unwrap_or(0);
+        self.counts.num_delete_files = count_dir(
+            &self.dataset.table_state.storage,
+            &del_dir,
+            Some(&["arrow", "bin"]),
+        )
+        .await
+        .unwrap_or(0);
 
         // Data files: count .lance files under data/
         let data_dir = branch_path.clone().join(crate::dataset::DATA_DIR);
-        self.counts.num_data_files = count_dir(&self.dataset.storage, &data_dir, Some(&["lance"]))
-            .await
-            .unwrap_or(0);
+        self.counts.num_data_files = count_dir(
+            &self.dataset.table_state.storage,
+            &data_dir,
+            Some(&["lance"]),
+        )
+        .await
+        .unwrap_or(0);
 
         Ok(())
     }
@@ -426,7 +440,7 @@ impl BranchDatasetFixture {
 // ===================== Tests =====================
 #[tokio::test]
 async fn cleanup_lineage_branch1() {
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.branch1.write_data().await.unwrap();
     setup.branch1.run_cleanup().await.unwrap();
@@ -440,7 +454,7 @@ async fn cleanup_lineage_branch1() {
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 2);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
     setup.assert_all_unchanged().await;
 
     setup.branch1.compact().await.unwrap();
@@ -455,7 +469,7 @@ async fn cleanup_lineage_branch1() {
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 1);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
     setup.assert_all_unchanged().await;
 
     // Now we clean the referenced files of branch1 by branch2 and branch3
@@ -469,14 +483,14 @@ async fn cleanup_lineage_branch1() {
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     // Only the latest manifest is retained.
     // (1, 1, 1, 0, 4) is the counts for the latest version of compaction
     assert_eq!(setup.branch3.counts.num_manifest_files, 1);
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup.branch1.run_cleanup().await.unwrap();
 
     // Only the latest manifest is retained.
@@ -485,13 +499,13 @@ async fn cleanup_lineage_branch1() {
     assert_eq!(setup.branch1.counts.num_data_files, 1);
     assert_eq!(setup.branch1.counts.num_tx_files, 1);
     assert_eq!(setup.branch1.counts.num_delete_files, 0);
-    assert_eq!(setup.branch1.counts.num_index_files, 7);
+    assert_eq!(setup.branch1.counts.num_index_files, 4);
     setup.assert_all_unchanged().await;
 }
 
 #[tokio::test]
 async fn cleanup_lineage_branch3() {
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.branch3.write_data().await.unwrap();
     setup.branch3.run_cleanup().await.unwrap();
@@ -502,7 +516,7 @@ async fn cleanup_lineage_branch3() {
     assert_eq!(setup.branch3.counts.num_data_files, 2);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 2);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup
         .assert_unchanged(&["branch1", "branch2", "branch4", "main"])
         .await;
@@ -518,7 +532,7 @@ async fn cleanup_lineage_branch3() {
     assert_eq!(setup.branch2.counts.num_data_files, 2);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 14);
+    assert_eq!(setup.branch2.counts.num_index_files, 8);
 
     setup.branch3.compact().await.unwrap();
     setup.branch3.run_cleanup().await.unwrap();
@@ -528,7 +542,7 @@ async fn cleanup_lineage_branch3() {
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup
         .assert_unchanged(&["branch1", "branch2", "branch4", "main"])
         .await;
@@ -541,13 +555,13 @@ async fn cleanup_lineage_branch3() {
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
 }
 
 #[tokio::test]
 async fn cleanup_lineage_branch4() {
     // Setup shared lineage and per-branch auto-clean config
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.branch4.write_data().await.unwrap();
     setup.branch4.run_cleanup().await.unwrap();
@@ -558,7 +572,7 @@ async fn cleanup_lineage_branch4() {
     assert_eq!(setup.branch4.counts.num_data_files, 2);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 2);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
     setup.assert_all_unchanged().await;
 
     setup.main.compact().await.unwrap();
@@ -578,7 +592,7 @@ async fn cleanup_lineage_branch4() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
 
     setup.branch4.compact().await.unwrap();
     setup.branch4.run_cleanup().await.unwrap();
@@ -588,7 +602,7 @@ async fn cleanup_lineage_branch4() {
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
     setup.assert_all_unchanged().await;
 
     setup.main.run_cleanup().await.unwrap();
@@ -602,13 +616,13 @@ async fn cleanup_lineage_branch4() {
     assert_eq!(setup.main.counts.num_data_files, 3);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 1);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
 }
 
 #[tokio::test]
 async fn cleanup_lineage_main() {
     // Setup shared lineage and per-branch auto-clean config
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.main.write_data().await.unwrap();
     setup.main.run_cleanup().await.unwrap();
@@ -627,7 +641,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 3);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
     setup.assert_all_unchanged().await;
 
     setup.main.compact().await.unwrap();
@@ -638,7 +652,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
     setup.assert_all_unchanged().await;
 
     setup.branch1.write_data().await.unwrap();
@@ -659,14 +673,14 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch2.counts.num_data_files, 2);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 14);
+    assert_eq!(setup.branch2.counts.num_index_files, 8);
     setup.branch1.run_cleanup().await.unwrap();
     // The retained branch root still keeps its own index files.
     assert_eq!(setup.branch1.counts.num_manifest_files, 2);
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 1);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
 
     setup.main.run_cleanup().await.unwrap();
     // Branch3 holds references from main:
@@ -682,7 +696,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
 
     setup.branch3.write_data().await.unwrap();
     setup.branch3.compact().await.unwrap();
@@ -692,7 +706,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
 
     setup.main.run_cleanup().await.unwrap();
     // Cleanup doesn't take effects if we don't clean branch2 and branch1 first
@@ -700,7 +714,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
 
     // Cleanup doesn't take effect if we don't clean branch2 first
     setup.branch1.run_cleanup().await.unwrap();
@@ -708,7 +722,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 1);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
 
     setup.branch2.run_cleanup().await.unwrap();
     // Only the latest manifest is retained.
@@ -717,7 +731,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
 
     setup.branch1.run_cleanup().await.unwrap();
     // Only the latest manifest is retained.
@@ -726,7 +740,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch1.counts.num_data_files, 1);
     assert_eq!(setup.branch1.counts.num_tx_files, 1);
     assert_eq!(setup.branch1.counts.num_delete_files, 0);
-    assert_eq!(setup.branch1.counts.num_index_files, 7);
+    assert_eq!(setup.branch1.counts.num_index_files, 4);
 
     setup.main.run_cleanup().await.unwrap();
     // Branch4 holds references from main:
@@ -738,7 +752,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
 
     setup.branch4.write_data().await.unwrap();
     setup.branch4.compact().await.unwrap();
@@ -749,7 +763,7 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
 
     setup.main.run_cleanup().await.unwrap();
     // Only the latest manifest is retained.
@@ -758,13 +772,13 @@ async fn cleanup_lineage_main() {
     assert_eq!(setup.main.counts.num_data_files, 1);
     assert_eq!(setup.main.counts.num_tx_files, 1);
     assert_eq!(setup.main.counts.num_delete_files, 0);
-    assert_eq!(setup.main.counts.num_index_files, 7);
+    assert_eq!(setup.main.counts.num_index_files, 4);
 }
 
 #[tokio::test]
 async fn auto_clean_referenced_branches_from_branch2() {
     // Setup shared lineage and per-branch auto-clean config
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.branch3.write_data().await.unwrap();
     setup.enable_auto_cleanup().await.unwrap();
@@ -782,7 +796,7 @@ async fn auto_clean_referenced_branches_from_branch2() {
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     // After auto-clean: branch3
     // 2 appends produced 2 data files
     // 2 deletes produced 2 deletion files
@@ -790,7 +804,7 @@ async fn auto_clean_referenced_branches_from_branch2() {
     assert_eq!(setup.branch3.counts.num_data_files, 2);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 2);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup
         .assert_unchanged(&["branch1", "branch4", "main"])
         .await;
@@ -812,14 +826,14 @@ async fn auto_clean_referenced_branches_from_branch2() {
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     // Only the latest manifest is retained.
     // (1, 1, 1, 0, 4) is the counts of one version
     assert_eq!(setup.branch3.counts.num_manifest_files, 1);
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup
         .assert_unchanged(&["branch1", "branch4", "main"])
         .await;
@@ -827,7 +841,7 @@ async fn auto_clean_referenced_branches_from_branch2() {
 
 #[tokio::test]
 async fn auto_clean_referenced_branches_from_main() {
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.enable_auto_cleanup().await.unwrap();
     setup.main.write_data().await.unwrap();
@@ -849,7 +863,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 3);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
 
     setup.main.compact().await.unwrap();
     setup
@@ -869,7 +883,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
 
     setup.branch4.compact().await.unwrap();
     setup
@@ -886,13 +900,13 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 3);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 1);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
     // (1, 1, 1, 0, 4) is the counts of one version
     assert_eq!(setup.branch4.counts.num_manifest_files, 1);
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
 
     setup.branch1.write_data().await.unwrap();
     setup.branch1.compact().await.unwrap();
@@ -910,7 +924,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 3);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 1);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
     // Branch3 and branch2 still hold references from branch1:
     // - 1 manifest file
     // - 1 data files
@@ -919,7 +933,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 1);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
 
     setup.branch2.write_data().await.unwrap();
     setup.branch2.compact().await.unwrap();
@@ -937,7 +951,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 3);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 1);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
     // Branch3 still holds references from branch1:
     // - 1 manifest file
     // - 1 data files
@@ -946,7 +960,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.branch1.counts.num_data_files, 2);
     assert_eq!(setup.branch1.counts.num_tx_files, 2);
     assert_eq!(setup.branch1.counts.num_delete_files, 1);
-    assert_eq!(setup.branch1.counts.num_index_files, 14);
+    assert_eq!(setup.branch1.counts.num_index_files, 8);
     // Branch3 still holds references from branch2:
     // - 1 manifest file
     // - 1 data files
@@ -955,7 +969,7 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.branch2.counts.num_data_files, 2);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 14);
+    assert_eq!(setup.branch2.counts.num_index_files, 8);
 
     setup.branch3.write_data().await.unwrap();
     setup.branch3.compact().await.unwrap();
@@ -973,28 +987,28 @@ async fn auto_clean_referenced_branches_from_main() {
     assert_eq!(setup.main.counts.num_data_files, 1);
     assert_eq!(setup.main.counts.num_tx_files, 1);
     assert_eq!(setup.main.counts.num_delete_files, 0);
-    assert_eq!(setup.main.counts.num_index_files, 7);
+    assert_eq!(setup.main.counts.num_index_files, 4);
     assert_eq!(setup.branch1.counts.num_manifest_files, 1);
     assert_eq!(setup.branch1.counts.num_data_files, 1);
     assert_eq!(setup.branch1.counts.num_tx_files, 1);
     assert_eq!(setup.branch1.counts.num_delete_files, 0);
-    assert_eq!(setup.branch1.counts.num_index_files, 7);
+    assert_eq!(setup.branch1.counts.num_index_files, 4);
     assert_eq!(setup.branch2.counts.num_manifest_files, 1);
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     assert_eq!(setup.branch3.counts.num_manifest_files, 1);
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     setup.assert_unchanged(&["branch4"]).await;
 }
 
 #[tokio::test]
 async fn explain_cleanup_with_referenced_branches_matches_cleanup() {
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup.enable_auto_cleanup().await.unwrap();
     setup.main.write_data().await.unwrap();
@@ -1062,7 +1076,7 @@ async fn explain_cleanup_with_referenced_branches_matches_cleanup() {
 
 #[tokio::test]
 async fn auto_clean_referenced_branches_with_tags() {
-    let mut setup = build_lineage_datasets().await.unwrap();
+    let mut setup = Box::pin(build_lineage_datasets()).await.unwrap();
 
     setup
         .branch3
@@ -1100,24 +1114,24 @@ async fn auto_clean_referenced_branches_with_tags() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 3);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 21);
+    assert_eq!(setup.main.counts.num_index_files, 12);
     // Branch3 tag holds branch1 with 1 tx file, 1 data files, 1 deletion files and 4 index files
     assert_eq!(setup.branch2.counts.num_manifest_files, 2);
     assert_eq!(setup.branch2.counts.num_data_files, 2);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 14);
+    assert_eq!(setup.branch2.counts.num_index_files, 8);
     // Branch3 tag holds branch2 with 1 tx file, 1 data files, 1 deletion files and 4 index files
     assert_eq!(setup.branch2.counts.num_manifest_files, 2);
     assert_eq!(setup.branch2.counts.num_data_files, 2);
     assert_eq!(setup.branch2.counts.num_tx_files, 2);
     assert_eq!(setup.branch2.counts.num_delete_files, 1);
-    assert_eq!(setup.branch2.counts.num_index_files, 14);
+    assert_eq!(setup.branch2.counts.num_index_files, 8);
     assert_eq!(setup.branch4.counts.num_manifest_files, 1);
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
 
     setup
         .branch3
@@ -1140,27 +1154,27 @@ async fn auto_clean_referenced_branches_with_tags() {
     assert_eq!(setup.main.counts.num_data_files, 4);
     assert_eq!(setup.main.counts.num_tx_files, 2);
     assert_eq!(setup.main.counts.num_delete_files, 2);
-    assert_eq!(setup.main.counts.num_index_files, 14);
+    assert_eq!(setup.main.counts.num_index_files, 8);
     assert_eq!(setup.branch1.counts.num_manifest_files, 1);
     assert_eq!(setup.branch1.counts.num_data_files, 1);
     assert_eq!(setup.branch1.counts.num_tx_files, 1);
     assert_eq!(setup.branch1.counts.num_delete_files, 0);
-    assert_eq!(setup.branch1.counts.num_index_files, 7);
+    assert_eq!(setup.branch1.counts.num_index_files, 4);
     assert_eq!(setup.branch2.counts.num_manifest_files, 1);
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     assert_eq!(setup.branch3.counts.num_manifest_files, 1);
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     assert_eq!(setup.branch4.counts.num_manifest_files, 1);
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
 
     setup.main.dataset.tags().delete("main-tag").await.unwrap();
     setup
@@ -1176,20 +1190,415 @@ async fn auto_clean_referenced_branches_with_tags() {
     assert_eq!(setup.main.counts.num_data_files, 1);
     assert_eq!(setup.main.counts.num_tx_files, 1);
     assert_eq!(setup.main.counts.num_delete_files, 0);
-    assert_eq!(setup.main.counts.num_index_files, 7);
+    assert_eq!(setup.main.counts.num_index_files, 4);
     assert_eq!(setup.branch2.counts.num_manifest_files, 1);
     assert_eq!(setup.branch2.counts.num_data_files, 1);
     assert_eq!(setup.branch2.counts.num_tx_files, 1);
     assert_eq!(setup.branch2.counts.num_delete_files, 0);
-    assert_eq!(setup.branch2.counts.num_index_files, 7);
+    assert_eq!(setup.branch2.counts.num_index_files, 4);
     assert_eq!(setup.branch3.counts.num_manifest_files, 1);
     assert_eq!(setup.branch3.counts.num_data_files, 1);
     assert_eq!(setup.branch3.counts.num_tx_files, 1);
     assert_eq!(setup.branch3.counts.num_delete_files, 0);
-    assert_eq!(setup.branch3.counts.num_index_files, 7);
+    assert_eq!(setup.branch3.counts.num_index_files, 4);
     assert_eq!(setup.branch4.counts.num_manifest_files, 1);
     assert_eq!(setup.branch4.counts.num_data_files, 1);
     assert_eq!(setup.branch4.counts.num_tx_files, 1);
     assert_eq!(setup.branch4.counts.num_delete_files, 0);
-    assert_eq!(setup.branch4.counts.num_index_files, 7);
+    assert_eq!(setup.branch4.counts.num_index_files, 4);
+}
+
+/// A branch reaches its parent's files through `base_id`, and
+/// `retain_branch_lineage_files` promotes those into the parent's keep set. An
+/// overlay inherited that way must be promoted too, or the parent deletes a
+/// file the branch still reads.
+#[tokio::test]
+async fn lineage_retention_covers_inherited_overlay_files() {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use roaring::RoaringBitmap;
+
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+
+    // Give the parent an overlay, then branch from it: `shallow_clone` stamps
+    // the overlay's `base_id` so the branch resolves it against the parent.
+    let mut dataset = fixture.open().await.unwrap();
+    let mut fragments: Vec<_> = dataset
+        .get_fragments()
+        .iter()
+        .map(|f| f.metadata().clone())
+        .collect();
+    let mut overlay_file = fragments[0].files[0].clone();
+    overlay_file.path = "overlay.lance".to_string();
+    fragments[0].overlays = vec![DataOverlayFile {
+        data_file: overlay_file,
+        coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
+        committed_version: dataset.manifest.version,
+    }];
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::Overwrite {
+            fragments,
+            schema: dataset.schema().clone(),
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let root_version = dataset.manifest.version;
+    let mut root_location = dataset.table_state.manifest_location.clone();
+    root_location.identity = Some("root-identity".to_string());
+    let branch = fixture
+        .create_branch_and_load(&mut dataset, "child", (None, None))
+        .await
+        .unwrap();
+    let branch_fragments = branch.get_fragments();
+    let inherited = &branch_fragments[0].metadata().overlays[0].data_file;
+    assert!(
+        inherited.base_id.is_some(),
+        "the branch must reach the parent's overlay through base_id"
+    );
+    dataset.update_config([("after", "branch")]).await.unwrap();
+    MockClock::advance_system_time(Duration::from_secs(1));
+
+    // Discovering the inherited overlay must retain its source version before
+    // the parent's manifests and store records are classified for deletion.
+    let task = CleanupTask::new(
+        &dataset.cleanup(
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now())
+                .build(),
+        ),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let referenced_branches = task.find_referenced_branches().await.unwrap();
+    let expiring_sources = task
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
+        .await
+        .unwrap();
+    let inspection = task
+        .retain_branch_lineage_files(
+            CleanupInspection::default(),
+            &referenced_branches,
+            &expiring_sources,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        inspection
+            .branch_referenced_versions
+            .contains(&root_version)
+    );
+    let branch_versions = inspection.branch_referenced_versions.clone();
+    let inspection = Mutex::new(inspection);
+    task.process_manifest_file(
+        root_location,
+        &inspection,
+        &legacy_expiry(&task).with_branch_held(branch_versions),
+        false,
+    )
+    .await
+    .unwrap();
+    let inspection = inspection.into_inner().unwrap();
+    assert!(
+        !inspection
+            .old_manifests
+            .values()
+            .any(|expired| expired.version == root_version)
+    );
+    assert!(
+        !inspection.retired_records.contains_key(&root_version),
+        "a retained branch root must not be retired from authoritative history"
+    );
+    let overlay_path = Path::from("data/overlay.lance");
+    assert!(
+        inspection
+            .referenced_files
+            .data_paths
+            .contains_key(&overlay_path),
+        "the inherited overlay must be promoted into the parent's keep set"
+    );
+}
+
+#[rstest]
+#[case::child_inherits_base(false)]
+#[case::grandchild_registers_base(true)]
+#[tokio::test]
+async fn cleanup_keeps_descendant_compaction_output_with_retained_source(
+    #[case] grandchild_registers_base: bool,
+) {
+    let directory = TempStrDir::default();
+    let uri = format!("{directory}/events.lance");
+    let rows = arrow_array::record_batch!(("id", Int32, [10, 20, 30, 40])).unwrap();
+    let mut main = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        uri.as_str(),
+        Some(WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut parent = if grandchild_registers_base {
+        main.create_branch("parent", main.version_id(), None)
+            .await
+            .unwrap()
+    } else {
+        main
+    };
+
+    let archive = lance_io::local::path_to_filesystem(&parent.data_dir().join("archive")).unwrap();
+    let archive_id = 7;
+    let base = BasePath::new(
+        archive_id,
+        archive.to_str().unwrap().to_owned(),
+        Some("archive_data".into()),
+        false,
+    );
+    if !grandchild_registers_base {
+        parent = Arc::new(parent)
+            .add_bases(vec![base.clone()], None)
+            .await
+            .unwrap();
+    }
+    let source_version = parent.version_id();
+    let mut child = parent
+        .create_branch("child", source_version, None)
+        .await
+        .unwrap();
+    let (mut writer, writer_name) = if grandchild_registers_base {
+        let grandchild = child
+            .create_branch("grandchild", child.version_id(), None)
+            .await
+            .unwrap();
+        (
+            Arc::new(grandchild)
+                .add_bases(vec![base], None)
+                .await
+                .unwrap(),
+            "grandchild",
+        )
+    } else {
+        (child, "child")
+    };
+
+    let group = CompactionGroup {
+        fragments: writer.fragments().to_vec(),
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let planner = DefaultCompactionPlanner::new(CompactionOptions {
+        target_rows_per_fragment: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    let result = planner
+        .plan_groups_with_output_bases(&writer, vec![(group, Some(archive_id))])
+        .await
+        .unwrap();
+    execute_compaction_plan_with_output_bases(&mut writer, result.plan, None)
+        .await
+        .unwrap();
+    assert_eq!(writer.fragments().len(), 1);
+    let output = &writer.fragments()[0].files[0];
+    assert_eq!(output.base_id, Some(archive_id));
+    let live = archive.join(&output.path);
+    assert!(live.is_file());
+    let orphan = archive.join("unused.lance");
+    std::fs::write(&orphan, b"unreferenced").unwrap();
+
+    let operation = parent.cleanup(CleanupPolicy {
+        clean_referenced_branches: true,
+        ..expire_below(source_version, true)
+    });
+    let explanation = operation.explain().await.unwrap();
+    assert!(explanation.referenced_branches.is_empty());
+    assert_eq!(operation.execute().await.unwrap().data_files_removed, 1);
+    assert!(!orphan.exists());
+    assert!(live.is_file());
+
+    let reopened = parent.checkout_branch(writer_name).await.unwrap();
+    assert_eq!(reopened.scan().try_into_batch().await.unwrap(), rows);
+    assert_eq!(
+        parent
+            .checkout_version(source_version)
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap(),
+        rows
+    );
+}
+
+#[tokio::test]
+async fn lineage_retention_skips_inline_deletion_paths() {
+    use lance_table::format::{DeletionFile, DeletionFileType};
+    use lance_table::transaction::{Operation, Transaction};
+    use roaring::RoaringBitmap;
+
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+
+    let mut dataset = fixture.open().await.unwrap();
+    let mut fragments = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().clone())
+        .collect::<Vec<_>>();
+    let mut encoded = Vec::new();
+    RoaringBitmap::from_iter([0_u32])
+        .serialize_into(&mut encoded)
+        .unwrap();
+    fragments[0].deletion_file = Some(DeletionFile {
+        read_version: dataset.manifest.version,
+        id: 7,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        path: None,
+        inline: Some(encoded.into()),
+    });
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::Delete {
+            updated_fragments: fragments,
+            deleted_fragment_ids: vec![],
+            predicate: "inline deletion".to_string(),
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let branch = fixture
+        .create_branch_and_load(&mut dataset, "child", (None, None))
+        .await
+        .unwrap();
+    let inherited = branch
+        .manifest
+        .fragments
+        .iter()
+        .find_map(|fragment| fragment.deletion_file.as_ref())
+        .expect("branch should inherit the inline deletion");
+    assert!(inherited.is_inline());
+    assert!(
+        inherited.base_id.is_some(),
+        "the branch should resolve the inherited metadata through base_id"
+    );
+
+    dataset.update_config([("after", "branch")]).await.unwrap();
+    MockClock::advance_system_time(Duration::from_secs(1));
+    let operation = dataset.cleanup(
+        CleanupPolicyBuilder::default()
+            .before_timestamp(utc_now())
+            .build(),
+    );
+    let task = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
+    let referenced_branches = task.find_referenced_branches().await.unwrap();
+    assert!(referenced_branches.iter().any(|(name, _)| name == "child"));
+    let expiring_sources = task
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
+        .await
+        .unwrap();
+    let inspection = task
+        .retain_branch_lineage_files(
+            CleanupInspection::default(),
+            &referenced_branches,
+            &expiring_sources,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !inspection.referenced_files.data_paths.is_empty(),
+        "the inherited data files should remain referenced"
+    );
+    assert!(
+        inspection.referenced_files.delete_paths.is_empty(),
+        "an inline deletion must not create a referenced _deletions path: {:?}",
+        inspection.referenced_files.delete_paths
+    );
+}
+
+/// A keep set built from `fragment.files` alone omits overlay data files, so
+/// cleanup would delete live data.
+#[tokio::test]
+async fn keep_set_covers_referenced_overlay_files() {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use roaring::RoaringBitmap;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+
+    // The overlay file need not exist: the keep set comes from manifest
+    // metadata alone.
+    let mut dataset = fixture.open().await.unwrap();
+    let mut fragments: Vec<_> = dataset
+        .get_fragments()
+        .iter()
+        .map(|f| f.metadata().clone())
+        .collect();
+    let mut overlay_file = fragments[0].files[0].clone();
+    overlay_file.path = "overlay.lance".to_string();
+    fragments[0].overlays = vec![DataOverlayFile {
+        data_file: overlay_file,
+        coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
+        committed_version: dataset.manifest.version,
+    }];
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::Overwrite {
+            fragments,
+            schema: dataset.schema().clone(),
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let task = CleanupTask::new(
+        &dataset.cleanup(
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now())
+                .build(),
+        ),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = task
+        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .await
+        .unwrap();
+    let kept: HashSet<&Path> = inspection
+        .referenced_files
+        .data_paths
+        .keys()
+        .chain(inspection.verified_files.data_paths.keys())
+        .collect();
+
+    let overlay_path = Path::from("data/overlay.lance");
+    assert!(
+        kept.contains(&overlay_path),
+        "the overlay's data file must be in the keep set, got {kept:?}"
+    );
 }

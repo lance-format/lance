@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Wrappers around object_store that apply tracing
+//! Wrappers around [`StorageBackend`] that apply tracing.
 
-use crate::storage::{StorageBackend, backend::MultipartUpload};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result as OSResult, UploadPart,
-};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use lance_core::storage::path::Path;
 use lance_core::utils::tracing::StreamTracingExt;
 use tracing::{Instrument, Span, instrument};
 
+use crate::storage::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend, UploadPart,
+};
+
 #[derive(Debug)]
-pub struct TracedMultipartUpload {
+pub struct TracedBackendMultipartUpload {
     write_span: Span,
     target: Box<dyn MultipartUpload>,
     write_size: usize,
 }
 
-#[async_trait::async_trait]
-impl MultipartUpload for TracedMultipartUpload {
+#[lance_derive::async_trait]
+impl MultipartUpload for TracedBackendMultipartUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let write_span = self.write_span.clone();
         self.write_size += data.content_length();
@@ -35,14 +35,14 @@ impl MultipartUpload for TracedMultipartUpload {
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn complete(&mut self) -> OSResult<PutResult> {
+    async fn complete(&mut self) -> StorageResult<PutResult> {
         let res = self.target.complete().await?;
         self.write_span.record("size", self.write_size);
         Ok(res)
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn abort(&mut self) -> OSResult<()> {
+    async fn abort(&mut self) -> StorageResult<()> {
         self.target.abort().await
     }
 }
@@ -61,22 +61,13 @@ impl std::fmt::Display for TracedBackend {
 #[async_trait::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl StorageBackend for TracedBackend {
-    #[instrument(level = "debug", skip(self, options), fields(max_keys = options.max_keys))]
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: crate::storage::PaginatedListOptions,
-    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
-        self.target.list_paginated(prefix, options).await
-    }
-
     #[instrument(level = "debug", skip(self, bytes, location, opts), fields(path = location.as_ref(), size = bytes.content_length()))]
     async fn put_opts(
         &self,
         location: &Path,
         bytes: PutPayload,
         opts: PutOptions,
-    ) -> OSResult<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.target.put_opts(location, bytes, opts).await
     }
 
@@ -85,9 +76,9 @@ impl StorageBackend for TracedBackend {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         let upload = self.target.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(TracedMultipartUpload {
+        Ok(Box::new(TracedBackendMultipartUpload {
             target: upload,
             write_span: tracing::Span::current(),
             write_size: 0,
@@ -95,25 +86,27 @@ impl StorageBackend for TracedBackend {
     }
 
     #[instrument(level = "debug", skip(self, options, location), fields(path = location.as_ref(), size = tracing::field::Empty))]
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         let res = self.target.get_opts(location, options).await?;
-
         let span = tracing::Span::current();
         span.record("size", res.range.end - res.range.start);
-
         Ok(res)
     }
 
     #[instrument(level = "debug", skip(self, location), fields(path = location.as_ref(), size = ranges.iter().map(|r| r.end - r.start).sum::<u64>()))]
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<Bytes>> {
         self.target.get_ranges(location, ranges).await
     }
 
     #[instrument(level = "debug", skip_all)]
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.target
             .delete_stream(locations)
             .stream_in_current_span()
@@ -121,7 +114,7 @@ impl StorageBackend for TracedBackend {
     }
 
     #[instrument(level = "debug", skip(self, prefix), fields(prefix = prefix.map(|p| p.as_ref())))]
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.target.list(prefix).stream_in_current_span().boxed()
     }
 
@@ -130,7 +123,7 @@ impl StorageBackend for TracedBackend {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.target
             .list_with_offset(prefix, offset)
             .stream_in_current_span()
@@ -138,17 +131,26 @@ impl StorageBackend for TracedBackend {
     }
 
     #[instrument(level = "debug", skip(self, prefix), fields(prefix = prefix.map(|p| p.as_ref())))]
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.target.list_with_delimiter(prefix).await
     }
 
+    #[instrument(level = "debug", skip(self, prefix, options), fields(prefix = prefix))]
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     #[instrument(level = "debug", skip(self, from, to, opts), fields(from = from.as_ref(), to = to.as_ref()))]
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
         self.target.copy_opts(from, to, opts).await
     }
 
     #[instrument(level = "debug", skip(self, from, to, opts), fields(from = from.as_ref(), to = to.as_ref()))]
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
         self.target.rename_opts(from, to, opts).await
     }
 }
@@ -173,17 +175,15 @@ impl<T: StorageBackend> StorageBackendTracingExt for Arc<T> {
 mod tests {
     use super::*;
 
-    use crate::storage::PutPayload;
     use bytes::Bytes;
-    use lance_core::storage::path::Path;
     use object_store::memory::InMemory;
     use tracing_mock::{expect, subscriber};
 
     fn payload(data: &[u8]) -> PutPayload {
-        Bytes::copy_from_slice(data).into()
+        PutPayload::from(Bytes::copy_from_slice(data))
     }
 
-    fn make_store() -> Arc<dyn crate::storage::StorageBackend> {
+    fn make_store() -> Arc<dyn StorageBackend> {
         crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new())).traced()
     }
 
@@ -217,16 +217,14 @@ mod tests {
     async fn test_get_records_path_and_size() {
         let path = Path::from("a/b.bin");
         let data = b"hello world";
-        let size = data.len() as u64; // meta.size is u64
+        let size = data.len() as u64;
 
-        // Seed without an active mock subscriber.
         let store = make_store();
         store.put(&path, payload(data)).await.unwrap();
 
         let span = expect::span().named("get_opts");
         let (sub, handle) = subscriber::mock()
             .new_span(
-                // size = Empty at span creation, so only path is visited.
                 span.clone()
                     .with_fields(expect::field("path").with_value(&"a/b.bin").only()),
             )
@@ -285,8 +283,6 @@ mod tests {
         let span = expect::span().named("get_ranges");
         let (sub, handle) = subscriber::mock()
             .new_span(
-                // `ranges` is also captured automatically as a debug field since
-                // it is not in the skip list, so we don't use `.only()` here.
                 span.clone().with_fields(
                     expect::field("path")
                         .with_value(&"a/b.bin")
@@ -389,13 +385,8 @@ mod tests {
         let data = b"hello world";
 
         let put_mp_span = expect::span().named("put_multipart_opts");
-        // Expect only the span creation; any subsequent enter/exit/record
-        // events are not in the queue so they are silently ignored.
         let (sub, handle) = subscriber::mock()
-            .new_span(
-                // size = Empty at span creation, so only path is visited.
-                put_mp_span.with_fields(expect::field("path").with_value(&"a/b.bin").only()),
-            )
+            .new_span(put_mp_span.with_fields(expect::field("path").with_value(&"a/b.bin").only()))
             .run_with_handle();
 
         let _guard = tracing::subscriber::set_default(sub);
@@ -405,6 +396,68 @@ mod tests {
         upload.complete().await.unwrap();
         drop(_guard);
 
+        handle.assert_finished();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_traced_backend_records_put_get_and_list_paginated() {
+        let path = Path::from("a/b.bin");
+        let data = b"hello world";
+        let backend = make_store();
+
+        let put_span = expect::span().named("put_opts");
+        let (sub, handle) = subscriber::mock()
+            .new_span(
+                put_span.clone().with_fields(
+                    expect::field("path")
+                        .with_value(&"a/b.bin")
+                        .and(expect::field("size").with_value(&data.len()))
+                        .only(),
+                ),
+            )
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        backend
+            .put(&path, PutPayload::from_static(data))
+            .await
+            .unwrap();
+        drop(_guard);
+        handle.assert_finished();
+
+        let get_span = expect::span().named("get_opts");
+        let (sub, handle) = subscriber::mock()
+            .new_span(
+                get_span
+                    .clone()
+                    .with_fields(expect::field("path").with_value(&"a/b.bin").only()),
+            )
+            .enter(get_span.clone())
+            .record(
+                get_span.clone(),
+                expect::field("size").with_value(&(data.len() as u64)),
+            )
+            .exit(get_span)
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        let read = backend.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(read.as_ref(), data);
+        drop(_guard);
+        handle.assert_finished();
+
+        let page_span = expect::span().named("list_paginated");
+        let (sub, handle) = subscriber::mock()
+            .new_span(page_span.with_fields(expect::field("prefix").with_value(&"a/").only()))
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        let err = backend
+            .list_paginated(Some("a/"), PaginatedListOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
+        drop(_guard);
         handle.assert_finished();
     }
 }

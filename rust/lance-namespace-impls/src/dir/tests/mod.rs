@@ -9,35 +9,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::record_batch::RecordBatchIterator;
 use arrow_ipc::reader::{FileReader, StreamReader};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::{StageParams, VectorIndexParams};
 use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
+use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator};
 use lance_io::storage::providers::local::FileStoreProvider;
-use lance_io::storage::{Error as ObjectStoreError, PutOptions};
+use lance_io::storage::{BackendConfig, Error as StorageError, PutOptions, StorageBackend};
 use lance_io::storage::{StorageParams, StorageRegistry, uri_to_url};
 use lance_io::utils::testing::CountingBackend;
 use lance_linalg::distance::MetricType;
 use lance_namespace::error::{ErrorCode, NamespaceError};
 use lance_namespace::models::{
-    BatchDeleteTableVersionsRequest, BatchDeleteTableVersionsResponse, CountTableRowsRequest,
-    CreateNamespaceRequest, CreateNamespaceResponse, CreateTableBranchRequest,
-    CreateTableIndexRequest, CreateTableRequest, CreateTableResponse, CreateTableTagRequest,
-    CreateTableVersionRequest, CreateTableVersionResponse, DeclareTableRequest,
-    DeclareTableResponse, DeleteFromTableRequest, DeleteTableBranchRequest, DeleteTableTagRequest,
-    DescribeNamespaceRequest, DescribeNamespaceResponse, DescribeTableRequest,
-    DescribeTableResponse, DescribeTableVersionRequest, DescribeTableVersionResponse,
-    DropNamespaceRequest, DropNamespaceResponse, DropTableRequest, DropTableResponse,
-    GetTableTagVersionRequest, InsertIntoTableRequest, JsonArrowDataType, JsonArrowField,
-    JsonArrowSchema, ListNamespacesRequest, ListNamespacesResponse, ListTableBranchesRequest,
-    ListTableTagsRequest, ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest,
-    ListTablesResponse, NamespaceExistsRequest, QueryTableRequest, QueryTableRequestColumns,
-    TableExistsRequest, TableVersion, UpdateTableRequest, UpdateTableTagRequest,
+    AlterTableDropColumnsRequest, BatchDeleteTableVersionsRequest,
+    BatchDeleteTableVersionsResponse, CountTableRowsRequest, CreateNamespaceRequest,
+    CreateNamespaceResponse, CreateTableBranchRequest, CreateTableIndexRequest, CreateTableRequest,
+    CreateTableResponse, CreateTableTagRequest, CreateTableVersionRequest,
+    CreateTableVersionResponse, DeclareTableRequest, DeclareTableResponse, DeleteFromTableRequest,
+    DeleteTableBranchRequest, DeleteTableTagRequest, DescribeNamespaceRequest,
+    DescribeNamespaceResponse, DescribeTableRequest, DescribeTableResponse,
+    DescribeTableVersionRequest, DescribeTableVersionResponse, DropNamespaceRequest,
+    DropNamespaceResponse, DropTableRequest, DropTableResponse, GetTableTagVersionRequest,
+    InsertIntoTableRequest, JsonArrowDataType, JsonArrowField, JsonArrowSchema,
+    ListNamespacesRequest, ListNamespacesResponse, ListTableBranchesRequest, ListTableTagsRequest,
+    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, ListTablesResponse,
+    NamespaceExistsRequest, QueryTableRequest, QueryTableRequestColumns, TableExistsRequest,
+    TableVersion, UpdateTableRequest, UpdateTableTagRequest,
 };
 use lance_namespace::schema::convert_json_arrow_schema;
 use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};
@@ -45,9 +46,10 @@ use rstest::rstest;
 use url::Url;
 
 use super::index_params::DirectoryIndexParams;
-use super::query::build_engine_fts_query;
+use super::query::{build_engine_fts_query, query_request_for_analysis};
 
 mod branches;
+mod detached_versions;
 /// End-to-end integration test module for table version tracking.
 mod e2e_table_version_tracking;
 mod namespaces;
@@ -289,6 +291,25 @@ async fn create_vector_table(namespace: &DirectoryNamespace, table_name: &str) {
         .unwrap();
 }
 
+async fn append_unreadable_manifest(namespace: &DirectoryNamespace, dataset: &Dataset) -> i64 {
+    let (store, base, _) = namespace
+        .configured_builder(dataset.uri())
+        .build_storage()
+        .await
+        .unwrap();
+    let mut future = dataset.manifest().clone();
+    future.version += 1;
+    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    let path = dataset
+        .manifest_location()
+        .naming_scheme
+        .manifest_path(&base, future.version);
+    lance_table::io::commit::write_manifest_file_to_path(&store, &mut future, None, &path, None)
+        .await
+        .unwrap();
+    i64::try_from(future.version).unwrap()
+}
+
 async fn open_dataset(namespace: &DirectoryNamespace, table_name: &str) -> Dataset {
     let mut describe_request = DescribeTableRequest::new();
     describe_request.id = Some(vec![table_name.to_string()]);
@@ -320,31 +341,27 @@ async fn create_scalar_index(
 }
 
 /// Fork `branch_name` from the table's current version and append
-/// `extra_versions` commits to it (each a new version on the branch, written
-/// with the default V2 naming). The main branch is left untouched. Returns
-/// the branch's storage URI (`<root>/tree/<branch>`).
+/// `extra_versions` commits to it with the default V2 naming.
 async fn create_branch_with_commits(
     namespace: &DirectoryNamespace,
     table_name: &str,
     branch_name: &str,
     extra_versions: usize,
-) -> String {
+) -> Dataset {
     let mut main = open_dataset(namespace, table_name).await;
     let fork_version = main.version().version;
-    let branch = main
+    let mut branch = main
         .create_branch(branch_name, fork_version, None)
         .await
         .unwrap();
-    let branch_uri = branch.uri().to_string();
     for i in 0..extra_versions {
-        append_scalar_version(&branch_uri, (i as i32 + 1) * 100).await;
+        append_scalar_version(&mut branch, (i as i32 + 1) * 100).await;
     }
-    branch_uri
+    branch
 }
 
-/// Append one scalar-schema batch to the dataset at `uri`, creating a new
-/// version (default V2 naming). Shared by branch and main chain setup.
-async fn append_scalar_version(uri: &str, seed: i32) {
+/// Append one scalar-schema batch using the dataset's existing table binding.
+async fn append_scalar_version(dataset: &mut Dataset, seed: i32) {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -360,16 +377,7 @@ async fn append_scalar_version(uri: &str, seed: i32) {
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    Dataset::write(
-        reader,
-        uri,
-        Some(WriteParams {
-            mode: WriteMode::Append,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
+    dataset.append(reader, None).await.unwrap();
 }
 
 /// List a table's versions on `branch` (None == main) via the namespace.

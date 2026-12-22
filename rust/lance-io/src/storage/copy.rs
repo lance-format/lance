@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::{Error as ObjectStoreError, path::Path};
+use crate::storage::{Path, Result, StorageBackend};
 use bytes::Bytes;
 use futures::StreamExt;
 
@@ -12,13 +12,11 @@ use super::Storage;
 /// single-shot `Objects: copy` both reject sources above ~5 GiB, so we use
 /// 5 GiB as a backend-agnostic threshold. Above it we stream the source
 /// through the client and re-upload via multipart instead of relying on a
-/// server-side copy. Stores that have no such cap (e.g. local filesystem)
-/// also take the fallback above this size — correctness is preserved; only
-/// the rare >5 GiB copy is slower than a native copy would be.
+/// server-side copy.
 const MAX_SERVER_SIDE_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Part size for the read+rewrite fallback. Multipart-capable stores
-/// (S3, GCS) require every part except the last to be ≥5 MB and allow up to
+/// (S3, GCS) require every part except the last to be >=5 MB and allow up to
 /// 10,000 parts. 100 MB sits comfortably inside both bounds and keeps the
 /// part count low (~140 parts for a 14 GB manifest) without large per-part
 /// RAM.
@@ -34,20 +32,15 @@ impl Storage {
     ///
     /// ```
     /// # use lance_io::storage::Storage;
-    /// # use lance_core::storage::path::Path;
-    /// # async fn example(store: &Storage) -> lance_core::Result<()> {
+    /// # use lance_io::storage::Path;
+    /// # async fn example(store: &Storage) -> lance_io::storage::Result<()> {
     /// let source = Path::from("staging/manifest");
     /// let size = store.stat(&source).await?.size;
     /// store.copy_with_size(&source, &"manifest".into(), size).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn copy_with_size(
-        &self,
-        from: &Path,
-        to: &Path,
-        size: u64,
-    ) -> std::result::Result<(), ObjectStoreError> {
+    pub async fn copy_with_size(&self, from: &Path, to: &Path, size: u64) -> Result<()> {
         if size < MAX_SERVER_SIDE_COPY_BYTES {
             self.inner.copy(from, to).await
         } else {
@@ -56,29 +49,10 @@ impl Storage {
     }
 }
 
-// NOTE: parts are uploaded sequentially. This could be parallelized (a
-// bounded JoinSet, like lance-io/src/object_writer.rs's
-// LANCE_UPLOAD_CONCURRENCY) or sidestepped entirely by switching to
-// `object_store::WriteMultipart` (which also handles abort-on-drop). Left
-// sequential here: this is a cold path (only >5 GiB manifests) and the
-// helper is itself a stopgap until `object_store` exposes UploadPartCopy.
-async fn copy_via_read_rewrite(
-    store: &dyn super::StorageBackend,
-    from: &Path,
-    to: &Path,
-) -> std::result::Result<(), ObjectStoreError> {
+async fn copy_via_read_rewrite(store: &dyn StorageBackend, from: &Path, to: &Path) -> Result<()> {
     // NotFound here propagates upward unchanged.
     let mut stream = store.get(from).await?.into_stream();
 
-    // From here on, errors must `abort()` the upload to avoid leaving an
-    // orphan multipart upload on stores that support them (e.g. S3, GCS),
-    // which would otherwise incur storage charges until the bucket's
-    // lifecycle policy cleans it up.
-    //
-    // Note: this does NOT cover task cancellation — `MultipartUpload`'s
-    // upstream Drop is documented as a no-op for S3/GCS. Callers that
-    // need cancellation cleanliness should run this with a guard or
-    // switch to `object_store::WriteMultipart` (planned follow-up).
     let mut upload = store.put_multipart(to).await?;
     let mut part_buf: Vec<u8> = Vec::with_capacity(COPY_REWRITE_PART_SIZE);
 
@@ -90,11 +64,6 @@ async fn copy_via_read_rewrite(
                 return Err(e);
             }
         };
-        // Append the chunk in COPY_REWRITE_PART_SIZE-bounded slices so a
-        // single oversized chunk (e.g., LocalFileSystem returning a whole
-        // file) cannot push part_buf past the backend's per-part size limit
-        // (5 GiB on S3/GCS). COPY_REWRITE_PART_SIZE is well under every
-        // backend's cap, so each flushed part is always valid.
         let mut offset = 0;
         while offset < chunk.len() {
             let want = COPY_REWRITE_PART_SIZE - part_buf.len();
@@ -113,8 +82,6 @@ async fn copy_via_read_rewrite(
         }
     }
 
-    // Flush the final (possibly-short) part. The last part of a multipart
-    // upload is exempt from the per-part minimum on S3/GCS.
     if !part_buf.is_empty()
         && let Err(e) = upload.put_part(Bytes::from(part_buf).into()).await
     {

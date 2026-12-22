@@ -127,6 +127,12 @@ impl std::error::Error for CommitStatusUnknownError {
     }
 }
 
+#[derive(Debug, Snafu)]
+#[snafu(display("Append already committed at version {version}"))]
+struct AppendAlreadyCommittedError {
+    version: u64,
+}
+
 /// Allocates error on the heap and then places `e` into it.
 #[inline]
 pub fn box_error(e: impl std::error::Error + Send + Sync + 'static) -> BoxedError {
@@ -193,7 +199,7 @@ pub enum Error {
     },
     #[snafu(display("Encountered corrupt file {path}: {source}, {location}"))]
     CorruptFile {
-        path: crate::storage::path::Path,
+        path: crate::storage::Path,
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -506,7 +512,7 @@ impl Error {
     }
 
     #[track_caller]
-    pub fn corrupt_file(path: crate::storage::path::Path, message: impl Into<String>) -> Self {
+    pub fn corrupt_file(path: crate::storage::Path, message: impl Into<String>) -> Self {
         CorruptFileSnafu { path }.into_error(message.into().into())
     }
 
@@ -519,7 +525,7 @@ impl Error {
     /// use [`Self::corrupt_file`] instead.
     #[track_caller]
     pub fn corrupt_file_named(name: &str, message: impl Into<String>) -> Self {
-        Self::corrupt_file(crate::storage::path::Path::from(name), message)
+        Self::corrupt_file(crate::storage::Path::from(name), message)
     }
 
     #[track_caller]
@@ -795,6 +801,22 @@ impl Error {
         RetryableCommitConflictSnafu { version }.into_error(source)
     }
 
+    /// Report that an append with the same idempotency key already committed.
+    #[track_caller]
+    pub fn append_already_committed(version: u64) -> Self {
+        Self::wrapped(box_error(AppendAlreadyCommittedError { version }))
+    }
+
+    /// The version that committed the append with the same idempotency key, if any.
+    pub fn append_already_committed_version(&self) -> Option<u64> {
+        match self.find_root() {
+            Self::Wrapped { error, .. } => error
+                .downcast_ref::<AppendAlreadyCommittedError>()
+                .map(|error| error.version),
+            _ => None,
+        }
+    }
+
     #[track_caller]
     pub fn commit_status_unknown_source(version: u64, source: BoxedError) -> Self {
         Self::wrapped(box_error(CommitStatusUnknownError { version, source }))
@@ -878,7 +900,6 @@ fn error_source_is_not_found(source: &(dyn std::error::Error + 'static)) -> bool
         return matches!(error, crate::storage::Error::NotFound { .. })
             || std::error::Error::source(error).is_some_and(error_source_is_not_found);
     }
-
     source.source().is_some_and(error_source_is_not_found)
 }
 
@@ -983,7 +1004,7 @@ impl From<tokio::task::JoinError> for Error {
 impl From<crate::storage::path::Error> for Error {
     #[track_caller]
     fn from(e: crate::storage::path::Error) -> Self {
-        Self::io_source(box_error(e))
+        Self::io_source(Box::new(e))
     }
 }
 
@@ -1381,7 +1402,7 @@ mod test {
                 assert_eq!(location.line(), current_fn.line() + 4, "{}", location)
             }
             #[allow(unreachable_patterns)]
-            _ => panic!("expected ObjectStore error"),
+            _ => panic!("expected Storage error"),
         }
     }
 
@@ -1418,33 +1439,6 @@ mod test {
             }
             other => panic!("Expected NotFound, got {:?}", other),
         }
-    }
-
-    #[rstest::rstest]
-    #[case(crate::storage::Error::InvalidInput { source: "bad option".into() })]
-    #[case(crate::storage::Error::InvalidPath { source: "bad path".into() })]
-    #[case(crate::storage::Error::NotSupported { source: "unsupported operation".into() })]
-    fn test_storage_failures_keep_io_category(#[case] error: crate::storage::Error) {
-        let message = error.to_string();
-        let error = Error::from(error);
-        assert!(matches!(error, Error::IO { .. }), "{error:?}");
-        assert!(error.to_string().contains(&message));
-    }
-
-    #[rstest::rstest]
-    #[case(Error::not_found("missing object"))]
-    #[case(Error::invalid_input("invalid configuration"))]
-    #[case(Error::not_supported("unsupported configuration"))]
-    fn test_core_failures_cross_storage_as_generic_io(#[case] error: Error) {
-        let message = error.to_string();
-        let storage_error = crate::storage::Error::from(error);
-        assert!(matches!(
-            storage_error,
-            crate::storage::Error::Generic { .. }
-        ));
-        let error = Error::from(storage_error);
-        assert!(matches!(error, Error::IO { .. }));
-        assert!(error.to_string().contains(&message));
     }
 
     #[derive(Debug)]

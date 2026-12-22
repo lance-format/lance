@@ -11,13 +11,13 @@
 //!   `lance.dataset("myscheme://...")` dispatches through the new provider.
 //! - `PyStorageProvider` is a bridge that adapts a built-in Rust provider
 //!   (currently just `MemoryStoreProvider`), a Python object that implements
-//!   the `new_backend` protocol, or an `Arc<dyn StorageProvider>` produced
+//!   the `new_store` protocol, or an `Arc<dyn StorageProvider>` produced
 //!   by a *separate* wheel and handed across a `PyCapsule`, to
 //!   `Arc<dyn StorageProvider>`.
 //!
 //! The Python-callable path is intentionally stubbed for this first cut: the
 //! full Python-to-Rust `Storage` bridge (i.e. wrapping a Python-returned
-//! object as a Lance `StorageBackend`) is a follow-up. The smoke test
+//! object as a `StorageBackend`) is a follow-up. The smoke test
 //! against the built-in memory provider proves the registration + dispatch
 //! plumbing works end to end.
 //!
@@ -34,33 +34,55 @@
 //! Phase I both wheels are built locally from the same branch and toolchain, so
 //! the constraint holds; distributing pre-built wheels that must interoperate
 //! is deferred (a packaging-phase concern).
+//!
+//! # Out-of-tree providers via the versioned C interface
+//!
+//! [`PyStorageRegistry::register_provider`] also accepts any Python object
+//! implementing `__lance_object_store_provider__()`, which returns a `PyCapsule`
+//! named [`PYTHON_CAPSULE_NAME`] carrying a `lance_io_ffi` provider. That
+//! experimental interface uses the target C ABI, so the provider's package does
+//! not need to share Lance's Rust dependency versions. Both sides must follow
+//! the same interface major version and use compatible target C ABIs. Compiler
+//! and platform combinations require validation. Version 1 is read-only.
 
 use std::ffi::CStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
+use lance_io::storage::BackendConfig;
 use lance_io::storage::providers::memory::MemoryStoreProvider;
 use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
+use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+use lance_io_ffi::host::ForeignProvider;
 
 /// Name that every capsule passed to [`PyStorageProvider::from_capsule`]
 /// must carry. External wheels create their capsule with this exact name so a
 /// capsule holding some unrelated pointer cannot be mistaken for a provider.
-pub const PROVIDER_CAPSULE_NAME: &CStr = c"lance_storage_provider";
+/// The version rejects mismatched releases before dereferencing a Rust trait
+/// object. Matching versions still require lockstep builds of both wheels.
+pub const PROVIDER_CAPSULE_NAME: &CStr = match CStr::from_bytes_with_nul(
+    concat!("lance_storage_provider.v", env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
+) {
+    Ok(name) => name,
+    Err(_) => panic!("invalid provider capsule name"),
+};
 
 /// Bridge between a Python object and the Rust `StorageProvider` trait.
 ///
 /// For the memory variant we short-circuit to a real Rust provider so the
 /// smoke test can prove the scheme-dispatch plumbing works. For the Python
 /// callable variant we hold a `Py<PyAny>` and (in a follow-up) will call
-/// `new_backend(base_path, storage_options)` on it via the GIL.
+/// `new_store(base_path, storage_options)` on it via the GIL.
 #[derive(Debug)]
 enum PyProviderBridge {
     /// Built-in `MemoryStoreProvider`, wrapped directly.
     Memory(MemoryStoreProvider),
-    /// A Python object implementing the `new_backend(base_path, storage_options)`
+    /// A Python object implementing the `new_store(base_path, storage_options)`
     /// protocol. Not yet dispatchable end-to-end (see module docstring).
     ///
     /// The wrapped `Py<PyAny>` is intentionally held even though we do not
@@ -76,7 +98,7 @@ impl StorageProvider for PyProviderBridge {
         &self,
         base_path: url::Url,
         params: &StorageParams,
-    ) -> lance_core::Result<lance_io::storage::BackendConfig> {
+    ) -> lance_core::Result<BackendConfig> {
         match self {
             Self::Memory(inner) => inner.new_backend(base_path, params).await,
             Self::PyCallable(_) => Err(lance_core::Error::not_supported(
@@ -104,7 +126,7 @@ impl StorageProvider for PyProviderBridge {
 ///    `MemoryStoreProvider`; registrable under any scheme and functional for
 ///    read/write. Primarily a test/reference vehicle.
 /// 3. `_StorageProvider(py_obj)` — **stub; does not dispatch yet.** Hold a
-///    Python object implementing `new_backend(base_path, storage_options)`.
+///    Python object implementing `new_store(base_path, storage_options)`.
 ///    Registration succeeds, but dispatch raises `not_supported`: the full
 ///    Python-to-Rust `Storage` bridge (calling back into Python from
 ///    `new_backend` under the GIL) is a follow-up.
@@ -116,7 +138,7 @@ pub struct PyStorageProvider {
 
 #[pymethods]
 impl PyStorageProvider {
-    /// Wrap a Python object implementing the `new_backend(base_path, storage_options)`
+    /// Wrap a Python object implementing the `new_store(base_path, storage_options)`
     /// protocol. Registration will succeed, but scheme-dispatch will raise until
     /// the full Python-to-Rust `Storage` bridge is implemented.
     #[new]
@@ -127,7 +149,7 @@ impl PyStorageProvider {
     }
 
     /// Return a provider backed by the built-in `MemoryStoreProvider`. Every
-    /// call to `new_backend` allocates a fresh in-memory `object_store::InMemory`;
+    /// call to `new_backend` allocates a fresh in-memory backend.
     /// the enclosing `StorageRegistry` caches the resulting `Storage`
     /// so writers and readers using the same scheme share storage as long as
     /// something holds a strong reference.
@@ -184,9 +206,73 @@ impl PyStorageProvider {
         PyCapsule::new_with_value(py, provider, PROVIDER_CAPSULE_NAME)
     }
 
+    /// Test/reference producer for the versioned C interface: a `PyCapsule`
+    /// named [`PYTHON_CAPSULE_NAME`] carrying a provider that serves the local
+    /// directory `root`, as a separately built package returns it from
+    /// `__lance_object_store_provider__()`.
+    #[staticmethod]
+    fn _local_directory_capsule(py: Python<'_>, root: PathBuf) -> PyResult<Bound<'_, PyCapsule>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(format!("cannot start a runtime: {e}")))?;
+        let provider = ExportedProvider::new("local-directory", LocalDirectory(root), runtime)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        PyCapsule::new_with_value(py, provider, PYTHON_CAPSULE_NAME)
+    }
+
     fn __repr__(&self) -> String {
         format!("_StorageProvider({:?})", self.inner)
     }
+}
+
+/// Serves a local directory through the versioned C interface.
+#[derive(Debug)]
+struct LocalDirectory(PathBuf);
+
+#[async_trait::async_trait]
+impl ExportProvider for LocalDirectory {
+    async fn open_store(&self, _request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+        let store = object_store::local::LocalFileSystem::new_with_prefix(&self.0)?;
+        Ok(ExportStore::new(Arc::new(store)))
+    }
+}
+
+/// The provider `provider` stands for: an `_StorageProvider`, or an object
+/// implementing the versioned C interface through `__lance_object_store_provider__()`.
+fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn StorageProvider>> {
+    if let Ok(provider) = provider.extract::<PyStorageProvider>() {
+        return Ok(provider.inner);
+    }
+    if !provider.hasattr(PYTHON_PROTOCOL_METHOD)? {
+        return Err(PyTypeError::new_err(format!(
+            "provider must be an _StorageProvider or implement {PYTHON_PROTOCOL_METHOD}()"
+        )));
+    }
+    let capsule = provider.call_method0(PYTHON_PROTOCOL_METHOD)?;
+    let capsule = capsule.cast::<PyCapsule>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}",
+            PYTHON_CAPSULE_NAME.to_string_lossy(),
+        ))
+    })?;
+    // The name carries the interface major version, so a provider of another
+    // major version is refused here, before its pointer is read.
+    let pointer = capsule
+        .pointer_checked(Some(PYTHON_CAPSULE_NAME))
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}: {e}",
+                PYTHON_CAPSULE_NAME.to_string_lossy(),
+            ))
+        })?;
+    // SAFETY: a capsule with this name points to a provider of this interface
+    // major version that stays valid while the capsule is alive. The import adds
+    // a reference of its own, so the capsule may be collected afterwards.
+    let provider = unsafe { ForeignProvider::import(pointer.as_ptr().cast::<FfiProvider>()) }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Arc::new(provider))
 }
 
 /// Python-facing wrapper around `Arc<StorageRegistry>`.
@@ -198,7 +284,8 @@ impl PyStorageProvider {
 ///
 /// Pass an instance as the `store_registry` argument of `Session(...)` to
 /// make its schemes visible to `lance.dataset(uri, session=...)` and
-/// `lance.write_dataset(..., uri, session=...)`.
+/// `lance.write_dataset(..., uri, session=...)`. Python code uses it as
+/// `lance.StorageRegistry`.
 #[pyclass(name = "_StorageRegistry", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct PyStorageRegistry {
@@ -218,11 +305,20 @@ impl PyStorageRegistry {
     /// Register a provider under a scheme. Idempotent: registering the same
     /// scheme again replaces the previous provider. Registering under a
     /// built-in scheme (e.g. `"memory"`) overrides that built-in.
-    fn register_provider(&self, scheme: &str, provider: &PyStorageProvider) -> PyResult<()> {
+    ///
+    /// `provider` is an `_StorageProvider`, or any object implementing
+    /// `__lance_object_store_provider__()` (see the module docs).
+    ///
+    /// For such an object, registration calls the protocol method once and
+    /// keeps its own reference to the provider, so the capsule and the object
+    /// may be dropped afterwards. The same capsule may be registered on several
+    /// registries; each registration holds its own reference, and all of them
+    /// share one provider instance. Version 1 of the interface is read-only.
+    fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         if scheme.is_empty() {
             return Err(PyValueError::new_err("scheme must be a non-empty string"));
         }
-        self.inner.insert(scheme, provider.inner.clone());
+        self.inner.insert(scheme, provider_from_py(provider)?);
         Ok(())
     }
 

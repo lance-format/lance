@@ -50,15 +50,14 @@ use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use criterion::{Criterion, Throughput};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::cache::LanceCache;
-use lance_core::storage::path::Path;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ID};
+use lance_derive::async_trait;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::vector::PART_ID_COLUMN;
@@ -78,6 +77,7 @@ use lance_index::vector::v3::shuffler::{
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::scheduler::{bytes_read_counter, iops_counter};
+use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_io::utils::CachedFileSize;

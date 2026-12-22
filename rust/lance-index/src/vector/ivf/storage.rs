@@ -120,8 +120,8 @@ impl IvfModel {
     /// Add the offset and length of one partition.
     pub fn add_partition(&mut self, len: u32) {
         self.offsets.push(
-            self.offsets.last().cloned().unwrap_or_default()
-                + self.lengths.last().cloned().unwrap_or_default() as usize,
+            self.offsets.last().copied().unwrap_or_default()
+                + self.lengths.last().copied().unwrap_or_default() as usize,
         );
         self.lengths.push(len);
     }
@@ -272,7 +272,7 @@ mod tests {
     use arrow_array::{Float32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
-    use lance_core::storage::path::Path;
+    use lance_io::storage::Path;
     use lance_io::storage::Storage;
     use lance_table::format::SelfDescribingFileReader;
 

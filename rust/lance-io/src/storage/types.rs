@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+//
+// Adapted from Apache Arrow Object Store (object_store 0.14.2) `src/lib.rs`.
+
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -36,20 +41,19 @@ pub use read::{GetResult, GetResultPayload};
 /// Completion future for one multipart upload part.
 pub type UploadPart = futures::future::BoxFuture<'static, Result<()>>;
 
-/// Result of a list call that includes objects, prefixes (directories) and a
-/// token for the next set of results. Individual result sets may be limited to
-/// 1,000 objects based on the underlying object storage's limitations.
+/// Result of a list call that includes objects and common prefixes (directories).
+///
+/// Backends may limit the number of entries returned in a single paginated result set.
 #[derive(Debug)]
 pub struct ListResult {
     /// Prefixes that are common (like directories)
     pub common_prefixes: Vec<Path>,
     /// Object metadata for the listing
     pub objects: Vec<ObjectMeta>,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to return context-specific information (like cache status) from trait methods.
     ///
-    /// HTTP-backed stores in this crate populate this with the extensions of the HTTP
-    /// response, allowing custom HTTP middleware to propagate information to callers.
+    /// Backends and middleware may populate this with transport or request context.
     /// Where a result is assembled from multiple paginated requests, the extensions of
     /// each response are merged, with those of later responses taking precedence.
     pub extensions: Extensions,
@@ -83,9 +87,13 @@ pub struct GetOptions {
     /// Read only if the ETag does not match (or `*` for any existing object).
     /// A match returns [`Error::NotModified`](super::Error::NotModified).
     pub if_none_match: Option<String>,
+    /// Read a specific backend object version, when supported.
+    pub version: Option<String>,
     /// An exclusive-end byte range. An end past EOF returns the remaining bytes.
     /// Empty or reversed ranges, and starts at or past EOF, return an error.
     pub range: Option<Range<u64>>,
+    /// Read up to the last `n` bytes of the object when `range` is `None`.
+    pub suffix: Option<u64>,
     /// Fetch metadata without an object body.
     pub head: bool,
     /// Backend-specific context, forwarded by wrappers and provider adapters.
@@ -129,7 +137,7 @@ pub struct PutOptions {
     ///
     /// Implementations that don't support an attribute should return an error
     pub attributes: Attributes,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to pass context-specific information (like tracing spans) via trait methods.
     ///
     /// Backends and wrappers may interpret these extensions. Unsupported extensions
@@ -146,14 +154,14 @@ impl From<PutMode> for PutOptions {
     }
 }
 
-/// Options for [`StorageBackend::put_multipart_opts`](super::backend::StorageBackend::put_multipart_opts)
+/// Options for storage backend
 #[derive(Debug, Clone, Default)]
 pub struct PutMultipartOptions {
     /// Provide a set of [`Attributes`]
     ///
     /// Implementations that don't support an attribute should return an error
     pub attributes: Attributes,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to pass context-specific information (like tracing spans) via trait methods.
     ///
     /// Backends may interpret these extensions without changing storage semantics.
@@ -169,11 +177,10 @@ pub struct PutResult {
     pub e_tag: Option<String>,
     /// A version indicator for the newly created object
     pub version: Option<String>,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to return context-specific information (like cache status) from trait methods.
     ///
-    /// HTTP-backed stores in this crate populate this with the extensions of the HTTP
-    /// response, allowing custom HTTP middleware to propagate information to callers.
+    /// Backends and middleware may populate this with transport or request context.
     pub extensions: Extensions,
 }
 
@@ -193,7 +200,7 @@ pub enum CopyMode {
 pub struct CopyOptions {
     /// Configure the [`CopyMode`] for this operation
     pub mode: CopyMode,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to pass context-specific information (like tracing spans) via trait methods.
     ///
     /// Backends and wrappers may interpret these extensions. Unsupported extensions
@@ -220,7 +227,7 @@ pub enum RenameTargetMode {
 pub struct RenameOptions {
     /// Configure the [`RenameTargetMode`] for this operation
     pub target_mode: RenameTargetMode,
-    /// Implementation-specific extensions. Intended for use by [`StorageBackend`](super::backend::StorageBackend) implementations
+    /// Implementation-specific extensions. Intended for use by storage backend implementations
     /// that need to pass context-specific information (like tracing spans) via trait methods.
     ///
     /// Backends and wrappers may interpret these extensions. Unsupported extensions

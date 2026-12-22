@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
-use lance_core::storage::path::Path;
+use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
@@ -114,9 +114,9 @@ impl ManifestScan {
 /// this makes the result an incomplete view of what the dataset references, so
 /// a caller building a deletion predicate must leave it unset.
 pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestScan {
-    let base = dataset.base.clone();
-    let storage = dataset.storage.clone();
-    let commit_handler = dataset.commit_handler.clone();
+    let base = dataset.table_state.base.clone();
+    let storage = dataset.table_state.storage.clone();
+    let commit_handler = dataset.table_state.commit_handler.clone();
 
     let (tx_manifest, rx_manifest) = tokio::sync::mpsc::channel::<Result<ScannedManifest>>(2);
     let (tx_locations, rx_locations) =
@@ -438,7 +438,7 @@ mod tests {
         let failing = Arc::new(FailingProxyStore::new());
         let dataset = DatasetBuilder::from_uri(uri)
             .with_read_params(ReadParams {
-                store_options: Some(StorageParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),

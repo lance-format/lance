@@ -2,6 +2,9 @@
 
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
+For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
+or the [Apache Spark user guide](spark/index.md).
+
 ## Writing Lance Dataset
 
 Create a new Lance dataset from an Arrow table or record batch reader:
@@ -287,7 +290,7 @@ dataset = lance.dataset("./alice_and_bob.lance")
 for idx in range(new_table.num_rows):
   name = new_table[0][idx].as_py()
   new_age = new_table[1][idx].as_py()
-  dataset.update({"age": new_age}, where=f"name='{name}'")
+  dataset.update({"age": str(new_age)}, where=f"name='{name}'")
 ```
 
 ## Merge Insert
@@ -543,6 +546,619 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+#### Read a nested field in Python
+
+Pass the dotted path of a struct field in `columns`. The list form uses the
+full path as the output column name. To choose an alias, pass a dictionary
+from output names to SQL expressions. A null struct yields a null field value.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import lance
+import pyarrow as pa
+
+data = pa.table(
+    {
+        "metadata": [
+            {"quality_score": 90, "source": "web"},
+            None,
+            {"quality_score": 70, "source": "file"},
+        ]
+    }
+)
+
+with TemporaryDirectory() as directory:
+    dataset = lance.write_dataset(data, Path(directory) / "items.lance")
+
+    batches = dataset.to_batches(columns=["metadata.quality_score"])
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'metadata.quality_score': [90, None, 70]}
+
+    batches = dataset.to_batches(columns={"quality_score": "metadata.quality_score"})
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'quality_score': [90, None, 70]}
+```
+
+#### Slice array values
+
+SQL projections and filters accept `items[start:stop]` and
+`items[start:stop:stride]`, including slices of nested fields such as
+`metadata.items[1:3]`. Bounds are **1-based and inclusive**; negative bounds
+count from the end (`-1` is the last element). Both bounds are required.
+The stride defaults to `1`; a negative stride traverses in reverse order.
+These expressions use the same semantics as DataFusion's `array_slice`.
+
+```python
+dataset.to_table(columns={"prefix": "items[1:3]"})
+dataset.to_table(columns={"reversed": "items[-1:1:-1]"})
+dataset.to_table(filter="array_length(items[2:4]) >= 2")
+```
+
+Bounds and strides can also be column expressions, for example
+`items[start_pos:end_pos:step]`. NULL inputs or bounds produce NULL; empty
+arrays remain empty. List, large-list and fixed-size-list inputs are supported.
+Slices return list values, so a slice of a fixed-size list is variable-length.
+Out-of-range bounds follow `array_slice` rules, and zero strides are invalid.
+
+### Read fragment slices
+
+To split a large fragment across workers, give each scan a range of physical
+row offsets. Offsets are physical: a deleted row keeps its offset and is
+omitted from the output unless `include_deleted_rows=True`. Use the slices
+with the dataset version they were planned against.
+
+=== "Python"
+
+    ```python
+    from lance import FragmentSlice
+
+    fragment_id = ds.get_fragments()[0].fragment_id
+    table = ds.to_table(
+        filter="label = 2",
+        fragment_slices=[FragmentSlice(fragment_id, row_offset=0, row_count=1000)],
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::FragmentSlice;
+
+    let mut scan = ds.scan();
+    scan.filter("label = 2")?;
+    scan.with_fragment_slices(&[FragmentSlice {
+        fragment_id: 0,
+        row_offset: 0,
+        row_count: 1000,
+    }])
+    .await?;
+    let batch = scan.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FragmentSlice;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .filter("label = 2")
+            .fragmentSlices(Collections.singletonList(new FragmentSlice(0, 0, 1000)))
+            .build();
+    ```
+
+Overlapping slices return each row once, and rows follow scan order rather
+than slice order. A fragment scope is intersected with the slices. Vector,
+full-text and MinHash searches are not supported, nor is legacy storage.
+
+### Plan scan splits
+
+To divide a scan among workers, ask the scanner for splits of fragment
+slices. Consecutive fragments share a split while they fit the caps, and a
+larger fragment is cut into ranges. `max_rows` counts physical rows,
+deleted ones included. `max_bytes` caps each split's share, prorated by
+physical rows, of the sizes of the base data files that hold a column the
+scan projects or filters on. The estimate excludes overlay files, deletion
+files and separately stored Blob V2 payloads. A scan that reads such
+payloads as binary should be capped with `max_rows`.
+Sizes come from the manifest without file IO, and a file with no known
+size is an error. A split holds at least one row, so its estimate can
+exceed the cap.
+Planning prunes fragments with index metadata but evaluates no filter. Each
+worker must scan its split at the same dataset version, with the same
+filter and columns. Bind values such as `now()` as literals first.
+
+=== "Python"
+
+    ```python
+    scanner = ds.scanner(columns=["image"], filter="label = 2")
+    for split in scanner.plan_splits(max_rows=1_000_000, max_bytes=256 << 20):
+        # On a worker, with the dataset opened at the same version:
+        table = ds.to_table(
+            columns=["image"], filter="label = 2", fragment_slices=split
+        )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::SplitOptions;
+
+    let mut planner = ds.scan();
+    planner.project(&["image"])?.filter("label = 2")?;
+    let options = SplitOptions {
+        max_rows: Some(1_000_000),
+        max_bytes: Some(256 << 20),
+    };
+    let splits = planner.plan_splits(&options).await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.SplitOptions;
+
+    ScanOptions scan =
+        new ScanOptions.Builder()
+            .columns(Collections.singletonList("image"))
+            .filter("label = 2")
+            .build();
+    SplitOptions caps =
+        SplitOptions.builder().maxRows(1_000_000).maxBytes(256L << 20).build();
+    List<List<FragmentSlice>> splits;
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        splits = planner.planSplits(caps);
+    }
+    // On a worker, with the dataset opened at the same version:
+    ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
+    ```
+
+Searches, limits, offsets, pagination, ordering, aggregates, row
+allowlists and blocklists, existing fragment slices and legacy storage are
+not supported. Neither are candidate fragments that share an ID, which
+manifests from Lance 0.16 and earlier can contain. A plan holds at most
+100,000 splits.
+
+### Size splits by scalar index coverage
+
+A recently appended fragment may need a full scan while older fragments
+can use a scalar index. Group more indexed fragments per worker and give
+the remaining workers smaller tasks.
+
+=== "Python"
+
+    Both `plan_splits` and `plan_aggregate_splits` accept the same
+    keyword-only limits. For aggregates, supply a
+    [Substrait aggregate](#aggregate-scan-splits-in-python) as well.
+
+    ```python
+    predicate = "id LIKE 'abc%'"
+    limits = {"indexed_max_fragments": 3_000, "unindexed_max_fragments": 100}
+    splits = ds.scanner(filter=predicate).plan_splits(**limits)
+
+    scanner = ds.scanner(filter=predicate, substrait_aggregate=aggregate_bytes)
+    plan = scanner.plan_aggregate_splits(**limits)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+
+    let mut scan = ds.scan();
+    scan.filter("id LIKE 'abc%'")?;
+    let options = SplitOptions::default();
+    let policy = IndexSplitPolicy::default()
+        .with_indexed_max_fragments(3_000)
+        .with_unindexed_max_fragments(100);
+    let splits = scan.plan_splits_by_index(&options, &policy).await?;
+
+    scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+    let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
+    ```
+
+=== "Java"
+
+    Both planners accept the same `SplitOptions`. For the aggregate scan,
+    pass a [serialized Substrait aggregate](#aggregate-scan-splits-in-java)
+    in a direct `ByteBuffer` named `aggregate`.
+
+    ```java
+    ScanOptions scan = new ScanOptions.Builder().filter("id LIKE 'abc%'").build();
+    SplitOptions limits = SplitOptions.builder()
+        .indexedMaxFragments(3_000)
+        .unindexedMaxFragments(100)
+        .build();
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        List<List<FragmentSlice>> splits = planner.planSplits(limits);
+    }
+
+    ScanOptions aggregateScan = new ScanOptions.Builder(scan).substraitAggregate(aggregate).build();
+    try (LanceScanner planner = dataset.newScan(aggregateScan);
+         AggregateSplitPlan plan = planner.planAggregateSplits(limits)) {
+        List<List<FragmentSlice>> splits = plan.getSplits();
+        // Keep the plan open until the workers' results have been merged.
+    }
+    ```
+
+For 9,000 consecutive fragments covered by a BTree on `id`, followed by
+1,000 uncovered fragments, this produces 3 indexed splits and 10
+unindexed splits. A change in coverage starts a new split in manifest
+order. Four alternating fragments produce four splits even if they would
+fit in one.
+
+The planner uses the indices selected for the scan filter. A fragment
+needs known coverage by every selected search to qualify, including for
+`OR`. Fragments with overlays, missing coverage or no applicable search
+use the unindexed limits. A filter on an individual aggregate has no
+effect on coverage. Workers still apply the same scan filter at the same
+dataset version.
+
+The general row and byte limits apply to both groups. To limit unindexed
+splits further, use `unindexed_max_rows` and `unindexed_max_bytes` in
+Python, `with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust,
+or `unindexedMaxRows` and `unindexedMaxBytes` in Java. All limits must be
+positive. Unindexed row and byte limits cannot exceed the corresponding
+general limits.
+A single row can exceed the byte limit, which does not bound aggregate
+state.
+
+A group with no limits gets one split per nonempty fragment. Omitting
+all four index-specific limits preserves the original split boundaries.
+
+### Aggregate scan splits in Rust
+
+Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
+`SUM`, `MIN`, `MAX` and `AVG`, with or without `GROUP BY`. The byte cap
+counts files needed by the group keys, aggregate inputs, sort keys and
+filters. Other scan split restrictions still apply.
+
+These functions accept `ORDER BY` inside the aggregate, including with
+`DISTINCT`. For example, `COUNT(price ORDER BY ts)` and `AVG(price ORDER BY ts)`
+both include a non-null price even when `ts` is null. As in a single scan,
+Lance validates the sort keys but does not sort the inputs. Floating-point
+sums and means can still round differently across splits.
+
+`FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
+For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
+returns the price at the earliest timestamp. A unique `id` breaks ties.
+Without a unique final key, any row tied for first or last can win.
+Workers send the candidate value and its sort keys, so their batches can
+arrive in any order.
+
+`NULLS LAST` places rows with a null timestamp last. A null price on
+the winning row still yields null. Use `IGNORE NULLS` in the DataFusion
+expression to skip rows with a null price. A measure's `FILTER` applies
+before it selects a candidate. If no row qualifies, the result is null.
+
+Split plans for these two functions do not support `DISTINCT` or sort keys
+containing Arrow unions. Ordering the whole scan remains unsupported, and
+result groups can arrive in any order.
+
+`ARRAY_AGG` and `STRING_AGG` also require an `ORDER BY` inside the aggregate.
+For example, `STRING_AGG(tag, ',' ORDER BY ts, id)` can produce `a,b,c`
+when one worker reads `a` and `c` and another reads `b` at a timestamp
+between them. Workers send values and sort keys so the coordinator can
+merge individual rows before joining the strings. Include a unique final
+key such as `id` for a repeatable order. Memory and network usage can grow
+with every row in a group, even with small splits.
+
+`ARRAY_AGG(tag ORDER BY ts, id)` keeps null elements by default.
+Use `IGNORE NULLS` in the DataFusion expression to skip them.
+`STRING_AGG` skips nulls, keeps empty strings and requires a literal
+delimiter. A null delimiter means an empty separator. Both functions
+return null if no values remain. For these ordered functions, Substrait
+plans reject function options. Use a measure's `FILTER` to exclude rows.
+
+With `DISTINCT`, order by the value expression alone. For example,
+`STRING_AGG(DISTINCT tag, ',' ORDER BY tag DESC)` includes each non-null
+tag once across all workers. The delimiter is part of the query and
+cannot be checked against the worker batch schema.
+
+Both functions use Arrow lists with 32-bit element offsets internally.
+Split plans reject values containing Arrow unions, run-end encoded arrays,
+zero-width fixed-size binary or zero-length fixed-size lists. Sort keys
+cannot contain Arrow unions.
+
+Each worker opens the same dataset version and configures the same
+scanner. It sends every batch from `execute_aggregate_split` to the
+coordinator, which calls `merge` once for the whole plan. For example,
+a group with values `[2, 4]` on one worker and `[12]` on another has
+a total of 18 and a mean of 6. The intermediate batches carry the sum
+and count needed to compute that mean.
+
+You can mix ordinary aggregates with `DISTINCT` measures.
+For example, if two workers see `[2, 4, 2]` and `[4, 12]` in one group,
+`SUM(price)` returns 24. The distinct values are `2`, `4` and `12`, so
+`COUNT(DISTINCT price)` returns 3, `SUM(DISTINCT price)` returns 18 and
+`AVG(DISTINCT price)` returns 6. Each measure applies its own filter
+before deduplication.
+
+`COUNT(DISTINCT shop, customer)` counts each pair once per group across
+all workers. A row contributes only if every argument is non-null.
+For example, `COUNT(DISTINCT shop, customer) FILTER (WHERE paid)` counts
+a pair if at least one of its rows has `paid = true`. Passing a single
+struct to `COUNT(DISTINCT ...)` counts a non-null struct even when one of
+its fields is null. These rules also apply to single-stage scans.
+
+Use `AggregateExpr::builder().count_distinct_columns("shop", "customer", [])`
+for two columns. Pass additional columns in the last argument, for example
+`["day"]` to count distinct triples. Tuple keys cannot contain Arrow
+unions, `FixedSizeBinary(0)` or fixed-size lists of length zero.
+
+As in a single scan, `DISTINCT` compares values after type conversion.
+For example, `AVG` converts integers to `Float64`, so two large integers
+above 2^53 can count as one value. `AVG(DISTINCT duration)` and averages
+of decimals with a negative scale are unsupported.
+
+For distinct counts, sums and means, workers send unique values to
+the coordinator. Memory use and network traffic grow with the number
+and size of distinct values or tuples per group and measure. Split caps
+only limit the input. `MIN` and `MAX` send just the extrema.
+
+```rust
+use futures::{stream, StreamExt, TryStreamExt};
+use lance::dataset::scanner::{AggregateExpr, SplitOptions};
+
+let mut scan = ds.scan();
+scan.filter("price > 0")?.aggregate(
+    AggregateExpr::builder()
+        .group_by("category")
+        .sum("price").alias("total")
+        .avg("price").alias("mean")
+        .count_distinct("price").alias("price_count")
+        .build(),
+)?;
+let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+
+// Run the workers locally for this example.
+let partials = stream::iter(plan.splits().to_vec())
+    .then(move |split| {
+        let worker = scan.clone();
+        async move { worker.execute_aggregate_split(&split).await }
+    })
+    .try_flatten();
+let mut results = plan.merge(partials)?;
+while let Some(batch) = results.try_next().await? {
+    compute_on_batch(batch);
+}
+```
+
+The engine must deliver each worker batch exactly once and propagate
+worker errors. Batches may arrive in any order. Use the same Lance build
+on all processes because the intermediate Arrow schema is internal.
+If pruning leaves no splits, merge an empty stream. A global `COUNT`
+returns zero, other global aggregates return NULL, and a grouped query
+returns no rows.
+
+### Aggregate scan splits in Python
+
+Pass the same serialized Substrait aggregate plan to each scanner. For
+example, given `aggregate_bytes` for a grouped average, run the workers
+locally as follows:
+
+```python
+import lance
+
+def run_query(uri, version, aggregate_bytes):
+    def open_scan():
+        ds = lance.dataset(uri, version=version)
+        return ds.scanner(substrait_aggregate=aggregate_bytes)
+
+    plan = open_scan().plan_aggregate_splits(max_rows=100_000)
+
+    def partial_batches():
+        for split in plan.splits:
+            with open_scan().execute_aggregate_split(split) as reader:
+                yield from reader
+
+    with plan.merge(partial_batches()) as result:
+        return result.read_all()
+```
+
+Keep the plan on the coordinator. To run workers remotely, send each one
+a split, the dataset URI and version, and the same scan options. Leave
+`fragment_slices` unset. Calling `to_reader()` on a sliced scan would
+finalize its local average and lose the counts needed for the global mean.
+
+Return every worker batch exactly once, for example via Arrow IPC with
+`plan.partial_schema`. Use the same Lance build on all processes. Pass a
+`pyarrow.RecordBatchReader` or an iterable of batches to `plan.merge`.
+The merge consumes and closes a supplied reader in the background. Avoid
+concurrent reads or closes. Propagate worker errors to the coordinator.
+If there are no splits, call `plan.merge([])` to get the empty-input result.
+
+### Aggregate results across languages
+
+Single-stage scans in Python, Java and Rust share the following rules
+with distributed scans in Python and Rust. These rules apply with or without
+an aggregate `ORDER BY`. Result schemas are unchanged.
+The `MIN` and `MAX` rules apply with or without `DISTINCT`.
+
+- Grouped floating-point `MIN` and `MAX` use Arrow's total order for NaNs,
+  infinities and signed zeros. For example, `MIN` over a group of positive
+  infinities now returns positive infinity. Earlier versions could return
+  the largest finite value.
+- `MIN` and `MAX` ignore null structs and compare fields in order, with
+  null fields sorting first. Previously, a null field could make the
+  result depend on the order of the input rows.
+- For durations, `AVG` without `DISTINCT` uses a 128-bit sum with or
+  without `GROUP BY`. Averaging two copies of the largest signed 64-bit
+  duration returns that same duration without overflowing. The result
+  keeps the input unit and truncates fractional units toward zero.
+- For decimals with a negative scale, both `AVG(x)` and `AVG(DISTINCT x)`
+  fail during planning. In Python, catch `ValueError` when calling
+  `to_reader()` or `to_table()` on a single scan. For a distributed scan,
+  catch `NotImplementedError` when calling `plan_aggregate_splits()` or
+  `execute_aggregate_split()`, before reading any batches.
+
+In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
+to use the default `RESPECT NULLS` behavior. This also applies to single
+scans in Java using `ScanOptions.Builder.substraitAggregate`. Lance now
+rejects options it previously ignored, including an explicit `RESPECT_NULLS`.
+
+To skip null prices in `FIRST_VALUE(price ORDER BY ts, id)`, set
+`Measure.filter` to `is_not_null(price)` in the Substrait plan. This gives
+the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
+the predicate with any existing measure filter using `AND`. Filtering only
+the measure preserves other aggregates and keeps groups where every price
+is null.
+
+For ordered `ARRAY_AGG` and `STRING_AGG`, omit function options in
+Substrait plans. This also applies to single scans using Python's
+`ScannerBuilder.substrait_aggregate` or Java's
+`ScanOptions.Builder.substraitAggregate`.
+
+If your planner emits `IGNORE_NULLS` for `ARRAY_AGG(tag ORDER BY ts, id)`,
+remove the option and set `Measure.filter` to `is_not_null(tag)`.
+Combine this predicate with any existing measure filter using `AND`.
+Filtering only the measure preserves other aggregates and keeps groups
+where every tag is null.
+
+For `STRING_AGG`, simply remove `IGNORE_NULLS`. The function already
+skips null values.
+
+### Aggregate scan splits in Java
+
+Use `planAggregateSplits` on a scanner configured with a serialized
+Substrait aggregate. Omit the aggregate input or read the scanned table
+without filtering or remapping fields. For `SELECT COUNT(*) FROM source WHERE id < 1`,
+pass the plan for `SELECT COUNT(*) FROM source` and set
+`ScanOptions.Builder.filter("id < 1")`. A filter on a single measure stays
+in the Substrait plan. An embedded input filter causes
+`UnsupportedOperationException` when you call `dataset.newScan(scan)`.
+
+Pin the dataset version and send each worker its assignment, the dataset
+URI and version, and the same scan options.
+Keep the plan on the coordinator and use the same Lance build throughout.
+
+```java
+ByteBuffer aggregate = ByteBuffer.allocateDirect(planBytes.length);
+aggregate.put(planBytes).flip();
+ScanOptions scan = new ScanOptions.Builder().substraitAggregate(aggregate).build();
+SplitOptions caps = SplitOptions.builder().maxRows(100_000).build();
+
+try (LanceScanner planner = dataset.newScan(scan);
+     AggregateSplitPlan plan = planner.planAggregateSplits(caps)) {
+  ArrowReader partials = engine.openPartialReader(plan.getSplits(), plan.getPartialSchema());
+  try (ArrowReader result = plan.merge(partials)) {
+    while (result.loadNextBatch()) {
+      consume(result.getVectorSchemaRoot());
+    }
+  }
+}
+```
+
+Here `engine.openPartialReader` and `consume` are application code.
+Each worker opens the pinned version and runs the following loop.
+The application supplies `sendBatch`, for example using Arrow IPC.
+
+```java
+try (LanceScanner worker = snapshot.newScan(scan);
+     ArrowReader partials = worker.executeAggregateSplit(split)) {
+  while (partials.loadNextBatch()) {
+    sendBatch(partials.getVectorSchemaRoot());
+  }
+}
+```
+
+Leave `fragmentSlices` unset. Calling `scanBatches()` on a sliced scanner
+would finalize each worker's average and lose the counts needed for the
+global mean. Deliver every partial batch exactly once. Propagate worker
+errors and use the plan's partial schema even for a reader with no batches.
+The engine handles scheduling and retries.
+
+Once export begins, `merge` owns the input reader, even on failure. It
+can read it on a background thread. Close the result before closing the
+allocator. The result can outlive the plan.
+
+The [aggregate result rules](#aggregate-results-across-languages) also
+apply to distributed Java scans. For a decimal with a negative scale,
+both `AVG(x)` and `AVG(DISTINCT x)` fail before the first batch. Catch
+`UnsupportedOperationException` when calling `scanBatches()`,
+`planAggregateSplits()` or `executeAggregateSplit()`.
+
+### Resume a Python scan with a page token
+
+Use `scanner.to_page()` to resume a deterministic scan without increasing
+the offset on each request. Pagination works with or without an explicit
+`order_by`; if sort keys tie, rows are ordered by physical row address.
+
+```python
+import lance
+
+ds = lance.dataset("events.lance")
+scan = ds.scanner(
+    filter="status = 'ready'",
+    columns=["event_id", "event_time"],
+    order_by=["event_time"],
+)
+page, token = scan.to_page(100)
+if token is not None:
+    next_page, token = scan.to_page(100, page_token=token)
+```
+
+Keep the same scanner, or reopen the original dataset version and recreate
+the scan with the same options. A token from a different snapshot or query
+is rejected. A `None` token marks the final page. Do not combine pagination
+with `limit`, `offset`, or search.
+
+### Count matches while reading a page in Python
+
+Use `to_table_with_total_hits()` on a limited scanner when you need both the
+result rows and the number of matches in the same dataset snapshot. The total is
+independent of the offset and limit: even a page past the end can have matches.
+
+```python
+scan = ds.scanner(filter="label = 2", offset=100, limit=20)
+page, hits = scan.to_table_with_total_hits(up_to=10_000)
+```
+
+Omit `up_to` for an exact count. With a cap, `hits.relation == "eq"` means
+`hits.value` is exact, and `"gte"` means at least that many rows matched.
+This also works for simple row-level text searches, but not vector search.
+
+### Count matches while reading a page in Rust
+
+Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
+and the number of matching rows. Both refer to the same dataset version.
+The count covers distinct visible rows before projection, offset and limit.
+For example, a page past the end can be empty and still report a positive total.
+
+```rust
+use std::num::NonZeroU64;
+use futures::TryStreamExt;
+use lance::dataset::scanner::{MetadataRequest, TrackTotalHits};
+
+let cap = NonZeroU64::new(10_000).unwrap();
+let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(cap));
+let mut page = ds.scan()
+    .filter("label = 2")?
+    .limit(Some(20), Some(100))?
+    .try_into_stream_with_metadata(request)
+    .await?;
+
+while let Some(batch) = page.try_next().await? {
+    compute_on_batch(batch);
+}
+if let Some(hits) = page.metadata()?.total_hits {
+    println!("{} {}", hits.relation.as_str(), hits.value);
+}
+```
+
+With this cap, 9,999 matches produce `eq 9999`. A count of 10,000 or more
+produces `gte 10000`. Use `TrackTotalHits::Exact` for a full count. Tracking
+defaults to `Off`. Explicit counts support scalar scans with deterministic
+filters and single-column row-level full-text term or positive OR searches.
+An unsupported query returns `UnsupportedMetadata` when opening the stream.
+
+Batches arrive as the data plan produces them. The final poll drives remaining
+count work and can still return an error after the last batch. `metadata()`
+returns immediately with `Pending` until successful EOF or a terminal error.
+Closing or dropping an unfinished stream cancels remaining work.
+
 ### Filter push-down
 
 Lance embraces the utilization of standard SQL expressions as predicates for dataset filtering.
@@ -558,8 +1174,10 @@ Currently, Lance supports a growing list of expressions.
 * `IN`
 * `LIKE`, `NOT LIKE`
 * `regexp_match(column, pattern)`
+* `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
+* `CASE WHEN ... THEN ... [ELSE ...] END` and `CASE value WHEN ... THEN ... [ELSE ...] END`
 
 For example, the following filter string is acceptable:
 
@@ -567,6 +1185,11 @@ For example, the following filter string is acceptable:
 ((label IN [10, 20]) AND (note['email'] IS NOT NULL))
     OR NOT note['created']
 ```
+
+A filter is one expression, optionally followed by `;`. Anything after it, such
+as `LIMIT 1`, `ORDER BY a` or a second expression, is rejected with an error. To
+bound the result, use the scan's `limit` and `offset` options, as shown in
+[Reading Lance Dataset](#reading-lance-dataset).
 
 Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using
@@ -594,11 +1217,17 @@ and timestamp_col = timestamp '2021-01-01 00:00:00'
 and decimal_col = decimal(8,3) '1.000'
 ```
 
+A plain string compared with a date or timestamp column, such as
+`timestamp_col > '2021-01-01'`, is read as a date or a timestamp to match the
+column.
+
 A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
 written do not fit a 256-bit decimal, such as `1e-80` or `1e200`, is not
-supported.
+supported. Arithmetic on plain numbers, such as `decimal_col > 0.1 + 0.2`, is
+evaluated in floating point first and then compared as the shortest decimal
+that rounds to the result.
 
 For timestamp columns, the precision can be specified as a number in the type
 parameter. Microsecond precision (6) is the default.
@@ -667,7 +1296,124 @@ array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)
 Lance rewrites it to the `any_element` call above, so the two behave the same.
 `any_match` is an alias, and fields can also be written `d['label']`. The lambda
 has one parameter, and its body may only refer to that parameter's fields.
-Other lambdas, such as in `array_filter`, are not supported in filters.
+`array_filter` also accepts an element predicate, as described below. Other
+lambda functions and lambdas nested inside a predicate body are not supported.
+
+A `listelement` scalar index on the list column answers `any_element` filters
+from the index. Its `keys` name the element fields it indexes, in order:
+
+```python
+from lance.indices import IndexConfig
+
+dataset.create_scalar_index(
+    "detections",
+    IndexConfig(index_type="listelement", parameters={"keys": ["label", "confidence"]}),
+)
+```
+
+The index is used when the predicate fixes the first key with `=`, `IN` or
+`IS NULL`. Conditions on further keys narrow the search: equalities on a prefix
+of the keys, then one range on the next key. When the predicate has conditions
+the index cannot answer, such as one on a field that is not a key, the rows the
+index finds are rechecked with `any_element` itself, so the index never changes
+the result. Keys may be booleans, integers, floats, dates, timestamps, strings
+or binaries. The index follows its key fields through renames. If a key field
+is dropped or changes type, queries stop using the index and scan instead; drop
+and recreate it.
+
+!!! warning "Experimental"
+
+    The `listelement` index is an experimental format feature. Its files may
+    change incompatibly; after such a change the index must be rebuilt, but the
+    data itself is never rewritten.
+
+### Filtering elements within a list
+
+!!! warning "Experimental API"
+
+    `filter_elements` and the `array_filter` lambda syntax are experimental
+    and may change incompatibly in future releases.
+
+Use `filter_elements` to keep matching elements inside each `list<struct>` row:
+
+```python
+cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')"
+table = dataset.to_table(columns={"cars": cars})
+```
+
+In row filters, the equivalent lambda form needs no nested quoting:
+
+```sql
+array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0
+```
+
+Only TRUE keeps an element; FALSE and NULL discard it. Element order and
+duplicates are preserved. A NULL list stays NULL; an empty list or a list
+without matches returns an empty list. A NULL struct element reads as NULL in
+every field, so `d.label IS NULL` can retain it. Nested struct fields are
+supported, including fields below NULL structs.
+
+The predicate follows the same field-scope and immutable-function rules as
+`any_element`. List and LargeList retain their type and item metadata.
+FixedSizeList returns a variable-length List because filtering changes row
+lengths. Primitive element types are not supported.
+
+Filtered lists can be composed and used in row filters or updates:
+
+```python
+table = dataset.to_table(filter=f"array_length({cars}) > 0")
+dataset.update({"detections": cars}, where="width >= 1920")
+```
+
+```sql
+filter_elements(filter_elements(detections, 'label = ''car'''), 'confidence > 0.9')
+```
+
+Filtering elements evaluates the list values; it does not use a `listelement`
+index to construct the returned list.
+
+The lambda rewrite described here applies to row filters. Projection expressions
+using DataFusion's native lambda functions retain their existing behavior; use
+`filter_elements` in projections and updates for the semantics described above.
+
+Use `transform_elements` to derive new values from each struct element:
+
+```python
+labels = "transform_elements(detections, 'upper(label)')"
+table = dataset.to_table(columns={"labels": labels})
+```
+
+The expression is a non-null SQL string literal over the element fields and may
+only call immutable functions. Its result type determines the returned element
+type, including numeric, string, boolean, and struct values. For example:
+
+```sql
+transform_elements(detections, 'confidence * 100')
+transform_elements(
+    filter_elements(detections, 'label = ''car'''),
+    'named_struct(''label'', upper(label), ''confidence'', confidence)'
+)
+```
+
+Element order and list lengths are preserved. NULL lists remain NULL, empty
+lists remain empty, and NULL struct elements remain NULL even for constant
+expressions. Expressions never evaluate backing values under NULL lists or
+NULL elements. Fields below nested NULL structs read as NULL; expressions such
+as `coalesce` may replace those NULL field values. List returns List, LargeList
+returns LargeList, and FixedSizeList returns List. Primitive input elements are
+not supported.
+
+The function works in projections, row filters, and updates:
+
+```python
+dataset.update({
+    "detections": "transform_elements(detections, "
+    "'named_struct(''label'', upper(label), ''confidence'', confidence)')"
+})
+```
+
+`transform_elements` is experimental. It evaluates list values during the scan;
+it does not use a `listelement` index or promise a performance improvement.
 
 ### Random read
 
@@ -725,24 +1471,44 @@ To address this, Lance provides methods for optimizing dataset layout.
 
 ### Compact data files
 
-Data files can be rewritten so there are fewer files. When passing a
-`target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
-Lance will skip any fragments that are already above that row count, and rewrite
-others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved.
+`dataset.optimize.compact_files(...)` can merge adjacent small fragments into
+fewer files. The `target_rows_per_fragment` option sets the target row count
+for each output fragment.
+
+Each rewrite task preserves the relative order of surviving rows. Rewritten
+fragments receive new IDs, so compaction can change row order across the
+dataset. See [Compaction Algorithm](compaction.md)
+for details on candidate selection, boundary splitting, source budgets, and
+re-encode vs. binary copy execution.
 
 !!! note
 
-    Compaction creates a new version of the table. It does not delete the old
-    version of the table and the files referenced by it.
+    Compaction creates a new version of the table, or two when it both
+    rewrites fragments and repacks columns (see below). It does not delete the
+    old versions of the table and the files referenced by them.
 
 === "Python"
 
-    ```python
-    import lance
+    Compact after small fragments accumulate so each rewrite can combine several fragments.
+    The example uses a target of six rows.
 
-    dataset = lance.dataset("./alice_and_bob.lance")
-    dataset.optimize.compact_files(target_rows_per_fragment=1024 * 1024)
+    ```python
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import lance
+    import pyarrow as pa
+
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "events.lance"
+        dataset = lance.write_dataset(pa.table({"id": [0, 1]}), path)
+        dataset.insert(pa.table({"id": [2, 3]}))
+        dataset.insert(pa.table({"id": [4, 5]}))
+
+        print(len(dataset.get_fragments()))  # 3
+        dataset.optimize.compact_files(target_rows_per_fragment=6)
+        print(len(dataset.get_fragments()))  # 1
+        print(dataset.to_table(columns=["id"])["id"].to_pylist())  # [0, 1, 2, 3, 4, 5]
     ```
 
 === "Rust"
@@ -787,6 +1553,62 @@ secondary indices against the compacted fragments (see [Compaction and Rebuildin
 If your application needs logical row identifiers that remain constant across updates and compaction,
 enable [Stable Row IDs](row_ids.md).
 
+#### Repack columns
+
+Each `add_columns` backfill gives every fragment one more data file, and no
+compaction trigger counts data files, so those files pile up and slow down
+scans and random reads. Compaction can repack a fragment's columns into
+fewer data files instead. A repack moves no rows, so fragment ids, row
+addresses, deletions, data overlays and index coverage stay as they are.
+
+Repacking is off by default. Set `max_data_files_per_fragment`, as a
+`compact_files` argument or as the table config key
+`lance.compaction.max_data_files_per_fragment`, to repack a fragment that holds
+its columns in more files than this.
+
+`scope` limits a run to one kind of work: `"rewrite_fragments"`,
+`"repack_columns"`, or `"all"` (the default). `scope="repack_columns"` is
+available when `max_data_files_per_fragment` is set or `reclaim_dead_columns=True`
+and the compaction mode allows re-encoding. Repack tasks come after
+the rewrite tasks, so `max_source_fragments`, `max_source_rows` and
+`max_source_bytes` reach them only once the rewrites fit; use
+`scope="repack_columns"` to budget repacks on their own.
+
+```python
+dataset.optimize.compact_files(max_data_files_per_fragment=2)
+
+# Only repack.
+dataset.optimize.compact_files(max_data_files_per_fragment=1, scope="repack_columns")
+
+# Per fragment: live data files, file sizes, fields per file, dead-slot ratio,
+# overlay count.
+dataset.stats.column_layout_stats()
+```
+
+A file-count repack only merges files it can empty. Files holding a blob column, a column
+only partly present in the fragment, or spilled row lineage stay as they are,
+so a fragment can stay above the limit. Fragments with legacy (V1) data files
+are not repacked.
+
+To reclaim space after dropping or recomputing a column, set
+`reclaim_dead_columns=True`. This repacks up to one eligible primary-storage V2
+file per fragment that contains both dead slots and live columns. All those
+live columns must fit entirely in that source file. Other live files, such as
+one holding a recomputed embedding, keep their paths and column mappings.
+Whole-fragment rewrites take precedence. With both triggers enabled, reclamation
+takes precedence for each fragment eligible for repacking.
+
+```python
+dataset.optimize.compact_files(reclaim_dead_columns=True, scope="repack_columns")
+
+# Keep just the latest version when older versions are no longer needed.
+dataset.cleanup_old_versions(retain_versions=1)
+```
+
+Repacked files remain readable from retained versions until cleanup removes
+their last references. The dead-slot ratio counts slots, so compare actual file
+sizes to measure space reclamation.
+
 ### Cleanup old versions
 
 Lance is an immutable format — every write creates a new version. The new version
@@ -801,8 +1623,18 @@ can continue reading it without interference from concurrent writers, providing
 snapshot isolation. Old versions also enable time travel queries, letting you
 read snapshots from the retained version history.
 
-`cleanup_old_versions` deletes old version metadata and any data files that are
-no longer referenced by any version, reclaiming the accumulated storage.
+`cleanup_old_versions` deletes old version metadata and data files no longer
+needed by retained versions or descendant branches in the same dataset root,
+reclaiming the accumulated storage.
+
+!!! warning "Shallow-clone sources need explicit retention"
+
+    Cleanup cannot discover shallow clones at separate dataset URIs. Cleaning
+    their source, including through automatic cleanup, can delete shared files
+    and cause not-found errors when reading the clones. Before creating a shallow
+    clone, tag the cloned version on the source and keep that tag while the clone
+    needs its files. See [Shallow clones and cleanup](tags_and_branches.md#shallow-clones-and-cleanup)
+    for the retention workflow and its limits.
 
 !!! warning
 
@@ -882,9 +1714,10 @@ Existing cleanup calls and defaults continue to work. The single-window shorthan
 `older_than=timedelta(days=7), keep_one=KeepOne(timedelta(days=1), timedelta(days=2))`
 is also supported. Do not combine `policy` with `older_than` or `keep_one`.
 
-Rust uses `cleanup::retention::CleanupPolicy::new(Vec<CleanupRule>)` through
-`.with_retention_policy(...)`; the legacy `cleanup::CleanupPolicy` remains
-available for version and file-cleanup filters. Java accepts
+Rust uses `cleanup::RetentionPolicy::new(Vec<CleanupRule>)` through
+`.with_retention_policy(...)`; the old `cleanup::retention::CleanupPolicy`
+name remains as a deprecated alias. The dataset-level `cleanup::CleanupPolicy`
+remains available for version and file-cleanup filters. Java accepts
 `dataset.cleanup(new CleanupPolicy(rules))`, using
 `CleanupRule.keepOne(perInterval, olderThan)` and
 `CleanupRule.removeAll(olderThan)`. Existing native policy filters still apply.
@@ -1030,10 +1863,10 @@ ds.update_config({
 
 !!! warning
 
-    Auto cleanup runs as part of the commit path. If your writer does not have
-    delete permissions, or you are doing high-frequency writes where the extra
-    latency matters, pass `skip_auto_cleanup=True` to `write_dataset` to skip it
-    on a per-write basis.
+    The Python `lance.write_dataset` API has no per-write option to skip
+    automatic cleanup. If cleanup should run outside your write path, use
+    `ds.optimize.disable_auto_cleanup()` to turn it off for the dataset and
+    [run cleanup separately](#other-cleanup-strategies).
 
 ### Other cleanup strategies
 
@@ -1043,6 +1876,14 @@ write path entirely, avoiding any impact to write latency, but requires setting
 up and maintaining additional infrastructure.
 
 ## Choosing a data file version
+
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
 
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`
@@ -1101,3 +1942,147 @@ The flags cannot retroactively fence an older writer that already read a prior
 manifest. Historical homogeneous datasets remain readable by clients that
 support their file versions; see [table versioning](../format/table/versioning.md)
 for the feature flag contract.
+
+## Checked indexed BM25 candidates
+
+`LanceDataset.checked_indexed_bm25` imports opaque global statistics into an
+immutable, process-local context. It supports exact, unboosted row-level
+`MatchQuery` over a top-level UTF8 field in current-format qualified indices.
+Phrase, fuzzy, prefix, compound and list-element queries are unsupported.
+Only committed index segments contribute; unindexed rows are not searched.
+
+The caller must retain the original query, pinned URI/version, immutable snapshot
+identity, index name and statistics bytes together. V1 checks structure, supported
+profile and corpus metadata; it does **not** authenticate producer query, analyzer,
+immutable snapshot provenance or numerical statistics. Matching the supplied
+snapshot identity verifies the worker's pinned handle, not the payload's origin.
+Historical snapshots without immutable identity are rejected. Treat statistics as
+opaque bytes, not a stable public protobuf contract.
+
+The following small example uses application-assigned workers sequentially.
+Assignments, trusted transport, accepted attempts and completion remain the
+external engine's responsibility. Statistics export requires coordinator access
+to the complete named committed index corpus; this is not distributed statistics
+aggregation or a built-in scheduler.
+
+```python
+import tempfile
+
+import lance
+import pyarrow as pa
+from lance.query import MatchQuery
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"text": ["apple banana", "banana", "apple"]}),
+        uri,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    query_spec = {"query": "banana", "column": "text"}
+    query = MatchQuery(**query_spec)
+    identity = pinned.snapshot_identity
+    if identity is None:
+        raise ValueError("immutable snapshot identity required")
+    payload = pinned.fts_global_statistics(query, index_name="text_idx")
+    trusted_request = dict(
+        uri=uri, version=pinned.version, identity=identity,
+        index="text_idx", query=query_spec, statistics=payload,
+    )
+    checked = pinned.checked_indexed_bm25(
+        query, index_name="text_idx", statistics=payload,
+        expected_snapshot_identity=identity,
+    )
+    order = checked.segment_order  # Native corpus order, never UUID sorting.
+    assignments = [order[::2], order[1::2]]
+    assigned = [u for group in assignments for u in group]
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(order):
+        raise ValueError("incomplete or duplicate assignment")
+
+    batches = []
+    for group in assignments:
+        # In another process, send trusted_request and group, not the context.
+        worker = lance.dataset(trusted_request["uri"], version=trusted_request["version"])
+        context = worker.checked_indexed_bm25(
+            MatchQuery(**trusted_request["query"]),
+            index_name=trusted_request["index"],
+            statistics=trusted_request["statistics"],
+            expected_snapshot_identity=trusted_request["identity"],
+        )
+        # Uncapped is the reference profile. See finite-prefix conditions below.
+        batch = context.search_indexed_segments(group, segment_limit=None)
+        meta = batch.schema.metadata
+        assert meta[b"lance.fts.snapshot_identity"].decode() == identity
+        assert meta[b"lance.fts.dataset_version"].decode() == str(pinned.version)
+        assert meta[b"lance.fts.index_name"] == b"text_idx"
+        assert meta[b"lance.fts.column"] == b"text"
+        assert meta[b"lance.fts.contract"] == b"checked-indexed-match-v1"
+        assert all(r["segment_uuid"] in group for r in batch.to_pylist())
+        assert all(order[r["segment_ordinal"]] == r["segment_uuid"]
+                   for r in batch.to_pylist())
+        batches.append(batch)
+
+    # Row expansion is only for this small explanatory example.
+    rows = [r for batch in batches for r in batch.to_pylist()]
+    policies = {b.schema.metadata[b"lance.fts.rank_policy"] for b in batches}
+    if policies == {b"score_rowaddr"}:
+        addresses = pinned.get_row_addresses([r["row_id"] for r in rows])
+        if addresses.null_count:
+            raise ValueError("candidate snapshot/identity inconsistency")
+        for row, address in zip(rows, addresses.to_pylist()):
+            row["address"] = address
+        rows.sort(key=lambda r: (-r["score"], r["address"],
+                                 r["segment_ordinal"], r["segment_rank"]))
+    elif policies == {b"segment_ordinal_rank"}:
+        rows.sort(key=lambda r: (-r["score"], r["segment_ordinal"], r["segment_rank"]))
+    else:
+        raise ValueError("incompatible ranking policies")
+    winners = rows[:2]
+    ids = pa.array([r["row_id"] for r in winners], type=pa.uint64())
+    materialized = pinned.take_row_ids(
+        ids, columns=["_rowid", "text"], missing_row_policy="error",
+    )
+    assert materialized["_rowid"].to_pylist() == ids.to_pylist()
+    result = materialized.append_column(
+        "score", pa.array([r["score"] for r in winners], type=pa.float32()),
+    )
+```
+
+The returned `RecordBatch` has five non-null fields: `row_id: uint64`,
+`score: float32`, `segment_uuid: utf8`, `segment_ordinal: uint64` and
+`segment_rank: uint64`. Batches concatenate native per-segment results in corpus
+ordinal/rank order, including for noncontiguous assignments. Empty assignments
+and zero limits return the same typed schema. Duplicate, malformed or foreign
+UUIDs are rejected before any selected segment search, even with a zero limit.
+
+Schema metadata uses the `lance.fts.` prefix: `contract`, `snapshot_identity`,
+`dataset_version`, `index_name`, `column`, `row_id_mode` (`stable` or `physical`),
+`coordinate_domain=row_id`, `score_domain=bm25`, `granularity=row`, `rank_policy`
+and `segment_limit` (`null` or decimal). These describe interchange semantics,
+not authentication. Full corpus UUID order stays on the context. Native scores
+and deletion visibility are preserved. Metadata validation may inspect broader
+corpus metadata; only assigned segment postings are searched.
+
+`segment_limit=None` retrieves all matches per segment; zero validates assignments
+and returns empty. A positive integer applies independently to **each segment**,
+with no worker-wide truncation. For `m` assigned segments the result may contain
+up to `m * segment_limit` candidates. Finite per-segment prefixes require runtime
+qualification for the native index layout. Global top-k parity additionally
+requires identical trusted query/global statistics and pinned snapshot, complete
+unique assignment, `segment_limit >= k`, the compatible native comparator, no
+post-selection filtering and no global DISTINCT. Do not divide k among workers.
+Stable datasets require physical addresses for ties; sorting logical IDs changes
+the native policy. Native cutoff completion may internally retrieve more rows.
+
+The engine must accept every assigned contributor exactly once, including empty
+results, reject duplicate attempts and preserve native occurrences rather than
+silently deduplicating row IDs. There is no unindexed-tail completion or residual
+execution here. Existing `take_row_ids` preserves requested order and duplicates;
+strict missing-row handling protects score/row alignment. `get_row_addresses`
+and `take_row_addrs` remain available for address-based consumers.
+
+Contexts cannot be pickled or retargeted by later Dataset checkout. Workers
+reconstruct them from trusted bytes/context. Arrow results own their buffers and
+outlive the context. The default 64 MiB import budget limits encoded bytes and
+native reconstruction checks, not total heap, candidate batches or tie replay.

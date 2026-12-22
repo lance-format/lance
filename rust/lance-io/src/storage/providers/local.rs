@@ -1,35 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::BackendConfig;
-#[cfg(any(windows, test))]
-use crate::storage::backend::object_store::from_error;
 use std::{collections::HashMap, sync::Arc};
 
 use crate::storage::LocalDirOperations;
-use crate::storage::path::Path;
+use crate::storage::Path;
 use crate::storage::{
-    DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM, StorageOptions, StorageParams,
+    CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
+    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, StorageOptions, StorageParams,
     StorageProvider,
+    providers::{BackendConfig, LocalIo},
 };
-use ::object_store::local::LocalFileSystem;
 use lance_core::Error;
 use lance_core::error::Result;
-#[cfg(any(windows, test))]
+use object_store::local::LocalFileSystem;
+#[cfg(any(windows, test, feature = "test-util"))]
 use std::io::ErrorKind;
 use url::Url;
 
 #[derive(Default, Debug)]
 pub struct FileStoreProvider;
 
-#[cfg(any(windows, test))]
+impl FileStoreProvider {
+    pub(super) fn default_backend() -> BackendConfig {
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(
+                LocalFileSystem::new(),
+            )),
+            "file",
+        );
+        config.store_prefix = Some("file".to_owned());
+        config.block_size = DEFAULT_LOCAL_BLOCK_SIZE;
+        config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
+        config.list_is_lexically_ordered = false;
+        config.direct_local_io = true;
+        config.local_io = LocalIo::Direct;
+        config.is_local = true;
+        config.is_remote = false;
+        config.prefers_lite_scheduler = false;
+        config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
+        config.mutation_backend = Some(MutationBackend::Local {
+            external_tag_coordination: false,
+        });
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config
+    }
+}
+
+#[cfg(any(windows, test, feature = "test-util"))]
+fn to_os_path(path: &Path) -> Result<object_store::path::Path> {
+    crate::storage::backend::object_store::to_path(path).map_err(Error::from)
+}
+
+#[cfg(any(windows, test, feature = "test-util"))]
 #[derive(Debug)]
 struct FileSystemDirOperations {
     local_file_system: LocalFileSystem,
 }
 
-#[cfg(any(windows, test))]
-#[async_trait::async_trait]
+#[cfg(any(windows, test, feature = "test-util"))]
+#[lance_derive::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
         // This maps directory prefixes, which may themselves end in '#<digits>'.
@@ -37,10 +67,8 @@ impl LocalDirOperations for FileSystemDirOperations {
         // while retaining its rooted path and Windows filename conversions.
         let placeholder = self
             .local_file_system
-            .path_to_filesystem(&crate::storage::backend::object_store::to_path(
-                &path.clone().join("__lance_directory__"),
-            )?)
-            .map_err(from_error)?;
+            .path_to_filesystem(&to_os_path(&path.clone().join("__lance_directory__"))?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         placeholder
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -50,8 +78,8 @@ impl LocalDirOperations for FileSystemDirOperations {
     async fn remove_dir_all(&self, path: &Path) -> Result<()> {
         let local_path = self
             .local_file_system
-            .path_to_filesystem(&crate::storage::backend::object_store::to_path(path)?)
-            .map_err(from_error)?;
+            .path_to_filesystem(&to_os_path(path)?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         let storage_path = path.to_string();
         tokio::task::spawn_blocking(move || {
             std::fs::remove_dir_all(local_path).map_err(|error| match error.kind() {
@@ -66,10 +94,61 @@ impl LocalDirOperations for FileSystemDirOperations {
     async fn canonicalize(&self, path: &Path) -> Result<Option<std::path::PathBuf>> {
         let local_path = self
             .local_file_system
-            .path_to_filesystem(&crate::storage::backend::object_store::to_path(path)?)
-            .map_err(from_error)?;
+            .path_to_filesystem(&to_os_path(path)?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         crate::storage::canonicalize_local_io_result(tokio::fs::canonicalize(local_path).await)
     }
+}
+
+/// Build a test backend config using the same rooted path mapping as UNC storage.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-util"))]
+pub fn rooted_local_backend_for_test(
+    root: &std::path::Path,
+    store_prefix: String,
+) -> Result<BackendConfig> {
+    let local_file_system = LocalFileSystem::new_with_prefix(root)
+        .map_err(crate::storage::backend::object_store::from_error)?;
+    let mut config = BackendConfig::new(
+        crate::storage::backend::object_store::from_object_store(Arc::new(
+            local_file_system.clone(),
+        )),
+        "file",
+    );
+    config.store_prefix = Some(store_prefix);
+    config.local_dir_operations = Some(Arc::new(FileSystemDirOperations { local_file_system }));
+    config.local_io = LocalIo::Backend;
+    config.is_local = true;
+    config.is_remote = false;
+    config.mutation_backend = Some(MutationBackend::Local {
+        external_tag_coordination: false,
+    });
+    config.commit_handler_type = Some(CommitHandlerType::Rename);
+    Ok(config)
+}
+
+/// Build a test backend using the same rooted path mapping as UNC storage.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-util"))]
+pub fn rooted_local_store_for_test(
+    root: &std::path::Path,
+    store_prefix: String,
+) -> Result<crate::storage::Storage> {
+    let local_file_system = LocalFileSystem::new_with_prefix(root)
+        .map_err(crate::storage::backend::object_store::from_error)?;
+    let mut store = crate::storage::Storage::local();
+    store.local_dir_operations = Some(Arc::new(FileSystemDirOperations {
+        local_file_system: local_file_system.clone(),
+    }));
+    store.inner =
+        crate::storage::backend::object_store::from_object_store(Arc::new(local_file_system));
+    store.direct_local_io = false;
+    store.mutation_backend = Some(MutationBackend::Local {
+        external_tag_coordination: false,
+    });
+    store.commit_handler_type = Some(CommitHandlerType::Rename);
+    store.store_prefix = store_prefix;
+    Ok(store)
 }
 
 #[cfg(windows)]
@@ -129,70 +208,25 @@ mod windows {
     }
 }
 
-impl FileStoreProvider {
-    pub(super) fn default_backend() -> BackendConfig {
-        Self::backend(
-            LocalFileSystem::new(),
-            None,
-            "file",
-            DEFAULT_LOCAL_BLOCK_SIZE,
-            false,
-        )
-    }
-
-    fn backend(
-        inner: LocalFileSystem,
-        local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
-        scheme: &str,
-        block_size: usize,
-        local_fsync: bool,
-    ) -> BackendConfig {
-        BackendConfig {
-            store_prefix: None,
-            backend: crate::storage::backend::object_store::from_object_store(Arc::new(inner)),
-            direct_local_io: local_dir_operations.is_none(),
-            local_io: if local_dir_operations.is_some() {
-                crate::storage::LocalIo::Backend
-            } else {
-                match scheme {
-                    "file-object-store" => crate::storage::LocalIo::Backend,
-                    "file+uring" => crate::storage::LocalIo::Uring,
-                    _ => crate::storage::LocalIo::Standard,
-                }
-            },
-            is_local: true,
-            // This scheme exercises cloud IO policies against a local backend.
-            is_remote: scheme == "file-object-store",
-            max_single_copy_size: None,
-            local_dir_operations,
-            local_fsync,
-            scheme: scheme.to_owned(),
-            block_size,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: false,
-            io_parallelism: DEFAULT_LOCAL_IO_PARALLELISM,
-            // Listed in full: reading a directory is one local walk whatever the page size,
-            // so there is no request for a page to be pushed into.
-        }
-    }
-}
-
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageProvider for FileStoreProvider {
-    fn is_local(&self) -> bool {
-        true
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Local,
+        ))
     }
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
-        let local_fsync = storage_options.local_fsync()?;
+        let local_fsync = storage_options.local_bool("local_fsync")?;
+        let external_tag_coordination =
+            storage_options.local_bool("local_tag_external_coordination")?;
 
         #[cfg(windows)]
         let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
             Some(unc_path) => {
-                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
-                    .map_err(from_error)?
-                    .with_fsync(local_fsync);
+                let inner =
+                    LocalFileSystem::new_with_prefix(unc_path.root)?.with_fsync(local_fsync);
                 let operations = FileSystemDirOperations {
                     local_file_system: inner.clone(),
                 };
@@ -206,15 +240,44 @@ impl StorageProvider for FileStoreProvider {
         #[cfg(not(windows))]
         let inner = LocalFileSystem::new().with_fsync(local_fsync);
         #[cfg(not(windows))]
-        let local_dir_operations = None;
+        let local_dir_operations: Option<Arc<dyn LocalDirOperations>> = None;
 
-        Ok(Self::backend(
-            inner,
-            local_dir_operations,
-            base_path.scheme(),
-            block_size,
-            local_fsync,
-        ))
+        let scheme = base_path.scheme().to_owned();
+        let local_io = match scheme.as_str() {
+            "file+uring" => LocalIo::Uring,
+            "file+direct" => LocalIo::DirectIo,
+            "file-object-store" => LocalIo::Backend,
+            _ => LocalIo::Direct,
+        };
+        let max_iop_size = if scheme == "file+direct" {
+            (*DEFAULT_MAX_IOP_SIZE).max(DIRECT_IO_MIN_IOP_SIZE)
+        } else {
+            *DEFAULT_MAX_IOP_SIZE
+        };
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(inner)),
+            scheme.clone(),
+        );
+        config.store_prefix =
+            Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.max_iop_size = max_iop_size;
+        config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
+        config.list_is_lexically_ordered = false;
+        config.direct_local_io = local_dir_operations.is_none();
+        config.local_dir_operations = local_dir_operations;
+        config.local_fsync = local_fsync;
+        config.local_io = local_io;
+        config.is_local = scheme != "file-object-store";
+        config.is_remote = scheme == "file-object-store";
+        config.prefers_lite_scheduler = false;
+        config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
+        config.mutation_backend = Some(MutationBackend::Local {
+            external_tag_coordination,
+        });
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -228,9 +291,7 @@ impl StorageProvider for FileStoreProvider {
             return Ok(path);
         }
 
-        Path::from_url_path(url.path()).map_err(|e| {
-            Error::invalid_input(format!("Failed to parse path '{}': {}", url.path(), e))
-        })
+        Path::from_url_path(url.path()).map_err(|e| Error::invalid_input_source(Box::new(e)))
     }
 
     fn calculate_storage_prefix(
@@ -252,35 +313,22 @@ mod tests {
     use std::fs::{create_dir_all, write};
     use std::path::Path as StdPath;
 
-    use crate::storage::{StorageOptionsAccessor, uri_to_url};
+    use crate::storage::{Storage, StorageOptionsAccessor, StorageRegistry, uri_to_url};
     use rstest::rstest;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
     use super::*;
-    use crate::storage::Storage;
-
-    #[rstest]
-    #[case::direct("file", false)]
-    #[case::backend("file-object-store", true)]
-    #[cfg_attr(target_os = "linux", case::uring("file+uring", false))]
-    #[tokio::test]
-    async fn test_local_cloud_policy(#[case] scheme: &str, #[case] cloud: bool) {
-        let (store, _) = Storage::from_uri(&format!("{scheme}:///tmp"))
-            .await
-            .unwrap();
-        assert!(store.is_local());
-        assert_eq!(store.is_cloud(), cloud);
-    }
 
     #[rstest]
     #[case::direct("file")]
     #[case::storage("file-object-store")]
     #[tokio::test]
     async fn test_local_fsync_storage_option(#[case] scheme: &str) {
+        let registry = StorageRegistry::default();
         let url = Url::parse(&format!("{scheme}:///")).unwrap();
-        let default_store = crate::storage::StorageRegistry::default()
+        let default_store = registry
             .new_store(url.clone(), &StorageParams::default())
             .await
             .unwrap();
@@ -292,10 +340,7 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let store = crate::storage::StorageRegistry::default()
-            .new_store(url, &params)
-            .await
-            .unwrap();
+        let store = registry.new_store(url, &params).await.unwrap();
         assert!(store.local_fsync);
 
         let directory = tempdir().unwrap();
@@ -305,36 +350,51 @@ mod tests {
         assert_eq!(std::fs::read(file_path).unwrap(), b"data");
     }
 
+    #[rstest]
+    #[case::durability("local_fsync")]
+    #[case::tag_coordination("local_tag_external_coordination")]
     #[tokio::test]
-    async fn test_invalid_local_fsync_storage_option() {
+    async fn test_invalid_local_boolean_storage_option(#[case] option: &str) {
         let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([("local_fsync".to_owned(), "sometimes".to_owned())]),
+                HashMap::from([(option.to_owned(), "sometimes".to_owned())]),
             ))),
             ..Default::default()
         };
-        let error = crate::storage::StorageRegistry::default()
-            .new_store(Url::parse("file:///").unwrap(), &params)
+        let error = FileStoreProvider
+            .new_backend(Url::parse("file:///").unwrap(), &params)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
-        assert!(error.to_string().contains("local_fsync"), "{error}");
+        assert!(error.to_string().contains(option), "{error}");
         assert!(error.to_string().contains("sometimes"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[rstest]
+    #[case::direct("file")]
+    #[case::storage("file-object-store")]
+    #[tokio::test]
+    async fn test_external_tag_coordination_preserves_local_paths(#[case] scheme: &str) {
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([("local_tag_external_coordination".into(), "true".into())]),
+            ))),
+            ..Default::default()
+        };
+        let store = StorageRegistry::default()
+            .new_store(Url::parse(&format!("{scheme}:///")).unwrap(), &params)
+            .await
+            .unwrap();
+        assert!(store.has_absolute_local_mapping());
+        assert_eq!(store.has_direct_local_paths(), scheme == "file");
+        let dir = tempdir().unwrap();
+        let missing = Path::from_absolute_path(dir.path().join("absent")).unwrap();
+        assert!(store.open_local_mutation(&missing).await.unwrap().is_none());
+    }
+
     fn rooted_local_store(root: &StdPath) -> Storage {
-        let inner = LocalFileSystem::new_with_prefix(root).unwrap();
-        let local_dir_operations = Arc::new(FileSystemDirOperations {
-            local_file_system: inner.clone(),
-        });
-        let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(Arc::new(inner)),
-            "file",
-        );
-        config.local_dir_operations = Some(local_dir_operations);
-        config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
-        crate::utils::testing::TestStorageProvider(config)
-            .build(Url::parse("file:///").unwrap(), &StorageParams::default())
+        rooted_local_store_for_test(root, "file$rooted-test".to_owned()).unwrap()
     }
 
     #[tokio::test]
@@ -404,6 +464,13 @@ mod tests {
         #[cfg(unix)]
         {
             symlink(&dataset, root.join("alias")).unwrap();
+            assert_eq!(
+                store
+                    .resolve_local_reference(&Path::from("alias/missing/empty.blob"))
+                    .await
+                    .unwrap(),
+                Some(canonical.join("missing/empty.blob"))
+            );
             assert_eq!(
                 store
                     .canonicalize_local_path(&Path::from("alias"))
@@ -483,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_storage_prefix_for_file_storage() {
+    fn test_calculate_storage_prefix_for_file_object_store() {
         let provider = FileStoreProvider;
         assert_eq!(
             "file-object-store",
@@ -544,5 +611,46 @@ mod tests {
         let storage_url =
             Url::parse("file-object-store://server/My%20Share/data/my-dataset.lance").unwrap();
         assert!(windows::extract_unc_path(&storage_url).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_file_new_backend_preserves_scheme_policies() {
+        let provider = FileStoreProvider;
+        let params = StorageParams::default();
+
+        let file = provider
+            .new_backend(Url::parse("file:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(file.local_io, LocalIo::Direct);
+        assert!(file.is_local);
+        assert!(!file.is_remote);
+        assert!(!file.prefers_lite_scheduler);
+
+        let uring = provider
+            .new_backend(Url::parse("file+uring:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(uring.local_io, LocalIo::Uring);
+        assert!(uring.is_local);
+        assert!(!uring.is_remote);
+        assert!(!uring.prefers_lite_scheduler);
+
+        let direct = provider
+            .new_backend(Url::parse("file+direct:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(direct.local_io, LocalIo::DirectIo);
+        assert!(direct.is_local);
+        assert!(!direct.is_remote);
+        assert!(direct.max_iop_size >= DIRECT_IO_MIN_IOP_SIZE);
+
+        let storage_scheme = provider
+            .new_backend(Url::parse("file-object-store:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(storage_scheme.local_io, LocalIo::Backend);
+        assert!(!storage_scheme.is_local);
+        assert!(storage_scheme.is_remote);
     }
 }

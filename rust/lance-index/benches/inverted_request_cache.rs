@@ -13,7 +13,6 @@ use std::{
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::{FutureExt, future::try_join_all};
 use lance_core::cache::LanceCache;
-use lance_core::storage::path::Path;
 use lance_core::utils::address::RowAddress;
 use lance_index::Index;
 use lance_index::scalar::inverted::{
@@ -24,18 +23,15 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, registry::ScalarIndexPlugin};
-use lance_io::storage::{BackendWrapper, Storage};
+use lance_io::storage::Storage;
+use lance_io::storage::{BackendWrapper, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 #[derive(Debug)]
 struct RequestWrapper;
 
 impl BackendWrapper for RequestWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn lance_io::storage::StorageBackend>,
-    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ProxyBackend::new(
             original,
             Arc::new(Mutex::new(ProxyBackendPolicy::new())),

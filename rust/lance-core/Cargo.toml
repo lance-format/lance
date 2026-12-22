@@ -12,6 +12,8 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+percent-encoding.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-data.workspace = true
@@ -30,8 +32,6 @@ moka.workspace = true
 metrics = { workspace = true, optional = true }
 quick_cache = "0.6"
 num_cpus = "1.0"
-percent-encoding.workspace = true
-thiserror.workspace = true
 pin-project.workspace = true
 prost.workspace = true
 rand.workspace = true
@@ -44,6 +44,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 twox-hash.workspace = true
 url.workspace = true
+uuid.workspace = true
 log.workspace = true
 
 [dev-dependencies]
@@ -52,6 +53,8 @@ proptest.workspace = true
 metrics-util.workspace = true
 rstest.workspace = true
 tokio-stream.workspace = true
+tracing-mock.workspace = true
+tracing = { workspace = true, features = ["log"] }
 
 [features]
 # Capture Rust backtraces in error types. When disabled (the default),

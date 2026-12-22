@@ -1,38 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::BackendConfig;
-use crate::storage::backend::object_store::from_error;
-use crate::storage::transport::Transport;
 use std::{
     collections::HashMap,
     str::FromStr,
     sync::{Arc, LazyLock},
-    time::Duration,
 };
 
+use object_store::ObjectStore as OSObjectStore;
+use object_store::list::PaginatedListStore;
 use opendal::{Operator, services::Azblob, services::Azdls};
 
-use object_store::{
-    RetryConfig,
-    azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder},
-};
+use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
 use url::Url;
 
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::transport::Transport;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions, StorageOptionsAccessor,
     StorageParams, StorageProvider,
     dynamic_credentials::build_dynamic_credential_provider,
     throttle::{
-        AimdThrottleState, cloud_http_connector, reject_http_client_wrapper_for_opendal,
-        shared_throttle_state, with_throttling,
+        AimdThrottleState, cloud_http_connector, reject_http_connector_for_opendal,
+        shared_throttle_state,
     },
 };
 use lance_core::error::{Error, Result};
 use lance_core::utils::parse::str_is_truthy;
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct AzureBlobStoreProvider;
@@ -99,7 +94,6 @@ impl AzureBlobStoreProvider {
         // Start with all storage options as the config map
         // OpenDAL will handle environment variables through its default credentials chain
         let mut config_map = Self::normalize_opendal_azure_options(&storage_options.0);
-        let max_retries = storage_options.client_max_retries();
 
         match base_path.scheme() {
             "az" => {
@@ -110,19 +104,16 @@ impl AzureBlobStoreProvider {
 
                 config_map.insert("container".to_string(), container);
 
+                // Object paths already start with the URL path, so it must not
+                // also be the OpenDAL root.
                 let prefix = base_path.path().trim_start_matches('/');
                 if !prefix.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", prefix));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
-                Operator::from_iter::<Azblob>(config_map)
-                    .map_err(|e| {
-                        Error::invalid_input(format!(
-                            "Failed to create Azure Blob operator: {:?}",
-                            e
-                        ))
-                    })
-                    .map(|operator| finish_opendal_operator(operator, max_retries))
+                Operator::from_iter::<Azblob>(config_map).map_err(|e| {
+                    Error::invalid_input(format!("Failed to create Azure Blob operator: {:?}", e))
+                })
             }
             "abfss" => {
                 let filesystem = base_path.username();
@@ -145,17 +136,15 @@ impl AzureBlobStoreProvider {
 
                 let root_path = base_path.path().trim_start_matches('/');
                 if !root_path.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", root_path));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
-                Operator::from_iter::<Azdls>(config_map)
-                    .map_err(|e| {
-                        Error::invalid_input(format!(
-                            "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
-                            e
-                        ))
-                    })
-                    .map(|operator| finish_opendal_operator(operator, max_retries))
+                Operator::from_iter::<Azdls>(config_map).map_err(|e| {
+                    Error::invalid_input(format!(
+                        "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
+                        e
+                    ))
+                })
             }
             _ => Err(Error::invalid_input(format!(
                 "Unsupported Azure scheme: {}",
@@ -168,9 +157,12 @@ impl AzureBlobStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<Arc<dyn crate::storage::StorageBackend>> {
+    ) -> Result<crate::storage::opendal_store::OpendalStore> {
         let operator = Self::build_opendal_operator(base_path, storage_options)?;
-        Ok(Arc::new(OpendalStore::new(operator)))
+        Ok(finish_opendal_store(
+            operator,
+            storage_options.client_max_retries(),
+        ))
     }
 
     async fn build_microsoft_azure_store(
@@ -185,11 +177,7 @@ impl AzureBlobStoreProvider {
     ) -> Result<Arc<MicrosoftAzure>> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let mut builder = MicrosoftAzureBuilder::new()
             .with_url(base_path.as_ref())
@@ -212,7 +200,9 @@ impl AzureBlobStoreProvider {
             transport,
         ));
 
-        Ok(Arc::new(builder.build().map_err(from_error)?))
+        Ok(Arc::new(builder.build().map_err(|error| {
+            Error::invalid_input_source(Box::new(error))
+        })?))
     }
 
     fn calculate_storage_prefix_with_env(
@@ -252,9 +242,18 @@ impl AzureBlobStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageProvider for AzureBlobStoreProvider {
-    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Azure,
+        ))
+    }
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &StorageParams,
+    ) -> Result<super::BackendConfig> {
         let scheme = base_path.scheme().to_string();
         if scheme != "az" && scheme != "abfss" {
             return Err(Error::invalid_input(format!(
@@ -275,18 +274,23 @@ impl StorageProvider for AzureBlobStoreProvider {
             .unwrap_or(false);
 
         let accessor = params.get_accessor();
-
-        // Keyed like the registry cache so per-dataset stores share the bucket's budget.
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
-        let throttle_state = shared_throttle_state(&store_prefix, params)?;
+        let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let inner = if use_opendal {
-            reject_http_client_wrapper_for_opendal(params)?;
-            // OpenDAL Azure intentionally uses static/environment-backed configuration only.
-            // Namespace-vended dynamic credentials are supported on the native object_store path.
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            self.build_opendal_azure_store(&base_path, &storage_options)
-                .await?
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
+            let store = self
+                .build_opendal_azure_store(&base_path, &storage_options)
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, Some(dir))
         } else {
             let store = self
                 .build_microsoft_azure_store(
@@ -297,29 +301,36 @@ impl StorageProvider for AzureBlobStoreProvider {
                     Transport::new(params.http_client_wrapper.as_ref()),
                 )
                 .await?;
-            crate::storage::backend::object_store::from_object_store_with_pagination(
-                store.clone(),
-                store,
-            )
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                store.clone() as Arc<dyn OSObjectStore>,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            (backend, None)
         };
-        let inner = with_throttling(throttle_state, !use_opendal, inner);
 
-        Ok(BackendConfig {
-            store_prefix: None,
-            backend: inner,
-            local_dir_operations: None,
-            local_fsync: false,
-            direct_local_io: false,
-            local_io: crate::storage::LocalIo::Backend,
-            is_local: false,
-            is_remote: true,
-            max_single_copy_size: None,
-            scheme,
-            block_size,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: true,
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
-        })
+        let directory_backend = directory_backend.map(|dir| {
+            crate::storage::throttle::with_backend_throttling(throttle_state.clone(), false, dir)
+        });
+        let backend = crate::storage::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config = super::BackendConfig::new(backend, scheme);
+        backend_config.directory_backend = directory_backend;
+        backend_config.store_prefix = Some(store_prefix);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.list_is_lexically_ordered = true;
+        backend_config.mutation_backend = (!use_opendal && params.http_client_wrapper.is_none())
+            .then_some(crate::storage::MutationBackend::SinglePutGeneration {
+                use_version_id: false,
+            });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
+        Ok(backend_config)
     }
 
     fn calculate_storage_prefix(
@@ -397,10 +408,48 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use crate::storage::test_utils::RecordingHttpClientWrapper;
+    use crate::storage::test_utils::RecordingConnector;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
-    use crate::storage::{StorageOptionsAccessor, StorageParams};
+    use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_opendal_azure_uses_dataset_path_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("use_opendal".to_string(), "true".to_string()),
+                    ("account_name".to_string(), "testaccount".to_string()),
+                    ("account_key".to_string(), "dGVzdA==".to_string()),
+                    ("endpoint".to_string(), server.uri()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
+            "az://container/prefix/table.lance",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.as_ref(), "prefix/table.lance");
+        // The object is missing; only the key the request names matters.
+        let _ = store.exists(&base.join("probe")).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let path = request.url.path().to_string();
+            assert_eq!(path, "/container/prefix/table.lance/probe");
+        }
+    }
 
     #[rstest::rstest]
     #[case::canonical("azure_storage_account_name", "account_name")]
@@ -439,6 +488,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_use_opendal_flag() {
+        let provider = AzureBlobStoreProvider;
         let url = Url::parse("az://test-container/path").unwrap();
         let params_with_flag = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
@@ -458,12 +508,12 @@ mod tests {
             ..Default::default()
         };
 
-        let store = crate::storage::StorageRegistry::default()
-            .new_store(url.clone(), &params_with_flag)
+        let config = provider
+            .new_backend(url.clone(), &params_with_flag)
             .await
             .unwrap();
-        assert_eq!(store.scheme, "az");
-        let inner_desc = store.inner.to_string();
+        assert_eq!(config.scheme, "az");
+        let inner_desc = config.backend.to_string();
         assert!(
             inner_desc.contains("Opendal") && inner_desc.contains("azblob"),
             "az:// with use_opendal=true should use OpenDAL Azblob, got: {}",
@@ -618,10 +668,7 @@ mod tests {
         let url = Url::parse("abfss://myfs@myaccount.dfs.core.windows.net/path/to/dataset.lance")
             .unwrap();
         let path = provider.extract_path(&url).unwrap();
-        assert_eq!(
-            path,
-            lance_core::storage::path::Path::from("path/to/dataset.lance")
-        );
+        assert_eq!(path, crate::storage::Path::from("path/to/dataset.lance"));
     }
 
     #[test]
@@ -648,9 +695,7 @@ mod tests {
     async fn test_abfss_default_uses_microsoft_builder() {
         use crate::storage::StorageOptionsAccessor;
         let url = Url::parse("abfss://testfs@testaccount.dfs.core.windows.net/data").unwrap();
-        let transport = Arc::new(crate::storage::test_utils::RecordingHttpClientWrapper::default());
         let params = StorageParams {
-            http_client_wrapper: Some(transport.clone()),
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), "testaccount".to_string()),
@@ -660,7 +705,7 @@ mod tests {
             ..Default::default()
         };
 
-        let store = crate::storage::StorageRegistry::default()
+        let store = StorageRegistry::default()
             .new_store(url, &params)
             .await
             .unwrap();
@@ -673,67 +718,54 @@ mod tests {
             "abfss:// without use_opendal should use MicrosoftAzureBuilder, got: {}",
             inner_desc
         );
-        let error = store
-            .inner
-            .list_paginated(None, Default::default())
-            .await
-            .unwrap_err();
-        assert!(
-            !matches!(error, crate::storage::Error::NotSupported { .. }),
-            "{error}"
-        );
-        assert!(
-            transport
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|uri| uri.contains("comp=list"))
-        );
     }
 
     #[tokio::test]
     async fn test_a_blob_container_is_paged() {
         use crate::storage::StorageOptionsAccessor;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param("maxresults", "1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+                r#"<EnumerationResults><Blobs><Blob><Name>data/a</Name><Properties><Content-Length>1</Content-Length><Content-Type>application/octet-stream</Content-Type><Last-Modified>Tue, 05 Nov 2024 15:01:15 GMT</Last-Modified></Properties></Blob></Blobs><NextMarker>next-tok</NextMarker></EnumerationResults>"#,
+            ))
+            .mount(&server)
+            .await;
         let url = Url::parse("az://container@testaccount.blob.core.windows.net/data").unwrap();
-        let transport = Arc::new(crate::storage::test_utils::RecordingHttpClientWrapper::default());
         let params = StorageParams {
-            http_client_wrapper: Some(transport.clone()),
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), "testaccount".to_string()),
-                    ("account_key".to_string(), "dGVzdA==".to_string()),
+                    ("azure_skip_signature".to_string(), "true".to_string()),
+                    ("azure_storage_endpoint".to_string(), server.uri()),
+                    ("allow_http".to_string(), "true".to_string()),
                 ]),
             ))),
             ..Default::default()
         };
 
-        let store = crate::storage::StorageRegistry::default()
+        let store = StorageRegistry::default()
             .new_store(url, &params)
             .await
             .unwrap();
-        let error = store
+        let page = store
             .inner
-            .list_paginated(None, Default::default())
+            .list_paginated(
+                Some("data/"),
+                crate::storage::PaginatedListOptions {
+                    max_keys: Some(1),
+                    ..Default::default()
+                },
+            )
             .await
-            .unwrap_err();
-        assert!(
-            !matches!(error, crate::storage::Error::NotSupported { .. }),
-            "{error}"
-        );
-        assert!(
-            transport
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|uri| uri.contains("comp=list"))
-        );
+            .unwrap();
+        assert_eq!(page.page_token.as_deref(), Some("next-tok"));
     }
 
     #[tokio::test]
     async fn test_unsupported_scheme_rejected() {
         use crate::storage::StorageOptionsAccessor;
+        let provider = AzureBlobStoreProvider;
         let url = Url::parse("wasbs://container@myaccount.blob.core.windows.net/path").unwrap();
         let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
@@ -745,7 +777,7 @@ mod tests {
             ..Default::default()
         };
 
-        let err = AzureBlobStoreProvider
+        let err = provider
             .new_backend(url, &params)
             .await
             .expect_err("expected error for unsupported scheme");
@@ -756,33 +788,46 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::blob("az://container/path/dataset.lance", "az", "azblob")]
+    #[case::adls(
+        "abfss://testfs@testaccount.dfs.core.windows.net/path/dataset.lance",
+        "abfss",
+        "azdls"
+    )]
     #[tokio::test]
-    async fn test_abfss_with_opendal_uses_azdls() {
-        use crate::storage::StorageOptionsAccessor;
-        let url = Url::parse("abfss://testfs@testaccount.dfs.core.windows.net/data").unwrap();
+    async fn test_azure_uris_construct_opendal_store(
+        #[case] uri: &str,
+        #[case] expected_scheme: &str,
+        #[case] expected_backend: &str,
+    ) {
         let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("use_opendal".to_string(), "true".to_string()),
                     ("account_name".to_string(), "testaccount".to_string()),
                     ("account_key".to_string(), "dGVzdA==".to_string()),
+                    (
+                        "azure_endpoint".to_string(),
+                        "https://testaccount.blob.core.windows.net".to_string(),
+                    ),
                 ]),
             ))),
             ..Default::default()
         };
 
-        let store = crate::storage::StorageRegistry::default()
-            .new_store(url, &params)
-            .await
-            .unwrap();
-        assert_eq!(store.scheme, "abfss");
+        let (store, path) =
+            Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), uri, &params)
+                .await
+                .unwrap();
+        assert_eq!(store.scheme, expected_scheme);
+        assert_eq!(path.as_ref(), "path/dataset.lance");
         assert!(!store.is_local());
         assert!(store.is_cloud());
         let inner_desc = store.inner.to_string();
         assert!(
-            inner_desc.contains("Opendal") && inner_desc.contains("azdls"),
-            "abfss:// with use_opendal=true should use OpenDAL Azdls, got: {}",
-            inner_desc
+            inner_desc.contains("Opendal") && inner_desc.contains(expected_backend),
+            "{uri} with use_opendal=true should use {expected_backend}, got: {inner_desc}"
         );
     }
 
@@ -824,43 +869,143 @@ mod tests {
         assert!(!azblob_cap.rename, "Azblob should not support rename");
     }
 
+    #[rstest::rstest]
+    #[case::az_with_account_option(
+        "az://container/path/dataset.lance",
+        Some("account"),
+        "account.blob.core.windows.net/container",
+        "path/dataset.lance"
+    )]
+    #[case::az_with_blob_authority(
+        "az://container@account.blob.core.windows.net/path/dataset.lance",
+        None,
+        "account.blob.core.windows.net/container",
+        "path/dataset.lance"
+    )]
+    #[case::az_with_dfs_authority(
+        "az://container@account.dfs.core.windows.net/path/dataset.lance",
+        None,
+        "account.blob.core.windows.net/container",
+        "path/dataset.lance"
+    )]
+    #[case::abfss_with_account_option(
+        "abfss://filesystem/path/dataset.lance",
+        Some("account"),
+        "account.blob.core.windows.net/filesystem",
+        "path/dataset.lance"
+    )]
+    #[case::abfss_with_adls_authority(
+        "abfss://filesystem@account.dfs.core.windows.net/path/dataset.lance",
+        None,
+        "account.blob.core.windows.net/filesystem",
+        "path/dataset.lance"
+    )]
+    #[case::abfss_with_fabric_authority(
+        "abfss://workspace@onelake.dfs.fabric.microsoft.com/lakehouse.lakehouse/Files/dataset.lance",
+        None,
+        "onelake.blob.fabric.microsoft.com/workspace",
+        "lakehouse.lakehouse/Files/dataset.lance"
+    )]
+    #[case::abfss_with_fabric_guids(
+        concat!(
+            "abfss://11111111-1111-4111-8111-111111111111@onelake.dfs.fabric.microsoft.com/",
+            "22222222-2222-4222-8222-222222222222/Files/dataset.lance"
+        ),
+        None,
+        "onelake.blob.fabric.microsoft.com/11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222/Files/dataset.lance"
+    )]
     #[tokio::test]
-    async fn test_azure_store_opens_its_clients_with_the_given_http_client_wrapper() {
-        let wrapper = Arc::new(RecordingHttpClientWrapper::default());
+    async fn test_azure_store_opens_its_clients_with_the_given_http_connector(
+        #[case] uri: &str,
+        #[case] account_name: Option<&str>,
+        #[case] expected_authority_and_container: &str,
+        #[case] expected_path: &str,
+    ) {
+        let connector = Arc::new(RecordingConnector::default());
+        let mut options = HashMap::from([("azure_skip_signature".to_string(), "true".to_string())]);
+        if let Some(account_name) = account_name {
+            options.insert(
+                "azure_storage_account_name".to_string(),
+                account_name.to_string(),
+            );
+        }
         let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([
-                    (
-                        "azure_storage_account_name".to_string(),
-                        "account".to_string(),
-                    ),
-                    ("azure_skip_signature".to_string(), "true".to_string()),
-                ]),
+                options,
             ))),
-            http_client_wrapper: Some(wrapper.clone()),
+            http_client_wrapper: Some(connector.clone()),
             ..Default::default()
         };
 
-        let url = Url::parse("az://container/path").unwrap();
-        let store = crate::storage::StorageRegistry::default()
-            .new_store(url, &params)
-            .await
-            .unwrap();
-        let found = store
-            .inner
-            .get(&lance_core::storage::path::Path::from("path/file"))
-            .await;
-
+        let (store, path) =
+            Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), uri, &params)
+                .await
+                .unwrap();
+        assert_eq!(path.as_ref(), expected_path);
         assert!(
-            matches!(found, Err(crate::storage::Error::NotFound { .. })),
-            "{found:?}"
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
         );
-        assert!(wrapper.clients.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        let requests = wrapper.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(!store.exists(&path).await.unwrap());
+        assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(
+            connector.requests.lock().unwrap().as_slice(),
+            &[format!(
+                "https://{expected_authority_and_container}/{expected_path}"
+            )]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::abfs("abfs://filesystem@account.dfs.core.windows.net/dataset.lance", "abfs")]
+    #[case::adl("adl://container/dataset.lance", "adl")]
+    #[case::blob_https(
+        "https://account.blob.core.windows.net/container/dataset.lance",
+        "https"
+    )]
+    #[case::adls_https(
+        "https://account.dfs.core.windows.net/filesystem/dataset.lance",
+        "https"
+    )]
+    #[case::fabric_https(
+        "https://onelake.dfs.fabric.microsoft.com/workspace/lakehouse.lakehouse/Files/dataset.lance",
+        "https"
+    )]
+    #[tokio::test]
+    async fn test_azure_dataset_uri_rejects_unregistered_scheme(
+        #[case] uri: &str,
+        #[case] scheme: &str,
+    ) {
+        let error = Storage::from_uri(uri).await.unwrap_err();
         assert!(
-            requests[0].ends_with("/container/path/file"),
-            "{requests:?}"
+            matches!(error, crate::storage::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!(
+                "No object store provider found for scheme: '{scheme}'"
+            )),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_azure_dataset_uri_rejects_bare_account_authority() {
+        let uri = "az://container@account/dataset.lance";
+        let error = Storage::from_uri(uri).await.unwrap_err();
+        assert!(
+            matches!(error, crate::storage::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!(
+                "URL did not match any known pattern for scheme: {uri}"
+            )),
+            "{error}"
         );
     }
 }

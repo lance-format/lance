@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import copy
 import operator
+import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    Generator,
     Iterable,
     Iterator,
     List,
@@ -22,23 +25,25 @@ from typing import (
     cast,
 )
 
-import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
+from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
-from ..fragment import LanceFragment
+from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
     ScanStatistics,
+    _AggregateSplitPlan,
     _format_field_path,
     _parse_field_path,
     _Scanner,
     _serialize_row_addrs,
 )
-from ..query import FullTextQuery, MinHashQuery
-from ..types import _coerce_source, _WriteSource
+from ..query import FullTextQuery, MinHashQuery, TotalHits
+from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
 if TYPE_CHECKING:
@@ -50,6 +55,7 @@ if TYPE_CHECKING:
     QueryVectorLike = Union[
         pd.Series,
         pa.Array,
+        pa.ChunkedArray,
         pa.Scalar,
         np.ndarray,
         Iterable[Union[float, Iterable[float]]],
@@ -154,14 +160,41 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if value is None or key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments":
+            return tuple(value)
+        if (
+            key == "_fragment_slices"
+            and type(value) is list
+            and all(
+                type(span) is tuple
+                and len(span) == 3
+                and type(span[0]) is type(span[1]) is type(span[2]) is int
+                for span in value
+            )
+        ):
+            # The builder stores (fragment_id, row_offset, row_count) triples.
+            # Plain integer triples are immutable; only the outer list needs
+            # its own copy. Other field types keep the deepcopy fallback below.
+            return value.copy()
         try:
+            if key == "_nearest":
+                # Arrow's deepcopy copies the whole backing buffer of a slice.
+                # Give the snapshot its own copy of just the selected vectors.
+                memo = {}
+                for query in (value["q"], value["refine_q"]):
+                    if query is not None and id(query) not in memo:
+                        memo[id(query)] = pa.concat_arrays([query])
+                return copy.deepcopy(value, memo)
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -185,6 +218,36 @@ def _scanner_from_snapshot(
     return builder.to_scanner()
 
 
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
+    )
+
+
 def _is_null_blob_description(description: Any) -> bool:
     if description is None:
         return True
@@ -195,14 +258,22 @@ def _is_null_blob_description(description: Any) -> bool:
     return False
 
 
-def _descriptors_at_path(table: pa.Table, path: str) -> list[Optional[Dict[str, Any]]]:
+def _blob_null_mask(table: pa.Table, path: str) -> list[bool]:
     segments = _parse_field_path(path)
-    values = table.column(segments[0]).to_pylist()
+    column = table.column(segments[0])
+    # V2 descriptors use struct validity instead of a position/size sentinel.
+    if (
+        len(segments) == 1
+        and pa.types.is_struct(column.type)
+        and column.type.get_field_index("kind") >= 0
+    ):
+        return column.is_null().to_pylist()
 
+    values = column.to_pylist()
     for segment in segments[1:]:
         values = [value.get(segment) if value is not None else None for value in values]
 
-    return values
+    return [_is_null_blob_description(value) for value in values]
 
 
 def _replace_value_at_path(
@@ -254,11 +325,7 @@ def _fetch_blob_files_for_paths(
 ) -> dict[str, list[Optional[BlobFile]]]:
     blob_files: dict[str, list[Optional[BlobFile]]] = {}
     for path in blob_paths:
-        descriptors = _descriptors_at_path(table, path)
-
-        null_mask = [
-            _is_null_blob_description(descriptor) for descriptor in descriptors
-        ]
+        null_mask = _blob_null_mask(table, path)
 
         non_null_addresses = [
             row_addrs[index] for index, is_null in enumerate(null_mask) if not is_null
@@ -285,7 +352,7 @@ def _fetch_blob_files_for_paths(
 def _place_blob_files(
     dataframe: "pd.DataFrame",
     blob_files: dict[str, list[Optional[BlobFile]]],
-    schema: pa.Schema,
+    column_names: list[str],
 ) -> None:
     top_level: dict[str, list[Optional[BlobFile]]] = {}
     nested: dict[str, list[Optional[BlobFile]]] = {}
@@ -296,9 +363,9 @@ def _place_blob_files(
         else:
             nested[path] = values
 
-    for index, field in enumerate(schema):
-        if field.name in top_level:
-            dataframe.insert(index, field.name, top_level[field.name])
+    for index, name in enumerate(column_names):
+        if name in top_level:
+            dataframe.insert(index, name, top_level[name])
 
     for path, values in nested.items():
         _replace_in_struct_column(dataframe, path, values)
@@ -378,6 +445,94 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+    """Return the type to bind a column of type *t* as when PyArrow would
+    otherwise cast the column to compare it with a literal.
+
+    The result holds every value of *t*, except for ``uint64`` values above the
+    ``int64`` range. That only limits which literals PyArrow accepts, because
+    Lance evaluates the filter with the stored column types.
+    """
+    if pa.types.is_integer(t):
+        return pa.int64()
+    if pa.types.is_float32(t):
+        return pa.float64()
+    if pa.types.is_fixed_size_binary(t):
+        return pa.binary()
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+    return t
+
+
+# Substrait functions that return the same result when a column operand is bound
+# as a wider type that holds the same values.
+_WIDENING_SAFE_FUNCTIONS = frozenset(
+    {
+        "and",
+        "equal",
+        "gt",
+        "gte",
+        "is_nan",
+        "is_not_null",
+        "is_null",
+        "lt",
+        "lte",
+        "not",
+        "not_equal",
+        "or",
+    }
+)
+
+
+def _substrait_functions(message: bytes) -> set[str]:
+    """Return the names of the functions a Substrait ``ExtendedExpression`` uses.
+
+    PyArrow does not expose the functions of an expression, and Lance does not
+    depend on the Substrait protobuf classes, so read the declarations directly.
+    """
+    # ExtendedExpression.extensions -> SimpleExtensionDeclaration
+    # .extension_function -> ExtensionFunction.name
+    messages = [message]
+    for field_number in (2, 3, 3):
+        messages = [
+            value
+            for message in messages
+            for number, value in _protobuf_bytes_fields(message)
+            if number == field_number
+        ]
+    # A name may carry a signature, as in "add:fp32_fp32".
+    return {name.decode().split(":")[0] for name in messages}
+
+
+def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
+    """Yield the number and content of each length-delimited protobuf field."""
+    position = 0
+
+    def varint() -> int:
+        nonlocal position
+        value = shift = 0
+        while True:
+            byte = message[position]
+            position += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    while position < len(message):
+        tag = varint()
+        wire_type = tag & 7
+        if wire_type == 0:
+            varint()
+        elif wire_type == 2:
+            size = varint()
+            yield tag >> 3, message[position : position + size]
+            position += size
+        else:
+            position += 8 if wire_type == 1 else 4
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -395,7 +550,28 @@ def _serialize_expression(
             for i, field in enumerate(schema)
         ]
     )
-    serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    try:
+        serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    except pa.ArrowInvalid as err:
+        # Comparing a column with a literal of a wider type, such as a uint8
+        # column with a Python int, makes PyArrow cast the column, and its
+        # Substrait serializer rejects that cast. Bind such columns as the wider
+        # type so no cast is needed.
+        wide_schema = pa.schema(
+            [
+                field.with_type(_widen_for_substrait(field.type))
+                for field in scalar_schema
+            ]
+        )
+        try:
+            serialized = serialize_expressions([expression], ["my_filter"], wide_schema)
+        except pa.ArrowInvalid:
+            raise err
+        # Wider columns do not change what a comparison returns, but they do
+        # change the result of arithmetic: PyArrow would widen the other operand
+        # of `float32 + float32` as well.
+        if not _substrait_functions(bytes(serialized)) <= _WIDENING_SAFE_FUNCTIONS:
+            raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:
@@ -418,12 +594,115 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     return _serialize_row_addrs(list(addrs))
 
 
-def _coerce_query_vector(query: QueryVectorLike) -> tuple[pa.Array, int]:
-    # if the query is a multivector, convert it to pa.ListArray
-    if hasattr(query, "__getitem__") and isinstance(
-        query[0], (list, tuple, np.ndarray, pa.Array)
+def _coerce_query_vector(
+    query: QueryVectorLike, *, target_element_type: Optional[pa.DataType] = None
+) -> tuple[pa.Array, int]:
+    if isinstance(query, pa.ChunkedArray):
+        query = query.combine_chunks()
+    if isinstance(query, pa.FixedShapeTensorArray) and len(query.type.shape) == 1:
+        query = query.storage
+
+    # Int8 vector columns only accept Int8 queries. Their values are cast to Int8
+    # from the input's own precision, so that a safe cast rejects a fractional or
+    # out-of-range value that rounding to Float32 would hide.
+    is_int8_target = target_element_type is not None and pa.types.is_int8(
+        target_element_type
+    )
+
+    # Keep doubles for Float64 columns: a Float32 query is accepted by the
+    # scanner but widening it again cannot recover the original coordinates.
+    is_float64_target = target_element_type is not None and pa.types.is_float64(
+        target_element_type
+    )
+    query_float_type = pa.float64() if is_float64_target else pa.float32()
+
+    if isinstance(query, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
+        value_type = query.type.value_type
+        if not (
+            pa.types.is_floating(value_type)
+            or pa.types.is_integer(value_type)
+            or pa.types.is_null(value_type)
+        ):
+            raise TypeError(f"Query vectors must contain numbers, got {value_type}")
+        value_field = query.type.value_field
+        if value_type != target_element_type:
+            value_field = value_field.with_type(
+                target_element_type if is_int8_target else pa.float32()
+            )
+        if isinstance(query, pa.FixedSizeListArray):
+            dim = query.type.list_size
+            if value_type == value_field.type:
+                return query, dim
+            # The child array includes values outside the query slice.
+            values = query.values.slice(query.offset * dim, len(query) * dim)
+            values = values.cast(value_field.type)
+            null_count = query.null_count
+            validity = query.is_valid().buffers()[1] if null_count else None
+            result = pa.Array.from_buffers(
+                pa.list_(value_field, dim),
+                len(query),
+                [validity],
+                null_count=null_count,
+                children=[values],
+            )
+            return result, dim
+        dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
+        query_type = (
+            pa.large_list(value_field)
+            if isinstance(query, pa.LargeListArray)
+            else pa.list_(value_field)
+        )
+        return query.cast(query_type), dim
+
+    # Convert nested Python inputs to a ListArray.
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
+        if (
+            type(query) is list
+            and not is_int8_target
+            and dim > 0
+            and all(type(row) is list and len(row) == dim for row in query)
+        ):
+            # Build the list array directly instead of converting each row twice.
+            return pa.array(
+                query, type=pa.list_(query_float_type), from_pandas=True
+            ), dim
+        if (
+            _check_for_numpy(query)
+            and type(query) is np.ndarray
+            and query.ndim == 2
+            and (
+                query.dtype in (np.float16, np.float32)
+                or (query.dtype == np.float64 and query.flags.c_contiguous)
+            )
+            and not is_int8_target
+            and dim > 0
+            # The Arrow cast advances its int32 offset once past the last row.
+            and query.size + dim <= np.iinfo(np.int32).max
+        ):
+            if query.dtype == np.float64 and not is_float64_target:
+                # Narrow in Arrow like a single query. A NumPy cast can raise
+                # under strict error settings. Only flatten doubles without a copy.
+                values = pa.array(
+                    query.reshape(-1), type=query_float_type, from_pandas=True
+                )
+            else:
+                # PyArrow 14 cannot widen float16. Copy even when the dtype is
+                # unchanged so later writes cannot change the query.
+                dtype = np.float64 if is_float64_target else np.float32
+                values = pa.array(
+                    query.astype(dtype, order="C").reshape(-1), from_pandas=True
+                )
+            vectors = pa.FixedSizeListArray.from_arrays(values, dim)
+            return vectors.cast(pa.list_(query_float_type)), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -431,21 +710,28 @@ def _coerce_query_vector(query: QueryVectorLike) -> tuple[pa.Array, int]:
                     "All query vectors must have the same length, "
                     f"but got {dim} and {len(q)}"
                 )
-            multivector_query.append(_coerce_query_vector(q)[0])
-        query = pa.array(multivector_query, type=pa.list_(pa.float32()))
+            multivector_query.append(
+                _coerce_query_vector(q, target_element_type=target_element_type)[0]
+            )
+        value_type = multivector_query[0].type if multivector_query else pa.float32()
+        query = pa.array(multivector_query, type=pa.list_(value_type))
         return (query, dim)
 
     if isinstance(query, pa.Scalar):
         if isinstance(query, pa.ExtensionScalar):
             # If it's an extension scalar then convert to storage
             query = query.value
-        if isinstance(query.type, pa.FixedSizeListType):
+        if isinstance(
+            query.type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+        ):
             query = query.values
-    elif isinstance(query, (list, tuple)) or (
-        _check_for_numpy(query) and isinstance(query, np.ndarray)
-    ):
+    elif isinstance(query, (list, tuple)):
+        query_type = None if is_int8_target else query_float_type
+        query = pa.array(query, type=query_type, from_pandas=True)
+    elif _check_for_numpy(query) and isinstance(query, np.ndarray):
         query = np.array(query).astype("float64")  # workaround for GH-608
-        query = pa.FloatingPointArray.from_pandas(query, type=pa.float32())
+        query_type = pa.float64() if is_int8_target else query_float_type
+        query = pa.FloatingPointArray.from_pandas(query, type=query_type)
     elif not isinstance(query, pa.Array):
         try:
             query = pa.array(query)
@@ -458,15 +744,38 @@ def _coerce_query_vector(query: QueryVectorLike) -> tuple[pa.Array, int]:
 
     # At this point `query` should be an arrow array
     if not isinstance(query, pa.FloatingPointArray):
-        if pa.types.is_integer(query.type):
-            query = query.cast(pa.float32())
-        else:
+        if not pa.types.is_integer(query.type):
             raise TypeError(
                 "query vector must be list-like or pa.FloatingPointArray "
                 f"but received {query.type}"
             )
+        if not is_int8_target:
+            query = query.cast(query_float_type)
+
+    if is_int8_target:
+        query = query.cast(target_element_type)
 
     return (query, len(query))
+
+
+def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> pa.Array:
+    """Cast a single query vector to the exact element type of a vector column.
+
+    ``ScannerBuilder.nearest`` queries get this cast in Rust. Vector search filters
+    reach the distance kernels as they are, and those reject any other type.
+    """
+    if query.type == element_type or pa.types.is_nested(query.type):
+        return query
+    if pa.types.is_float16(element_type):
+        # Older PyArrow versions cannot cast to float16.
+        values = query.to_numpy(zero_copy_only=False).astype(np.float16)
+        return pa.array(values, type=element_type)
+    if pa.types.is_uint8(element_type):
+        # ``nearest`` drops the fraction of a query on a UInt8 column.
+        return pc.trunc(query).cast(element_type)
+    if pa.types.is_floating(element_type):
+        return query.cast(element_type)
+    return query
 
 
 def _build_vector_search_query(
@@ -490,6 +799,8 @@ def _build_vector_search_query(
     refine_column: Optional[str] = None,
     refine_q: Optional[QueryVectorLike] = None,
     refine_metric: Optional[str] = None,
+    warp_imputation_rank: Optional[int] = None,
+    rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
 ) -> dict:
     """Configure nearest neighbor search.
 
@@ -499,9 +810,13 @@ def _build_vector_search_query(
         The name of the vector column to search.
     q: QueryVectorLike
         The query vector. For fixed-size vector columns, this may be a 2-D
-        array-like or list-shaped batch of query vectors. Batch queries return up to
-        ``k`` rows per query vector and include Int32 non-null ``query_index`` as
-        the first output column.
+        array-like or an Arrow list, large-list, or fixed-size-list array of query
+        vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
+        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        element type when it matches the search column and use Float32 otherwise.
+        Python lists and NumPy arrays retain double precision on Float64 columns.
+        Batch queries return up to ``k`` rows per query vector and include a
+        non-null Int32 ``query_index`` as the first output column.
         Flattened 1-D inputs whose length is a multiple of the vector dimension are
         rejected. Datasets with an existing ``query_index`` column cannot be used for
         batch search. When ``use_index`` is true and a vector index is available,
@@ -521,17 +836,23 @@ def _build_vector_search_query(
     refine_factor: int, optional
         The refine factor for the search.
     quantized_refine_factor: int, optional
-        For an IVF_RQ flat index, overfetch this many one-bit candidates per
-        requested result and rerank them using the most accurate stored RQ data.
-        Indexed candidates do not read their original vectors. Unindexed fragments
-        and stale overlay rows still use flat fallback and may read original vectors.
-        With ``distance_range``, selected partitions use Accurate RQ search directly
-        so the range applies before top-k truncation.
+        Use stored IVF_RQ or SQ8 data without reading indexed original vectors.
+        IVF_RQ overfetches this many one-bit candidates per result and reranks
+        with its most accurate stored RQ data. IVF_SQ uses its native eight-bit
+        scan directly. IVF_HNSW_SQ expands the graph candidate pool and reuses
+        graph search distances at the native eight-bit precision. Explicit ``ef``
+        must cover ``k * quantized_refine_factor * refine_factor`` (missing factors
+        are 1). Its default grows with that budget. The factor must be positive.
+        Bounds apply before truncation. Exact refinement remains optional and
+        reads original vectors, as do unindexed fragments and stale overlays.
+        Legacy indices, other quantizers and multivectors are unsupported.
     use_index: bool, default True
         Whether to use the index for the search.
     ef: int, optional
         Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-        floored at 256.
+        with a partition-size dependent floor, up to 256 for million-row graphs.
+        IVF_HNSW_SQ quantized refinement includes ``quantized_refine_factor``
+        in the candidate budget before applying the floor.
     query_parallelism: int, optional
         Maximum partition-search concurrency for a single vector query.
         The default is 0. Value 0 uses the automatic policy, which currently
@@ -546,7 +867,7 @@ def _build_vector_search_query(
         0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
         respectively. Intermediate budgets interpolate geometrically between
         these anchors. These empirical targets do not guarantee end-to-end
-        Recall@k. Hamming and larger k retain uncalibrated interpolation.
+        Recall@k. Larger k extrapolates the float-metric probe budgets.
         Later expansion to find enough candidates is unchanged. This is
         independent of approx_mode, ef and refinement, and is not a recall
         guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -573,21 +894,41 @@ def _build_vector_search_query(
         and ``distance_range`` use ``refine_metric``. With ``use_index=False``,
         coarse TopM still precedes refinement. Query filters are unsupported;
         scalar filters retain their usual prefilter/postfilter behavior.
+    warp_imputation_rank: int, optional
+        Most callers should leave it unset. Indexed multivector
+        (late-interaction) search uses `WARP <https://arxiv.org/abs/2501.17788>`_
+        when every index segment supports it (IVF_FLAT, IVF_PQ, IVF_SQ and IVF_RQ,
+        but not HNSW sub-indices or the legacy IVF_PQ format) and XTR otherwise,
+        which ignores this setting. WARP probes partitions per query token, 32 by
+        default, scores every token in them, and estimates the scores of the rest
+        from the centroids. ``nprobes``, ``minimum_nprobes``, ``maximum_nprobes``
+        and ``search_effort`` set the partitions as for IVF search, except that a
+        ``maximum_nprobes`` set alone is the count WARP probes, since it never
+        expands its search. More partitions trade latency for recall.
+
+        When none of a document's tokens is in the partitions a query token
+        probed, WARP cannot compute that token's similarity to the document, so it
+        imputes the similarity of roughly the ``warp_imputation_rank``-th most
+        similar token in the whole index, estimated from the centroids and
+        partition sizes; 0 imputes 0. The default follows the WARP reference
+        implementation: ``floor(sqrt(8 * N) / 1000) * 1000`` for ``N`` indexed
+        tokens in up to 65,536 partitions (so 0 below 125,000 tokens), and 50,000,
+        or 100,000 when ``k`` exceeds 100, beyond that. It is not a latency knob:
+        it reads no extra data. Larger values impute lower similarities, so
+        documents that only some query tokens observe rank lower.
+    rq_graph_scoring: {"multi_bit", "one_bit_rerank"}, default "multi_bit"
+        How an IVF_HNSW_RQ graph search scores the nodes it visits. Other index
+        types ignore this setting. ``multi_bit`` scores every visited node with
+        the full multi-bit RQ codes. ``one_bit_rerank`` walks the graph with
+        the 1-bit sign codes and rescores only the ``ef`` finalists with the
+        full codes, which is faster but can lower recall at a given ``ef``.
 
     Returns
     -------
     ScannerBuilder
         The scanner builder for method chaining.
     """
-    q, q_dim = _coerce_query_vector(q)
-    refine_args = (refine_column, refine_q, refine_metric)
-    if any(value is not None for value in refine_args):
-        if not all(value is not None for value in refine_args):
-            raise ValueError(
-                "refine_column, refine_q, and refine_metric must be provided together"
-            )
-        refine_q, _ = _coerce_query_vector(cast("QueryVectorLike", refine_q))
-
+    vector_type = None
     if dataset is not None:
         lance_field = dataset._ds.lance_schema.field_case_insensitive(column)
         if lance_field is None:
@@ -598,20 +939,37 @@ def _build_vector_search_query(
         if hasattr(column_type, "storage_type"):
             column_type = column_type.storage_type
         if pa.types.is_fixed_size_list(column_type):
-            dim = column_type.list_size
+            vector_type = column_type
         elif pa.types.is_list(column_type) and pa.types.is_fixed_size_list(
             column_type.value_type
         ):
-            dim = column_type.value_type.list_size
+            vector_type = column_type.value_type
         else:
             raise TypeError(
                 f"Query column {column} must be a vector. Got {column_field.type}."
             )
 
-        if q_dim != dim:
+    q, q_dim = _coerce_query_vector(
+        q,
+        target_element_type=vector_type.value_type if vector_type is not None else None,
+    )
+    refine_args = (refine_column, refine_q, refine_metric)
+    if any(value is not None for value in refine_args):
+        if not all(value is not None for value in refine_args):
             raise ValueError(
-                f"Query vector size {len(q)} does not match index column size {dim}"
+                "refine_column, refine_q, and refine_metric must be provided together"
             )
+        refine_q, _ = _coerce_query_vector(cast("QueryVectorLike", refine_q))
+
+    if (
+        vector_type is not None
+        and not pa.types.is_nested(q.type)
+        and q_dim != vector_type.list_size
+    ):
+        raise ValueError(
+            f"Query vector size {q_dim} does not match index column size "
+            f"{vector_type.list_size}"
+        )
 
     if k is not None and int(k) <= 0:
         raise ValueError(f"Nearest-K must be > 0 but got {k}")
@@ -670,12 +1028,42 @@ def _build_vector_search_query(
         "ef": ef,
         "query_parallelism": query_parallelism,
         "approx_mode": approx_mode,
+        "rq_graph_scoring": rq_graph_scoring,
         "search_effort": search_effort,
         "distance_range": distance_range,
+        "warp_imputation_rank": warp_imputation_rank,
         "refine_column": refine_column,
         "refine_q": refine_q,
         "refine_metric": refine_metric,
     }
+
+
+def _check_positive(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+
+
+def _check_non_negative(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
+def _slice_tuples(slices: Iterable[FragmentSlice]) -> list[tuple[int, int, int]]:
+    result = []
+    for s in slices:
+        if not isinstance(s, FragmentSlice):
+            raise TypeError(
+                f"fragment_slices must be an iterable of FragmentSlice. "
+                f"Got {type(s)} instead."
+            )
+        result.append((s.fragment_id, s.row_offset, s.row_count))
+    return result
+
+
+def _fragment_splits(
+    splits: list[list[tuple[int, int, int]]],
+) -> list[list[FragmentSlice]]:
+    return [[FragmentSlice(*s) for s in split] for split in splits]
 
 
 class ScannerBuilder:
@@ -701,7 +1089,8 @@ class ScannerBuilder:
         self._batch_readahead: Optional[int] = None
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
-        self._fragments = None
+        self._fragments: Optional[list[LanceFragment]] = None
+        self._fragment_slices: Optional[list[tuple[int, int, int]]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -709,19 +1098,46 @@ class ScannerBuilder:
         self._fast_search = False
         self._full_text_query = None
         self._use_scalar_index = None
+        self._scalar_index_policy = None
         self._ignored_scalar_indices = None
+        self._ordered_index = None
         self._include_deleted_rows = None
         self._scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None
         self._strict_batch_size = False
+        self._ordered_results = True
         self._orderings = None
         self._disable_scoring_autoprojection = False
         self._substrait_aggregate = None
 
     def apply_defaults(self, default_opts: Dict[str, Any]) -> ScannerBuilder:
         for key, value in default_opts.items():
+            if key == "fragments":
+                self.with_fragments(value)
+                continue
+            if key == "fragment_slices":
+                self.with_fragment_slices(value)
+                continue
+            if key == "index_segments":
+                self.with_index_segments(value)
+                continue
+            if key == "full_text_query":
+                # Match scanner(): None does not set a full-text query.
+                if value is None:
+                    continue
+                key = "full_text_search"
+            if key == "nearest" and isinstance(value, MinHashQuery):
+                self.minhash_search(value)
+                continue
             setter = getattr(self, key, None)
             if setter is None:
                 raise ValueError(f"Unknown option {key}")
+            if (
+                key == "filter"
+                and isinstance(value, dict)
+                and ("expr_filter" in value or "search_filter" in value)
+            ):
+                setter(value)
+                continue
             if isinstance(value, dict):
                 setter(**value)
             else:
@@ -734,6 +1150,7 @@ class ScannerBuilder:
         If a byte limit is also configured, both limits apply and the one
         reached first determines the batch size.
         """
+        _check_positive("batch_size", batch_size)
         self._batch_size = batch_size
         return self
 
@@ -748,6 +1165,7 @@ class ScannerBuilder:
         ``FileReaderOptions``.  A scanner-level setting takes precedence
         over the dataset-level default.
         """
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
         self._batch_size_bytes = batch_size_bytes
         return self
 
@@ -770,6 +1188,7 @@ class ScannerBuilder:
 
         This parameter is only used when reading v2 files
         """
+        _check_non_negative("io_buffer_size", io_buffer_size)
         self._io_buffer_size = io_buffer_size
         return self
 
@@ -835,35 +1254,50 @@ class ScannerBuilder:
     def filter(
         self,
         filter: Union[
-            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict
+            str, pa.compute.Expression, FullTextQuery, VectorSearchQuery, dict[str, Any]
         ],
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Add a filter to the scanner.
 
         :param filter: The filter to apply.  This can be a string, a pyarrow compute
             expression, a FullTextQuery, a VectorSearchQuery, or a dictionary.
+        :param index_name: Logical FTS index to use for a FullTextQuery filter.
+            A dictionary can supply this alongside ``search_filter``. The named
+            index must match every query field and its document granularity.
+            Omitting the name uses the default FTS index.
 
         :return: The scanner builder.
         """
+        if index_name is not None and not isinstance(filter, (FullTextQuery, dict)):
+            raise ValueError("index_name is only supported for a full-text filter")
         if isinstance(filter, FullTextQuery):
-            self._search_filter = PySearchFilter.from_full_text_query(filter.inner)
+            self._search_filter = PySearchFilter.from_full_text_query(
+                filter.inner, index_name=index_name
+            )
         elif isinstance(filter, VectorSearchQuery):
             self._search_filter = PySearchFilter.from_vector_search_query(
-                filter.inner()
+                filter._inner_for_dataset(self.ds)
             )
         elif isinstance(filter, str):
             self._filter = filter
         elif isinstance(filter, pa.compute.Expression):
             self._substrait_filter = _serialize_expression(filter, self.ds._ds.schema)
         else:
+            if index_name is not None and filter.get("index_name") is not None:
+                raise ValueError("index_name must be supplied only once")
+            index_name = filter.get("index_name", index_name)
+            search_filter = filter.get("search_filter")
+            if index_name is not None and not isinstance(search_filter, FullTextQuery):
+                raise ValueError("index_name is only supported for a full-text filter")
             expr_filter = filter.get("expr_filter")
             if expr_filter is not None:
                 self.filter(expr_filter)
 
-            search_filter = filter.get("search_filter")
             if search_filter is not None:
-                self.filter(search_filter)
+                self.filter(search_filter, index_name=index_name)
 
         return self
 
@@ -955,13 +1389,34 @@ class ScannerBuilder:
         self._use_scalar_index = use_scalar_index
         return self
 
+    def scalar_index_policy(self, policy: str) -> ScannerBuilder:
+        """Set the index coverage required for a filtered scan.
+
+        The default ``"auto"`` allows fallback scans. Use ``"require_full"`` to
+        fail planning with ``ValueError`` if any selected fragment needs a scan,
+        a filter recheck or replay of rows changed by an overlay. Reading the
+        matching rows can still be expensive.
+
+        This requires an ordinary V2 scan with scalar indices enabled. Searches,
+        ordering, pagination, row masks, fragment slices, deleted-row inclusion
+        and ``fast_search`` are incompatible with ``"require_full"``.
+
+        For example, ``builder.filter("id = 42").scalar_index_policy("require_full")``.
+        """
+        self._scalar_index_policy = policy
+        return self
+
     def ignored_scalar_indices(self, index_names: Iterable[str]) -> ScannerBuilder:
-        """Ignore named scalar indices from expression-filter planning.
+        """Ignore named scalar indices from expression-filter planning and ordered
+        reads.
 
         Other scalar indices remain eligible, and the original filter is still
         evaluated. Names that do not identify an available scalar index have no
         effect. This option is ignored when scalar indices are disabled with
         :meth:`use_scalar_index`.
+
+        An ignored index never serves an ordered read for :meth:`order_by`. See
+        :meth:`ordered_index`.
 
         Inverted index names are also honored for expression filters such as
         ``contains_tokens``, which fall back to evaluating the function without
@@ -980,6 +1435,28 @@ class ScannerBuilder:
         self._ignored_scalar_indices = index_names
         return self
 
+    def ordered_index(self, mode: str) -> ScannerBuilder:
+        """
+        Set whether a B-tree index may be read in key order to serve ``order_by``
+
+        With ``"auto"``, the default, a scan with a limit that orders by one column
+        with a B-tree index reads that index in key order and stops after
+        ``offset + limit`` live rows, instead of sorting every row.  This applies
+        when the scan has no filter or a filter that the same index answers
+        exactly.  An index named in :meth:`ignored_scalar_indices` never serves
+        the read.  ``"off"`` always sorts.  ``"required"`` plans as ``"auto"``
+        does, but when the scan cannot serve ``order_by`` from an index, it raises
+        ``ValueError`` instead of sorting.  The message says why, for example that
+        the scan has no limit.  Under ``"auto"`` and ``"off"``,
+        ``explain_plan(verbose=True)`` prints the same reason after the plan.
+        Under ``"required"``, ``explain_plan`` raises the same ``ValueError`` that
+        planning does.  A scan without ``order_by`` is not affected.
+        Names are case-insensitive, and the scanner rejects any other name with a
+        ``ValueError``.  Other uses of scalar indices are not affected.
+        """
+        self._ordered_index = mode
+        return self
+
     def with_fragments(
         self, fragments: Optional[Iterable[LanceFragment]]
     ) -> ScannerBuilder:
@@ -992,19 +1469,27 @@ class ScannerBuilder:
         :meth:`nearest` and :meth:`with_index_segments`.
         See :meth:`LanceDataset.scanner` for a mixed-search example.
         """
-        if fragments is not None:
-            inner_fragments = []
-            for f in fragments:
-                if isinstance(f, LanceFragment):
-                    inner_fragments.append(f._fragment)
-                else:
-                    raise TypeError(
-                        f"fragments must be an iterable of LanceFragment. "
-                        f"Got {type(f)} instead."
-                    )
-            fragments = inner_fragments
+        scope = None if fragments is None else list(fragments)
+        for fragment in scope or ():
+            if not isinstance(fragment, LanceFragment):
+                raise TypeError(
+                    f"fragments must be an iterable of LanceFragment. "
+                    f"Got {type(fragment)} instead."
+                )
+        self._fragments = scope
+        return self
 
-        self._fragments = fragments
+    def with_fragment_slices(
+        self, fragment_slices: Optional[Iterable[FragmentSlice]]
+    ) -> ScannerBuilder:
+        """Restrict the scan to physical row ranges, or clear them with None.
+
+        An empty iterable yields no rows. See ``fragment_slices`` in
+        :meth:`LanceDataset.scanner` for the semantics.
+        """
+        self._fragment_slices = (
+            None if fragment_slices is None else _slice_tuples(fragment_slices)
+        )
         return self
 
     def with_index_segments(
@@ -1048,6 +1533,8 @@ class ScannerBuilder:
         refine_column: Optional[str] = None,
         refine_q: Optional[QueryVectorLike] = None,
         refine_metric: Optional[str] = None,
+        warp_imputation_rank: Optional[int] = None,
+        rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
     ) -> ScannerBuilder:
         """Configure nearest neighbor search.
 
@@ -1071,7 +1558,9 @@ class ScannerBuilder:
             is used.
         ef: int, optional
             Beam width for HNSW search. Defaults to ``1.5 * k * refine_factor``,
-            floored at 256.
+            with a partition-size dependent floor, up to 256 for million-row graphs.
+            IVF_HNSW_SQ quantized refinement includes ``quantized_refine_factor``
+            in the candidate budget before applying the floor.
         query_parallelism: int, optional
             Maximum partition-search concurrency for a single vector query.
             The default is 0. Value 0 uses the automatic policy, which
@@ -1087,7 +1576,7 @@ class ScannerBuilder:
             0.1, 0.25 and 0.5 target 80%, 90% and 95% mean partition-routing recall,
             respectively. Intermediate budgets interpolate geometrically between
             these anchors. These empirical targets do not guarantee end-to-end
-            Recall@k. Hamming and larger k retain uncalibrated interpolation.
+            Recall@k. Larger k extrapolates the float-metric probe budgets.
             Later expansion to find enough candidates is unchanged. This is
             independent of approx_mode, ef and refinement, and is not a recall
             guarantee. When supplied, effort ignores nprobes, including an explicit
@@ -1102,15 +1591,17 @@ class ScannerBuilder:
             ``normal`` uses the default balance, and ``accurate`` favors higher
             recall and may increase latency.
         quantized_refine_factor: int, optional
-            For an IVF_RQ flat index, overfetch this many one-bit candidates per
-            requested result and rerank them with the index's most accurate stored
-            RQ representation. Unlike ``refine_factor``, indexed candidates do not
-            read their original vectors. Unindexed fragments and stale overlay rows
-            still use flat fallback and may read original vectors. The two stages can
-            be combined; exact refinement remains the final stage and reads original
-            vectors for its candidates. With ``distance_range``, selected partitions
-            use Accurate RQ search directly so the range applies before top-k
-            truncation.
+            Use stored IVF_RQ or SQ8 data without reading indexed original vectors.
+            IVF_RQ overfetches one-bit candidates and reranks with its most accurate
+            stored representation. IVF_SQ uses its native eight-bit scan directly.
+            IVF_HNSW_SQ expands the graph candidate pool and reuses graph search
+            distances at the native eight-bit precision. Explicit ``ef`` must cover
+            ``k * quantized_refine_factor * refine_factor`` (missing factors are 1).
+            The default grows with that budget. The factor must be positive.
+            Bounds apply before truncation. Combining with ``refine_factor`` adds
+            final exact refinement and reads original vectors for its candidates.
+            Unindexed fragments and stale overlays also read original vectors.
+            Other quantizers, legacy indices and multivectors are unsupported.
         refine_column, refine_q, refine_metric: optional
             Supply all three to rerank ``k * refine_factor`` coarse candidates
             using another Float32 fixed-size vector column. ``refine_q`` must
@@ -1119,6 +1610,34 @@ class ScannerBuilder:
             and ``distance_range`` use ``refine_metric``. With ``use_index=False``,
             coarse TopM still precedes refinement. Query filters are unsupported;
             scalar filters retain their usual prefilter/postfilter behavior.
+        warp_imputation_rank: int, optional
+            Most callers should leave it unset. Indexed multivector
+            (late-interaction) search uses `WARP <https://arxiv.org/abs/2501.17788>`_
+            when every index segment supports it (IVF_FLAT, IVF_PQ, IVF_SQ and IVF_RQ,
+            but not HNSW sub-indices or the legacy IVF_PQ format) and XTR otherwise,
+            which ignores this setting. WARP probes partitions per query token, 32 by
+            default, scores every token in them, and estimates the scores of the rest
+            from the centroids. ``nprobes``, ``minimum_nprobes``, ``maximum_nprobes``
+            and ``search_effort`` set the partitions as for IVF search, except that a
+            ``maximum_nprobes`` set alone is the count WARP probes, since it never
+            expands its search. More partitions trade latency for recall.
+
+            When none of a document's tokens is in the partitions a query token
+            probed, WARP cannot compute that token's similarity to the document, so it
+            imputes the similarity of roughly the ``warp_imputation_rank``-th most
+            similar token in the whole index, estimated from the centroids and
+            partition sizes; 0 imputes 0. The default follows the WARP reference
+            implementation: ``floor(sqrt(8 * N) / 1000) * 1000`` for ``N`` indexed
+            tokens in up to 65,536 partitions (so 0 below 125,000 tokens), and 50,000,
+            or 100,000 when ``k`` exceeds 100, beyond that. It is not a latency knob:
+            it reads no extra data. Larger values impute lower similarities, so
+            documents that only some query tokens observe rank lower.
+        rq_graph_scoring: {"multi_bit", "one_bit_rerank"}, default "multi_bit"
+            How an IVF_HNSW_RQ graph search scores the nodes it visits. Other index
+            types ignore this setting. ``multi_bit`` scores every visited node with
+            the full multi-bit RQ codes. ``one_bit_rerank`` walks the graph with
+            the 1-bit sign codes and rescores only the ``ef`` finalists with the
+            full codes, which is faster but can lower recall at a given ``ef``.
 
         Examples
         --------
@@ -1151,9 +1670,11 @@ class ScannerBuilder:
             approx_mode=approx_mode,
             search_effort=search_effort,
             distance_range=distance_range,
+            warp_imputation_rank=warp_imputation_rank,
             refine_column=refine_column,
             refine_q=refine_q,
             refine_metric=refine_metric,
+            rq_graph_scoring=rq_graph_scoring,
         )
         return self
 
@@ -1191,6 +1712,8 @@ class ScannerBuilder:
         self,
         query: str | FullTextQuery,
         columns: Optional[List[str]] = None,
+        *,
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """
         Filter rows by full text searching. *Experimental API*,
@@ -1205,14 +1728,32 @@ class ScannerBuilder:
             If Query, the query object to search for,
             and the `columns` parameter will be ignored.
         columns : list of str, optional
-            The columns to search in. If None, search in all indexed columns.
+            The columns to search in. If None, search in all indexed columns,
+            or the named index's field when ``index_name`` is supplied.
+        index_name : str, optional
+            Select a logical FTS index. All query leaves must target its field
+            and use compatible document granularity. A missing or incompatible
+            name raises an error. For ordinary FTS retrieval, unindexed rows
+            use the selected index's analyzer unless ``fast_search`` is enabled.
+            When reranking vector candidates, FTS scans all candidates with
+            that analyzer regardless of FTS index coverage or ``fast_search``.
+            Omitting the name preserves default selection: the first compatible
+            index in snapshot metadata order, including indices with empty
+            coverage. Calling this method again replaces the query and name.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            builder.full_text_search("hello", index_name="text_raw")
         """
-        if isinstance(query, FullTextQuery):
+        if isinstance(query, FullTextQuery) and index_name is None:
             self._full_text_query = query.inner
         else:
             self._full_text_query = {
-                "query": query,
-                "columns": columns,
+                "query": query.inner if isinstance(query, FullTextQuery) else query,
+                "columns": None if isinstance(query, FullTextQuery) else columns,
+                "index_name": index_name,
             }
         return self
 
@@ -1269,19 +1810,31 @@ class ScannerBuilder:
         self._strict_batch_size = strict_batch_size
         return self
 
-    def order_by(self, orderings: Optional[list[ColumnOrdering]]) -> ScannerBuilder:
+    def order_by(
+        self, orderings: Optional[Iterable[ColumnOrdering | str]]
+    ) -> ScannerBuilder:
+        if isinstance(orderings, str):
+            raise TypeError(
+                "orderings must be a list of column names or ColumnOrdering"
+            )
+        normalized_orderings = None
         if orderings is not None:
-            inner_orderings = []
+            normalized_orderings = []
             for order in orderings:
-                if isinstance(order, ColumnOrdering):
-                    inner_orderings.append(order)
-                else:
+                if isinstance(order, str):
+                    order = ColumnOrdering(order)
+                if not isinstance(order, ColumnOrdering):
                     raise TypeError(
-                        f"orderings must be a list of ColumnOrdering. "
+                        f"orderings must contain column names or ColumnOrdering. "
                         f"Got {type(order)} instead."
                     )
-            orderings = inner_orderings
-        self._orderings = orderings
+                normalized_orderings.append(order)
+        self._orderings = normalized_orderings
+        return self
+
+    def ordered_results(self, ordered: bool) -> ScannerBuilder:
+        """Require score-ordered results for vector or full-text searches."""
+        self._ordered_results = ordered
         return self
 
     def disable_scoring_autoprojection(self, disable: bool = True) -> ScannerBuilder:
@@ -1306,7 +1859,14 @@ class ScannerBuilder:
         return self
 
     def to_scanner(self) -> LanceScanner:
-        scanner = self.ds._ds.scanner(
+        # Fragment tags and blob exports must use the same snapshot as the scan.
+        dataset = copy.copy(self.ds)
+        fragments = (
+            None
+            if self._fragments is None
+            else [fragment._fragment for fragment in self._fragments]
+        )
+        scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
             self._filter,
@@ -1321,7 +1881,7 @@ class ScannerBuilder:
             self._batch_readahead,
             self._fragment_readahead,
             self._scan_in_order,
-            self._fragments,
+            fragments,
             self._index_segments,
             self._with_row_id,
             self._with_row_address,
@@ -1342,8 +1902,105 @@ class ScannerBuilder:
             self._row_addr_allowlist,
             self._row_addr_blocklist,
             self._minhash_query,
+            self._ordered_results,
+            self._ordered_index,
+            self._fragment_slices,
+            self._scalar_index_policy,
         )
-        return LanceScanner(scanner, self.ds, _snapshot_scanner_builder(self))
+        return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
+
+
+class AggregateSplitPlan:
+    """Coordinator state created by :meth:`LanceScanner.plan_aggregate_splits`.
+
+    Keep this object in the coordinator process. Send workers the dataset URI
+    and version, the same scanner options and one entry from :attr:`splits`.
+    Workers and coordinator must use the same Lance build.
+
+    Examples
+    --------
+    For a scanner configured with ``substrait_aggregate``::
+
+        plan = scanner.plan_aggregate_splits(max_rows=100_000)
+        batches = (
+            batch
+            for split in plan.splits
+            for batch in scanner.execute_aggregate_split(split)
+        )
+        result = plan.merge(batches).read_all()
+    """
+
+    def __init__(self, plan: _AggregateSplitPlan):
+        if not isinstance(plan, _AggregateSplitPlan):
+            raise TypeError("Use LanceScanner.plan_aggregate_splits() to create a plan")
+        self._plan = plan
+
+    @property
+    def splits(self) -> list[list[FragmentSlice]]:
+        """Return a copy of the assignments, one list of slices per worker task."""
+        return _fragment_splits(self._plan.splits)
+
+    @property
+    def partial_schema(self) -> pa.Schema:
+        """Physical schema of worker batches, for example for Arrow IPC exchange."""
+        return self._plan.partial_schema
+
+    def merge(
+        self, partials: pa.RecordBatchReader | Iterable[pa.RecordBatch]
+    ) -> pa.RecordBatchReader:
+        """Stream partial batches into a single final aggregate.
+
+        Supply every batch from each successful split exactly once, in any
+        order. The caller handles retries. Matching schemas cannot detect
+        duplicate batches or a different query. Use ``plan.merge([])`` when
+        there are no splits, so a global count still produces zero.
+
+        Each call consumes a fresh input in the background. If you pass a
+        reader, the merge takes over reading and closing it. Do not reuse or
+        close it concurrently. Closing the result cancels the merge, but a
+        read in progress may still finish. Input errors can surface while
+        reading the result.
+        """
+        schema = self.partial_schema
+        fields = schema.remove_metadata()
+
+        def check_schema(actual: pa.Schema) -> None:
+            if not fields.equals(actual.remove_metadata(), check_metadata=True):
+                raise ValueError(
+                    f"aggregate split state schema mismatch: expected {schema}, "
+                    f"got {actual}"
+                )
+
+        if isinstance(partials, pa.RecordBatchReader):
+            check_schema(partials.schema)
+            source = partials
+        elif isinstance(partials, (pa.RecordBatch, pa.Table)):
+            raise TypeError(
+                "Expected a reader or an iterable of partial record batches, "
+                f"got {type(partials)}"
+            )
+        else:
+            source = nullcontext(partials)
+
+        def checked_batches() -> Iterator[Optional[pa.RecordBatch]]:
+            with source as batches:
+                yield None
+                for batch in batches:
+                    if not isinstance(batch, pa.RecordBatch):
+                        raise TypeError(
+                            f"Expected a partial RecordBatch, got {type(batch)}"
+                        )
+                    # An Arrow C stream exposes one schema for all batches.
+                    # Check each batch before export can hide a mismatched field.
+                    check_schema(batch.schema)
+                    yield batch
+
+        # Enter the reader context without fetching data. A generator closed
+        # before its first next() would never run the context manager's exit.
+        checked = checked_batches()
+        next(checked)
+        reader = pa.RecordBatchReader.from_batches(schema, checked)
+        return self._plan.merge(reader)
 
 
 class LanceScanner(pa.dataset.Scanner):
@@ -1365,6 +2022,97 @@ class LanceScanner(pa.dataset.Scanner):
 
     def to_reader(self) -> pa.RecordBatchReader:
         return self._scanner.to_pyarrow()
+
+    def to_table_with_total_hits(
+        self, *, up_to: int | None = None
+    ) -> tuple[pa.Table, TotalHits]:
+        """Read the table and the number of matches from the same scan snapshot.
+
+        The total counts visible rows before offset and limit, even when the
+        returned table is empty. With no cap the total is exact. For a positive
+        ``up_to``, reaching the cap returns its value and relation ``"gte"``;
+        smaller totals have relation ``"eq"``.
+
+        Supports scalar scans and simple row-level term or positive OR text
+        searches. Unsupported queries, including vector search, raise
+        ``NotImplementedError``. Like ``to_table()``, this materializes the
+        result rows in memory.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1, 2, 3]}), "memory://")
+        >>> scan = ds.scanner(filter="id >= 2", limit=1)
+        >>> page, hits = scan.to_table_with_total_hits()
+        >>> page.num_rows, hits.value, hits.relation
+        (1, 2, 'eq')
+        """
+        if up_to is not None:
+            if isinstance(up_to, bool):
+                raise TypeError("up_to must be a positive integer, not bool")
+            up_to = operator.index(up_to)
+            if not 0 < up_to < 2**64:
+                raise ValueError("up_to must be between 1 and 2**64 - 1")
+        reader, value, relation = self._scanner._read_with_total_hits(up_to)
+        return reader.read_all(), TotalHits(value, relation)
+
+    def to_page(
+        self, page_size: int, *, page_token: str | None = None
+    ) -> tuple[pa.Table, str | None]:
+        """Read one page from a deterministic scan of a Lance dataset.
+
+        Reuse this scanner or reopen the same dataset version and pass the
+        same scan options. A continuation token never changes the snapshot
+        the scanner reads. Rows follow the scanner's ordering, with physical
+        row address breaking ties in explicit ordering.
+
+        Parameters
+        ----------
+        page_size : int
+            Positive maximum row count for this page.
+        page_token : str, optional
+            Opaque continuation token from the preceding page. Omit it to
+            start at the beginning.
+
+        Returns
+        -------
+        table : pyarrow.Table
+            Rows in this page. An empty result keeps the projected schema.
+        next_page_token : str or None
+            Pass this token to the next call. None means there are no more rows.
+
+        Notes
+        -----
+        Cursor pagination cannot be combined with limit, offset, or search.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [2, 0, 1]}), "memory://")
+        >>> scan = ds.scanner(order_by=["id"])
+        >>> first, token = scan.to_page(2)
+        >>> first["id"].to_pylist()
+        [0, 1]
+        >>> last, token = scan.to_page(2, page_token=token)
+        >>> last["id"].to_pylist(), token
+        ([2], None)
+        """
+        if isinstance(page_size, bool):
+            raise TypeError("page_size must be an integer, not bool")
+        page_size = operator.index(page_size)
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        options = self._snapshot or {}
+        if any(
+            options.get(key) is not None for key in ("_nearest", "_full_text_query")
+        ):
+            raise NotImplementedError(
+                "to_page does not support vector or full-text search"
+            )
+        reader, next_token = self._scanner._read_page(page_size, page_token)
+        return reader.read_all(), next_token
 
     def to_batches(self) -> Iterator[RecordBatch]:
         yield from self.to_reader()
@@ -1421,12 +2169,39 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )
-        if non_blob_table.num_columns == 0:
+        non_blob_schema = non_blob_table.schema
+        if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
+            if not kwargs.get("ignore_metadata"):
+                # Restore only the row range so the blob column labels stay flat.
+                try:
+                    match non_blob_schema.pandas_metadata:
+                        case {"index_columns": [{"kind": "range"} as descriptor]}:
+                            index = pd.RangeIndex(
+                                descriptor["start"],
+                                descriptor["stop"],
+                                descriptor["step"],
+                                name=descriptor["name"],
+                            )
+                            if len(index) == table.num_rows:
+                                dataframe.index = index
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Blob handles remain readable if pandas cannot restore the range.
+                    pass
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
-        _place_blob_files(dataframe, blob_files, schema)
+        column_names = schema.names
+        if len(dataframe.columns) < len(non_blob_schema):
+            # Arrow moved stored index fields out of the DataFrame's data columns.
+            metadata = non_blob_schema.pandas_metadata or {}
+            index_fields = {
+                name
+                for name in metadata.get("index_columns", [])
+                if isinstance(name, str) and non_blob_schema.get_field_index(name) >= 0
+            }
+            column_names = [name for name in column_names if name not in index_fields]
+        _place_blob_files(dataframe, blob_files, column_names)
         return dataframe
 
     @property
@@ -1459,23 +2234,82 @@ class LanceScanner(pa.dataset.Scanner):
         """The schema with which batches will be read from fragments."""
         return self._ds.schema
 
-    def scan_batches(self):
-        """
-        Consume a Scanner in record batches with corresponding fragments.
+    def scan_batches(self) -> Generator[pa.dataset.TaggedRecordBatch, None, None]:
+        """Stream batches tagged with the fragments that supplied their rows.
+
+        A batch spanning several fragments is split into contiguous runs in
+        scan order. Close the iterator to release the reader if stopping early.
 
         Returns
         -------
         record_batches : iterator of TaggedRecordBatch
+
+        Raises
+        ------
+        ValueError
+            If an explicit fragment scope contains conflicting descriptors for
+            the same fragment ID or the dataset's default scope contains
+            duplicate fragment IDs.
+        NotImplementedError
+            If the scan produces aggregate rows without a source fragment.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"id": [1, 2]}), "memory://", max_rows_per_file=1
+        ... )
+        >>> [tagged.fragment.fragment_id for tagged in ds.scanner().scan_batches()]
+        [0, 1]
         """
-        lst = []
-        reader = self.to_reader()
-        while True:
-            batch = reader.read_next_batch()
-            if batch is None:
-                reader.close()
-                break
-            lst.append(batch)
-        return lst
+        fragments: dict[int, LanceFragment] = {}
+        for fragment in (self._snapshot or {}).get("_fragments") or ():
+            fragment_id = fragment.fragment_id
+            previous = fragments.setdefault(fragment_id, fragment)
+            if previous is not fragment and (
+                previous._ds.uri != fragment._ds.uri
+                or previous._ds.version != fragment._ds.version
+                or previous.metadata.to_json() != fragment.metadata.to_json()
+            ):
+                raise ValueError(
+                    f"scan_batches received conflicting fragment descriptors for ID "
+                    f"{fragment_id}"
+                )
+
+        scanner, fragment_id_column = self._scanner._with_fragment_id()
+        reader = scanner.to_pyarrow()
+        try:
+            fragment_id_index = reader.schema.get_field_index(fragment_id_column)
+            if fragment_id_index < 0:
+                raise RuntimeError("scan_batches expected a source fragment column")
+
+            for batch in reader:
+                runs = pc.run_end_encode(
+                    batch.column(fragment_id_index), run_end_type=pa.int64()
+                )
+                projected = batch.remove_column(fragment_id_index)
+                start = 0
+                for end, fragment_id in zip(
+                    runs.run_ends.to_pylist(), runs.values.to_pylist()
+                ):
+                    if fragment_id is None:
+                        raise RuntimeError(
+                            "scan_batches encountered a null fragment ID"
+                        )
+                    if fragment_id not in fragments:
+                        fragment = self._ds.get_fragment(fragment_id)
+                        if fragment is None:
+                            raise RuntimeError(
+                                f"scan_batches could not find fragment {fragment_id}"
+                            )
+                        fragments[fragment_id] = fragment
+                    yield pa.dataset.TaggedRecordBatch(
+                        projected.slice(start, end - start), fragments[fragment_id]
+                    )
+                    start = end
+        finally:
+            reader.close()
 
     def take(self, indices):
         """Select rows of data by their position in the scan results.
@@ -1499,44 +2333,56 @@ class LanceScanner(pa.dataset.Scanner):
         """
         if isinstance(indices, int):
             indices = [indices]
-        elif isinstance(indices, pa.Array):
-            # pyarrow Scanner.take() also accepts pa.Array; list() on one
-            # yields pyarrow Scalars, so normalize to python ints.
+        elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
+            # Iterating over Arrow indices yields Scalar objects.
             indices = indices.to_pylist()
-        indices = list(indices)
+        elif (
+            type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)
+            and indices.ndim == 1
+            and indices.dtype.kind in "iu"
+        ):
+            # Iterating the array would box every position as a NumPy scalar.
+            indices = indices.tolist()
+        elif isinstance(indices, getattr(sys.modules.get("numpy"), "integer", ())):
+            indices = [operator.index(indices)]
+        else:
+            indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if any(not isinstance(i, (int, np.integer)) or i < 0 for i in indices):
+        if any(
+            not (
+                isinstance(i, int)
+                or (_check_for_numpy(i) and isinstance(i, np.integer))
+            )
+            or i < 0
+            for i in indices
+        ):
             raise ValueError(f"indices must be non-negative integers, got {indices}")
 
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
-        max_index = max(indices)
-        sorted_unique = sorted(set(indices))
-        batches = []
-        matched = 0  # number of matching rows consumed so far
-        exhausted = False
-        for batch in self.to_batches():
-            batch_end = matched + batch.num_rows
-            positions = [i - matched for i in sorted_unique if matched <= i < batch_end]
-            if positions:
-                batches.append(batch.take(positions))
-            matched = batch_end
-            if matched > max_index:
-                exhausted = True
-                break
-        if not exhausted:
-            # The stream ended before covering max_index, so matched is the
+        sorted_unique = sorted({operator.index(i) for i in indices})
+        max_index = sorted_unique[-1]
+        # An index beyond the native integer range still needs the scan's row
+        # count for the bounds error. An empty native selection only counts rows.
+        positions = sorted_unique if max_index < 2**64 else []
+        batches, matched = self._scanner.take_sorted_positions(positions)
+        if max_index >= matched:
+            # The stream ended before covering the largest index, so matched is the
             # full row count of the scan output. (count_rows is unavailable
             # here anyway when the scanner has a limit/offset.)
             raise IndexError(
                 f"index {max_index} is out of bounds for a scan with {matched} rows"
             )
 
-        # Reaching here means max_index was covered by the scan, so at least
-        # one row was collected.
         table = pa.Table.from_batches(batches)
+        if table.num_columns == 0:
+            # Arrow take loses the row count without columns. After bounds
+            # checking, only the requested multiplicity and metadata matter.
+            return pa.table(
+                {"_": pa.nulls(len(indices))}, metadata=table.schema.metadata
+            ).select([])
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
         take_order = [row_lookup[i] for i in indices]
@@ -1555,7 +2401,17 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
-        return self.to_table()[:num_rows]
+        if type(self) is not LanceScanner:
+            # Subclasses can customize the table or reader used by head.
+            return self.to_table()[:num_rows]
+        if num_rows is None:
+            return self.to_table()
+        stop = operator.index(num_rows)
+        if stop < 0:
+            return self.to_table()[:stop]
+        if stop >= sys.maxsize:
+            return self.to_table()
+        return self._scanner.to_pyarrow(stop).read_all()
 
     def count_rows(self) -> int:
         """Count rows matching the scanner filter.
@@ -1566,6 +2422,152 @@ class LanceScanner(pa.dataset.Scanner):
 
         """
         return self._scanner.count_rows()
+
+    def plan_splits(
+        self,
+        max_rows: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        *,
+        indexed_max_fragments: Optional[int] = None,
+        unindexed_max_fragments: Optional[int] = None,
+        unindexed_max_rows: Optional[int] = None,
+        unindexed_max_bytes: Optional[int] = None,
+    ) -> list[list[FragmentSlice]]:
+        """Divide this scan into splits that workers can scan independently.
+
+        Consecutive fragments the filter cannot rule out share a split while
+        they fit the caps, and a larger fragment is cut into ranges of physical
+        rows. A worker scans a split with ``fragment_slices=split``, at the same
+        dataset version and with the same filter and columns as this scanner.
+
+        Set any keyword-only cap to group fragments by scalar index coverage.
+        A fragment counts as indexed if all indices selected for the scan
+        filter cover it. Fragments with overlays, unknown coverage or no
+        applicable index use the unindexed caps. Each change in coverage
+        starts a new split in manifest order.
+
+        The general caps ``max_rows`` and ``max_bytes`` apply to both groups.
+        All caps must be positive integers that fit in an unsigned 64-bit
+        integer. With no applicable cap, each nonempty fragment gets its own split.
+
+        Parameters
+        ----------
+        max_rows : int, optional
+            Most physical rows in a split, deleted rows included.
+        max_bytes : int, optional
+            Cap on each split's share, prorated by physical rows, of the
+            sizes of the base data files holding a column the scan projects
+            or filters on. The estimate excludes overlay files, deletion
+            files and separately stored Blob V2 payloads. Sizes come from
+            the manifest without file IO. A split holds at least one row,
+            so its estimate can exceed this cap.
+        indexed_max_fragments : int, optional
+            Maximum number of fragments per indexed split.
+        unindexed_max_fragments : int, optional
+            Maximum number of fragments per unindexed split.
+        unindexed_max_rows : int, optional
+            Physical row cap for unindexed splits. Cannot exceed ``max_rows``
+            when both are set.
+        unindexed_max_bytes : int, optional
+            Estimated byte cap for unindexed splits, with the same single-row
+            exception as ``max_bytes``. Cannot exceed ``max_bytes`` when both are set.
+
+        Returns
+        -------
+        splits : list of list of FragmentSlice
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"id": range(10)}), "memory://", max_rows_per_file=4
+        ... )
+        >>> splits = ds.scanner(filter="id > 2").plan_splits(max_rows=6)
+        >>> [[s.row_count for s in split] for split in splits]
+        [[4], [4, 2]]
+        >>> sum(
+        ...     ds.to_table(filter="id > 2", fragment_slices=split).num_rows
+        ...     for split in splits
+        ... )
+        7
+
+        Group indexed fragments and split newly appended data into smaller tasks.
+
+        >>> ds.create_scalar_index("id", "BTREE")
+        >>> ds = lance.write_dataset(pa.table({"id": [10, 11]}), ds, mode="append")
+        >>> splits = ds.scanner(filter="id > 2").plan_splits(
+        ...     indexed_max_fragments=3, unindexed_max_rows=1
+        ... )
+        >>> [[s.row_count for s in split] for split in splits]
+        [[4, 4, 2], [1], [1]]
+        """
+        return _fragment_splits(
+            self._scanner.plan_splits(
+                max_rows,
+                max_bytes,
+                indexed_max_fragments=indexed_max_fragments,
+                unindexed_max_fragments=unindexed_max_fragments,
+                unindexed_max_rows=unindexed_max_rows,
+                unindexed_max_bytes=unindexed_max_bytes,
+            )
+        )
+
+    def plan_aggregate_splits(
+        self,
+        max_rows: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        *,
+        indexed_max_fragments: Optional[int] = None,
+        unindexed_max_fragments: Optional[int] = None,
+        unindexed_max_rows: Optional[int] = None,
+        unindexed_max_bytes: Optional[int] = None,
+    ) -> AggregateSplitPlan:
+        """Plan a distributed aggregate with the caps of :meth:`plan_splits`.
+
+        Configure ``substrait_aggregate`` on :meth:`LanceDataset.scanner`.
+        Only the scan filter determines index coverage. Filters on individual
+        aggregates still contribute to the byte estimate, along with grouping,
+        argument and sort columns. The byte cap does not bound aggregate state.
+
+        For example, group indexed fragments and cap unindexed rows per split::
+
+            plan = scanner.plan_aggregate_splits(
+                indexed_max_fragments=100, unindexed_max_rows=50_000
+            )
+
+        See :class:`AggregateSplitPlan` for execution and merging.
+
+        Unsupported scans, including averages over negative-scale decimals,
+        raise ``NotImplementedError`` here. A single scan raises ``ValueError``
+        for those averages when opening the reader.
+        """
+        return AggregateSplitPlan(
+            self._scanner.plan_aggregate_splits(
+                max_rows,
+                max_bytes,
+                indexed_max_fragments=indexed_max_fragments,
+                unindexed_max_fragments=unindexed_max_fragments,
+                unindexed_max_rows=unindexed_max_rows,
+                unindexed_max_bytes=unindexed_max_bytes,
+            )
+        )
+
+    def execute_aggregate_split(
+        self, split: Iterable[FragmentSlice]
+    ) -> pa.RecordBatchReader:
+        """Open a reader of intermediate states for one aggregate split.
+
+        Pass one assignment, for example ``scanner.execute_aggregate_split(split)``,
+        on a scanner with the same dataset version and options as the planner.
+        Leave ``fragment_slices`` unset. An empty assignment selects no rows.
+        Send every batch to :meth:`AggregateSplitPlan.merge`.
+
+        Unsupported scans, including averages over negative-scale decimals,
+        raise ``NotImplementedError`` before iteration. The single-scan
+        :meth:`to_reader` raises ``ValueError`` for those averages.
+        """
+        return self._scanner.execute_aggregate_split(_slice_tuples(split))
 
     def explain_plan(self, verbose=False) -> str:
         """Return the execution plan for this scanner.
@@ -1631,10 +2633,18 @@ class VectorSearchQuery:
         query_parallelism: Optional[int] = None,
         approx_mode: Literal["fast", "normal", "accurate"] = "normal",
         search_effort: Optional[float] = None,
+        rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
     ):
-        self._inner = _build_vector_search_query(
-            column,
-            q,
+        if isinstance(q, Iterator):
+            # The coordinates are read more than once below.
+            q = list(q)
+        # The column's element type is only known once the query is used with a
+        # dataset. Until then also keep the coordinates in float64, which holds
+        # every value of the supported element types exactly.
+        exact_q, _ = _coerce_query_vector(q, target_element_type=pa.float64())
+        self._params: Dict[str, Any] = dict(
+            column=column,
+            q=exact_q,
             k=k,
             metric=metric,
             nprobes=nprobes,
@@ -1646,14 +2656,42 @@ class VectorSearchQuery:
             query_parallelism=query_parallelism,
             approx_mode=approx_mode,
             search_effort=search_effort,
+            rq_graph_scoring=rq_graph_scoring,
         )
+        self._inner = _build_vector_search_query(**{**self._params, "q": q})
 
     def inner(self):
         return self._inner
 
+    def _inner_for_dataset(self, dataset: LanceDataset) -> dict:
+        """Return the query with its vector in the column's element type."""
+        column = self._params["column"]
+        lance_field = dataset._ds.lance_schema.field_case_insensitive(column)
+        vector_type = lance_field.to_arrow().type if lance_field is not None else None
+        if hasattr(vector_type, "storage_type"):
+            vector_type = vector_type.storage_type
+        is_multivector = (
+            vector_type is not None
+            and pa.types.is_list(vector_type)
+            and pa.types.is_fixed_size_list(vector_type.value_type)
+        )
+        # A flat multivector query may hold several vectors, so the single-vector
+        # width check that comes with the dataset only applies to single-vector columns.
+        inner = _build_vector_search_query(
+            dataset=None if is_multivector else dataset, **self._params
+        )
+        if is_multivector:
+            vector_type = vector_type.value_type
+        inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
+        return inner
+
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
+    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+
+
+def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
     snapshot = data_obj._snapshot

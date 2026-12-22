@@ -390,50 +390,8 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn offset_precedes_metadata_policy_and_policy_errors_propagate() {
-        let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
-            object_store::memory::InMemory::new(),
-        ));
-        for name in ["a", "b", "c"] {
-            backend
-                .put(&name.into(), Bytes::from_static(b"value").into())
-                .await
-                .unwrap();
-        }
-        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
-        policy.lock().unwrap().set_obj_meta_policy(
-            "rewrite",
-            Arc::new(|_, mut meta| {
-                meta.location = Path::from(format!("0/{}", meta.location));
-                Ok(meta)
-            }),
-        );
-        let proxy = ProxyBackend::new(backend, policy.clone());
-        let objects = proxy
-            .list_with_offset(None, &"b".into())
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0].location, Path::from("0/c"));
-
-        policy.lock().unwrap().set_obj_meta_policy(
-            "rewrite",
-            Arc::new(|_, _| Err(lance_core::Error::invalid_input("rejected metadata"))),
-        );
-        for stream in [proxy.list(None), proxy.list_with_offset(None, &"b".into())] {
-            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
-            assert!(error.to_string().contains("rejected metadata"));
-        }
-    }
-}
-
-/// Supplies an already-created test backend through the production registry path.
+/// A test-only [`StorageProvider`](crate::storage::StorageProvider) returning a
+/// fixed [`BackendConfig`](crate::storage::BackendConfig).
 #[derive(Debug, Clone)]
 pub struct TestStorageProvider(pub crate::storage::BackendConfig);
 
@@ -481,5 +439,55 @@ impl TestStorageProvider {
             .expect("valid test storage configuration")
             .as_ref()
             .clone()
+    }
+}
+
+/// Construct a fresh in-memory [`StorageBackend`] for tests.
+pub fn memory_backend() -> Arc<dyn StorageBackend> {
+    crate::storage::backend::object_store::from_object_store(Arc::new(
+        object_store::memory::InMemory::new(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offset_precedes_metadata_policy_and_policy_errors_propagate() {
+        let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+            object_store::memory::InMemory::new(),
+        ));
+        for name in ["a", "b", "c"] {
+            backend
+                .put(&name.into(), Bytes::from_static(b"value").into())
+                .await
+                .unwrap();
+        }
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
+        policy.lock().unwrap().set_obj_meta_policy(
+            "rewrite",
+            Arc::new(|_, mut meta| {
+                meta.location = Path::from(format!("0/{}", meta.location));
+                Ok(meta)
+            }),
+        );
+        let proxy = ProxyBackend::new(backend, policy.clone());
+        let objects = proxy
+            .list_with_offset(None, &"b".into())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].location, Path::from("0/c"));
+
+        policy.lock().unwrap().set_obj_meta_policy(
+            "rewrite",
+            Arc::new(|_, _| Err(lance_core::Error::invalid_input("rejected metadata"))),
+        );
+        for stream in [proxy.list(None), proxy.list_with_offset(None, &"b".into())] {
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            assert!(error.to_string().contains("rejected metadata"));
+        }
     }
 }
