@@ -19,6 +19,12 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+};
+use lance_io::utils::testing::TestBackendWrapper;
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
@@ -40,11 +46,6 @@ use lance_table::transaction::action::{
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 #[cfg(feature = "metrics")]
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
@@ -91,10 +92,12 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
     let first = test_commit_table(4, 2).await;
     let second = test_commit_table(4, 2).await;
     assert_eq!(first.state.uri, second.state.uri);
-    assert!(!Arc::ptr_eq(
-        &first.state.object_store.inner,
-        &second.state.object_store.inner,
-    ));
+    assert!(
+        !first
+            .state
+            .object_store
+            .same_backend(&second.state.object_store)
+    );
     let create_index = async |table: Table, index: IndexMetadata| {
         CommitBuilder::new(Arc::new(table))
             .execute(Transaction::new(
@@ -266,7 +269,7 @@ impl CommitHandler for ConflictHandler {
         &self,
         base_path: &Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        object_store: &ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         if matches!(
             self.conflict,
@@ -425,7 +428,7 @@ fn assert_manifest_retries(recorder: &DebuggingRecorder, expected: Option<(&str,
 /// Model a lazy backend with two keys per listing request.
 #[derive(Debug)]
 struct PagedManifestStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     pages: Arc<AtomicU32>,
 }
 
@@ -436,13 +439,13 @@ impl Display for PagedManifestStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for PagedManifestStore {
+impl StorageBackend for PagedManifestStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -450,26 +453,30 @@ impl object_store::ObjectStore for PagedManifestStore {
         &self,
         location: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
 
-    async fn get_opts(
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
         &self,
         location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let pages = self.pages.clone();
         let is_manifest_listing = prefix.is_some_and(|path| path.filename() == Some("_versions"));
         self.inner
@@ -484,17 +491,37 @@ impl object_store::ObjectStore for PagedManifestStore {
             .boxed()
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -504,12 +531,7 @@ async fn v1_manifest_history() -> Table {
     table
         .state
         .object_store
-        .inner
-        .rename_opts(
-            &table.state.manifest_location.path,
-            &v1_path,
-            Default::default(),
-        )
+        .rename_if_not_exists(&table.state.manifest_location.path, &v1_path)
         .await
         .unwrap();
     table.state.manifest_location = table
@@ -540,10 +562,13 @@ async fn standalone_v1_commit_lists_history_once(
     let mut table = v1_manifest_history().await;
     let pages = Arc::new(AtomicU32::new(0));
     let store = Arc::make_mut(&mut table.state.object_store);
-    store.inner = Arc::new(PagedManifestStore {
-        inner: store.inner.clone(),
-        pages: pages.clone(),
-    });
+    let pages_for_wrapper = pages.clone();
+    store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+        Arc::new(PagedManifestStore {
+            inner,
+            pages: pages_for_wrapper.clone(),
+        })
+    }));
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
     let store = &table.state.object_store;
@@ -710,7 +735,6 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
     latest
         .state
         .object_store
-        .inner
         .delete(&ManifestNamingScheme::V2.manifest_path(&latest.state.base, 4))
         .await
         .unwrap();
@@ -735,8 +759,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
         !latest
             .state
             .object_store
-            .inner
-            .list(Some(&latest.state.base.clone().join("_versions")))
+            .list(Some(latest.state.base.clone().join("_versions")))
             .map_ok(|meta| ManifestLocation::try_from(meta).unwrap().naming_scheme)
             .try_any(|scheme| futures::future::ready(scheme == ManifestNamingScheme::V1))
             .await
@@ -1480,8 +1503,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     let landed: Vec<Path> = initial
         .state
         .object_store
-        .inner
-        .list(Some(&versions))
+        .list(Some(versions))
         .filter_map(|meta| async move {
             let meta = meta.ok()?;
             let filename = meta.location.filename()?;
@@ -1791,7 +1813,6 @@ async fn clustering_allocation_rejects_detached_commits(
     let files_before = read
         .state
         .object_store
-        .inner
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -1814,7 +1835,6 @@ async fn clustering_allocation_rejects_detached_commits(
     let files_after = read
         .state
         .object_store
-        .inner
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -2592,7 +2612,7 @@ async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
             &self,
             base_path: &Path,
             version: u64,
-            object_store: &dyn object_store::ObjectStore,
+            object_store: &ObjectStore,
         ) -> lance_core::Result<ManifestLocation> {
             ConditionalPutCommitHandler
                 .resolve_version_location(base_path, version, object_store)

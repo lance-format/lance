@@ -47,11 +47,11 @@ use lance_core::{
 use lance_derive::async_trait;
 use lance_index_utils::filter_keeps_nothing;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{
     NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowAddrTreeMapBuilder, RowSetOps,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -7191,22 +7191,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_wide_bitmap_merge_streams_remote_source() {
+        use lance_io::object_store::{
+            ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
+            providers::memory::MemoryStoreProvider,
+        };
+        use lance_io::storage::BackendConfig;
+        use lance_io::utils::testing::{DelayConfig, DelayedBackend};
+
         const KEYS: u64 = 65_537;
-        let throttle = Arc::new(object_store::throttle::ThrottledStore::new(
-            object_store::memory::InMemory::new(),
-            Default::default(),
-        ));
-        let remote = Arc::new(ObjectStore::new(
-            throttle.clone(),
-            "s3://bitmap-test/".parse().unwrap(),
-            Some(64 * 1024),
-            None,
-            false,
-            true,
-            64,
-            3,
-            None,
-        ));
+
+        #[derive(Debug)]
+        struct DelayedCloudMemoryProvider {
+            delayed: std::sync::Mutex<Option<Arc<DelayedBackend>>>,
+        }
+
+        #[async_trait]
+        impl ObjectStoreProvider for DelayedCloudMemoryProvider {
+            async fn new_backend(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> Result<BackendConfig> {
+                let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+                let delayed = Arc::new(DelayedBackend::new(config.backend, DelayConfig::default()));
+                *self.delayed.lock().unwrap() = Some(delayed.clone());
+                config.backend = delayed;
+                config.scheme = "s3".to_string();
+                config.is_local = false;
+                config.is_remote = true;
+                config.block_size = 64 * 1024;
+                config.io_parallelism = 64;
+                config.list_is_lexically_ordered = true;
+                Ok(config)
+            }
+        }
+
+        let provider = Arc::new(DelayedCloudMemoryProvider {
+            delayed: std::sync::Mutex::new(None),
+        });
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("s3", provider.clone());
+        let (remote, _) = ObjectStore::from_uri_and_params(
+            registry,
+            "s3://bitmap-test/",
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let throttle = provider.delayed.lock().unwrap().clone().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let store = LanceIndexStore::new(remote.clone(), Path::from("remote"), cache.clone());
         let stream = utf8_value_stream((0..KEYS).map(|i| Some(format!("k-{i:06}"))), 0..KEYS);

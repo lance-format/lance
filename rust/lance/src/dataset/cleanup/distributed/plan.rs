@@ -132,7 +132,7 @@ pub(super) async fn protection(
                         &base,
                         version,
                         &meta.location,
-                        state.object_store.inner.as_ref(),
+                        state.object_store.as_ref(),
                     )
                     .await?
                 {

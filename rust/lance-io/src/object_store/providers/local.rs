@@ -3,23 +3,54 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-#[cfg(any(windows, test, feature = "test-util"))]
 use crate::object_store::LocalDirOperations;
 use crate::object_store::{
     CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
-    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, ObjectStore, ObjectStoreParams,
+    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, ObjectStoreParams,
     ObjectStoreProvider, StorageOptions,
     providers::{BackendConfig, LocalIo},
 };
+use crate::storage::Path;
 use lance_core::Error;
 use lance_core::error::Result;
-use object_store::{local::LocalFileSystem, path::Path};
+use object_store::local::LocalFileSystem;
 #[cfg(any(windows, test, feature = "test-util"))]
 use std::io::ErrorKind;
 use url::Url;
 
 #[derive(Default, Debug)]
 pub struct FileStoreProvider;
+
+impl FileStoreProvider {
+    pub(super) fn default_backend() -> BackendConfig {
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(
+                LocalFileSystem::new(),
+            )),
+            "file",
+        );
+        config.store_prefix = Some("file".to_owned());
+        config.block_size = DEFAULT_LOCAL_BLOCK_SIZE;
+        config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
+        config.list_is_lexically_ordered = false;
+        config.direct_local_io = true;
+        config.local_io = LocalIo::Direct;
+        config.is_local = true;
+        config.is_remote = false;
+        config.prefers_lite_scheduler = false;
+        config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
+        config.mutation_backend = Some(MutationBackend::Local {
+            external_tag_coordination: false,
+        });
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config
+    }
+}
+
+#[cfg(any(windows, test, feature = "test-util"))]
+fn to_os_path(path: &Path) -> Result<object_store::path::Path> {
+    crate::storage::backend::object_store::to_path(path).map_err(Error::from)
+}
 
 #[cfg(any(windows, test, feature = "test-util"))]
 #[derive(Debug)]
@@ -36,7 +67,8 @@ impl LocalDirOperations for FileSystemDirOperations {
         // while retaining its rooted path and Windows filename conversions.
         let placeholder = self
             .local_file_system
-            .path_to_filesystem(&path.clone().join("__lance_directory__"))?;
+            .path_to_filesystem(&to_os_path(&path.clone().join("__lance_directory__"))?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         placeholder
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -44,7 +76,10 @@ impl LocalDirOperations for FileSystemDirOperations {
     }
 
     async fn remove_dir_all(&self, path: &Path) -> Result<()> {
-        let local_path = self.local_file_system.path_to_filesystem(path)?;
+        let local_path = self
+            .local_file_system
+            .path_to_filesystem(&to_os_path(path)?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         let object_store_path = path.to_string();
         tokio::task::spawn_blocking(move || {
             std::fs::remove_dir_all(local_path).map_err(|error| match error.kind() {
@@ -57,9 +92,39 @@ impl LocalDirOperations for FileSystemDirOperations {
     }
 
     async fn canonicalize(&self, path: &Path) -> Result<Option<std::path::PathBuf>> {
-        let local_path = self.local_file_system.path_to_filesystem(path)?;
+        let local_path = self
+            .local_file_system
+            .path_to_filesystem(&to_os_path(path)?)
+            .map_err(crate::storage::backend::object_store::from_error)?;
         crate::object_store::canonicalize_local_io_result(tokio::fs::canonicalize(local_path).await)
     }
+}
+
+/// Build a test backend config using the same rooted path mapping as UNC storage.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-util"))]
+pub fn rooted_local_backend_for_test(
+    root: &std::path::Path,
+    store_prefix: String,
+) -> Result<BackendConfig> {
+    let local_file_system = LocalFileSystem::new_with_prefix(root)
+        .map_err(crate::storage::backend::object_store::from_error)?;
+    let mut config = BackendConfig::new(
+        crate::storage::backend::object_store::from_object_store(Arc::new(
+            local_file_system.clone(),
+        )),
+        "file",
+    );
+    config.store_prefix = Some(store_prefix);
+    config.local_dir_operations = Some(Arc::new(FileSystemDirOperations { local_file_system }));
+    config.local_io = LocalIo::Backend;
+    config.is_local = true;
+    config.is_remote = false;
+    config.mutation_backend = Some(MutationBackend::Local {
+        external_tag_coordination: false,
+    });
+    config.commit_handler_type = Some(CommitHandlerType::Rename);
+    Ok(config)
 }
 
 /// Build a test backend using the same rooted path mapping as UNC storage.
@@ -68,20 +133,20 @@ impl LocalDirOperations for FileSystemDirOperations {
 pub fn rooted_local_store_for_test(
     root: &std::path::Path,
     store_prefix: String,
-) -> Result<ObjectStore> {
-    let local_file_system = LocalFileSystem::new_with_prefix(root)?;
-    let mut store = ObjectStore::local();
+) -> Result<crate::object_store::ObjectStore> {
+    let local_file_system = LocalFileSystem::new_with_prefix(root)
+        .map_err(crate::storage::backend::object_store::from_error)?;
+    let mut store = crate::object_store::ObjectStore::local();
     store.local_dir_operations = Some(Arc::new(FileSystemDirOperations {
         local_file_system: local_file_system.clone(),
     }));
-    store.inner = Arc::new(local_file_system);
-    store.mutation_backend = Some((
-        MutationBackend::Local {
-            external_tag_coordination: false,
-        },
-        Arc::downgrade(&store.inner),
-    ));
-    store.commit_handler_type = Some((CommitHandlerType::Rename, Arc::downgrade(&store.inner)));
+    store.inner =
+        crate::storage::backend::object_store::from_object_store(Arc::new(local_file_system));
+    store.direct_local_io = false;
+    store.mutation_backend = Some(MutationBackend::Local {
+        external_tag_coordination: false,
+    });
+    store.commit_handler_type = Some(CommitHandlerType::Rename);
     store.store_prefix = store_prefix;
     Ok(store)
 }
@@ -150,79 +215,6 @@ impl ObjectStoreProvider for FileStoreProvider {
             super::BuiltinPhysicalStoreKind::Local,
         ))
     }
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
-        let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
-        let download_retry_count = storage_options.download_retry_count();
-        let local_fsync = storage_options.local_bool("local_fsync")?;
-        let external_tag_coordination =
-            storage_options.local_bool("local_tag_external_coordination")?;
-
-        #[cfg(windows)]
-        let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
-            Some(unc_path) => {
-                let inner =
-                    LocalFileSystem::new_with_prefix(unc_path.root)?.with_fsync(local_fsync);
-                let operations = FileSystemDirOperations {
-                    local_file_system: inner.clone(),
-                };
-                (
-                    inner,
-                    Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
-                )
-            }
-            None => (LocalFileSystem::new().with_fsync(local_fsync), None),
-        };
-        #[cfg(not(windows))]
-        let inner = LocalFileSystem::new().with_fsync(local_fsync);
-        #[cfg(not(windows))]
-        let local_dir_operations = None;
-
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(inner);
-        let max_iop_size = if base_path.scheme() == "file+direct" {
-            (*DEFAULT_MAX_IOP_SIZE).max(DIRECT_IO_MIN_IOP_SIZE)
-        } else {
-            *DEFAULT_MAX_IOP_SIZE
-        };
-        Ok(ObjectStore {
-            directory_store: None,
-            mutation_backend: Some((
-                MutationBackend::Local {
-                    external_tag_coordination,
-                },
-                Arc::downgrade(&inner),
-            )),
-            opendal_path_encoding: None,
-            native_s3_lister_backend: None,
-            builtin_physical_store: Some((
-                super::BuiltinPhysicalStoreKind::Local,
-                Arc::downgrade(&inner),
-            )),
-            commit_handler_type: cfg!(windows)
-                .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
-            inner,
-            external_blob_inner: None,
-            _external_blob_origin: None,
-            local_dir_operations,
-            local_fsync,
-            scheme: base_path.scheme().to_owned(),
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: false,
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_LOCAL_IO_PARALLELISM)?,
-            download_retry_count,
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self
-                .calculate_object_store_prefix(&base_path, params.storage_options())?,
-            // Listed in full: reading a directory is one local walk whatever the page size,
-            // so there is no request for a page to be pushed into.
-            paginated_lister: None,
-        })
-    }
-
     async fn new_backend(
         &self,
         base_path: Url,
@@ -252,7 +244,7 @@ impl ObjectStoreProvider for FileStoreProvider {
         #[cfg(not(windows))]
         let inner = LocalFileSystem::new().with_fsync(local_fsync);
         #[cfg(not(windows))]
-        let local_dir_operations = None;
+        let local_dir_operations: Option<Arc<dyn LocalDirOperations>> = None;
 
         let scheme = base_path.scheme().to_owned();
         let local_io = match scheme.as_str() {
@@ -277,13 +269,13 @@ impl ObjectStoreProvider for FileStoreProvider {
         config.max_iop_size = max_iop_size;
         config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
         config.list_is_lexically_ordered = false;
+        config.direct_local_io = local_dir_operations.is_none();
         config.local_dir_operations = local_dir_operations;
         config.local_fsync = local_fsync;
-        config.direct_local_io = true;
         config.local_io = local_io;
         config.is_local = scheme != "file-object-store";
         config.is_remote = scheme == "file-object-store";
-        config.prefers_lite_scheduler = scheme == "file+uring";
+        config.prefers_lite_scheduler = false;
         config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
         config.mutation_backend = Some(MutationBackend::Local {
             external_tag_coordination,
@@ -327,7 +319,9 @@ mod tests {
     use std::fs::{create_dir_all, write};
     use std::path::Path as StdPath;
 
-    use crate::object_store::{StorageOptionsAccessor, uri_to_url};
+    use crate::object_store::{
+        ObjectStore, ObjectStoreRegistry, StorageOptionsAccessor, uri_to_url,
+    };
     use rstest::rstest;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -340,9 +334,9 @@ mod tests {
     #[case::object_store("file-object-store")]
     #[tokio::test]
     async fn test_local_fsync_storage_option(#[case] scheme: &str) {
-        let provider = FileStoreProvider;
+        let registry = ObjectStoreRegistry::default();
         let url = Url::parse(&format!("{scheme}:///")).unwrap();
-        let default_store = provider
+        let default_store = registry
             .new_store(url.clone(), &ObjectStoreParams::default())
             .await
             .unwrap();
@@ -354,7 +348,7 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let store = provider.new_store(url, &params).await.unwrap();
+        let store = registry.new_store(url, &params).await.unwrap();
         assert!(store.local_fsync);
 
         let directory = tempdir().unwrap();
@@ -376,7 +370,7 @@ mod tests {
             ..Default::default()
         };
         let error = FileStoreProvider
-            .new_store(Url::parse("file:///").unwrap(), &params)
+            .new_backend(Url::parse("file:///").unwrap(), &params)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
@@ -396,7 +390,7 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let store = FileStoreProvider
+        let store = ObjectStoreRegistry::default()
             .new_store(Url::parse(&format!("{scheme}:///")).unwrap(), &params)
             .await
             .unwrap();
@@ -655,7 +649,7 @@ mod tests {
         assert_eq!(uring.local_io, LocalIo::Uring);
         assert!(uring.is_local);
         assert!(!uring.is_remote);
-        assert!(uring.prefers_lite_scheduler);
+        assert!(!uring.prefers_lite_scheduler);
 
         let direct = provider
             .new_backend(Url::parse("file+direct:///tmp/a").unwrap(), &params)

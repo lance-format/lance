@@ -70,7 +70,7 @@ async fn uring_range_above_4gib(#[case] current_thread: bool) -> Result<()> {
     let offset = 1u64 << 32;
     let file = NamedTempFile::new()?;
     file.as_file().write_all_at(b"tail", offset)?;
-    let path = object_store::path::Path::from_filesystem_path(file.path())?;
+    let path = crate::storage::path::Path::from_filesystem_path(file.path())?;
     let tracker = Arc::new(IOTracker::default());
     let reader = if current_thread {
         UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?
@@ -104,7 +104,7 @@ async fn test_reader_drop_closes_files(
     for i in 0..16 {
         let file_path = directory.path().join(format!("{i}.dat"));
         std::fs::write(&file_path, b"data")?;
-        let path = object_store::path::Path::from_filesystem_path(&file_path)?;
+        let path = crate::storage::path::Path::from_filesystem_path(&file_path)?;
         let tracker = Arc::new(IOTracker::default());
         let reader = if is_current_thread {
             UringCurrentThreadReader::open(&path, 4096, None, tracker, None).await?

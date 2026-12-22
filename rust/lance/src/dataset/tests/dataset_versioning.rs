@@ -39,11 +39,13 @@ use arrow_array::{RecordBatchIterator, UInt32Array, types::Int32Type};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::{DateTime, Utc};
 use lance_core::utils::tempfile::{TempDir, TempStdDir, TempStrDir};
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider};
+use lance_io::utils::testing::{
+    ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestObjectStoreProvider,
+};
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
 use lance_table::io::commit::write_manifest_file_to_path;
@@ -59,10 +61,9 @@ use futures::StreamExt as _;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance_core::Error;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, path::Path,
+use lance_io::storage::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, StorageBackend,
 };
 use prost::Message;
 use rstest::rstest;
@@ -1809,7 +1810,7 @@ impl CommitHandler for PublishDuringTagResolution {
         &self,
         base: &Path,
         version: u64,
-        store: &dyn OSObjectStore,
+        store: &ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2002,7 +2003,7 @@ async fn test_create_ref_metadata_without_overwrite() {
     let tag = tag_path(&dataset.table_state.base, "release");
     let branch = branch_contents_path(&dataset.table_state.base, "experiment");
     let written = Arc::new(Mutex::new(HashSet::new()));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let ref_writes = written.clone();
     policy.set_before_policy(
         "create_only_refs",
@@ -2011,7 +2012,7 @@ async fn test_create_ref_metadata_without_overwrite() {
                 && (path == &tag || path == &branch)
                 && !ref_writes.lock().unwrap().insert(path.clone())
             {
-                return Err(object_store::Error::PermissionDenied {
+                return Err(storage::Error::PermissionDenied {
                     path: path.to_string(),
                     source: "ref overwrites are disabled".into(),
                 }
@@ -2021,10 +2022,7 @@ async fn test_create_ref_metadata_without_overwrite() {
         }),
     );
     let mut store = dataset.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
         dataset.commit_handler(),
@@ -2956,19 +2954,11 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
 }
 
 #[derive(Debug)]
-struct BranchTagReadPolicy(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct BranchTagReadPolicy(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl lance_io::object_store::WrappingObjectStore for BranchTagReadPolicy {
-    fn wrap(&self, _: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
+impl lance_io::storage::BackendWrapper for BranchTagReadPolicy {
+    fn wrap(&self, _: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.0.clone()))
     }
 }
 
@@ -2991,7 +2981,7 @@ async fn test_tag_checkout_branch_replacement(#[case] warm: bool, #[case] has_et
 
     let change = Arc::new(AtomicBool::new(false));
     let branch_ref = branch_contents_path(&root.table_state.base, "dev");
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     if !has_etag {
         policy.set_obj_meta_policy(
             "no_etag",
@@ -3030,7 +3020,7 @@ async fn test_tag_checkout_branch_replacement(#[case] warm: bool, #[case] has_et
         }),
     );
     let options = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+        backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
         ..Default::default()
     };
     let reader = DatasetBuilder::from_uri(&uri)
@@ -3165,7 +3155,7 @@ async fn test_tag_checkout_branch_replacement_dictionary(
     .await
     .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let target_path = path.clone();
     let observed = reads.clone();
     policy.set_obj_meta_policy(
@@ -3205,7 +3195,7 @@ async fn test_tag_checkout_branch_replacement_dictionary(
         .with_tag("pin")
         .with_store_params(ObjectStoreParams {
             block_size: Some(block_size),
-            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+            backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
         .load()
@@ -3302,7 +3292,7 @@ async fn test_explicit_version_open_replacement_dictionary(
         })
     });
     let reads = AtomicUsize::new(0);
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let target_path = path.clone();
     policy.set_obj_meta_policy(
         "manifest_meta",
@@ -3327,7 +3317,7 @@ async fn test_explicit_version_open_replacement_dictionary(
         }),
     );
 
-    let wrapper: Arc<dyn lance_io::object_store::WrappingObjectStore> =
+    let wrapper: Arc<dyn lance_io::storage::BackendWrapper> =
         if let Some(replacement) = &spill_replacement {
             Arc::new(ManifestReadProbe {
                 omit_listing_etag: true,
@@ -3344,7 +3334,7 @@ async fn test_explicit_version_open_replacement_dictionary(
         .with_version(1)
         .with_store_params(ObjectStoreParams {
             block_size: Some(block_size),
-            object_store_wrapper: Some(wrapper),
+            backend_wrappers: vec![wrapper],
             ..Default::default()
         })
         .load()
@@ -3436,7 +3426,7 @@ async fn test_tag_checkout_branch_replacement_inline(
         &original_manifest,
     )
     .unwrap();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     if !etag {
         policy.set_obj_meta_policy(
             "no_etag",
@@ -3451,7 +3441,7 @@ async fn test_tag_checkout_branch_replacement_inline(
         .with_metadata_cache_size_bytes(0)
         .with_store_params(ObjectStoreParams {
             block_size: Some(if payload_size > 2048 { 128 } else { 2048 }),
-            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(policy.clone()))),
+            backend_wrappers: vec![Arc::new(BranchTagReadPolicy(policy.clone()))],
             ..Default::default()
         })
         .with_tag("pin");
@@ -3623,7 +3613,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
         first.manifest_location().size.unwrap() as usize
             - first.manifest.transaction_section.unwrap()
     });
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     if !etag {
         policy.set_obj_meta_policy(
             "no_etag",
@@ -3639,7 +3629,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
         .with_index_cache_size_bytes(0)
         .with_store_params(ObjectStoreParams {
             block_size: Some(block_size),
-            object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+            backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         });
     let retained = reader.clone().load().await.unwrap();
@@ -3885,12 +3875,14 @@ async fn test_deleted_branch_cleanup_failure_keeps_ref_authoritative(
     let mut deleted = root.create_branch("a", 2, None).await.unwrap();
     root.create_branch("a/b", 1, None).await.unwrap();
     let mut store = root.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(DirectoryMarkerStore {
-        inner: store.inner.clone(),
-        marker: deleted.table_state.base.clone(),
-        // Force the shared-directory traversal to fail before removing files.
-        listings: AtomicUsize::new(1),
-    });
+    store.apply_wrapper(&TestBackendWrapper::new(|inner| {
+        Arc::new(DirectoryMarkerStore {
+            inner,
+            marker: deleted.table_state.base.clone(),
+            // Force the shared-directory traversal to fail before removing files.
+            listings: Arc::new(AtomicUsize::new(1)),
+        })
+    }));
     root.refs = Refs::new(
         Arc::new(store),
         root.commit_handler(),
@@ -4849,18 +4841,14 @@ async fn test_create_branch_name_storage_limits(
     }
 }
 
-#[derive(Debug)]
-pub(super) struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
-
-#[lance_derive::async_trait]
-impl ObjectStoreProvider for FixedMemoryStoreProvider {
-    async fn new_store(
-        &self,
-        _base_path: Url,
-        _params: &ObjectStoreParams,
-    ) -> lance_core::Result<ObjectStore> {
-        Ok(self.0.as_ref().clone())
-    }
+pub(super) async fn memory_config() -> storage::BackendConfig {
+    lance_io::object_store::providers::memory::MemoryStoreProvider
+        .new_backend(
+            Url::parse("memory:///").unwrap(),
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap()
 }
 
 #[rstest]
@@ -4874,23 +4862,23 @@ async fn test_existing_branch_above_creation_limit(
 ) {
     let test_dir = copy_test_data_to_tmp("v14.0.2/long_branch.lance").unwrap();
     let mut dataset = if in_memory {
+        // Reopening the clone and its source must resolve to the same memory backend.
+        let session = Arc::new(Session::default());
+        session.store_registry().insert(
+            "memory",
+            Arc::new(TestObjectStoreProvider(memory_config().await)),
+        );
         let dataset = Dataset::write(
             id_rows(0, 2),
             "memory://",
             Some(WriteParams {
+                session: Some(session),
                 max_rows_per_file: 1,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
-        // Reopening the clone and its source must resolve to the same memory backend.
-        dataset.session.store_registry().insert(
-            "memory",
-            Arc::new(FixedMemoryStoreProvider(
-                dataset.table_state.object_store.clone(),
-            )),
-        );
         create_branch_before_name_check(&dataset, &branch_name).await;
         dataset
     } else {
@@ -4964,11 +4952,13 @@ async fn test_existing_branch_above_creation_limit(
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn test_opendal_hierarchical_branch_lifecycle() {
-    let store = Arc::new(ObjectStore::opendal_memory_for_test());
     let session = Arc::new(Session::default());
-    session
-        .store_registry()
-        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    session.store_registry().insert(
+        "memory",
+        Arc::new(TestObjectStoreProvider(
+            ObjectStore::opendal_memory_backend_for_test(),
+        )),
+    );
     let uri = "memory:///table";
     let mut main = Dataset::write(
         id_rows(0, 2),
@@ -4976,9 +4966,9 @@ async fn test_opendal_hierarchical_branch_lifecycle() {
         Some(WriteParams {
             session: Some(session.clone()),
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(
+                backend_wrappers: vec![Arc::new(
                     lance_io::utils::tracking_store::IOTracker::default(),
-                )),
+                )],
                 ..Default::default()
             }),
             ..Default::default()
@@ -4991,6 +4981,7 @@ async fn test_opendal_hierarchical_branch_lifecycle() {
     // that key directly, independently of the new branch reservation code.
     let parent = "features/nested";
     let parent_ref = Path::from("table/_refs/branches/features/nested.json");
+    let store = main.table_state.object_store.clone();
     let manifest_size = store.size(&main.manifest_location().path).await.unwrap();
     let bytes = serde_json::to_vec(&serde_json::json!({
         "parentBranch": null,
@@ -5076,7 +5067,6 @@ async fn test_list_hierarchical_branches() {
     dataset
         .table_state
         .object_store
-        .inner
         .copy(&encoded_path, &nested_path)
         .await
         .unwrap();
@@ -5118,7 +5108,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
     dataset.create_branch("retained", 1, None).await.unwrap();
 
     let deleted_ref = branch_contents_path(&dataset.table_state.base, "deleted");
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let has_deleted_ref = AtomicBool::new(false);
     policy.set_before_policy(
         "ref_disappears_after_listing",
@@ -5129,7 +5119,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
                         std::fs::remove_file(to_local_path(path)).unwrap();
                     }
                 } else {
-                    return Err(object_store::Error::PermissionDenied {
+                    return Err(storage::Error::PermissionDenied {
                         path: path.to_string(),
                         source: "ref cannot be read".into(),
                     }
@@ -5140,10 +5130,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         }),
     );
     let mut store = dataset.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
         dataset.commit_handler(),
@@ -5233,7 +5220,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     let concurrent = dataset.create_branch("concurrent", 1, None).await.unwrap();
     let concurrent_ref = branch_contents_path(&dataset.table_state.base, "concurrent");
     let deleted_ref = branch_contents_path(&dataset.table_state.base, "deleted");
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let has_deleted_ref = Arc::new(AtomicBool::new(false));
     let has_deleted_ref_for_directory_policy = has_deleted_ref.clone();
     let has_deleted_ref_for_ref_policy = has_deleted_ref.clone();
@@ -5275,10 +5262,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
         }),
     );
     let mut store = dataset.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
         dataset.commit_handler(),
@@ -5414,7 +5398,7 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     let pending_reads = AtomicUsize::new(0);
     let done_rx = Mutex::new(done_rx);
     let has_created_child = AtomicBool::new(false);
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_before_policy(
         "create_during_delete",
         Arc::new(move |method, path| {
@@ -5444,10 +5428,7 @@ async fn test_delete_preserves_branch_created_during_cleanup(
         }),
     );
     let mut store = dataset.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
         dataset.commit_handler(),
@@ -5544,9 +5525,9 @@ async fn test_concurrent_branch_deletes_and_listing(#[case] use_object_store: bo
 
 #[derive(Debug)]
 struct DirectoryMarkerStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     marker: Path,
-    listings: AtomicUsize,
+    listings: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Display for DirectoryMarkerStore {
@@ -5556,13 +5537,46 @@ impl std::fmt::Display for DirectoryMarkerStore {
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for DirectoryMarkerStore {
+impl StorageBackend for DirectoryMarkerStore {
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: storage::PaginatedListOptions,
+    ) -> storage::Result<storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: storage::RenameOptions,
+    ) -> storage::Result<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> storage::Result<PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
@@ -5570,31 +5584,31 @@ impl OSObjectStore for DirectoryMarkerStore {
         &self,
         path: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
         self.inner.get_opts(path, options).await
     }
 
     fn delete_stream(
         &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        paths: BoxStream<'static, storage::Result<Path>>,
+    ) -> BoxStream<'static, storage::Result<Path>> {
         self.inner.delete_stream(paths)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
         let mut entries = self.inner.list_with_delimiter(prefix).await?;
         if prefix == Some(&self.marker) {
             // Fail promptly if cleanup requeues the marker instead of hanging.
             if self.listings.fetch_add(1, AtomicOrdering::SeqCst) > 0 {
-                return Err(object_store::Error::Generic {
+                return Err(storage::Error::Generic {
                     store: "DirectoryMarkerStore",
                     source: "shared directory was listed more than once".into(),
                 });
@@ -5605,12 +5619,7 @@ impl OSObjectStore for DirectoryMarkerStore {
         Ok(entries)
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -5660,18 +5669,20 @@ async fn test_delete_branch_with_shared_directory(
     let mut remaining = dataset.checkout_branch(remaining_branch).await.unwrap();
     remaining.append(data(20), Some(params())).await.unwrap();
 
-    let marker_store = has_directory_marker.then(|| {
+    let marker_listings = has_directory_marker.then(|| {
         let mut store = dataset.table_state.object_store.as_ref().clone();
-        let marker_store = Arc::new(DirectoryMarkerStore {
-            inner: store.inner.clone(),
-            marker: deleted.table_state.base.clone(),
-            listings: AtomicUsize::new(0),
-        });
-        store.inner = marker_store.clone();
+        let listings = Arc::new(AtomicUsize::new(0));
+        store.apply_wrapper(&TestBackendWrapper::new(|inner| {
+            Arc::new(DirectoryMarkerStore {
+                inner,
+                marker: deleted.table_state.base.clone(),
+                listings: listings.clone(),
+            })
+        }));
         let store = Arc::new(store);
         dataset.table_state.object_store = store.clone();
         dataset.refs = Refs::new(store, dataset.commit_handler(), dataset.branch_location());
-        marker_store
+        listings
     });
     if force {
         let metadata = branch_contents_path(&dataset.table_state.base, "a");
@@ -5685,9 +5696,9 @@ async fn test_delete_branch_with_shared_directory(
     } else {
         dataset.delete_branch("a").await.unwrap();
     }
-    if let Some(marker_store) = marker_store {
+    if let Some(listings) = marker_listings {
         assert_eq!(
-            marker_store.listings.load(AtomicOrdering::SeqCst),
+            listings.load(AtomicOrdering::SeqCst),
             usize::from(remaining_branch.starts_with("a/"))
         );
     }
@@ -6133,7 +6144,7 @@ async fn test_delete_branch_preserves_aliased_main_dataset(
 
 #[derive(Debug)]
 struct GateSpelledRefsStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     root: Path,
     spelling: &'static str,
 }
@@ -6145,13 +6156,46 @@ impl std::fmt::Display for GateSpelledRefsStore {
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for GateSpelledRefsStore {
+impl StorageBackend for GateSpelledRefsStore {
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: storage::PaginatedListOptions,
+    ) -> storage::Result<storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: storage::RenameOptions,
+    ) -> storage::Result<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> storage::Result<PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
@@ -6159,26 +6203,26 @@ impl OSObjectStore for GateSpelledRefsStore {
         &self,
         path: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
         self.inner.get_opts(path, options).await
     }
 
     fn delete_stream(
         &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        paths: BoxStream<'static, storage::Result<Path>>,
+    ) -> BoxStream<'static, storage::Result<Path>> {
         self.inner.delete_stream(paths)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
         let mut entries = self.inner.list_with_delimiter(prefix).await?;
         if prefix == Some(&self.root) {
             for directory in &mut entries.common_prefixes {
@@ -6190,12 +6234,7 @@ impl OSObjectStore for GateSpelledRefsStore {
         Ok(entries)
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -6321,11 +6360,13 @@ async fn test_gatekeeper_case_spelled_shared_refs(
     );
 
     let mut store = root.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(GateSpelledRefsStore {
-        inner: store.inner.clone(),
-        root: root.refs.root().unwrap().path,
-        spelling,
-    });
+    store.apply_wrapper(&TestBackendWrapper::new(|inner| {
+        Arc::new(GateSpelledRefsStore {
+            inner,
+            root: root.refs.root().unwrap().path,
+            spelling,
+        })
+    }));
     let store = Arc::new(store);
     root.table_state.object_store = store.clone();
     root.refs = Refs::new(store, root.commit_handler(), root.branch_location());
@@ -6875,7 +6916,6 @@ async fn test_branch() {
     main_dataset
         .table_state
         .object_store
-        .inner
         .copy(&staged_manifest, &staged_copy)
         .await
         .unwrap();
@@ -6978,8 +7018,8 @@ struct ManifestReadProbe {
     fail_manifest_list: bool,
 }
 
-impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
-    fn wrap(&self, _prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
+impl lance_io::storage::BackendWrapper for ManifestReadProbe {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ManifestReadProbeStore {
             inner: original,
             reject_if_match: self.reject_if_match,
@@ -6996,14 +7036,6 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
             get_gate: self.get_gate.clone(),
             fail_manifest_list: self.fail_manifest_list,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -7045,7 +7077,7 @@ impl Drop for InFlightManifestRead<'_> {
 
 #[derive(Debug)]
 struct ManifestReadProbeStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     reject_if_match: bool,
     omit_listing_etag: bool,
     omit_body_etag: bool,
@@ -7068,13 +7100,46 @@ impl std::fmt::Display for ManifestReadProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for ManifestReadProbeStore {
+impl StorageBackend for ManifestReadProbeStore {
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: storage::PaginatedListOptions,
+    ) -> storage::Result<storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: storage::RenameOptions,
+    ) -> storage::Result<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> storage::Result<PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
@@ -7082,11 +7147,11 @@ impl OSObjectStore for ManifestReadProbeStore {
         &self,
         path: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
         if !path.as_ref().contains("_versions/") {
             return self.inner.get_opts(path, options).await;
         }
@@ -7103,7 +7168,7 @@ impl OSObjectStore for ManifestReadProbeStore {
                 .fetch_add(1, AtomicOrdering::SeqCst);
         }
         if self.reject_if_match && options.if_match.is_some() {
-            return Err(object_store::Error::NotSupported {
+            return Err(storage::Error::NotSupported {
                 source: "conditional reads unavailable".into(),
             });
         }
@@ -7120,9 +7185,9 @@ impl OSObjectStore for ManifestReadProbeStore {
         if options.if_match.is_some() && self.interrupt_if_match.swap(false, AtomicOrdering::SeqCst)
         {
             let mut result = self.inner.get_opts(path, options).await?;
-            result.payload = object_store::GetResultPayload::Stream(
+            result.payload = storage::GetResultPayload::Stream(
                 futures::stream::once(async {
-                    Err(object_store::Error::Generic {
+                    Err(storage::Error::Generic {
                         store: "ManifestReadProbe",
                         source: "interrupted download".into(),
                     })
@@ -7145,7 +7210,7 @@ impl OSObjectStore for ManifestReadProbeStore {
                 gate.started.notify_one();
                 gate.resume.notified().await;
                 if gate.deny_get {
-                    return Err(object_store::Error::PermissionDenied {
+                    return Err(storage::Error::PermissionDenied {
                         path: path.to_string(),
                         source: "manifest read denied by test probe".into(),
                     });
@@ -7158,19 +7223,19 @@ impl OSObjectStore for ManifestReadProbeStore {
         } else {
             self.omit_body_etag
         };
-        let full_get = !is_head && options.range.is_none();
+        let full_get = !is_head && options.range.is_none() && options.suffix.is_none();
         let result = self
             .inner
             .get_opts(path, options)
             .await
             .map_err(|error| {
-                if matches!(error, object_store::Error::NotFound { .. })
+                if matches!(error, storage::Error::NotFound { .. })
                     && self
                         .get_gate
                         .as_ref()
                         .is_some_and(|gate| gate.wrap_not_found && &gate.path == path)
                 {
-                    object_store::Error::Generic {
+                    storage::Error::Generic {
                         store: "ManifestReadProbe",
                         source: Box::new(error),
                     }
@@ -7202,16 +7267,16 @@ impl OSObjectStore for ManifestReadProbeStore {
 
     fn delete_stream(
         &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        paths: BoxStream<'static, storage::Result<Path>>,
+    ) -> BoxStream<'static, storage::Result<Path>> {
         self.inner.delete_stream(paths)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         if let Some(prefix) = prefix.filter(|path| path.filename() == Some("_versions")) {
             self.manifest_lists.fetch_add(1, AtomicOrdering::SeqCst);
             if self.fail_manifest_list {
-                let error = object_store::Error::NotFound {
+                let error = storage::Error::NotFound {
                     path: prefix.to_string(),
                     source: "manifest listing failed in test probe".into(),
                 };
@@ -7239,16 +7304,11 @@ impl OSObjectStore for ManifestReadProbeStore {
             .boxed()
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -7292,8 +7352,7 @@ async fn test_catch_up_fallback_after_table_recreation(
             omit_listing_etag,
             omit_body_etag,
             ..Default::default()
-        })
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+        }) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let new_key = ManifestTransactionKey::new(
         &recreated.table_state.object_store,
         recreated.manifest_location(),
@@ -7400,7 +7459,7 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
         replacement: Some(replacement.clone()),
         ..Default::default()
     })
-        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+        as Arc<dyn lance_io::storage::BackendWrapper>]);
     let error = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
         .await
         .unwrap_err();
@@ -7507,8 +7566,7 @@ async fn test_catch_up_pins_index_section(#[case] block_size: usize, #[case] tok
             reject_if_match: tokenless,
             omit_body_etag: tokenless,
             ..Default::default()
-        })
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+        }) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let ordinary = base.checkout_version(2).await.unwrap();
     let (latest, _) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
         .await
@@ -7564,8 +7622,7 @@ async fn test_catch_up_append_without_conditional_get_or_index_cache() {
     .with_object_store_wrappers([Arc::new(ManifestReadProbe {
         reject_if_match: true,
         ..Default::default()
-    })
-        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    }) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let mut writer = stale.clone();
     let original = writer
         .create_index(
@@ -7621,7 +7678,7 @@ async fn test_tag_checkout_branch_replacement_conditional_read(#[case] unsupport
         ..Default::default()
     };
     let wrapped = root.with_object_store_wrappers(vec![
-        Arc::new(probe) as Arc<dyn lance_io::object_store::WrappingObjectStore>
+        Arc::new(probe) as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let pinned = wrapped.checkout_version("pin").await.unwrap();
     assert_eq!(pinned.manifest_location().e_tag.is_none(), unsupported);
@@ -7645,7 +7702,7 @@ async fn test_versions_reads_manifests_concurrently() {
 
     let probe = Arc::new(ManifestReadProbe::default());
     let dataset = dataset.with_object_store_wrappers(vec![
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+        probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     // LANCE_IO_THREADS can legitimately reduce the window to one, so overlap is
     // only required when the effective window permits it.
@@ -7682,7 +7739,7 @@ async fn test_versions_descending_page_stops_listing_early() {
     let dataset = write_versions("memory://", 5, true).await;
     let probe = Arc::new(ManifestReadProbe::default());
     let dataset = dataset.with_object_store_wrappers(vec![
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+        probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
 
     probe.listed_manifests.store(0, AtomicOrdering::SeqCst);
@@ -7746,7 +7803,7 @@ async fn test_versions_descending_page_enumerates_all_when_it_cannot_stop_early(
     let dataset = write_versions(&uri, 5, enable_v2_manifest_paths).await;
     let probe = Arc::new(ManifestReadProbe::default());
     let dataset = dataset.with_object_store_wrappers(vec![
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+        probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let context =
         format!("local_store={local_store}, enable_v2_manifest_paths={enable_v2_manifest_paths}");
@@ -7829,9 +7886,8 @@ async fn test_version_as_of_orders_by_version(#[case] cutoff: i64, #[case] expec
         })),
         ..Default::default()
     });
-    let dataset = dataset.with_object_store_wrappers([
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
-    ]);
+    let dataset = dataset
+        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(cutoff, 0).unwrap();
     let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
         .await
@@ -7882,9 +7938,8 @@ async fn test_version_as_of_drops_prefetched_reads() {
         get_gate: Some(gate.clone()),
         ..Default::default()
     });
-    let dataset = dataset.with_object_store_wrappers([
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
-    ]);
+    let dataset = dataset
+        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(3, 0).unwrap();
     let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
         .await
@@ -7939,14 +7994,13 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
         get_gate: Some(gate.clone()),
         ..Default::default()
     });
-    let wrapped = dataset.with_object_store_wrappers([
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
-    ]);
+    let wrapped = dataset
+        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(wrapped.version_as_of(cutoff), async {
             gate.started.notified().await;
-            let store = &dataset.table_state.object_store.inner;
+            let store = &dataset.table_state.object_store;
             match race {
                 ManifestReadRace::CleanupRecent => {
                     for version in 25..=30 {
@@ -7958,9 +8012,9 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
                 }
                 ManifestReadRace::DeleteCandidate { .. } => store.delete(&gate.path).await.unwrap(),
                 ManifestReadRace::CorruptCandidate => {
-                    let size = store.head(&gate.path).await.unwrap().size;
+                    let size = store.size(&gate.path).await.unwrap();
                     store
-                        .put(&gate.path, vec![0; size as usize].into())
+                        .put(&gate.path, &vec![0; size as usize])
                         .await
                         .unwrap();
                 }
@@ -8020,7 +8074,7 @@ async fn test_version_as_of_propagates_listing_not_found() {
         fail_manifest_list: true,
         ..Default::default()
     })
-        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+        as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
     let error = dataset.version_as_of(cutoff).await.unwrap_err();
     assert!(matches!(error, Error::NotFound { .. }), "{error}");
@@ -8041,9 +8095,8 @@ async fn test_version_as_of_manifest_io(#[case] rank: Option<u64>) {
     let dataset =
         write_timestamped_manifests((1..=VERSIONS).map(|version| (version, version))).await;
     let probe = Arc::new(ManifestReadProbe::default());
-    let dataset = dataset.with_object_store_wrappers([
-        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
-    ]);
+    let dataset = dataset
+        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     assert_eq!(dataset.table_state.object_store.io_parallelism(), WINDOW);
     let expected = rank.map(|rank| VERSIONS + 1 - rank);
     let cutoff = DateTime::<Utc>::from_timestamp(expected.unwrap_or(0) as i64 + 1, 0).unwrap();

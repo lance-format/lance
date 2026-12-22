@@ -19,9 +19,8 @@ use lance_index::IndexType;
 use lance_index::metrics::LocalMetricsCollector;
 use lance_index::scalar::registry::ScalarIndexCacheKey;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, inverted::InvertedIndex};
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
-};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::BackendWrapper;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
 use prost::Message;
@@ -129,7 +128,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
     let mut requests = Vec::with_capacity(2);
     for (generation, wrapper) in [("a", &wrapper_a), ("b", &wrapper_b)] {
         let request = if request_wrappers {
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn WrappingObjectStore>])
+            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>])
         } else {
             let store_params = ObjectStoreParams {
                 storage_options_accessor: Some(Arc::new(
@@ -138,7 +137,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
                         format!("secret-generation-{generation}"),
                     )])),
                 )),
-                object_store_wrapper: Some(wrapper.clone()),
+                backend_wrappers: vec![wrapper.clone()],
                 ..Default::default()
             };
             let (store, _) = ObjectStore::from_uri_and_params(
@@ -158,10 +157,12 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
         &dataset_a.table_state.object_store,
         &dataset_b.table_state.object_store
     ));
-    assert!(!Arc::ptr_eq(
-        &dataset_a.table_state.object_store.inner,
-        &dataset_b.table_state.object_store.inner
-    ));
+    assert!(
+        !dataset_a
+            .table_state
+            .object_store
+            .same_backend(&dataset_b.table_state.object_store)
+    );
 
     let initial_metrics = LocalMetricsCollector::default();
     let initial = dataset_a
@@ -305,7 +306,7 @@ async fn test_request_wrappers_reload_legacy_fts_fixture() {
     for _ in 0..2 {
         let wrapper = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
         let request =
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn WrappingObjectStore>]);
+            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>]);
         let metrics = LocalMetricsCollector::default();
         let index = request
             .open_scalar_index("text", &uuid, &metrics)

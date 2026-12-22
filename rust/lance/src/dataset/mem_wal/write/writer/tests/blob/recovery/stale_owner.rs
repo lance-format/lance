@@ -13,7 +13,6 @@ use lance_table::format::{IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
 };
-use object_store::ObjectStoreExt;
 
 /// Stand in for a registry that resolves an already committed, unlisted manifest.
 #[derive(Debug)]
@@ -137,7 +136,6 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
                 .join("registry.manifest-invisible");
             fixture
                 .store
-                .inner
                 .rename(&location.path, &unlisted)
                 .await
                 .unwrap();

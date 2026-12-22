@@ -11,10 +11,10 @@ use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::{
-    DEFAULT_CLOUD_IO_PARALLELISM, LanceNamespaceStorageOptionsProvider, ObjectStore,
-    ObjectStoreParams, StorageOptions, StorageOptionsAccessor,
+    LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptionsAccessor,
 };
 use lance_io::scheduler::PayloadReadBudget;
+use lance_io::storage::Path;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
 use lance_table::{
@@ -26,9 +26,6 @@ use lance_table::{
     io::commit::external_manifest::ExternalManifestCommitHandler,
     io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url_and_store},
 };
-#[cfg(feature = "aws")]
-use object_store::aws::AwsCredentialProvider;
-use object_store::{DynObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
@@ -222,28 +219,6 @@ impl TableBuilder {
     /// This only applies to s3 storage.
     pub fn with_s3_credentials_refresh_offset(mut self, offset: Duration) -> Self {
         self.options.s3_credentials_refresh_offset = offset;
-        self
-    }
-
-    /// Sets the aws credentials provider.
-    /// This only applies to aws object store.
-    #[cfg(feature = "aws")]
-    pub fn with_aws_credentials_provider(mut self, credentials: AwsCredentialProvider) -> Self {
-        self.options.aws_credentials = Some(credentials);
-        self
-    }
-
-    /// Directly set the object store to use.
-    #[deprecated(note = "Implement an ObjectStoreProvider instead")]
-    #[allow(deprecated)]
-    pub fn with_object_store(
-        mut self,
-        object_store: Arc<DynObjectStore>,
-        location: Url,
-        commit_handler: Arc<dyn CommitHandler>,
-    ) -> Self {
-        self.options.object_store = Some((object_store, location));
-        self.commit_handler = Some(commit_handler);
         self
     }
 
@@ -442,47 +417,18 @@ impl TableBuilder {
         &mut self,
         namespace_options: &HashMap<String, String>,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
-        let storage_options = self
-            .options
-            .storage_options()
-            .cloned()
-            .map(StorageOptions::new)
-            .unwrap_or_default();
-        let download_retry_count = storage_options.download_retry_count();
-
         let store_registry = self
             .session
             .as_ref()
             .map(|s| s.store_registry())
             .unwrap_or_default();
 
-        #[allow(deprecated)]
-        let (object_store, base_path) = match &self.options.object_store {
-            Some(store) => (
-                Arc::new(ObjectStore::new(
-                    store.0.clone(),
-                    store.1.clone(),
-                    self.options.block_size,
-                    self.options.object_store_wrapper.clone(),
-                    self.options.use_constant_size_upload_parts,
-                    store.1.scheme() != "file",
-                    // If user supplied an object store then we just assume it's probably
-                    // cloud-like
-                    DEFAULT_CLOUD_IO_PARALLELISM,
-                    download_retry_count,
-                    None, // No storage_options available here
-                )),
-                Path::from(store.1.path()),
-            ),
-            None => {
-                ObjectStore::from_uri_and_params_for_authorized_read(
-                    store_registry,
-                    &self.table_uri,
-                    &self.options,
-                )
-                .await?
-            }
-        };
+        let (object_store, base_path) = ObjectStore::from_uri_and_params_for_authorized_read(
+            store_registry,
+            &self.table_uri,
+            &self.options,
+        )
+        .await?;
 
         // A managed open must retain access to the catalog's tags, even when
         // the caller supplies a commit handler through read parameters.
@@ -697,7 +643,7 @@ impl TableBuilder {
             self.resolve_object_store(&namespace_options).await?;
         let mut location = if let Some(version) = version {
             commit_handler
-                .resolve_version_location(&base_path, version, &object_store.inner)
+                .resolve_version_location(&base_path, version, &object_store)
                 .await?
         } else {
             if object_store.scheme() != "s3" || !object_store.list_is_lexically_ordered {
@@ -716,7 +662,7 @@ impl TableBuilder {
             location
         };
         if location.size.is_none() || location.e_tag.is_none() {
-            let meta = object_store.inner.head(&location.path).await?;
+            let meta = object_store.stat(&location.path).await?;
             location.size = Some(meta.size);
             location.e_tag = meta.e_tag;
         }
@@ -819,7 +765,7 @@ impl TableBuilder {
         let mut target = refs.tags().get(name).await;
         let load = async |base: &BranchLocation, version: u64| {
             let mut location = commit_handler
-                .resolve_version_location(&base.path, version, &object_store.inner)
+                .resolve_version_location(&base.path, version, &object_store)
                 .await?;
             let (manifest, transaction) = if base.branch.is_some() {
                 Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
@@ -1063,7 +1009,7 @@ impl TableBuilder {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
             let location = commit_handler
-                .resolve_version_location(&base_path, manifest.version, &object_store.inner)
+                .resolve_version_location(&base_path, manifest.version, &object_store)
                 .await?;
             if manifest.schema.has_dictionary_types() {
                 let reader = object_store.open(&location.path).await?;
@@ -1314,7 +1260,7 @@ mod tests {
         let location = table
             .state
             .commit_handler
-            .resolve_version_location(&table.state.base, 2, &store.inner)
+            .resolve_version_location(&table.state.base, 2, &store)
             .await
             .unwrap();
         let transaction_key = ManifestTransactionKey::new(&store, &location).unwrap();
@@ -1444,8 +1390,12 @@ mod tests {
 
     #[async_trait]
     impl ObjectStoreProvider for CommitPolicyMemoryProvider {
-        async fn new_store(&self, uri: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-            MemoryStoreProvider.new_store(uri, params).await
+        async fn new_backend(
+            &self,
+            uri: url::Url,
+            params: &ObjectStoreParams,
+        ) -> Result<lance_io::storage::BackendConfig> {
+            MemoryStoreProvider.new_backend(uri, params).await
         }
 
         fn commit_handler(&self) -> Option<CommitHandlerType> {

@@ -11,7 +11,7 @@ use prost::Message;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use uuid::Uuid;
 
-use super::{GetOptions, GetRange, MAGIC, Manifest, ManifestLocation, ObjectStore, strong_etag};
+use super::{GetOptions, MAGIC, Manifest, ManifestLocation, ObjectStore, strong_etag};
 
 const FOOTER_BYTES: u64 = 16;
 const LENGTH_BYTES: u64 = 4;
@@ -436,7 +436,7 @@ async fn read_exact(
         return Ok(Vec::new());
     }
     let options = GetOptions {
-        range: Some(GetRange::Bounded(range.clone())),
+        range: Some(range.clone()),
         if_match: Some(etag.to_owned()),
         ..Default::default()
     };
@@ -444,7 +444,7 @@ async fn read_exact(
         .read_snapshot_stream(&location.path, options)
         .await
         .map_err(|error| match error {
-            object_store::Error::Precondition { .. } => Error::RefConflict {
+            lance_io::storage::Error::Precondition { .. } => Error::RefConflict {
                 message: format!(
                     "manifest {} changed while reading its index section",
                     location.path

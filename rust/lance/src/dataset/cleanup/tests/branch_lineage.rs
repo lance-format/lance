@@ -1361,9 +1361,7 @@ async fn cleanup_keeps_descendant_compaction_output_with_retained_source(
         main
     };
 
-    let archive = object_store::local::LocalFileSystem::new()
-        .path_to_filesystem(&parent.data_dir().join("archive"))
-        .unwrap();
+    let archive = lance_io::local::path_to_filesystem(&parent.data_dir().join("archive")).unwrap();
     let archive_id = 7;
     let base = BasePath::new(
         archive_id,

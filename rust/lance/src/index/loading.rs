@@ -2542,7 +2542,7 @@ impl Dataset {
     pub(super) async fn open_vector_index_metadata_reader(
         &self,
         object_store: &Arc<lance_io::object_store::ObjectStore>,
-        index_file: &object_store::path::Path,
+        index_file: &lance_io::storage::Path,
         file_sizes: &HashMap<String, u64>,
     ) -> Result<FileReader> {
         let scheduler = ScanScheduler::new(

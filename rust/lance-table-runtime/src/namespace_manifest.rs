@@ -13,6 +13,7 @@ use lance_io::object_store::{
     ObjectStoreParams, ObjectStoreRegistry, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
     uri_to_url,
 };
+use lance_io::storage::Path;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateTableVersionRequest, DescribeTableRequest, DescribeTableVersionRequest,
@@ -23,8 +24,6 @@ use lance_table::io::commit::{
     ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags, VersionTimestamps,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_with_size};
-use object_store::path::Path;
-use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
 use url::{Position, Url};
 
 use lance_namespace::error::NamespaceError;
@@ -365,7 +364,7 @@ impl LanceNamespaceExternalManifestStore {
             )));
         }
         let mut location = Self::manifest_location(version as u64, record)?;
-        let meta = store.inner.head(&location.path).await?;
+        let meta = store.stat(&location.path).await?;
         if let Some(size) = location.size
             && size != meta.size
         {
@@ -816,7 +815,7 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         staging_path: &Path,
         size: u64,
         e_tag: Option<String>,
-        _object_store: &dyn OSObjectStore,
+        _object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<ManifestLocation> {
         // create_table_version reads staging manifest and writes to final location

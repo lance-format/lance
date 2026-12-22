@@ -19,13 +19,13 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
+use crate::storage::{Error as StorageError, Path, Result as StorageResult};
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use object_store::path::Path;
 use tokio::io::AsyncSeekExt;
 use tokio::sync::OnceCell;
 use tracing::instrument;
@@ -36,13 +36,22 @@ use crate::object_writer::WriteResult;
 use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
-/// Convert an [`object_store::path::Path`] to a [`std::path::Path`].
+/// Convert a storage [`Path`] to a local filesystem path string.
 pub fn to_local_path(path: &Path) -> String {
     if cfg!(windows) {
         path.to_string()
     } else {
         format!("/{path}")
     }
+}
+
+/// Convert a storage [`Path`] to a validated local [`std::path::PathBuf`].
+#[doc(hidden)]
+pub fn path_to_filesystem(path: &Path) -> Result<std::path::PathBuf> {
+    let os_path = crate::storage::backend::object_store::to_path(path)?;
+    object_store::local::LocalFileSystem::new()
+        .path_to_filesystem(&os_path)
+        .map_err(|e| Error::from(crate::storage::backend::object_store::from_error(e)))
 }
 
 /// Create a local writer's parent directory and persist any newly created path components.
@@ -226,13 +235,16 @@ pub fn copy_file(from: &Path, to: &Path) -> Result<()> {
 /// caller's metrics recording for exactly the failure worth counting.
 pub(crate) async fn join_local_io<T>(
     handle: tokio::task::JoinHandle<std::io::Result<T>>,
-) -> object_store::Result<T> {
+) -> StorageResult<T> {
     match handle.await {
-        Ok(result) => result.map_err(|err| object_store::Error::Generic {
+        Ok(result) => result.map_err(|err| StorageError::Generic {
             store: "LocalFileSystem",
             source: err.into(),
         }),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(StorageError::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(err),
+        }),
     }
 }
 
@@ -385,7 +397,7 @@ impl LocalObjectReader {
                 if Some(metadata.len()) != known_size
                     || (etag != expected_etag && bare_etag != expected_etag)
                 {
-                    return Err(object_store::Error::Precondition {
+                    return Err(StorageError::Precondition {
                         path: path.to_string(),
                         source: "local object generation changed before read".into(),
                     }
@@ -411,7 +423,7 @@ impl LocalObjectReader {
         &self,
         range: Range<u64>,
         #[allow(unused_variables)] probe_cache: bool,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         let file = self.file.clone();
         let io_tracker = self.io_tracker.clone();
         let path = self.path.clone();
@@ -475,11 +487,11 @@ impl Reader for LocalObjectReader {
     }
 
     /// Returns the file size.
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
         Box::pin(async move { checked_usize(self.size_u64().await?) })
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
         Box::pin(async move {
             let file = self.file.clone();
             self.size
@@ -498,7 +510,7 @@ impl Reader for LocalObjectReader {
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
         let len = match buffer_length(&range) {
             Ok(len) => len,
             Err(err) => return Some(Err(err)),
@@ -513,12 +525,12 @@ impl Reader for LocalObjectReader {
     }
 
     /// Reads a range of data.
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64_inner(range, true)
     }
 
@@ -526,7 +538,7 @@ impl Reader for LocalObjectReader {
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64_inner(range, false)
     }
 
@@ -535,13 +547,13 @@ impl Reader for LocalObjectReader {
         &self,
         range: Range<u64>,
         _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64_inner(range, false)
     }
 
     /// Reads the entire file.
     #[instrument(level = "debug", skip(self))]
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
         Box::pin(async move {
             let file = self.file.clone();
             let io_tracker = self.io_tracker.clone();
@@ -573,7 +585,7 @@ impl Reader for LocalObjectReader {
         })
     }
 
-    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_stream(&self) -> BoxFuture<'_, StorageResult<ByteStream>> {
         Box::pin(async move {
             let size = self.size_u64().await?;
             Ok(stream_local_range(
@@ -586,17 +598,11 @@ impl Reader for LocalObjectReader {
         })
     }
 
-    fn get_range_stream(
-        &self,
-        range: Range<usize>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream(&self, range: Range<usize>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         self.get_range_stream_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
@@ -683,7 +689,7 @@ mod tests {
         assert!(reader.get_range_u64(1000..1000).await.unwrap().is_empty());
 
         let err = reader.get_range_u64(199_000..300_000).await.unwrap_err();
-        let object_store::Error::Generic { store, source } = err else {
+        let StorageError::Generic { store, source } = err else {
             panic!("expected a local filesystem error, got {err:?}");
         };
         assert_eq!(store, "LocalFileSystem");

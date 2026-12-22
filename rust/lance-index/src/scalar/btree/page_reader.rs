@@ -590,8 +590,8 @@ mod tests {
     use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_select::RowAddrTreeMap;
-    use object_store::path::Path;
 
     use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;

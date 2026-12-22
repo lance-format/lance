@@ -1152,7 +1152,7 @@ mod tests {
         };
         use futures::future::try_join_all;
         use lance_io::object_store::ObjectStoreParams;
-        use object_store::throttle::ThrottleConfig;
+        use lance_io::utils::testing::DelayConfig;
         use tokio::sync::Barrier;
 
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -1171,7 +1171,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -1182,7 +1182,7 @@ mod tests {
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
                 store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -1203,7 +1203,7 @@ mod tests {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
                         store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),

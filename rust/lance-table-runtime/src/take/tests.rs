@@ -18,10 +18,10 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::{DataStorageFormat, Fragment, Manifest, RowIdMeta};
 use lance_table::io::deletion::{deletion_file_path, write_deletion_file};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
-use object_store::path::Path;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -523,11 +523,15 @@ async fn run_cloud_take_concurrency_test(
     use arrow_array::FixedSizeBinaryArray;
     use bytes::Bytes;
     use futures::stream::BoxStream;
-    use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
-    use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as OSStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    use lance_io::object_store::{
+        DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreRegistry,
     };
+    use lance_io::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    };
+    use lance_io::utils::testing::TestBackendWrapper;
 
     #[derive(Debug, Default)]
     struct FileReadStats {
@@ -538,7 +542,7 @@ async fn run_cloud_take_concurrency_test(
 
     #[derive(Debug)]
     struct DelayedCountingStore {
-        inner: Arc<dyn OSStore>,
+        inner: Arc<dyn StorageBackend>,
         delay: Duration,
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
@@ -574,27 +578,23 @@ async fn run_cloud_take_concurrency_test(
     }
 
     #[async_trait::async_trait]
-    impl OSStore for DelayedCountingStore {
+    impl StorageBackend for DelayedCountingStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             let track = location.as_ref().contains(".lance");
             if track {
                 self.enter_read(location);
@@ -610,7 +610,7 @@ async fn run_cloud_take_concurrency_test(
             &self,
             location: &Path,
             ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
+        ) -> StorageResult<Vec<Bytes>> {
             let track = location.as_ref().contains(".lance");
             if track {
                 self.enter_read(location);
@@ -624,29 +624,45 @@ async fn run_cloud_take_concurrency_test(
         }
         fn delete_stream(
             &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
+            locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy_opts(
             &self,
             from: &Path,
             to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            options: CopyOptions,
+        ) -> StorageResult<()> {
             self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -726,29 +742,34 @@ async fn run_cloud_take_concurrency_test(
     let peak_reads = Arc::new(AtomicUsize::new(0));
     let total_reads = Arc::new(AtomicUsize::new(0));
     let per_file = Arc::new(Mutex::new(HashMap::<Path, FileReadStats>::new()));
-    let delayed = Arc::new(DelayedCountingStore {
-        inner: local_table.state.object_store.inner.clone(),
-        delay: Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 }),
-        active: active_reads.clone(),
-        peak: peak_reads.clone(),
-        total: total_reads.clone(),
-        per_file: per_file.clone(),
-    });
-    let base_store = ObjectStore::new(
-        delayed,
-        url::Url::parse("s3://test-bucket/").unwrap(),
-        Some(4096),
-        None,
-        false,
-        true,
-        DEFAULT_CLOUD_IO_PARALLELISM,
-        1,
-        None,
-    );
-    let tracked_store = Arc::new(match explicit_io_limit {
-        Some(limit) => base_store.with_io_parallelism(limit).unwrap(),
-        None => base_store,
-    });
+    let delay = Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 });
+    let active_for_wrapper = active_reads.clone();
+    let peak_for_wrapper = peak_reads.clone();
+    let total_for_wrapper = total_reads.clone();
+    let per_file_for_wrapper = per_file.clone();
+    let wrapper = Arc::new(TestBackendWrapper::new(move |backend| {
+        Arc::new(DelayedCountingStore {
+            inner: backend,
+            delay,
+            active: active_for_wrapper.clone(),
+            peak: peak_for_wrapper.clone(),
+            total: total_for_wrapper.clone(),
+            per_file: per_file_for_wrapper.clone(),
+        })
+    }));
+    let cloud_uri = format!("file-object-store://{}", dir.path().display());
+    let (tracked_store, _) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        &cloud_uri,
+        &ObjectStoreParams {
+            block_size: Some(4096),
+            io_parallelism: explicit_io_limit,
+            backend_wrappers: vec![wrapper],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let expected_store_io = explicit_io_limit.unwrap_or(DEFAULT_CLOUD_IO_PARALLELISM);
     let expected_per_file_cap = take_io_parallelism
         .map(|cap| cap.get() as usize)

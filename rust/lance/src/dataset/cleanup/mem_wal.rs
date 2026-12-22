@@ -17,9 +17,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
-use object_store::path::Path;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -259,9 +259,9 @@ impl MemWalBlobsGuard {
 
 async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Result<Vec<Uuid>> {
     let prefix = mem_wal_path(base, dir_id);
-    let list_result = match store.inner.list_with_delimiter(Some(&prefix)).await {
+    let list_result = match store.list_with_delimiter(Some(&prefix)).await {
         Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(Vec::new()),
+        Err(Error::NotFound { .. }) => return Ok(Vec::new()),
         Err(error) => {
             return Err(Error::io(format!(
                 "failed to list MemWAL shard directories at {prefix}: {error}"
@@ -328,7 +328,7 @@ async fn inspect_shard(
                 oldest = Some(meta.last_modified);
                 break;
             }
-            Err(object_store::Error::NotFound { .. }) => {
+            Err(lance_io::storage::Error::NotFound { .. }) => {
                 // Verify no concurrent flush advanced the manifest (and potentially
                 // GC'd `first_unflushed`) between reading the manifest and this HEAD.
                 let Some(next_version) = manifest.as_ref().map_or(0, |m| m.version).checked_add(1)
@@ -342,7 +342,7 @@ async fn inspect_shard(
                 };
                 let next_manifest_path = manifest_dir.clone().join(manifest_filename(next_version));
                 match store.stat(&next_manifest_path).await {
-                    Err(object_store::Error::NotFound { .. }) => break,
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
                     Ok(_) => {
                         if attempt == MAX_MANIFEST_RACE_RETRIES {
                             warn!(

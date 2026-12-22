@@ -44,6 +44,7 @@ use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, ScalarIndexParams, index_files_to_table,
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{Error as ObjectStoreError, Path};
 use lance_io::stream::RecordBatchStream as LanceRecordBatchStream;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
@@ -62,7 +63,6 @@ use lance_table::feature_flags::{apply_feature_flags, ensure_can_write_manifest}
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
-use object_store::{Error as ObjectStoreError, path::Path};
 use roaring::RoaringBitmap;
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2612,7 +2612,7 @@ impl ManifestNamespace {
     /// while the in-memory provider percent-encodes them. They are joined to the
     /// base path captured at build time, which a relative root does not follow
     /// when the current directory changes.
-    fn join_location(&self, location: &str) -> Result<object_store::path::Path> {
+    fn join_location(&self, location: &str) -> Result<lance_io::storage::Path> {
         let mut canonical = String::new();
         for segment in location.split('/') {
             if segment.is_empty() || segment == "." {
@@ -2653,7 +2653,7 @@ impl ManifestNamespace {
             .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()));
         match Self::provider_path_under_base(registry, &self.root, &self.base_path, &canonical) {
             Ok(path) => Ok(path),
-            Err(_) => Ok(object_store::path::Path::parse(format!(
+            Err(_) => Ok(lance_io::storage::Path::parse(format!(
                 "{}/{canonical}",
                 self.base_path
             ))?),
@@ -4552,6 +4552,7 @@ mod tests {
     use lance_core::utils::tempfile::TempStdDir;
     use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use lance_io::storage::Path;
     use lance_namespace::LanceNamespace;
     use lance_namespace::error::NamespaceError;
     use lance_namespace::models::{
@@ -4567,7 +4568,6 @@ mod tests {
         CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
         RenameCommitHandler,
     };
-    use object_store::path::Path;
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;

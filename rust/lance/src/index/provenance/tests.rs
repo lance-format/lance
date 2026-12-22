@@ -3234,29 +3234,22 @@ impl IndexHeadProbe {
 #[derive(Debug)]
 struct IndexHeadProbeWrapper(Arc<IndexHeadProbe>);
 
-impl lance_io::object_store::WrappingObjectStore for IndexHeadProbeWrapper {
+impl lance_io::storage::BackendWrapper for IndexHeadProbeWrapper {
     fn wrap(
         &self,
         _prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(IndexHeadProbeStore {
             inner,
             probe: self.0.clone(),
         })
     }
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct IndexHeadProbeStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     probe: Arc<IndexHeadProbe>,
 }
 
@@ -3267,29 +3260,29 @@ impl std::fmt::Display for IndexHeadProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for IndexHeadProbeStore {
+impl lance_io::storage::StorageBackend for IndexHeadProbeStore {
     async fn put_opts(
         &self,
-        path: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        path: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        options: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
     async fn put_multipart_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
     async fn get_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if !options.head || !path.as_ref().contains("_indices/") {
             return self.inner.get_opts(path, options).await;
         }
@@ -3304,34 +3297,73 @@ impl object_store::ObjectStore for IndexHeadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        path: &lance_io::storage::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        paths: futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(paths)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -3369,7 +3401,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .await
         .unwrap()
         .with_object_store_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
     let params = InvertedIndexParams::default()
         .num_workers(1)
         .memory_limit_mb(1);

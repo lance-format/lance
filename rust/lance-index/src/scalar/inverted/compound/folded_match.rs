@@ -938,8 +938,8 @@ mod tests {
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_select::{RowAddrMask, RowAddrTreeMap};
-    use object_store::path::Path;
     use rstest::rstest;
     use tempfile::TempDir;
 

@@ -2376,7 +2376,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2943,7 +2943,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = crate::dataset::builder::DatasetBuilder::from_uri(data_dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()

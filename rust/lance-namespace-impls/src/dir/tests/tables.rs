@@ -887,8 +887,8 @@ struct ChdirOnFirstExtractProvider {
 
 #[async_trait]
 impl ObjectStoreProvider for ChdirOnFirstExtractProvider {
-    async fn new_store(&self, url: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        ObjectStoreProvider::new_store(&FileStoreProvider, url, params).await
+    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+        ObjectStoreProvider::new_backend(&FileStoreProvider, url, params).await
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {

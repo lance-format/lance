@@ -755,12 +755,11 @@ mod test {
     use lance_datagen::{array, gen_batch};
     use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::WrappingObjectStore;
-    use object_store::list::PaginatedListStore;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as ObjectStoreResult, path::Path,
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as ObjectStoreResult,
+        StorageBackend,
     };
     use pretty_assertions::assert_eq;
     use tokio::sync::{Semaphore, mpsc};
@@ -802,27 +801,18 @@ mod test {
         reads: Arc<BlockingDataFileReads>,
     }
 
-    impl WrappingObjectStore for BlockingDataFileStoreWrapper {
-        fn wrap(&self, _prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    impl BackendWrapper for BlockingDataFileStoreWrapper {
+        fn wrap(&self, _prefix: &str, target: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
             Arc::new(BlockingDataFileStore {
                 target,
                 reads: self.reads.clone(),
             })
         }
-
-        // Only data file reads are blocked, so a listing can keep the pushdown.
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            Some(original)
-        }
     }
 
     #[derive(Debug)]
     struct BlockingDataFileStore {
-        target: Arc<dyn ObjectStore>,
+        target: Arc<dyn StorageBackend>,
         reads: Arc<BlockingDataFileReads>,
     }
 
@@ -833,7 +823,7 @@ mod test {
     }
 
     #[async_trait]
-    impl ObjectStore for BlockingDataFileStore {
+    impl StorageBackend for BlockingDataFileStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -864,6 +854,14 @@ mod test {
             result
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> ObjectStoreResult<Vec<bytes::Bytes>> {
+            self.target.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
             locations: BoxStream<'static, ObjectStoreResult<Path>>,
@@ -875,11 +873,27 @@ mod test {
             self.target.list(prefix)
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.target.list_with_offset(prefix, offset)
+        }
+
         async fn list_with_delimiter(
             &self,
             prefix: Option<&Path>,
         ) -> ObjectStoreResult<ListResult> {
             self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> ObjectStoreResult<PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
@@ -946,7 +960,7 @@ mod test {
                 reads: reads.clone(),
             },
         )
-            as Arc<dyn WrappingObjectStore>]));
+            as Arc<dyn BackendWrapper>]));
         let fragments = dataset.fragments().clone();
         let projection = Arc::new(dataset.schema().clone());
 

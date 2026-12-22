@@ -18,6 +18,7 @@ use lance_core::{
     utils::deletion::DeletionVector,
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_select::RowAddrMask;
 use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
@@ -29,7 +30,6 @@ use lance_table::{
     io::deletion::relative_deletion_file_path,
     rowids::{RowIdIndex, RowIdSequence},
 };
-use object_store::path::Path;
 use uuid::Uuid;
 
 use lance_table::transaction::Transaction;
@@ -640,7 +640,7 @@ impl CacheKey for FragReuseIndexKey<'_> {
 #[derive(Debug)]
 pub struct FragReuseDetailsKey<'a> {
     pub store_identity: &'a str,
-    pub path: &'a object_store::path::Path,
+    pub path: &'a lance_io::storage::Path,
     pub offset: u64,
     pub size: u64,
 }

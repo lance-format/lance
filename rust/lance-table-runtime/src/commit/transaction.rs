@@ -1531,7 +1531,7 @@ async fn commit_transaction_inner(
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
                 if commit_handler.returns_written_manifest_etag()
-                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                    && object_store.same_backend(&dataset.state.object_store)
                 {
                     cache_catch_up_transaction(
                         &dataset,

@@ -68,7 +68,7 @@ use lance_core::datatypes::{Schema, stamp_field_id};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use uuid::Uuid;
 
 use self::util::{generate_random_hash, shard_base_path};

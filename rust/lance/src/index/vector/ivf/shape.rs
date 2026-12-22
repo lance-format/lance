@@ -317,8 +317,8 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_io::storage::Path;
     use lance_io::{object_store::ObjectStore, scheduler::IoStats};
-    use object_store::path::Path;
     use rstest::rstest;
     use std::sync::Arc;
 

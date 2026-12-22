@@ -25,30 +25,22 @@ struct SweepListingProbe {
     activity: Arc<SweepListingActivity>,
 }
 
-impl WrappingObjectStore for SweepListingProbe {
+impl BackendWrapper for SweepListingProbe {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(SweepListingStore {
             inner,
             probe: self.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _storage_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct SweepListingStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     probe: SweepListingProbe,
 }
 
@@ -59,13 +51,13 @@ impl std::fmt::Display for SweepListingStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for SweepListingStore {
+impl StorageBackend for SweepListingStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -73,26 +65,30 @@ impl object_store::ObjectStore for SweepListingStore {
         &self,
         location: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
 
-    async fn get_opts(
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
         &self,
         location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let listing = self.inner.list(prefix);
         // These prefixes identify the sweep and exclude manifest discovery under `_versions`.
         let is_data = prefix == Some(&self.probe.data_dir);
@@ -124,21 +120,33 @@ impl object_store::ObjectStore for SweepListingStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -151,7 +159,7 @@ async fn managed_subtree_listings_overlap() {
         .unwrap();
 
     let activity = Arc::new(SweepListingActivity::default());
-    let probe: Arc<dyn WrappingObjectStore> = Arc::new(SweepListingProbe {
+    let probe: Arc<dyn BackendWrapper> = Arc::new(SweepListingProbe {
         data_dir: dataset.data_dir(),
         transactions_dir: dataset.transactions_dir(),
         activity: Arc::clone(&activity),
@@ -191,10 +199,10 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
         Some(WriteParams {
             max_rows_per_file: 2,
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(MockObjectStore {
+                backend_wrappers: vec![Arc::new(MockObjectStore {
                     delete_latency,
                     ..MockObjectStore::new()
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()
@@ -216,17 +224,15 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
     .unwrap();
     let expected = dataset.scan().try_into_batch().await.unwrap();
     // A small store default exercises explicit windows both below and above it.
-    dataset.table_state.object_store = Arc::new(ObjectStore::new(
-        dataset.table_state.object_store.inner.clone(),
-        url::Url::parse("memory://").unwrap(),
-        None,
-        None,
-        false,
-        true,
-        2,
-        0,
-        None,
-    ));
+    dataset.table_state.object_store = Arc::new(
+        dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .clone()
+            .with_io_parallelism(2)
+            .unwrap(),
+    );
     tokio::time::pause();
     let policy = CleanupPolicy {
         // Keep the pre-existing exhaustive literal source-compatible.
@@ -392,10 +398,10 @@ async fn bulk_delete_counts_one_semaphore_unit_per_request() {
         uri.as_str(),
         Some(WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: delete_latency,
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()
@@ -476,10 +482,10 @@ async fn bulk_delete_rate_limit_admits_each_path() {
         uri.as_str(),
         Some(WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: Duration::ZERO,
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()
@@ -638,7 +644,7 @@ async fn test_cleanup_with_rate_limit(
         "memory://cleanup",
         Some(WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(mock_store.clone()),
+                backend_wrappers: vec![mock_store.clone()],
                 ..Default::default()
             }),
             ..Default::default()

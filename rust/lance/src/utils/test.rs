@@ -991,7 +991,7 @@ impl CommitHandler for AmbiguousCommitHandler {
         &self,
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &lance_io::object_store::ObjectStore,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
@@ -1095,9 +1095,9 @@ impl CommitHandler for AmbiguousCommitHandler {
 
     async fn resolve_version_location(
         &self,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        object_store: &lance_io::object_store::ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         self.resolve_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_resolve.load(Ordering::SeqCst) {

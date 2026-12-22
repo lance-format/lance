@@ -27,12 +27,12 @@ use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::reader::{FileReader, FileReaderOptions, ReaderProjection};
 use lance_file::versions as file_versions;
 use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 pub const NATIVE_READER: &str = "nativeFileReaderHandle";
 

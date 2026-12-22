@@ -20,8 +20,8 @@ use lance_core::utils::tracing::{
 };
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
-use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::future;
 use std::path::PathBuf;
@@ -1191,7 +1191,7 @@ impl<'a> CleanupTask<'a> {
                         let mut ticker = limiter.lock().await;
                         ticker.tick().await;
                     }
-                    Ok::<Path, object_store::Error>(path)
+                    Ok::<Path, lance_io::storage::Error>(path)
                 }
             })
             .boxed();
@@ -1199,7 +1199,7 @@ impl<'a> CleanupTask<'a> {
         let mut results = store.delete_stream(locations);
         let mut errors_without_path = 0u64;
         let mut isolated_failures = 0u64;
-        let mut first_error: Option<object_store::Error> = None;
+        let mut first_error: Option<lance_io::storage::Error> = None;
         while let Some(outcome) = results.next().await {
             if payload_limit.is_some() {
                 // Only a typed denial from a single-key operation proves isolation.
@@ -1210,14 +1210,14 @@ impl<'a> CleanupTask<'a> {
                     // S3 maps a request-level DeleteObjects 404 to NotFound with
                     // the joined keys as its path. A wrapped Lance NotFound loses
                     // that source, so even an exact path match is ambiguous.
-                    Err(object_store::Error::NotFound { path, source })
+                    Err(lance_io::storage::Error::NotFound { path, source })
                         if source.downcast_ref::<std::io::Error>().is_some_and(|e| {
                             e.kind() == std::io::ErrorKind::NotFound && e.get_ref().is_none()
                         }) =>
                     {
                         (Path::parse(path)?, false)
                     }
-                    Err(object_store::Error::PermissionDenied { path, source })
+                    Err(lance_io::storage::Error::PermissionDenied { path, source })
                         if source.is::<lance_io::object_store::DeletePermissionDenied>()
                             || source.downcast_ref::<std::io::Error>().is_some_and(|e| {
                                 e.kind() == std::io::ErrorKind::PermissionDenied
@@ -1259,7 +1259,7 @@ impl<'a> CleanupTask<'a> {
                 }
                 Err(error) => {
                     // A path that is already gone is the outcome we wanted.
-                    if let object_store::Error::NotFound { path, .. } = &error {
+                    if let lance_io::storage::Error::NotFound { path, .. } = &error {
                         if let Ok(path) = Path::parse(path.as_str())
                             && let Some(file) = pending.remove(&path)
                         {
@@ -1350,7 +1350,7 @@ impl<'a> CleanupTask<'a> {
                         &self.dataset.table_state.base,
                         version,
                         &path,
-                        self.dataset.table_state.object_store.inner.as_ref(),
+                        self.dataset.table_state.object_store.as_ref(),
                     )
                     .await?
             }

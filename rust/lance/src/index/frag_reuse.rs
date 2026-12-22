@@ -29,9 +29,9 @@ use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since
 pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content};
 
 #[cfg(test)]
-use lance_table::transaction::RewriteGroup;
+use lance_io::storage::Path;
 #[cfg(test)]
-use object_store::path::Path;
+use lance_table::transaction::RewriteGroup;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;

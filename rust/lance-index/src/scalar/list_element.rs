@@ -2417,7 +2417,7 @@ mod tests {
     async fn test_list_element_prefetch_eviction_and_v1_non_retention() {
         let plugin = ListElementIndexPlugin;
         let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
-        let dir = object_store::path::Path::from("list_element_prefetch_eviction");
+        let dir = lance_io::storage::Path::from("list_element_prefetch_eviction");
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os.clone(),
             dir.clone(),
@@ -2499,18 +2499,13 @@ mod tests {
 
         // Legacy V1 `page_data.lance` file under a ListElementIndex target must not be retained
         // in `index_cache` by either `load_index` or `load_index_with_remapping`.
-        use object_store::ObjectStoreExt;
         let v1_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009/page_data.lance",
         );
         let v1_page_bytes = std::fs::read(v1_fixture).unwrap();
-        let v1_dir = object_store::path::Path::from("list_element_prefetch_v1");
+        let v1_dir = lance_io::storage::Path::from("list_element_prefetch_v1");
         let lookup_bytes = os
-            .inner
-            .get(&dir.clone().join("page_lookup.lance"))
-            .await
-            .unwrap()
-            .bytes()
+            .read_one_all(&dir.clone().join("page_lookup.lance"))
             .await
             .unwrap();
         os.put(&v1_dir.clone().join("page_lookup.lance"), &lookup_bytes)

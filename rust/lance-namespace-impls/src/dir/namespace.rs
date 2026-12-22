@@ -14,6 +14,7 @@ use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
 use lance_index::is_system_index;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -46,8 +47,6 @@ use lance_namespace::models::{
     UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
     UpdateTableTagResponse,
 };
-use object_store::path::{Path, PathPart};
-use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
@@ -1061,7 +1060,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Delete the staging manifest after successful copy
-        if let Err(e) = self.object_store.inner.delete(&staging_path).await {
+        if let Err(e) = self.object_store.delete(&staging_path).await {
             log::warn!(
                 "Failed to delete staging manifest at '{}': {:?}",
                 staging_path,

@@ -2364,7 +2364,7 @@ async fn test_failed_budgeted_reads_release() {
     }
     let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(store),
+            backend_wrappers: vec![store],
             ..Default::default()
         })
         .with_session(Arc::new(
@@ -4208,7 +4208,7 @@ async fn test_row_stream_probe_lifecycle_stale_cancel_and_error() {
         DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
             .with_session(session)
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
             .load()
@@ -4831,7 +4831,7 @@ async fn test_inherited_query_id_no_leak_and_no_extra_io(#[case] stamped_root: b
                 Session::default().with_read_memory_limit(16 * 1024 * 1024),
             ))
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
             .load()
@@ -5036,7 +5036,7 @@ async fn compressed_narrow_page_charges_only_aligned_buffers_between_units() {
 }
 
 struct NarrowPage {
-    path: object_store::path::Path,
+    path: lance_io::storage::Path,
     buffers: Arc<[(u64, u64)]>,
 }
 

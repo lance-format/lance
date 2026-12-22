@@ -5273,7 +5273,7 @@ mod tests {
 
     async fn write_and_read_batches(
         batches: &[RecordBatch],
-        spill: Option<(Arc<ObjectStore>, object_store::path::Path)>,
+        spill: Option<(Arc<ObjectStore>, lance_io::storage::Path)>,
     ) -> Vec<RecordBatch> {
         let fs = FsFixture::default();
         let lance_schema = LanceSchema::try_from(batches[0].schema().as_ref()).unwrap();
@@ -6011,7 +6011,7 @@ mod tests {
     }
 
     /// The number of rows stored in the pages of the first column of a finished file.
-    async fn stored_rows(obj_store: &ObjectStore, path: &object_store::path::Path) -> u64 {
+    async fn stored_rows(obj_store: &ObjectStore, path: &lance_io::storage::Path) -> u64 {
         use prost::Message;
         let file = obj_store.read_one_all(path).await.unwrap();
         let footer = &file[file.len() - 40..];

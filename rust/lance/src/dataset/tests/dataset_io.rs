@@ -13,7 +13,8 @@ use std::vec;
 
 use super::dataset_common::{create_file, require_send};
 use super::dataset_take_deletions::DelayedDeletionReads;
-use super::dataset_versioning::FixedMemoryStoreProvider;
+use super::dataset_versioning::memory_config;
+use lance_io::utils::testing::TestObjectStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
@@ -74,17 +75,19 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptionsAccessor,
-    StorageOptionsProvider, WrappingObjectStore,
+    StorageOptionsProvider,
 };
+use lance_io::storage::{
+    BackendConfig, BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult,
+    ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
+};
+use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
-};
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
@@ -149,7 +152,6 @@ async fn store_scoped_file_metadata_is_reused_without_aliasing() {
         .unwrap();
         let directory = path.join("data");
         store
-            .inner
             .copy(
                 &directory.clone().join(file.path.as_str()),
                 &directory.join("shared.lance"),
@@ -225,19 +227,11 @@ async fn store_scoped_file_metadata_is_reused_without_aliasing() {
         )
         .await
         .unwrap();
-        let data = primary
-            .inner
-            .get(&original)
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
+        let data = primary.read_one_all(&original).await.unwrap();
         file.path = "shared-lineage.lance".into();
         file.base_id = Some(base.id);
         store
-            .inner
-            .put(&root.join("data").join(file.path.as_str()), data.into())
+            .put(&root.join("data").join(file.path.as_str()), &data)
             .await
             .unwrap();
 
@@ -402,7 +396,7 @@ async fn test_with_object_store_clone_preserves_shared_state_and_overrides_store
 
     let io_tracker = Arc::new(IOTracker::default());
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(io_tracker),
+        backend_wrappers: vec![io_tracker],
         ..Default::default()
     };
     let (wrapped_store, _) = ObjectStore::from_uri_and_params(
@@ -414,10 +408,12 @@ async fn test_with_object_store_clone_preserves_shared_state_and_overrides_store
     .unwrap();
     let wrapped_dataset = dataset.with_object_store(wrapped_store, Some(store_params));
     assert!(Arc::ptr_eq(&dataset.session(), &wrapped_dataset.session()));
-    assert!(!Arc::ptr_eq(
-        &dataset.table_state.object_store.as_ref().inner,
-        &wrapped_dataset.table_state.object_store.as_ref().inner
-    ));
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .same_backend(&wrapped_dataset.table_state.object_store)
+    );
 }
 
 #[tokio::test]
@@ -429,7 +425,7 @@ async fn test_with_object_store_enables_isolated_per_request_io_tracking() {
 
     let tracker_a = Arc::new(IOTracker::default());
     let store_params_a = ObjectStoreParams {
-        object_store_wrapper: Some(tracker_a.clone()),
+        backend_wrappers: vec![tracker_a.clone()],
         ..Default::default()
     };
     let (wrapped_store_a, _) = ObjectStore::from_uri_and_params(
@@ -443,7 +439,7 @@ async fn test_with_object_store_enables_isolated_per_request_io_tracking() {
 
     let tracker_b = Arc::new(IOTracker::default());
     let store_params_b = ObjectStoreParams {
-        object_store_wrapper: Some(tracker_b.clone()),
+        backend_wrappers: vec![tracker_b.clone()],
         ..Default::default()
     };
     let (wrapped_store_b, _) = ObjectStore::from_uri_and_params(
@@ -483,7 +479,7 @@ async fn test_with_object_store_wrappers_wraps_primary_store() {
 
     let tracker = Arc::new(IOTracker::default());
     let wrapped =
-        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
+        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
 
     let _ = tracker.incremental_stats();
     drain_scan(&wrapped).await;
@@ -504,7 +500,7 @@ async fn test_with_object_store_wrappers_wraps_base_store_params() {
 
     let existing_tracker = Arc::new(IOTracker::default());
     let base_store_params = ObjectStoreParams {
-        object_store_wrapper: Some(existing_tracker.clone()),
+        backend_wrappers: vec![existing_tracker.clone()],
         ..Default::default()
     };
     let dataset = DatasetBuilder::from_uri(uri)
@@ -515,7 +511,7 @@ async fn test_with_object_store_wrappers_wraps_base_store_params() {
 
     let request_tracker = Arc::new(IOTracker::default());
     let wrapped = dataset
-        .with_object_store_wrappers(vec![request_tracker.clone() as Arc<dyn WrappingObjectStore>]);
+        .with_object_store_wrappers(vec![request_tracker.clone() as Arc<dyn BackendWrapper>]);
     let base_store = wrapped.object_store(Some(1)).await.unwrap();
     let base_location = base
         .extract_path(wrapped.session().store_registry())
@@ -615,7 +611,7 @@ async fn test_with_object_store_wrappers_wraps_refs_store() {
 
     let tracker = Arc::new(IOTracker::default());
     let wrapped =
-        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
+        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
 
     let _ = tracker.incremental_stats();
     wrapped.tags().get("v1").await.unwrap();
@@ -658,7 +654,7 @@ async fn test_create_data_file_uses_base_object_store() {
         .with_base_store_params(
             &base.path,
             ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             },
         )
@@ -680,21 +676,21 @@ async fn test_create_data_file_uses_base_object_store() {
 
 #[tokio::test]
 async fn test_native_data_file_path_scan_and_cleanup() {
-    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+    check_data_file_path_scan_and_cleanup(memory_config().await, false).await;
 }
 
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn test_opendal_data_file_path_scan_and_cleanup() {
-    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_backend_for_test(), true)
+        .await;
 }
 
-async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
-    let store = Arc::new(store);
+async fn check_data_file_path_scan_and_cleanup(config: BackendConfig, opendal: bool) {
     let session = Arc::new(Session::default());
     session
         .store_registry()
-        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+        .insert("memory", Arc::new(TestObjectStoreProvider(config)));
     let uri = "memory:///table";
     let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
     let dataset = Dataset::write(
@@ -710,6 +706,7 @@ async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool
     .await
     .unwrap();
 
+    let store = dataset.table_state.object_store.clone();
     let nested = Path::parse("table/data/shard/part.lance").unwrap();
     let flat = if opendal {
         Path::parse("table/data/shard%252Fpart.lance").unwrap()
@@ -1072,32 +1069,22 @@ fn registry_attempts(dataset: &Dataset) -> u64 {
 }
 
 #[derive(Debug, Default)]
-struct CountingObjectStoreWrapper {
+struct CountingBackendWrapper {
     wraps: AtomicUsize,
 }
 
-impl WrappingObjectStore for CountingObjectStoreWrapper {
+impl BackendWrapper for CountingBackendWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         self.wraps.fetch_add(1, Ordering::Relaxed);
         original
     }
-
-    // Passes requests straight through, so a listing may keep going around it. Only `wrap` is
-    // counted, since the count is what the caching assertions are written against.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
-impl CountingObjectStoreWrapper {
+impl CountingBackendWrapper {
     fn wraps(&self) -> usize {
         self.wraps.load(Ordering::Relaxed)
     }
@@ -1141,7 +1128,7 @@ async fn test_shallow_clone_base_artifacts_use_base_object_store() {
         .with_base_store_params(
             &base.path,
             ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             },
         )
@@ -1216,7 +1203,7 @@ async fn test_cold_prefiltered_vector_search_reads_each_deletion_file_once() {
     let deletion_reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(25)));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(deletion_reads.clone()),
+            backend_wrappers: vec![deletion_reads.clone()],
             ..Default::default()
         })
         .with_session(Arc::new(Session::default()))
@@ -1266,7 +1253,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
 
     let tracker = Arc::new(IOTracker::default());
     let wrapped =
-        cloned.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
+        cloned.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
     let wrapped_store = wrapped.object_store(Some(base_id)).await.unwrap();
     assert!(
         !Arc::ptr_eq(&first, &wrapped_store),
@@ -1301,11 +1288,11 @@ async fn test_shallow_clone_reuses_base_object_store() {
     // A caller can derive wrapper-scoped datasets by applying the same shared
     // wrapper to a cached dataset. Each derived dataset must retain one base
     // store for its own lifetime without sharing it with another scope.
-    let shared_wrapper = Arc::new(CountingObjectStoreWrapper::default());
+    let shared_wrapper = Arc::new(CountingBackendWrapper::default());
     let scope_a =
-        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn WrappingObjectStore>]);
+        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn BackendWrapper>]);
     let scope_b =
-        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn WrappingObjectStore>]);
+        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn BackendWrapper>]);
     let wraps_before = shared_wrapper.wraps();
     let attempts_before = registry_attempts(&fresh);
 
@@ -1327,7 +1314,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
         "separate wrapper scopes must not share a stateful base store"
     );
     assert!(
-        !Arc::ptr_eq(&scope_a_first.inner, &scope_b_first.inner),
+        !scope_a_first.same_backend(&scope_b_first),
         "separate wrapper scopes must not share provider-local layers"
     );
     assert_eq!(
@@ -1842,7 +1829,7 @@ async fn test_checkout_removed_version_not_served_from_cache() {
         .resolve_version_location(
             &dataset.table_state.base,
             version,
-            &dataset.table_state.object_store.inner,
+            &dataset.table_state.object_store,
         )
         .await
         .unwrap();
@@ -3431,17 +3418,20 @@ async fn test_shallow_clone_cross_store(
     #[case] source_has_target: bool,
     #[case] target_has_target: bool,
 ) {
-    use object_store::ObjectStoreExt;
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
 
-    let source_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    let source_store = memory_backend();
+    let target_store = memory_backend();
     let source_uri = "memory:///source";
     let target_uri = "memory:///target";
-    #[allow(deprecated)] // Exercise caller-supplied, independent object stores.
-    let store_params = |store: Arc<dyn object_store::ObjectStore>, uri: &str| ObjectStoreParams {
-        object_store: Some((store, url::Url::parse(uri).unwrap())),
+    let store_params = |store: Arc<dyn StorageBackend>, _uri: &str| ObjectStoreParams {
+        backend_wrappers: vec![Arc::new(OverrideBackend(store))],
         ..Default::default()
     };
     let data = || {
@@ -3578,10 +3568,7 @@ async fn test_shallow_clone_cross_store(
         .shallow_clone(
             chained_uri,
             reopened.version().version,
-            Some(store_params(
-                Arc::new(object_store::memory::InMemory::new()),
-                chained_uri,
-            )),
+            Some(store_params(memory_backend(), chained_uri)),
         )
         .await
         .unwrap();
@@ -3645,15 +3632,20 @@ async fn test_reconfigure_keeps_selected_session_blob_policy(
 
 #[tokio::test]
 async fn test_reconfigure_preserves_clone_bindings_and_read_options() {
-    let source_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
+
+    let source_store = memory_backend();
+    let target_store = memory_backend();
     let source_uri = "memory:///reconfigure-source";
     let target_uri = "memory:///reconfigure-target";
-    #[allow(deprecated)] // Exercise caller-supplied, independent object stores.
-    let store_params = |store: Arc<dyn object_store::ObjectStore>, uri: &str| ObjectStoreParams {
-        object_store: Some((store, url::Url::parse(uri).unwrap())),
+    let store_params = |store: Arc<dyn StorageBackend>, _uri: &str| ObjectStoreParams {
+        backend_wrappers: vec![Arc::new(OverrideBackend(store))],
         ..Default::default()
     };
     let data = || {
@@ -3795,38 +3787,41 @@ async fn test_base_storage_options_follow_handle_bindings() {
 /// was built vends the refreshed credential.
 #[derive(Debug)]
 struct CredentialCheckingProvider {
-    backend: Arc<dyn object_store::ObjectStore>,
+    backend: Arc<dyn StorageBackend>,
     expired: Arc<AtomicBool>,
 }
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for CredentialCheckingProvider {
-    async fn new_store(
+    async fn new_backend(
         &self,
         base_path: url::Url,
         params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
-        ObjectStore::try_new(
+    ) -> Result<BackendConfig> {
+        let mut config = BackendConfig::new(
             Arc::new(CredentialCheckingStore {
                 backend: self.backend.clone(),
                 accessor: params.get_accessor(),
                 expired: self.expired.clone(),
             }),
-            base_path,
-            params.block_size,
-            None,
-            false,
-            true,
-            64,
-            3,
-            params.storage_options(),
-        )
+            base_path.scheme(),
+        );
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&base_path, params.storage_options())?);
+        if let Some(block_size) = params.block_size {
+            config = config.with_block_size(block_size);
+        }
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 64;
+        config.is_local = false;
+        config.is_remote = true;
+        Ok(config)
     }
 }
 
 #[derive(Debug)]
 struct CredentialCheckingStore {
-    backend: Arc<dyn object_store::ObjectStore>,
+    backend: Arc<dyn StorageBackend>,
     accessor: Option<Arc<StorageOptionsAccessor>>,
     expired: Arc<AtomicBool>,
 }
@@ -3866,7 +3861,7 @@ impl std::fmt::Display for CredentialCheckingStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for CredentialCheckingStore {
+impl StorageBackend for CredentialCheckingStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -3907,13 +3902,34 @@ impl object_store::ObjectStore for CredentialCheckingStore {
         self.backend.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.backend.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.backend.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.backend.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.require_fresh_credentials().await?;
         self.backend.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.require_fresh_credentials().await?;
+        self.backend.rename_opts(from, to, opts).await
     }
 }
 
@@ -3924,18 +3940,23 @@ impl object_store::ObjectStore for CredentialCheckingStore {
 /// opened backend authenticating with the expired credentials.
 #[tokio::test]
 async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
-    let source_backend: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_backend: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
+
+    let source_backend = memory_backend();
+    let target_backend = memory_backend();
     let expired = Arc::new(AtomicBool::new(false));
     let fetches = Arc::new(AtomicUsize::new(0));
 
     let source_uri = "memory:///accessor-refresh-source";
     let target_uri = "credential-test:///accessor-refresh-target";
-    #[allow(deprecated)]
     let source_params = ObjectStoreParams {
-        object_store: Some((source_backend, url::Url::parse(source_uri).unwrap())),
+        backend_wrappers: vec![Arc::new(OverrideBackend(source_backend))],
         ..Default::default()
     };
     let data = || {
@@ -6116,12 +6137,8 @@ impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
 async fn test_open_dataset_non_not_found_error_is_not_masked() {
     // When resolve_latest_location returns an IO error, it should propagate
     // as an IO error, not be wrapped as DatasetNotFound.
-    let store = Arc::new(object_store::memory::InMemory::new());
-    let location = url::Url::parse("memory://test").unwrap();
-
-    #[allow(deprecated)]
     let result = DatasetBuilder::from_uri("memory://test")
-        .with_object_store(store, location, Arc::new(ErroringCommitHandler))
+        .with_commit_handler(Arc::new(ErroringCommitHandler))
         .load()
         .await;
 
@@ -7758,8 +7775,8 @@ async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock()
 #[tokio::test]
 async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjectPath;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjectPath;
 
     let tmpdir = TempStdDir::default();
     let store = Arc::new(ObjectStore::local());

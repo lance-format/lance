@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::{ManifestLocation, PrefetchedManifestTail};
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 
 #[derive(Eq, Hash, PartialEq)]

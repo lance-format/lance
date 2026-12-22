@@ -14,8 +14,8 @@ use lance_core::{Error, Result, is_system_column};
 use lance_file::reader::{CachedFileMetadata, FileReader};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 use super::{Dataset, MemTable, MemTableFlusher};
 use crate::blob::logical_to_prepared_blob_schema;
@@ -29,8 +29,8 @@ use crate::dataset::mem_wal::{
 
 fn reserved_file_conflict(error: &Error, destination: &Path) -> bool {
     if let Error::InvalidInput { source, .. } = error
-        && let Some(object_store::Error::AlreadyExists { path, .. }) =
-            source.downcast_ref::<object_store::Error>()
+        && let Some(lance_io::storage::Error::AlreadyExists { path, .. }) =
+            source.downcast_ref::<lance_io::storage::Error>()
     {
         return path == destination.as_ref();
     }

@@ -61,9 +61,9 @@ use lance_index::vector::sq::{
 use lance_index::vector::storage::{StorageBuilder, VectorStore};
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_linalg::distance::DistanceType;
 use lance_testing::datagen::generate_random_array_with_seed;
-use object_store::path::Path;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;

@@ -12,20 +12,18 @@ use futures::stream::BoxStream;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{
-    ChainedWrappingObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
-    WrappingObjectStore,
+use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+use lance_io::storage::{
+    BackendConfig, BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+    ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 #[cfg(feature = "huggingface")]
 use lance_table::io::commit::ConditionalPutCommitHandler;
 use lance_table_runtime::blob::execution::{
     BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution,
-};
-use object_store::list::PaginatedListStore;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
 };
 use rstest::rstest;
 use std::sync::{
@@ -34,30 +32,41 @@ use std::sync::{
 };
 use url::Url;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BlobProvider {
-    origin: Arc<InMemory>,
+    origin: Arc<dyn StorageBackend>,
     tracker: IOTracker,
     calls: AtomicUsize,
     params: Mutex<Vec<ObjectStoreParams>>,
 }
 
+impl Default for BlobProvider {
+    fn default() -> Self {
+        Self {
+            origin: memory_backend(),
+            tracker: IOTracker::default(),
+            calls: AtomicUsize::new(0),
+            params: Mutex::new(Vec::new()),
+        }
+    }
+}
+
 #[async_trait]
 impl ObjectStoreProvider for BlobProvider {
-    async fn new_store(&self, _uri: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(&self, _uri: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.params.lock().unwrap().push(params.clone());
-        Ok(ObjectStore::new(
-            self.tracker.wrap("", self.origin.clone()),
-            Url::parse("memory://").unwrap(),
-            params.block_size,
-            None,
-            false,
-            true,
-            4,
-            0,
-            params.storage_options(),
-        ))
+        let mut config = BackendConfig::new(self.tracker.wrap("", self.origin.clone()), "memory");
+        config.store_prefix = Some("probe".to_string());
+        if let Some(block_size) = params.block_size {
+            config = config.with_block_size(block_size);
+        }
+        config.use_constant_size_upload_parts = false;
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 4;
+        config.is_local = false;
+        config.is_remote = false;
+        Ok(config)
     }
 
     fn extract_path(&self, uri: &Url) -> Result<Path> {
@@ -78,8 +87,8 @@ impl ObjectStoreProvider for BlobProvider {
 
 #[derive(Debug)]
 struct ReadThroughCache {
-    cache: Arc<InMemory>,
-    original: Arc<dyn object_store::ObjectStore>,
+    cache: Arc<dyn StorageBackend>,
+    original: Arc<dyn StorageBackend>,
 }
 
 impl std::fmt::Display for ReadThroughCache {
@@ -89,8 +98,8 @@ impl std::fmt::Display for ReadThroughCache {
 }
 
 #[async_trait]
-impl object_store::ObjectStore for ReadThroughCache {
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+impl StorageBackend for ReadThroughCache {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> StorageResult<GetResult> {
         if self.cache.head(path).await.is_err() {
             let bytes = self.original.get(path).await?.bytes().await?;
             self.cache.put(path, bytes.into()).await?;
@@ -98,12 +107,20 @@ impl object_store::ObjectStore for ReadThroughCache {
         self.cache.get_opts(path, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.original.get_ranges(path, ranges).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
         bytes: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.original.put_opts(path, bytes, options).await
     }
 
@@ -111,49 +128,74 @@ impl object_store::ObjectStore for ReadThroughCache {
         &self,
         path: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.original.put_multipart_opts(path, options).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.original.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.original.list(prefix)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.original.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.original.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.original.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.original.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.original.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.original.rename_opts(from, to, options).await
     }
 }
 
 /// A read-through cache with the server page cache's immutable-object assumption.
 /// Its state survives opening another wrapped store.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ImmutableCache {
-    cache: Arc<InMemory>,
+    cache: Arc<dyn StorageBackend>,
     external_wraps: AtomicUsize,
 }
 
-impl WrappingObjectStore for ImmutableCache {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+impl Default for ImmutableCache {
+    fn default() -> Self {
+        Self {
+            cache: memory_backend(),
+            external_wraps: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl BackendWrapper for ImmutableCache {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ReadThroughCache {
             cache: self.cache.clone(),
             original,
@@ -163,19 +205,11 @@ impl WrappingObjectStore for ImmutableCache {
     fn wrap_external_blob(
         &self,
         _prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-        _wrapped: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+        _wrapped: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         self.external_wraps.fetch_add(1, Ordering::Relaxed);
         original
-    }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        _original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
     }
 }
 
@@ -484,7 +518,10 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
     );
     let cache = Arc::new(ImmutableCache::default());
     let params = ObjectStoreParams {
-        object_store_wrapper: is_wrapped.then(|| cache.clone() as Arc<dyn WrappingObjectStore>),
+        backend_wrappers: is_wrapped
+            .then(|| cache.clone() as Arc<dyn BackendWrapper>)
+            .into_iter()
+            .collect(),
         storage_options_accessor: Some(Arc::new(
             lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
                 "primary_secret".to_string(),
@@ -603,8 +640,10 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         .await
         .unwrap();
     let base_params = ObjectStoreParams {
-        object_store_wrapper: is_wrapped
-            .then(|| Arc::new(IOTracker::default()) as Arc<dyn WrappingObjectStore>),
+        backend_wrappers: is_wrapped
+            .then(|| Arc::new(IOTracker::default()) as Arc<dyn BackendWrapper>)
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     let dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
@@ -674,16 +713,12 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
     );
     let cache = Arc::new(ImmutableCache::default());
     let observer = Arc::new(IOTracker::default());
-    let wrapper = Arc::new(ChainedWrappingObjectStore::new(vec![
-        cache.clone(),
-        observer.clone(),
-    ]));
     let options = HashMap::from([
         ("credential".to_string(), "base-secret".to_string()),
         ("endpoint".to_string(), "base-endpoint".to_string()),
     ]);
     let base_params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper),
+        backend_wrappers: vec![cache.clone(), observer.clone()],
         block_size: Some(4096),
         storage_options_accessor: Some(Arc::new(
             lance_io::object_store::StorageOptionsAccessor::with_static_options(options.clone()),
@@ -1142,13 +1177,46 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
 #[cfg(feature = "huggingface")]
 #[tokio::test]
 async fn test_loaded_hf_base_inherits_primary_revision() {
-    let backing = Arc::new(InMemory::new());
+    use lance_io::object_store::providers::huggingface::HuggingfaceStoreProvider;
+
+    #[derive(Debug)]
+    struct FakeHfProvider(Arc<dyn StorageBackend>);
+
+    #[async_trait]
+    impl ObjectStoreProvider for FakeHfProvider {
+        async fn new_backend(&self, uri: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+            let mut config = BackendConfig::new(self.0.clone(), "hf");
+            config.store_prefix = Some(
+                HuggingfaceStoreProvider
+                    .calculate_object_store_prefix(&uri, params.storage_options())?,
+            );
+            config.list_is_lexically_ordered = true;
+            config.is_local = false;
+            config.is_remote = true;
+            Ok(config)
+        }
+
+        fn extract_path(&self, uri: &Url) -> Result<Path> {
+            HuggingfaceStoreProvider.extract_path(uri)
+        }
+
+        fn calculate_object_store_prefix(
+            &self,
+            uri: &Url,
+            storage_options: Option<&HashMap<String, String>>,
+        ) -> Result<String> {
+            HuggingfaceStoreProvider.calculate_object_store_prefix(uri, storage_options)
+        }
+    }
+
+    let backing = memory_backend();
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("hf", Arc::new(FakeHfProvider(backing.clone())));
+    let session = Arc::new(Session::new(0, 0, registry));
     let primary_uri = "hf://datasets/fixture/repo/table";
     let base_uri = "hf://datasets/fixture/repo/external";
     let options = HashMap::from([("hf_revision".to_owned(), "pinned".to_owned())]);
-    #[allow(deprecated)]
     let params = ObjectStoreParams {
-        object_store: Some((backing.clone(), Url::parse("memory:///table").unwrap())),
         storage_options_accessor: Some(Arc::new(
             lance_io::object_store::StorageOptionsAccessor::with_static_options(options),
         )),
@@ -1161,6 +1229,7 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             primary_uri,
             Some(WriteParams {
+                session: Some(session.clone()),
                 store_params: Some(params.clone()),
                 commit_handler: Some(commit_handler.clone()),
                 ..Default::default()
@@ -1188,6 +1257,7 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
         .unwrap();
 
     let opened = DatasetBuilder::from_uri(primary_uri)
+        .with_session(session)
         .with_store_params(params)
         .with_commit_handler(commit_handler)
         .load()

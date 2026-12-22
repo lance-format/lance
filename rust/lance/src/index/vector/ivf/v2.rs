@@ -94,13 +94,13 @@ use lance_index::{INDEX_METADATA_SCHEMA_KEY, IndexMetadata};
 use lance_io::local::to_local_path;
 use lance_io::read_budget::Reservation;
 use lance_io::scheduler::{FileScheduler, IoStats, ScanStats, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 use lance_io::{
     ReadBatchParams, object_store::ObjectStore, scheduler::ScanScheduler, traits::Reader,
 };
 use lance_linalg::distance::DistanceType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use std::time::Instant;

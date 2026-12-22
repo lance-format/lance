@@ -1218,16 +1218,7 @@ async fn test_flush_and_read_with_path_bound_object_store() {
         .await
         .expect("Failed to initialize MemWAL");
 
-    // Re-bind the base to a store pinned at the base's own path — what
-    // `DatasetBuilder::with_object_store` leaves on an opened dataset.
-    #[allow(deprecated)]
-    let store_params = ObjectStoreParams {
-        object_store: Some((
-            Arc::new(object_store::local::LocalFileSystem::new()),
-            url::Url::parse(&uri).unwrap(),
-        )),
-        ..Default::default()
-    };
+    let store_params = ObjectStoreParams::default();
     let dataset =
         dataset.with_object_store(dataset.table_state.object_store.clone(), Some(store_params));
 
@@ -1447,16 +1438,7 @@ async fn test_fresh_tier_scan_with_path_bound_object_store() {
         .with_current_generation(manifest.current_generation)
         .with_sstable(sstable.generation, sstable.path.clone());
 
-    // What `DatasetBuilder::with_object_store` leaves on an opened dataset:
-    // a store pinned at the base's own path.
-    #[allow(deprecated)]
-    let store_params = ObjectStoreParams {
-        object_store: Some((
-            Arc::new(object_store::local::LocalFileSystem::new()),
-            url::Url::parse(&uri).unwrap(),
-        )),
-        ..Default::default()
-    };
+    let store_params = ObjectStoreParams::default();
 
     let arrow_schema: Arc<ArrowSchema> = schema.clone();
     let batches = LsmScanner::without_base_table(

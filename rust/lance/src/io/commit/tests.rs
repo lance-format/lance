@@ -893,7 +893,7 @@ async fn test_rename_commit_handler_reports_published_e_tag() {
         .resolve_version_location(
             &dataset.table_state.base,
             dataset.manifest.version,
-            &dataset.table_state.object_store.inner,
+            &dataset.table_state.object_store,
         )
         .await
         .unwrap();

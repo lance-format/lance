@@ -10,6 +10,7 @@ use lance_core::utils::backoff::Backoff;
 use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRACE_FILE_AUDIT};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::feature_flags::{
     apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
@@ -25,7 +26,6 @@ use lance_table::io::commit::{
 use lance_table::io::manifest::read_manifest;
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Transaction;
-use object_store::path::Path;
 use prost::Message;
 
 use crate::blob::thresholds::validate_blob_threshold_metadata;
@@ -300,7 +300,7 @@ async fn try_read_manifest_at(
     version: u64,
 ) -> Result<Option<(Manifest, ManifestLocation)>> {
     let location = match commit_handler
-        .resolve_version_location(base_path, version, &object_store.inner)
+        .resolve_version_location(base_path, version, object_store)
         .await
     {
         Ok(location) => location,

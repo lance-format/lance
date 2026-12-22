@@ -7,30 +7,21 @@ use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
 use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
-use lance_io::object_store::WrappingObjectStore;
-use object_store::list::PaginatedListStore;
+use lance_io::storage::{BackendWrapper, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 #[derive(Debug, Default)]
 struct RequestWrapper {
-    policy: Arc<std::sync::Mutex<ProxyObjectStorePolicy>>,
+    policy: Arc<std::sync::Mutex<ProxyBackendPolicy>>,
 }
 
-impl WrappingObjectStore for RequestWrapper {
+impl BackendWrapper for RequestWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
 }
 
@@ -73,7 +64,7 @@ async fn test_prefilter_skips_excluded_partition_postings(
     #[case] translated: bool,
 ) {
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("index");
+    let directory = lance_io::storage::Path::from("index");
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store.clone()),
         directory.clone(),
@@ -376,7 +367,7 @@ async fn translated_fts_snapshot_rebinds_current_store_and_releases_request_reso
 #[tokio::test]
 async fn test_request_wrappers_preserve_prewarmed_index_state() {
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("index");
+    let directory = lance_io::storage::Path::from("index");
     let metadata_cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store.clone()),
@@ -961,7 +952,7 @@ async fn prepared_results(
 async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>) {
     let store = Arc::new(LanceIndexStore::new(
         ObjectStore::memory().into(),
-        object_store::path::Path::from("index"),
+        lance_io::storage::Path::from("index"),
         Arc::new(LanceCache::no_cache()),
     ));
     let phrase = slop.is_some();
@@ -1134,7 +1125,7 @@ async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>)
 async fn test_prepared_locations_follow_hits_and_hold_their_search_memory() {
     let store = Arc::new(LanceIndexStore::new(
         ObjectStore::memory().into(),
-        object_store::path::Path::from("index"),
+        lance_io::storage::Path::from("index"),
         Arc::new(LanceCache::no_cache()),
     ));
     write_pair_partition(&store, 7, &[("skip", "other", 11), ("alpha", "beta", 12)]).await;
@@ -3389,7 +3380,7 @@ async fn budgeted_fts_phrase_pages_match_stock_v22_native_scores() -> Result<()>
 
     let store = LanceIndexStore::with_format_version(
         Arc::new(ObjectStore::memory()),
-        object_store::path::Path::from("admitted-fts-phrase-v22"),
+        lance_io::storage::Path::from("admitted-fts-phrase-v22"),
         Arc::new(LanceCache::no_cache()),
         ConcreteFileVersion::V2_2,
     );
@@ -3768,7 +3759,7 @@ async fn test_bm25_search_prepared_after_rejects_list_element_granularity() {
     // `ListElement` indices directly because `(score, _rowaddr)` cannot
     // distinguish multiple matching elements within one row.
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("list_elem_index");
+    let directory = lance_io::storage::Path::from("list_elem_index");
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store),
         directory,
@@ -3842,7 +3833,7 @@ async fn test_bm25_search_prepared_after_cold_address_projection_memory_admissio
     use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("cold_addr_pool_index");
+    let directory = lance_io::storage::Path::from("cold_addr_pool_index");
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store),
         directory,
@@ -3937,7 +3928,7 @@ async fn test_bm25_search_prepared_after_selective_reverse_lookup_and_pinning_me
     let lookup_bytes = N * std::mem::size_of::<u32>(); // 512 (4N)
 
     let object_store = Arc::new(ObjectStore::memory());
-    let directory = object_store::path::Path::from("selective_reverse_lookup_pool_index");
+    let directory = lance_io::storage::Path::from("selective_reverse_lookup_pool_index");
     let store = Arc::new(LanceIndexStore::new(
         object_store.clone(),
         directory.clone(),
@@ -4143,7 +4134,7 @@ async fn test_bm25_search_prepared_after_cancellation_holds_reverse_lookup_reser
     let lookup_bytes = N * std::mem::size_of::<u32>();
 
     let object_store = Arc::new(ObjectStore::memory());
-    let directory = object_store::path::Path::from("cancel_reverse_lookup_pool_index");
+    let directory = lance_io::storage::Path::from("cancel_reverse_lookup_pool_index");
     let store = Arc::new(LanceIndexStore::new(
         object_store,
         directory,
@@ -4277,7 +4268,7 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
 
     const N: usize = 128;
     let object_store = Arc::new(ObjectStore::memory());
-    let directory = object_store::path::Path::from("cold_batch_remap_pool_index");
+    let directory = lance_io::storage::Path::from("cold_batch_remap_pool_index");
     let store = Arc::new(LanceIndexStore::new(
         object_store,
         directory,
@@ -4411,7 +4402,7 @@ async fn test_bm25_search_prepared_after_cancellation_holds_live_hull_reservatio
     let addr_bytes = N * std::mem::size_of::<u64>(); // 1024 B per cold partition
 
     let object_store = Arc::new(ObjectStore::memory());
-    let dir0 = object_store::path::Path::from("cancel_hull_pool_index_0");
+    let dir0 = lance_io::storage::Path::from("cancel_hull_pool_index_0");
     let store0 = Arc::new(LanceIndexStore::new(
         object_store.clone(),
         dir0,
@@ -4421,7 +4412,7 @@ async fn test_bm25_search_prepared_after_cancellation_holds_live_hull_reservatio
     write_pair_partition(&store0, 0, &rows0).await;
     write_test_metadata(&store0, vec![0], InvertedIndexParams::default()).await;
 
-    let dir1 = object_store::path::Path::from("cancel_hull_pool_index_1");
+    let dir1 = lance_io::storage::Path::from("cancel_hull_pool_index_1");
     let store1 = Arc::new(LanceIndexStore::new(
         object_store,
         dir1,
@@ -4584,7 +4575,7 @@ async fn test_bm25_search_prepared_after_grouped_fuzzy_and_bounded_exact() {
     // TopKCollector admission rather than falling back to `with_limit(None)`,
     // while matching the full exact oracle bit-for-bit across all pages.
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("grouped_fuzzy_and_index");
+    let directory = lance_io::storage::Path::from("grouped_fuzzy_and_index");
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store),
         directory,
@@ -4702,7 +4693,7 @@ async fn test_bm25_search_prepared_after_uncached_concurrent_reader_pins_reserva
     let object_store = Arc::new(ObjectStore::memory());
     let store0 = Arc::new(LanceIndexStore::new(
         object_store.clone(),
-        object_store::path::Path::from("uncached_shared_res_0"),
+        lance_io::storage::Path::from("uncached_shared_res_0"),
         Arc::new(LanceCache::no_cache()),
     ));
     let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -4711,7 +4702,7 @@ async fn test_bm25_search_prepared_after_uncached_concurrent_reader_pins_reserva
 
     let store1 = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("uncached_shared_res_1"),
+        lance_io::storage::Path::from("uncached_shared_res_1"),
         Arc::new(LanceCache::no_cache()),
     ));
     let rows1: Vec<(&str, &str, u64)> =
@@ -4864,7 +4855,7 @@ async fn test_bm25_search_prepared_after_positive_boost_exact_and_invalid_boost_
     // Gate 2 R5 Finding 4: `bm25_search_prepared_after` rejects non-positive /
     // non-finite boosts and produces bit-identical paginated results for positive boosts.
     let object_store = ObjectStore::memory();
-    let directory = object_store::path::Path::from("boosted_search_after_index");
+    let directory = lance_io::storage::Path::from("boosted_search_after_index");
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(object_store),
         directory,
@@ -5010,7 +5001,7 @@ async fn test_bm25_search_prepared_after_cached_eviction_concurrent_reader_pins_
 
     let store0 = Arc::new(LanceIndexStore::new(
         object_store.clone(),
-        object_store::path::Path::from("cached_evict_shared_res_0"),
+        lance_io::storage::Path::from("cached_evict_shared_res_0"),
         cache.clone(),
     ));
     let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -5019,7 +5010,7 @@ async fn test_bm25_search_prepared_after_cached_eviction_concurrent_reader_pins_
 
     let store1 = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("cached_evict_shared_res_1"),
+        lance_io::storage::Path::from("cached_evict_shared_res_1"),
         cache.clone(),
     ));
     let rows1: Vec<(&str, &str, u64)> =
@@ -5185,7 +5176,7 @@ async fn test_bm25_search_prepared_after_warm_cache_hit_eviction_blocks_cold_que
 
     let store0 = Arc::new(LanceIndexStore::new(
         object_store.clone(),
-        object_store::path::Path::from("warm_evict_blocks_cold_0"),
+        lance_io::storage::Path::from("warm_evict_blocks_cold_0"),
         cache.clone(),
     ));
     let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -5194,7 +5185,7 @@ async fn test_bm25_search_prepared_after_warm_cache_hit_eviction_blocks_cold_que
 
     let store1 = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("warm_evict_blocks_cold_1"),
+        lance_io::storage::Path::from("warm_evict_blocks_cold_1"),
         cache.clone(),
     ));
     let rows1: Vec<(&str, &str, u64)> =
@@ -5362,7 +5353,7 @@ async fn test_bm25_search_prepared_after_concurrent_warm_readers_same_pool_no_do
     )));
     let store = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("concurrent_warm_same_pool"),
+        lance_io::storage::Path::from("concurrent_warm_same_pool"),
         cache.clone(),
     ));
     let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -5460,7 +5451,7 @@ async fn test_bm25_search_prepared_after_different_pools_enforce_independent_bud
     )));
     let store = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("different_pools_independent"),
+        lance_io::storage::Path::from("different_pools_independent"),
         cache.clone(),
     ));
     let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -5594,7 +5585,7 @@ async fn test_address_projection_reuses_cold_reservation_after_another_pool_warm
     )));
     let store = Arc::new(LanceIndexStore::new(
         object_store,
-        object_store::path::Path::from("cold_to_warm_no_double_reserve"),
+        lance_io::storage::Path::from("cold_to_warm_no_double_reserve"),
         cache.clone(),
     ));
     let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
@@ -5657,7 +5648,7 @@ async fn budgeted_fts_compressed_phrase_retains_position_charge_across_blocked_s
     let base_os = ObjectStore::memory();
     let write_store = Arc::new(LanceIndexStore::with_format_version(
         Arc::new(base_os.clone()),
-        object_store::path::Path::from("admitted-zstd-phrase-v22"),
+        lance_io::storage::Path::from("admitted-zstd-phrase-v22"),
         Arc::new(LanceCache::no_cache()),
         ConcreteFileVersion::V2_2,
     ));
@@ -5828,7 +5819,7 @@ async fn budgeted_fts_compressed_phrase_retains_position_charge_across_blocked_s
     let store = Arc::new(
         LanceIndexStore::with_format_version(
             Arc::new(base_os),
-            object_store::path::Path::from("admitted-zstd-phrase-v22"),
+            lance_io::storage::Path::from("admitted-zstd-phrase-v22"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         )
@@ -5994,7 +5985,7 @@ async fn budgeted_fts_prepared_query_enforces_identity_across_ordinary_and_cross
     let os = Arc::new(ObjectStore::memory());
     let base_store = LanceIndexStore::with_format_version(
         os,
-        object_store::path::Path::from("admitted-prepared-identity-v22"),
+        lance_io::storage::Path::from("admitted-prepared-identity-v22"),
         Arc::new(LanceCache::no_cache()),
         ConcreteFileVersion::V2_2,
     );
@@ -6487,7 +6478,7 @@ async fn budgeted_fts_document_search_skips_selective_or_lookup_and_retains_prep
     let os = Arc::new(ObjectStore::memory());
     let base_store = LanceIndexStore::with_format_version(
         os,
-        object_store::path::Path::from("admitted-doc-search-selective-cancel-v22"),
+        lance_io::storage::Path::from("admitted-doc-search-selective-cancel-v22"),
         Arc::new(LanceCache::no_cache()),
         ConcreteFileVersion::V2_2,
     );

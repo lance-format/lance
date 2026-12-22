@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::storage::Path;
 use bytes::Bytes;
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, TryFutureExt};
-use object_store::path::Path;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
@@ -1602,7 +1602,7 @@ impl ScanScheduler {
     /// ```
     /// # use std::sync::Arc;
     /// # use lance_io::scheduler::ScanScheduler;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::Path;
     /// # async fn example(scheduler: Arc<ScanScheduler>, path: Path) -> lance_core::Result<()> {
     /// let file = scheduler.open_file_for_ranges(&path).await?;
     /// let header = file.submit_single(0..8, 0).await?;
@@ -3180,19 +3180,49 @@ mod tests {
     use rand::RngCore;
     use rstest::rstest;
 
-    use object_store::{GetRange, ObjectStore as OSObjectStore, ObjectStoreExt, memory::InMemory};
     use tokio::{runtime::Handle, time::timeout};
-    use url::Url;
 
     use crate::{
         object_store::{
-            DEFAULT_DOWNLOAD_RETRY_COUNT, DEFAULT_MAX_IOP_SIZE, ObjectStoreParams,
-            ObjectStoreRegistry, StorageOptionsAccessor,
+            DEFAULT_MAX_IOP_SIZE, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
         },
-        testing::MockObjectStore,
+        storage::{
+            BackendConfig, Error as StorageError, Result as StorageResult, StorageBackend,
+            backend::object_store::from_object_store,
+        },
+        testing::MockStorageBackend,
     };
 
     use super::*;
+
+    fn memory_backend() -> Arc<dyn StorageBackend> {
+        from_object_store(Arc::new(object_store::memory::InMemory::new()))
+    }
+
+    fn test_object_store(
+        inner: Arc<dyn StorageBackend>,
+        scheme: &str,
+        block_size: Option<usize>,
+        io_parallelism: usize,
+        is_remote: bool,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Arc<ObjectStore> {
+        let mut config = BackendConfig::new(inner, scheme);
+        config.block_size = block_size.unwrap_or(64 * 1024);
+        config.io_parallelism = io_parallelism;
+        config.has_explicit_block_size = block_size.is_some();
+        config.is_local = false;
+        config.is_remote = is_remote;
+        config.list_is_lexically_ordered = true;
+        let params = ObjectStoreParams {
+            storage_options_accessor: storage_options
+                .cloned()
+                .map(|opts| Arc::new(StorageOptionsAccessor::with_static_options(opts))),
+            ..Default::default()
+        };
+        let error_mode = params.scheduler_error_mode().unwrap();
+        Arc::new(ObjectStoreRegistry::assemble(config, &params, scheme, error_mode).unwrap())
+    }
 
     #[test]
     fn resampled_io_budget_tracks_limit_changes() {
@@ -3509,18 +3539,18 @@ mod tests {
             1
         }
 
-        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> futures::future::BoxFuture<'_, StorageResult<usize>> {
             Box::pin(async { Ok(0) })
         }
 
         fn get_range(
             &self,
             _range: Range<usize>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::new()) })
         }
 
-        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> futures::future::BoxFuture<'_, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::new()) })
         }
     }
@@ -4021,14 +4051,14 @@ mod tests {
             2
         }
 
-        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> futures::future::BoxFuture<'_, StorageResult<usize>> {
             Box::pin(async { Ok(16) })
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             self.ordinary_reads.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move { Ok(Bytes::from(vec![0; range.end - range.start])) })
         }
@@ -4037,12 +4067,12 @@ mod tests {
             &self,
             range: Range<usize>,
             _stats: Arc<dyn IoStatsRecorder>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             self.observed_reads.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move { Ok(Bytes::from(vec![0; range.end - range.start])) })
         }
 
-        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> futures::future::BoxFuture<'_, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::from_static(&[0; 16])) })
         }
     }
@@ -4498,14 +4528,14 @@ mod tests {
     #[tokio::test]
     async fn test_priority() {
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![0; 1000].into())
             .await
             .unwrap();
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(0));
-        let mut obj_store = MockObjectStore::default();
+        let mut obj_store = MockStorageBackend::default();
         let semaphore_copy = semaphore.clone();
         obj_store
             .expect_get_opts()
@@ -4519,17 +4549,7 @@ mod tests {
                 }
                 .boxed()
             });
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(obj_store),
-            Url::parse("mem://").unwrap(),
-            Some(500),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
             io_buffer_size_bytes: 1024 * 1024,
@@ -4587,14 +4607,14 @@ mod tests {
     #[tokio::test]
     async fn test_standard_scheduler_state_tracks_queue_state() {
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![0; 1000].into())
             .await
             .unwrap();
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(0));
-        let mut obj_store = MockObjectStore::default();
+        let mut obj_store = MockStorageBackend::default();
         let semaphore_copy = semaphore.clone();
         obj_store
             .expect_get_opts()
@@ -4608,17 +4628,7 @@ mod tests {
                 }
                 .boxed()
             });
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(obj_store),
-            Url::parse("mem://").unwrap(),
-            Some(500),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let scheduler = ScanScheduler::new(
             obj_store,
@@ -4717,40 +4727,27 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_backpressure() {
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![0; 100000].into())
             .await
             .unwrap();
 
         let bytes_read = Arc::new(AtomicU64::from(0));
-        let mut obj_store = MockObjectStore::default();
+        let mut obj_store = MockStorageBackend::default();
         let bytes_read_copy = bytes_read.clone();
         // Wraps the obj_store to keep track of how many bytes have been read
         obj_store
             .expect_get_opts()
             .returning(move |location, options| {
                 let range = options.range.as_ref().unwrap();
-                let num_bytes = match range {
-                    GetRange::Bounded(bounded) => bounded.end - bounded.start,
-                    _ => panic!(),
-                };
+                let num_bytes = range.end - range.start;
                 bytes_read_copy.fetch_add(num_bytes, Ordering::Release);
                 let location = location.clone();
                 let base_store = base_store.clone();
                 async move { base_store.get_opts(&location, options).await }.boxed()
             });
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(obj_store),
-            Url::parse("mem://").unwrap(),
-            Some(500),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
             io_buffer_size_bytes: 10,
@@ -4872,14 +4869,14 @@ mod tests {
             1
         }
 
-        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> futures::future::BoxFuture<'_, StorageResult<usize>> {
             Box::pin(async { Ok(1_000_000) })
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             self.get_range_count.fetch_add(1, Ordering::Release);
             let semaphore = self.semaphore.clone();
             let num_bytes = range.end - range.start;
@@ -4889,7 +4886,7 @@ mod tests {
             })
         }
 
-        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> futures::future::BoxFuture<'_, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::from(vec![0u8; 1_000_000])) })
         }
     }
@@ -4951,14 +4948,14 @@ mod tests {
             2
         }
 
-        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> futures::future::BoxFuture<'_, StorageResult<usize>> {
             Box::pin(async { Ok(3) })
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             self.started.add_permits(1);
             let num_bytes = range.end - range.start;
             if range.start == self.failure_range_start {
@@ -4967,7 +4964,7 @@ mod tests {
                 Box::pin(async move {
                     failure_release.acquire().await.unwrap().forget();
                     failure_finished.add_permits(1);
-                    Err(object_store::Error::Generic {
+                    Err(StorageError::Generic {
                         store: "controlled failure reader",
                         source: Box::new(io::Error::other("injected range failure")),
                     })
@@ -4987,7 +4984,7 @@ mod tests {
             }
         }
 
-        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> futures::future::BoxFuture<'_, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::from(vec![0_u8; 3])) })
         }
     }
@@ -5111,31 +5108,21 @@ mod tests {
     #[tokio::test]
     async fn budgeted_payload_reads_fetch_only_the_admitted_range_in_a_small_file() {
         let path = Path::from("small-index.lance");
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&path, Bytes::from(vec![0x5a; 1024]).into())
             .await
             .unwrap();
-        let mut mock = MockObjectStore::default();
+        let mut mock = MockStorageBackend::default();
         mock.expect_get_opts()
             .once()
             .returning(move |location, opt| {
-                assert_eq!(opt.range, Some(GetRange::Bounded(1016..1024)));
+                assert_eq!(opt.range, Some(1016..1024));
                 let base_store = base_store.clone();
                 let location = location.clone();
                 async move { base_store.get_opts(&location, opt).await }.boxed()
             });
-        let store = Arc::new(ObjectStore::new(
-            Arc::new(mock),
-            Url::parse("mem://").unwrap(),
-            Some(4096),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let store = test_object_store(Arc::new(mock), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -5218,17 +5205,7 @@ mod tests {
     }
 
     fn scheduler_test_object_store() -> Arc<ObjectStore> {
-        Arc::new(ObjectStore::new(
-            Arc::new(InMemory::new()),
-            Url::parse("mem://").unwrap(),
-            Some(1),
-            None,
-            false,
-            false,
-            2,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ))
+        test_object_store(memory_backend(), "mem", Some(1), 2, false, None)
     }
 
     async fn scheduler_test_object_store_with_error_mode(error_mode: &str) -> Arc<ObjectStore> {
@@ -5251,22 +5228,19 @@ mod tests {
         .0
     }
 
-    fn scheduler_test_object_store_from_public_constructor(error_mode: &str) -> Arc<ObjectStore> {
+    fn scheduler_test_object_store_from_assembled_config(error_mode: &str) -> Arc<ObjectStore> {
         let storage_options = HashMap::from([(
             SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
             error_mode.to_string(),
         )]);
-        Arc::new(ObjectStore::new(
-            Arc::new(InMemory::new()),
-            Url::parse("mem://").unwrap(),
+        test_object_store(
+            memory_backend(),
+            "mem",
             Some(1),
-            None,
-            false,
-            false,
             2,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
+            false,
             Some(&storage_options),
-        ))
+        )
     }
 
     #[tokio::test]
@@ -5295,7 +5269,7 @@ mod tests {
             use_lite_scheduler: Some(use_lite_scheduler),
         };
         let object_store = if is_public_object_store_constructor {
-            scheduler_test_object_store_from_public_constructor("fail_fast")
+            scheduler_test_object_store_from_assembled_config("fail_fast")
         } else {
             scheduler_test_object_store_with_error_mode("fail_fast").await
         };
@@ -5349,17 +5323,14 @@ mod tests {
             SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
             "fail_fast".to_string(),
         )]);
-        let object_store = Arc::new(ObjectStore::new(
-            Arc::new(InMemory::new()),
-            Url::parse("mem://").unwrap(),
+        let object_store = test_object_store(
+            memory_backend(),
+            "mem",
             Some(1),
-            None,
-            false,
-            false,
             1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
+            false,
             Some(&storage_options),
-        ));
+        );
         let scheduler = ScanScheduler::new(
             object_store,
             SchedulerConfig {
@@ -5536,17 +5507,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_same_priority_chunks_continue_after_higher_priority_request() {
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(InMemory::new()),
-            Url::parse("mem://").unwrap(),
-            Some(4096),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(memory_backend(), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             obj_store,
             SchedulerConfig {
@@ -5608,20 +5569,20 @@ mod tests {
             1
         }
 
-        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> futures::future::BoxFuture<'_, StorageResult<usize>> {
             Box::pin(async { Ok(1_000_000) })
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> futures::future::BoxFuture<'static, StorageResult<Bytes>> {
             self.get_range_count.fetch_add(1, Ordering::Release);
             let num_bytes = range.end - range.start;
             Box::pin(async move { Ok(Bytes::from(vec![0u8; num_bytes])) })
         }
 
-        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> futures::future::BoxFuture<'_, StorageResult<Bytes>> {
             Box::pin(async { Ok(Bytes::from(vec![0u8; 1_000_000])) })
         }
     }
@@ -5629,7 +5590,7 @@ mod tests {
     #[tokio::test]
     async fn test_io_parallelism_overrides_store() {
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![0; 1000].into())
             .await
@@ -5638,7 +5599,7 @@ mod tests {
         let in_flight = Arc::new(AtomicU64::new(0));
         let max_in_flight = Arc::new(AtomicU64::new(0));
         let first_two_started = Arc::new(tokio::sync::Barrier::new(2));
-        let mut obj_store = MockObjectStore::default();
+        let mut obj_store = MockStorageBackend::default();
         let (in_flight_copy, max_in_flight_copy, first_two_started_copy) = (
             in_flight.clone(),
             max_in_flight.clone(),
@@ -5664,17 +5625,7 @@ mod tests {
                 .boxed()
             });
         // The store allows 8 requests at once; the scheduler is limited to 2.
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(obj_store),
-            Url::parse("mem://").unwrap(),
-            Some(10),
-            None,
-            false,
-            false,
-            8,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(10), 8, false, None);
         // Asking for the lite scheduler too must not lift the limit.
         let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
         let scheduler =
@@ -5714,23 +5665,14 @@ mod tests {
         );
 
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![42u8; 64].into())
             .await
             .unwrap();
 
-        let obj_store = Arc::new(ObjectStore::new(
-            base_store,
-            Url::parse("mem://").unwrap(),
-            Some(10),
-            None,
-            false,
-            false,
-            u32::MAX as usize,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store =
+            test_object_store(base_store, "mem", Some(10), u32::MAX as usize, false, None);
 
         // Standard scheduler with NonZeroU32::MAX must not over-allocate.
         let config = SchedulerConfig::new(SchedulerConfig::max_bandwidth_bytes(u32::MAX as usize));
@@ -5991,39 +5933,26 @@ mod tests {
         // A FileScheduler obtained via with_bypass_backpressure() submits reads that bypass
         // the byte budget, allowing them to proceed even when the budget is exhausted.
         let some_path = Path::parse("foo").unwrap();
-        let base_store = Arc::new(InMemory::new());
+        let base_store = memory_backend();
         base_store
             .put(&some_path, vec![0u8; 1000].into())
             .await
             .unwrap();
 
         let bytes_dispatched = Arc::new(AtomicU64::from(0));
-        let mut obj_store = MockObjectStore::default();
+        let mut obj_store = MockStorageBackend::default();
         let bytes_dispatched_copy = bytes_dispatched.clone();
         obj_store
             .expect_get_opts()
             .returning(move |location, options| {
                 let range = options.range.as_ref().unwrap();
-                let num_bytes = match range {
-                    GetRange::Bounded(bounded) => bounded.end - bounded.start,
-                    _ => panic!(),
-                };
+                let num_bytes = range.end - range.start;
                 bytes_dispatched_copy.fetch_add(num_bytes, Ordering::Release);
                 let location = location.clone();
                 let base_store = base_store.clone();
                 async move { base_store.get_opts(&location, options).await }.boxed()
             });
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(obj_store),
-            Url::parse("mem://").unwrap(),
-            Some(500),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         // Budget = 10 bytes.
         let config = SchedulerConfig {
@@ -6081,17 +6010,7 @@ mod tests {
     // available only if fut1's dropped reservation was refunded. Returns whether fut2
     // completed within 2s (false = the reservation leaked and fut2 deadlocked).
     async fn run_caller_drop_scenario(use_lite_scheduler: bool) -> (bool, Duration) {
-        let obj_store = Arc::new(ObjectStore::new(
-            Arc::new(InMemory::new()),
-            Url::parse("mem://").unwrap(),
-            Some(4096),
-            None,
-            false,
-            false,
-            1,
-            DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
-        ));
+        let obj_store = test_object_store(memory_backend(), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             obj_store,
             SchedulerConfig {
@@ -6210,12 +6129,12 @@ mod tests {
             4
         }
 
-        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
             let len = self.data.len();
             Box::pin(async move { Ok(len) })
         }
 
-        fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
             self.sync_probes.fetch_add(1, Ordering::AcqRel);
             if range.end <= self.hit_prefix_end {
                 self.sync_hits.fetch_add(1, Ordering::AcqRel);
@@ -6227,16 +6146,13 @@ mod tests {
             }
         }
 
-        fn get_range(
-            &self,
-            range: Range<usize>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
             self.async_reads.fetch_add(1, Ordering::AcqRel);
             let bytes = self.data.slice(range);
             Box::pin(async move { Ok(bytes) })
         }
 
-        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
             let data = self.data.clone();
             Box::pin(async move { Ok(data) })
         }
@@ -6565,10 +6481,10 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
                 Box::pin(async move { Ok(self.data.len()) })
             }
-            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
                 if range.end <= 8 {
                     if let Some(cb) = self.on_first_hit.lock().unwrap().take() {
                         cb();
@@ -6580,22 +6496,19 @@ mod tests {
                     None
                 }
             }
-            fn get_range(
-                &self,
-                range: Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
                 let bytes = self.data.slice(range);
                 Box::pin(async move { Ok(bytes) })
             }
             fn get_range_after_sync_miss_u64(
                 &self,
                 range: Range<u64>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, StorageResult<Bytes>> {
                 self.after_miss_calls.fetch_add(1, Ordering::AcqRel);
                 let bytes = self.data.slice(range.start as usize..range.end as usize);
                 Box::pin(async move { Ok(bytes) })
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -6692,14 +6605,14 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
                 Box::pin(async move { Ok(self.data.len()) })
             }
-            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
                 if range.start == 0 {
                     Some(Ok(self.data.slice(0..8)))
                 } else if range.start == 16 {
-                    Some(Err(object_store::Error::Generic {
+                    Some(Err(StorageError::Generic {
                         store: "test",
                         source: "boom".into(),
                     }))
@@ -6707,13 +6620,10 @@ mod tests {
                     panic!("third range must never be probed after second errors")
                 }
             }
-            fn get_range(
-                &self,
-                _range: Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            fn get_range(&self, _range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
                 unreachable!("all attempted ranges returned Some synchronously")
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -6785,10 +6695,10 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
                 Box::pin(async move { Ok(self.data.len()) })
             }
-            fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+            fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
                 if range.end <= 8 {
                     Some(Ok(self
                         .data
@@ -6797,17 +6707,14 @@ mod tests {
                     None
                 }
             }
-            fn get_range(
-                &self,
-                range: Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
                 let bytes = self.data.slice(range);
                 Box::pin(async move { Ok(bytes) })
             }
             fn get_range_after_sync_miss_u64(
                 &self,
                 range: Range<u64>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, StorageResult<Bytes>> {
                 let bytes = self.data.slice(range.start as usize..range.end as usize);
                 let started = self.started.clone();
                 let release = self.release.clone();
@@ -6820,7 +6727,7 @@ mod tests {
                     Ok(bytes)
                 })
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -6920,20 +6827,14 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
                 Box::pin(async move { Ok(self.data.len()) })
             }
-            fn try_get_range_sync(
-                &self,
-                _range: Range<u64>,
-            ) -> Option<object_store::Result<Bytes>> {
+            fn try_get_range_sync(&self, _range: Range<u64>) -> Option<StorageResult<Bytes>> {
                 self.sync_probes.fetch_add(1, Ordering::AcqRel);
                 None
             }
-            fn get_range(
-                &self,
-                range: Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
                 let bytes = self.data.slice(range);
                 Box::pin(async move { Ok(bytes) })
             }
@@ -6941,7 +6842,7 @@ mod tests {
                 &self,
                 range: Range<u64>,
                 _stats: Arc<dyn IoStatsRecorder>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, StorageResult<Bytes>> {
                 self.stats_calls.fetch_add(1, Ordering::AcqRel);
                 let bytes = self.data.slice(range.start as usize..range.end as usize);
                 Box::pin(async move { Ok(bytes) })
@@ -6950,12 +6851,12 @@ mod tests {
                 &self,
                 range: Range<u64>,
                 _stats: Arc<dyn IoStatsRecorder>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, StorageResult<Bytes>> {
                 self.stats_after_miss_calls.fetch_add(1, Ordering::AcqRel);
                 let bytes = self.data.slice(range.start as usize..range.end as usize);
                 Box::pin(async move { Ok(bytes) })
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -7186,25 +7087,9 @@ mod tests {
 
         // Build a cloud-scheme ObjectStore (s3://) backed by InMemory.
         // Fix io_parallelism explicitly so LANCE_IO_THREADS cannot perturb the test.
-        let mem = Arc::new(object_store::memory::InMemory::new());
-        object_store::ObjectStoreExt::put(mem.as_ref(), &path, payload.clone().into())
-            .await
-            .unwrap();
-        let cloud_store = Arc::new(
-            ObjectStore::new(
-                mem.clone(),
-                url::Url::parse("s3://test-bucket/").unwrap(),
-                None,
-                None,
-                false,
-                true,
-                4, // io_parallelism = 4 => min_requests = 16
-                1,
-                None,
-            )
-            .with_io_parallelism(4)
-            .unwrap(),
-        );
+        let mem = memory_backend();
+        mem.put(&path, payload.clone().into()).await.unwrap();
+        let cloud_store = test_object_store(mem.clone(), "s3", None, 4, true, None);
         assert!(cloud_store.is_cloud());
         assert!(!cloud_store.has_explicit_block_size());
 
@@ -7300,21 +7185,8 @@ mod tests {
         assert_eq!(lite_sched.stats().iops, num_ranges as u64);
 
         // 7. Local file-object-store:// scheme never triggers burst coalescing (24 IOPs).
-        let file_obj_store = Arc::new(
-            ObjectStore::new(
-                mem.clone(),
-                url::Url::parse("file-object-store:///tmp/").unwrap(),
-                None,
-                None,
-                false,
-                true,
-                4,
-                1,
-                None,
-            )
-            .with_io_parallelism(4)
-            .unwrap(),
-        );
+        let file_obj_store =
+            test_object_store(mem.clone(), "file-object-store", None, 4, true, None);
         let file_obj_sched = ScanScheduler::new(file_obj_store, standard_config);
         let file_obj_file = file_obj_sched
             .open_file(&path, &CachedFileSize::new(file_len))

@@ -47,10 +47,10 @@ use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
+use lance_io::utils::testing::DelayConfig;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
-use object_store::throttle::ThrottleConfig;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
@@ -956,7 +956,7 @@ async fn test_list_structure_omits_image_payload(
         let mut dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_store_params(ObjectStoreParams {
                 block_size: Some(block_size),
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2466,14 +2466,14 @@ async fn test_limit_cancel() {
 
     // Make the store slow so that if we don't cancel the scan, it will take a loooong time.
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             wait_get_per_call: Duration::from_millis(100),
             ..Default::default()
         },
     });
     let write_params = WriteParams {
         store_params: Some(ObjectStoreParams {
-            object_store_wrapper: Some(throttled.clone()),
+            backend_wrappers: vec![throttled.clone()],
             ..Default::default()
         }),
         max_rows_per_file: 1,

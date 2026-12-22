@@ -7,24 +7,28 @@ use lance::dataset::WriteDestination;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::transaction::Operation;
 use lance::index::CreateIndexBuilder;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::is_system_index;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::{ObjectStoreProvider, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreProvider;
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_namespace::models::{GetTableStatsRequest, ListTableIndicesRequest};
 use lance_table::format::Manifest;
 use lance_table::io::commit::write_manifest_file_to_path;
 use std::path::Path as StdPath;
 
 #[derive(Debug)]
-struct CountingDataFileReads(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct CountingDataFileReads(Arc<Mutex<ProxyBackendPolicy>>);
 
 #[async_trait]
 impl ObjectStoreProvider for CountingDataFileReads {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let mut store = FileStoreProvider.new_store(base_path, params).await?;
-        store.apply_wrapper(self);
-        Ok(store)
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let mut config = FileStoreProvider.new_backend(base_path, params).await?;
+        config.backend = Arc::new(ProxyBackend::new(config.backend, self.0.clone()));
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -37,20 +41,6 @@ impl ObjectStoreProvider for CountingDataFileReads {
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
         FileStoreProvider.calculate_object_store_prefix(url, storage_options)
-    }
-}
-
-impl WrappingObjectStore for CountingDataFileReads {
-    fn wrap(&self, _: &str, store: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
-        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        lister: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(lister)
     }
 }
 
@@ -313,7 +303,7 @@ fn stats_request(table: &str) -> GetTableStatsRequest {
 async fn counting_reader(root: &StdPath) -> (DirectoryNamespace, Arc<AtomicUsize>) {
     let data_file_reads = Arc::new(AtomicUsize::new(0));
     let count = data_file_reads.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_before_policy(
         "data file reads",
         Arc::new(move |method: &str, path: &Path| {

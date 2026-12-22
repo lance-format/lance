@@ -1146,7 +1146,7 @@ mod tests {
         use lance_encoding::format::metadata::{
             CompressionScheme, compressive_encoding::Compression, page_layout::Layout,
         };
-        use object_store::path::Path;
+        use lance_io::storage::Path;
 
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
@@ -1261,7 +1261,7 @@ mod tests {
         use lance_encoding::format::metadata::{
             CompressionScheme, compressive_encoding::Compression, page_layout::Layout,
         };
-        use object_store::path::Path;
+        use lance_io::storage::Path;
 
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
@@ -1388,7 +1388,7 @@ mod tests {
         use arrow_array::Int32Array;
         use lance_encoding::decoder::PageEncoding;
         use lance_encoding::format::metadata::page_layout::Layout;
-        use object_store::path::Path;
+        use lance_io::storage::Path;
 
         let shard = Uuid::new_v4();
         // This backend rejects empty range requests, just as remote stores do.
@@ -1478,7 +1478,7 @@ mod tests {
         use lance_encoding::format::metadata::{
             compressive_encoding::Compression, page_layout::Layout,
         };
-        use object_store::path::Path;
+        use lance_io::storage::Path;
 
         let directory = tempfile::tempdir().unwrap();
         let uri = directory.path().to_str().unwrap();

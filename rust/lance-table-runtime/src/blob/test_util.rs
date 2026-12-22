@@ -11,12 +11,14 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
-use object_store::{
-    Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-    MultipartUpload, ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    path::Path,
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::{
+    Attributes, BackendConfig, CopyOptions, Error as StorageError, GetOptions, GetResult,
+    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions,
+    PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::utils::testing::TestObjectStoreProvider;
 use tokio::sync::{Notify, Semaphore};
 use url::Url;
 
@@ -103,13 +105,13 @@ impl std::fmt::Display for RecordingRangeObjectStore {
 }
 
 #[async_trait]
-impl object_store::ObjectStore for RecordingRangeObjectStore {
+impl StorageBackend for RecordingRangeObjectStore {
     async fn put_opts(
         &self,
         _location: &Path,
         _bytes: PutPayload,
         _opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         unimplemented!("put_opts is not used by these tests")
     }
 
@@ -117,24 +119,20 @@ impl object_store::ObjectStore for RecordingRangeObjectStore {
         &self,
         _location: &Path,
         _opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         unimplemented!("put_multipart_opts is not used by these tests")
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         if options.head {
             self.head_requests.fetch_add(1, Ordering::Relaxed);
         }
-        let range = match options.range {
-            Some(GetRange::Bounded(range)) => range,
-            None => 0..self.data.len() as u64,
-            Some(other) => {
-                return Err(object_store::Error::NotSupported {
-                    source: format!("unsupported range request {other:?}").into(),
+        let range = match (options.range, options.suffix) {
+            (Some(range), _) => range,
+            (None, None) => 0..self.data.len() as u64,
+            (None, Some(suffix)) => {
+                return Err(StorageError::NotSupported {
+                    source: format!("unsupported suffix range request {suffix}").into(),
                 });
             }
         };
@@ -166,10 +164,18 @@ impl object_store::ObjectStore for RecordingRangeObjectStore {
         })
     }
 
+    async fn get_ranges(
+        &self,
+        _location: &Path,
+        _ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<Bytes>> {
+        unimplemented!("get_ranges is not used by these tests")
+    }
+
     fn delete_stream(
         &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
         let started = self.started_blob_requests.clone();
         let request_started = self.request_started.clone();
         let gate = self.gate.clone();
@@ -194,14 +200,27 @@ impl object_store::ObjectStore for RecordingRangeObjectStore {
     fn list(
         &self,
         _prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
         unimplemented!("list is not used by these tests")
     }
 
-    async fn list_with_delimiter(
+    fn list_with_offset(
         &self,
         _prefix: Option<&Path>,
-    ) -> object_store::Result<ListResult> {
+        _offset: &Path,
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        unimplemented!("list_with_offset is not used by these tests")
+    }
+
+    async fn list_paginated(
+        &self,
+        _prefix: Option<&str>,
+        _opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        unimplemented!("list_paginated is not used by these tests")
+    }
+
+    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
         unimplemented!("list_with_delimiter is not used by these tests")
     }
 
@@ -210,8 +229,17 @@ impl object_store::ObjectStore for RecordingRangeObjectStore {
         _from: &Path,
         _to: &Path,
         _options: CopyOptions,
-    ) -> object_store::Result<()> {
+    ) -> StorageResult<()> {
         unimplemented!("copy_opts is not used by these tests")
+    }
+
+    async fn rename_opts(
+        &self,
+        _from: &Path,
+        _to: &Path,
+        _options: RenameOptions,
+    ) -> StorageResult<()> {
+        unimplemented!("rename_opts is not used by these tests")
     }
 }
 
@@ -224,16 +252,16 @@ pub fn recording_range_store_with_url_and_block_size(
     let mut padded = vec![0; TEST_RANGE_STORE_SIZE.max(data.len())];
     padded[..data.len()].copy_from_slice(data.as_ref());
     let inner = Arc::new(RecordingRangeObjectStore::new(Bytes::from(padded)));
-    let store = Arc::new(ObjectStore::new(
-        inner.clone() as Arc<dyn object_store::ObjectStore>,
-        Url::parse(url).unwrap(),
-        block_size,
-        None,
-        false,
-        true,
-        lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM,
-        lance_io::object_store::DEFAULT_DOWNLOAD_RETRY_COUNT,
-        None,
+    let parsed = Url::parse(url).unwrap();
+    let mut config = BackendConfig::new(inner.clone(), parsed.scheme().to_string());
+    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.is_remote = true;
+    let store = Arc::new(TestObjectStoreProvider(config).build(
+        parsed,
+        &ObjectStoreParams {
+            block_size,
+            ..Default::default()
+        },
     ));
     (store, inner)
 }
@@ -265,17 +293,12 @@ pub fn gated_range_store(
         Bytes::from(padded),
         gate.clone(),
     ));
-    let store = Arc::new(ObjectStore::new(
-        inner.clone() as Arc<dyn object_store::ObjectStore>,
-        Url::parse(url).unwrap(),
-        None,
-        None,
-        false,
-        true,
-        lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM,
-        lance_io::object_store::DEFAULT_DOWNLOAD_RETRY_COUNT,
-        None,
-    ));
+    let parsed = Url::parse(url).unwrap();
+    let mut config = BackendConfig::new(inner.clone(), parsed.scheme().to_string());
+    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.is_remote = true;
+    let store =
+        Arc::new(TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default()));
     (store, inner, gate)
 }
 
@@ -289,13 +312,13 @@ impl std::fmt::Display for RejectEmptyRangeObjectStore {
 }
 
 #[async_trait]
-impl object_store::ObjectStore for RejectEmptyRangeObjectStore {
+impl StorageBackend for RejectEmptyRangeObjectStore {
     async fn put_opts(
         &self,
         _location: &Path,
         _bytes: PutPayload,
         _opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         unimplemented!("put_opts is not used by these tests")
     }
 
@@ -303,20 +326,16 @@ impl object_store::ObjectStore for RejectEmptyRangeObjectStore {
         &self,
         _location: &Path,
         _opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         unimplemented!("put_multipart_opts is not used by these tests")
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        let Some(GetRange::Bounded(range)) = options.range else {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        let Some(range) = options.range else {
             unreachable!("blob reads should always request a bounded range")
         };
         if range.start == range.end {
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "RejectEmptyRangeObjectStore",
                 source: format!(
                     "Range started at {} and ended at {}",
@@ -325,29 +344,50 @@ impl object_store::ObjectStore for RejectEmptyRangeObjectStore {
                 .into(),
             });
         }
-        Err(object_store::Error::NotSupported {
+        Err(StorageError::NotSupported {
             source: format!("unexpected non-empty range {range:?} for {location}").into(),
         })
     }
 
+    async fn get_ranges(
+        &self,
+        _location: &Path,
+        _ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<Bytes>> {
+        unimplemented!("get_ranges is not used by these tests")
+    }
+
     fn delete_stream(
         &self,
-        _locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        _locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
         unimplemented!("delete_stream is not used by these tests")
     }
 
     fn list(
         &self,
         _prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
         unimplemented!("list is not used by these tests")
     }
 
-    async fn list_with_delimiter(
+    fn list_with_offset(
         &self,
         _prefix: Option<&Path>,
-    ) -> object_store::Result<ListResult> {
+        _offset: &Path,
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        unimplemented!("list_with_offset is not used by these tests")
+    }
+
+    async fn list_paginated(
+        &self,
+        _prefix: Option<&str>,
+        _opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        unimplemented!("list_paginated is not used by these tests")
+    }
+
+    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
         unimplemented!("list_with_delimiter is not used by these tests")
     }
 
@@ -356,21 +396,27 @@ impl object_store::ObjectStore for RejectEmptyRangeObjectStore {
         _from: &Path,
         _to: &Path,
         _options: CopyOptions,
-    ) -> object_store::Result<()> {
+    ) -> StorageResult<()> {
         unimplemented!("copy_opts is not used by these tests")
+    }
+
+    async fn rename_opts(
+        &self,
+        _from: &Path,
+        _to: &Path,
+        _options: RenameOptions,
+    ) -> StorageResult<()> {
+        unimplemented!("rename_opts is not used by these tests")
     }
 }
 
 pub fn reject_empty_range_store() -> Arc<ObjectStore> {
-    Arc::new(ObjectStore::new(
-        Arc::new(RejectEmptyRangeObjectStore) as Arc<dyn object_store::ObjectStore>,
-        Url::parse("mock:///blob-tests").unwrap(),
-        None,
-        None,
-        false,
-        true,
-        lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM,
-        lance_io::object_store::DEFAULT_DOWNLOAD_RETRY_COUNT,
-        None,
-    ))
+    let parsed = Url::parse("mock:///blob-tests").unwrap();
+    let mut config = BackendConfig::new(
+        Arc::new(RejectEmptyRangeObjectStore),
+        parsed.scheme().to_string(),
+    );
+    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.is_remote = true;
+    Arc::new(TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default()))
 }

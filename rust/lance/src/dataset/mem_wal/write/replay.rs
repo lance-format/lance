@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use uuid::Uuid;
 
 use super::schema::conform_to_storage_schema;
