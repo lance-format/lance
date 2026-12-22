@@ -98,6 +98,8 @@ pub trait MetricsCollector: Send + Sync {
 
     /// Record selected physical segment identities, including cache-served opens.
     fn record_index_segments(&self, _segments: &[String]) {}
+    /// Record a scalar predicate search as it starts, including a cache-served search.
+    fn record_scalar_index_evaluation(&self) {}
     /// Record a coarse stage duration; existing collectors may ignore timings.
     fn record_timing(&self, _stage: IndexTiming, _duration: Duration) {}
 
@@ -235,7 +237,29 @@ pub struct LocalMetricsCollector {
 }
 
 impl LocalMetricsCollector {
+    /// Forward all accumulated metrics into `other`, consuming this collector.
     pub fn dump_into(self, other: &dyn MetricsCollector) {
+        self.record_into(other);
+    }
+
+    /// Forward all counts and timings accumulated so far into `other` without
+    /// consuming or resetting this collector.
+    ///
+    /// ```
+    /// use std::sync::atomic::Ordering;
+    /// use lance_index_core::metrics::{LocalMetricsCollector, MetricsCollector};
+    ///
+    /// let local = LocalMetricsCollector::default();
+    /// local.record_parts_loaded(2);
+    /// local.record_comparisons(5);
+    ///
+    /// let sink = LocalMetricsCollector::default();
+    /// local.record_into(&sink);
+    /// assert_eq!(sink.parts_loaded.load(Ordering::Relaxed), 2);
+    /// assert_eq!(sink.comparisons.load(Ordering::Relaxed), 5);
+    /// assert_eq!(local.parts_loaded.load(Ordering::Relaxed), 2);
+    /// ```
+    pub fn record_into(&self, other: &dyn MetricsCollector) {
         for stage in IndexTiming::ALL {
             other.record_timing(
                 stage,
@@ -395,6 +419,62 @@ mod tests {
         for stage in IndexTiming::ALL {
             assert_eq!(sink.timings[stage as usize].load(Ordering::Relaxed), 18);
         }
+    }
+
+    #[test]
+    fn local_metrics_collector_record_into_is_non_consuming() {
+        let local = LocalMetricsCollector::default();
+        for (idx, stage) in IndexTiming::ALL.into_iter().enumerate() {
+            local.record_timing(stage, Duration::from_nanos((idx as u64 + 1) * 10));
+        }
+        local.record_parts_loaded(2);
+        local.record_index_loads(3);
+        local.record_comparisons(11);
+        local.record_index_cache_hits(4);
+        local.record_index_cache_misses(5);
+        local.record_batch_reads(6);
+        local.record_single_page_reads(7);
+
+        let first = LocalMetricsCollector::default();
+        local.record_into(&first);
+
+        assert_eq!(first.parts_loaded.load(Ordering::Relaxed), 2);
+        assert_eq!(first.index_loads.load(Ordering::Relaxed), 3);
+        assert_eq!(first.comparisons.load(Ordering::Relaxed), 11);
+        assert_eq!(first.index_cache_hits(), 4);
+        assert_eq!(first.index_cache_misses(), 5);
+        assert_eq!(first.batch_reads(), 6);
+        assert_eq!(first.single_page_reads(), 7);
+        for (idx, stage) in IndexTiming::ALL.into_iter().enumerate() {
+            assert_eq!(
+                first.timings[stage as usize].load(Ordering::Relaxed),
+                (idx + 1) * 10
+            );
+        }
+
+        // Underlying counts remain intact after `record_into` and keep accumulating.
+        assert_eq!(local.parts_loaded.load(Ordering::Relaxed), 2);
+        assert_eq!(local.comparisons.load(Ordering::Relaxed), 11);
+        local.record_part_load();
+        local.record_comparisons(4);
+        local.record_timing(IndexTiming::Search, Duration::from_nanos(5));
+
+        let second = LocalMetricsCollector::default();
+        local.record_into(&second);
+        assert_eq!(second.parts_loaded.load(Ordering::Relaxed), 3);
+        assert_eq!(second.index_loads.load(Ordering::Relaxed), 3);
+        assert_eq!(second.comparisons.load(Ordering::Relaxed), 15);
+        assert_eq!(second.index_cache_hits(), 4);
+        assert_eq!(second.index_cache_misses(), 5);
+        assert_eq!(second.batch_reads(), 6);
+        assert_eq!(second.single_page_reads(), 7);
+        assert_eq!(
+            second.timings[IndexTiming::Search as usize].load(Ordering::Relaxed),
+            (IndexTiming::Search as usize + 1) * 10 + 5
+        );
+        // Forwarding into `second` must not alter `first`.
+        assert_eq!(first.parts_loaded.load(Ordering::Relaxed), 2);
+        assert_eq!(first.comparisons.load(Ordering::Relaxed), 11);
     }
 
     #[test]

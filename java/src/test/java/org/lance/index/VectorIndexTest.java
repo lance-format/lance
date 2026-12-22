@@ -24,6 +24,7 @@ import org.lance.index.vector.RQBuildParams;
 import org.lance.index.vector.RQModel;
 import org.lance.index.vector.RQRotationType;
 import org.lance.index.vector.SQBuildParams;
+import org.lance.index.vector.SQModel;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.index.vector.VectorTrainer;
 import org.lance.ipc.AsyncScanner;
@@ -48,6 +49,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -413,77 +415,106 @@ public class VectorIndexTest {
     }
   }
 
-  @Test
-  public void testCreateIvfSqIndexDistributively(@TempDir Path tempDir) throws Exception {
-    try (TestVectorDataset testVectorDataset =
-        new TestVectorDataset(tempDir.resolve("merge_ivfsq_index_metadata"))) {
-      try (Dataset dataset = testVectorDataset.create()) {
-        List<Fragment> fragments = dataset.getFragments();
-        assertTrue(
-            fragments.size() >= 2,
-            "Expected dataset to have at least two fragments for distributed indexing");
-
-        int numPartitions = 2;
-        short numBits = 8;
-
-        IvfBuildParams ivfTrainParams =
-            new IvfBuildParams.Builder().setNumPartitions(numPartitions).setMaxIters(1).build();
-
-        SQBuildParams sqParams =
-            new SQBuildParams.Builder().setNumBits(numBits).setSampleRate(256).build();
-
-        float[] centroids =
-            VectorTrainer.trainIvfCentroids(
-                dataset, TestVectorDataset.vectorColumnName, ivfTrainParams);
-
-        IvfBuildParams ivfParams =
-            new IvfBuildParams.Builder()
-                .setNumPartitions(numPartitions)
-                .setMaxIters(1)
-                .setCentroids(centroids)
-                .build();
-
-        VectorIndexParams vectorIndexParams =
-            new VectorIndexParams.Builder(ivfParams)
-                .setDistanceType(DistanceType.L2)
-                .setSqParams(sqParams)
-                .build();
-
-        IndexParams indexParams =
-            IndexParams.builder().setVectorIndexParams(vectorIndexParams).build();
-
-        Index firstSegment =
-            dataset.createIndex(
-                IndexOptions.builder(
-                        Collections.singletonList(TestVectorDataset.vectorColumnName),
-                        IndexType.IVF_SQ,
-                        indexParams)
-                    .withIndexName(TestVectorDataset.indexName)
-                    .withFragmentIds(Collections.singletonList(fragments.get(0).getId()))
-                    .build());
-
-        Index secondSegment =
-            dataset.createIndex(
-                IndexOptions.builder(
-                        Collections.singletonList(TestVectorDataset.vectorColumnName),
-                        IndexType.IVF_SQ,
-                        indexParams)
-                    .withIndexName(TestVectorDataset.indexName)
-                    .withFragmentIds(Collections.singletonList(fragments.get(1).getId()))
-                    .build());
-
-        assertFalse(
-            dataset.listIndexes().contains(TestVectorDataset.indexName),
-            "Partially created IVF_SQ index should not present before commit");
-
-        List<Index> committed =
-            dataset.commitExistingIndexSegments(
-                TestVectorDataset.indexName,
-                TestVectorDataset.vectorColumnName,
-                List.of(firstSegment, secondSegment));
-        assertEquals(2, committed.size());
-        assertTrue(dataset.listIndexes().contains(TestVectorDataset.indexName));
+  @ParameterizedTest
+  @CsvSource({"IVF_SQ,L2,", "IVF_SQ,L2,L2", "IVF_HNSW_SQ,Cosine,Cosine", "IVF_SQ,Dot,L2"})
+  public void testCreateIvfSqIndexDistributively(
+      IndexType indexType, DistanceType metric, DistanceType modelMetric, @TempDir Path tempDir)
+      throws Exception {
+    // Different fragments have different bounds when trained independently.
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("distributed_sq"), 32);
+        Dataset dataset = fixture.create()) {
+      String column = TestVectorDataset.vectorColumnName;
+      List<Fragment> fragments = dataset.getFragments();
+      IvfBuildParams training =
+          new IvfBuildParams.Builder().setNumPartitions(2).setMaxIters(1).build();
+      IvfBuildParams ivf =
+          new IvfBuildParams.Builder()
+              .setNumPartitions(2)
+              .setCentroids(VectorTrainer.trainIvfCentroids(dataset, column, training, metric))
+              .build();
+      SQBuildParams.Builder sq = new SQBuildParams.Builder();
+      if (modelMetric != null) {
+        SQModel model = VectorTrainer.trainSqModel(dataset, column, sq.build(), modelMetric);
+        sq.setModel(SQModel.fromBytes(model.toBytes()));
       }
+      VectorIndexParams.Builder vector =
+          new VectorIndexParams.Builder(ivf).setDistanceType(metric).setSqParams(sq.build());
+      if (indexType == IndexType.IVF_HNSW_SQ) {
+        vector.setHnswParams(new HnswBuildParams.Builder().build());
+      }
+      IndexParams params = IndexParams.builder().setVectorIndexParams(vector.build()).build();
+      List<Index> segments = new ArrayList<>();
+      for (Fragment fragment : fragments.subList(0, 2)) {
+        segments.add(
+            dataset.createIndex(
+                IndexOptions.builder(List.of(column), indexType, params)
+                    .withIndexName(TestVectorDataset.indexName)
+                    .withFragmentIds(List.of(fragment.getId()))
+                    .build()));
+      }
+      assertFalse(dataset.listIndexes().contains(TestVectorDataset.indexName));
+      assertEquals(
+          2,
+          dataset
+              .commitExistingIndexSegments(TestVectorDataset.indexName, column, segments)
+              .size());
+      assertTrue(dataset.listIndexes().contains(TestVectorDataset.indexName));
+      if (modelMetric == null) {
+        return;
+      }
+
+      float[] key = new float[32];
+      for (int i = 0; i < key.length; i++) {
+        key[i] = 32 + i;
+      }
+      Query query =
+          new Query.Builder()
+              .setColumn(column)
+              .setKey(key)
+              .setDistanceType(metric)
+              .setK(2)
+              .setNprobes(2)
+              .build();
+      assertSharedSqRecall(
+          dataset, query, List.of(segments.get(0).uuid(), segments.get(1).uuid()), metric);
+      Index merged = dataset.mergeExistingIndexSegments(segments);
+      assertEquals(
+          Set.of(fragments.get(0).getId(), fragments.get(1).getId()),
+          new HashSet<>(merged.fragments().orElseThrow()));
+      assertEquals(
+          1,
+          dataset
+              .commitExistingIndexSegments(TestVectorDataset.indexName, column, List.of(merged))
+              .size());
+      assertSharedSqRecall(dataset, query, List.of(merged.uuid()), metric);
+    }
+  }
+
+  private static void assertSharedSqRecall(
+      Dataset dataset, Query query, List<UUID> segments, DistanceType metric) throws Exception {
+    ScanOptions options =
+        new ScanOptions.Builder().nearest(query).indexSegments(segments).fastSearch(true).build();
+    List<Integer> actual = new ArrayList<>();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        IntVector ids = (IntVector) reader.getVectorSchemaRoot().getVector("i");
+        for (int row = 0; row < ids.getValueCount(); row++) {
+          actual.add(ids.get(row));
+        }
+      }
+    }
+    assertEquals(2, actual.size());
+    Set<Integer> distinct = Set.copyOf(actual);
+    assertEquals(2, distinct.size());
+    if (metric == DistanceType.Dot) {
+      // 79 and 158 have identical vectors and tie for second behind 159.
+      assertEquals(159, actual.get(0));
+      assertTrue(Set.of(79, 158).contains(actual.get(1)), actual.toString());
+    } else if (metric == DistanceType.L2) {
+      assertEquals(Set.of(1, 80), distinct);
+    } else {
+      assertTrue(actual.contains(1) || actual.contains(80), actual.toString());
     }
   }
 
@@ -619,12 +650,41 @@ public class VectorIndexTest {
       assertEquals(
           Set.of(fragments.get(0).getId(), fragments.get(1).getId()),
           new HashSet<>(merged.fragments().orElseThrow()));
+      Map<String, IndexFile> mergedFiles = new java.util.HashMap<>();
+      for (IndexFile f : merged.getFiles().orElseThrow()) {
+        mergedFiles.put(f.getPath(), f);
+      }
+      for (String expectedFile : List.of("index.idx", "auxiliary.idx")) {
+        IndexFile f = mergedFiles.get(expectedFile);
+        assertNotNull(f, "merged segment missing " + expectedFile);
+        long metaSize = f.getFileMetadataSizeBytes().orElseThrow();
+        assertTrue(metaSize > 0 && metaSize <= f.getSizeBytes());
+      }
       assertEquals(
           1,
           dataset
               .commitExistingIndexSegments(
                   TestVectorDataset.indexName, TestVectorDataset.vectorColumnName, List.of(merged))
               .size());
+      try (RootAllocator reopenAllocator = new RootAllocator();
+          Dataset reopened = Dataset.open(dataset.uri(), reopenAllocator)) {
+        Index committed =
+            reopened.getIndexes().stream()
+                .filter(idx -> TestVectorDataset.indexName.equals(idx.name()))
+                .findFirst()
+                .orElseThrow();
+        Map<String, IndexFile> committedFiles = new java.util.HashMap<>();
+        for (IndexFile f : committed.getFiles().orElseThrow()) {
+          committedFiles.put(f.getPath(), f);
+        }
+        for (String expectedFile : List.of("index.idx", "auxiliary.idx")) {
+          IndexFile f = committedFiles.get(expectedFile);
+          assertNotNull(f, "committed segment missing " + expectedFile);
+          assertEquals(
+              mergedFiles.get(expectedFile).getFileMetadataSizeBytes(),
+              f.getFileMetadataSizeBytes());
+        }
+      }
 
       float[] key = new float[32];
       for (int i = 0; i < key.length; i++) {
@@ -869,6 +929,56 @@ public class VectorIndexTest {
       }
     }
     return true;
+  }
+
+  @Test
+  public void testSqRejectsIncompatibleModelsAndInvalidSettings(@TempDir Path tempDir)
+      throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("sq_model_validation"));
+        TestVectorDataset trainingFixture =
+            new TestVectorDataset(tempDir.resolve("sq_training"), 0, 16);
+        Dataset dataset = fixture.create();
+        Dataset trainingDataset = trainingFixture.create()) {
+      String column = TestVectorDataset.vectorColumnName;
+      SQBuildParams defaults = new SQBuildParams.Builder().build();
+      SQModel model = VectorTrainer.trainSqModel(trainingDataset, column, defaults);
+      assertEquals(16, model.getDimension());
+      assertEquals(8, model.getNumBits());
+      assertThrows(IllegalArgumentException.class, () -> SQModel.fromBytes(new byte[0]));
+      Map<SQBuildParams, String> invalidSettings =
+          Map.of(
+              new SQBuildParams.Builder().setNumBits((short) 4).setModel(model).build(),
+              "requested dimension 16 and num_bits 4",
+              new SQBuildParams.Builder().setSampleRate(0).build(),
+              "SQ sample_rate must be greater than zero",
+              new SQBuildParams.Builder().setSampleRate(-1).build(),
+              "getSampleRate returned -1",
+              new SQBuildParams.Builder().setNumBits((short) -1).build(),
+              "getNumBits returned -1");
+      for (Map.Entry<SQBuildParams, String> invalid : invalidSettings.entrySet()) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> VectorTrainer.trainSqModel(trainingDataset, column, invalid.getKey()));
+        assertTrue(causeChainContains(error, invalid.getValue()), error.toString());
+      }
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              VectorTrainer.trainSqModel(trainingDataset, column, defaults, DistanceType.Hamming));
+      IvfBuildParams ivf = new IvfBuildParams.Builder().setNumPartitions(1).setMaxIters(1).build();
+      SQBuildParams sq = new SQBuildParams.Builder().setModel(model).build();
+      IndexParams params =
+          IndexParams.builder()
+              .setVectorIndexParams(new VectorIndexParams.Builder(ivf).setSqParams(sq).build())
+              .build();
+      IndexOptions options =
+          IndexOptions.builder(List.of(column), IndexType.IVF_SQ, params).build();
+      IllegalArgumentException error =
+          assertThrows(IllegalArgumentException.class, () -> dataset.createIndex(options));
+      assertTrue(causeChainContains(error, "SQ model dimension 16"), error.toString());
+      assertTrue(causeChainContains(error, "requested dimension 32"), error.toString());
+    }
   }
 
   private static boolean causeChainContains(Throwable failure, String expected) {

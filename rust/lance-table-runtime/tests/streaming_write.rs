@@ -17,6 +17,7 @@ use lance_core::{
 };
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
@@ -27,7 +28,7 @@ use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
 use lance_table_runtime::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
 use lance_table_runtime::{
-    CommitBuilder, InsertBuilder, Table, WriteMode, WriteParams, WriteSeedHook,
+    CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams, WriteSeedHook,
 };
 use rstest::rstest;
 
@@ -147,7 +148,7 @@ async fn write_and_read_blob_storage_kinds() {
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
         max_rows_per_file: 3,
-        initial_bases: Some(vec![BasePath::new(1, base_uri, None, false)]),
+        initial_bases: Some(vec![BasePath::new(1, base_uri.clone(), None, false)]),
         ..Default::default()
     };
     let uri = output.to_str().unwrap();
@@ -156,7 +157,11 @@ async fn write_and_read_blob_storage_kinds() {
         .execute_stream(batch_stream(batch))
         .await
         .unwrap();
-    let table = Table::open(uri).await.unwrap();
+    let table = TableBuilder::from_uri(uri)
+        .with_base_store_params(base_uri, ObjectStoreParams::default())
+        .load()
+        .await
+        .unwrap();
     assert_eq!(table.count_fragments(), 2);
     let handles = table
         .take_blobs_by_indices(&[0, 1, 2, 3, 4], "blob")

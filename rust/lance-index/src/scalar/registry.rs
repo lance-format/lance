@@ -500,6 +500,22 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Reconstruct cached state with the current store, batch row-ID remapper,
+    /// and live request cache handle.
+    ///
+    /// Defaults to [`Self::rebind_with_remapping`]. Plugins whose cached state
+    /// retains weak cache handles (such as FTS posting and document readers)
+    /// override this to rebind those handles to `cache` across session turnover.
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        _cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        self.rebind_with_remapping(index, index_store, remapping)
+    }
+
     /// Open an index through the cache, awaiting `load` only on a miss.
     ///
     /// The default read-through / write-back over

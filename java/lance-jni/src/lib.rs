@@ -39,6 +39,7 @@ macro_rules! ok_or_throw_with_return {
     };
 }
 
+mod arrow_compat;
 mod async_scanner;
 mod blocking_blob;
 mod blocking_dataset;
@@ -62,6 +63,7 @@ mod overlay_writer;
 mod rq_model;
 mod schema;
 mod session;
+mod sq_model;
 mod sql;
 mod storage_options;
 mod task_tracker;

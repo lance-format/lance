@@ -113,6 +113,16 @@ pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
     fn token_stream_for_search<'a>(&'a mut self, query_text: &'a str) -> BoxTokenStream<'a>;
     /// Tokenize document text for index.
     fn token_stream_for_doc<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a>;
+    /// Visit each token of a document without allocating a boxed token stream.
+    /// Return `false` from `f` to stop iteration early.
+    fn for_each_doc_token(&mut self, text: &str, f: &mut dyn FnMut(&Token) -> bool) {
+        let mut stream = self.token_stream_for_doc(text);
+        while stream.advance() {
+            if !f(stream.token()) {
+                break;
+            }
+        }
+    }
     /// Tokenize document text into one or more internal inverted-index documents.
     fn token_streams_for_doc(&mut self, text: &str) -> lance_core::Result<Vec<Vec<Token>>> {
         let mut stream = self.token_stream_for_doc(text);
@@ -205,6 +215,10 @@ impl LanceTokenizer for TextTokenizer {
 
     fn token_stream_for_doc<'a>(&'a mut self, text: &'a str) -> BoxTokenStream<'a> {
         self.tokenizer.token_stream(text)
+    }
+
+    fn for_each_doc_token(&mut self, text: &str, f: &mut dyn FnMut(&Token) -> bool) {
+        self.tokenizer.for_each_token(text, f);
     }
 
     fn box_clone(&self) -> Box<dyn LanceTokenizer> {

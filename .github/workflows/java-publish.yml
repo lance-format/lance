@@ -34,7 +34,8 @@ jobs:
   build-linux:
     name: Build on Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # The final lance-jni crate alone takes 30-40+ minutes on these runners.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

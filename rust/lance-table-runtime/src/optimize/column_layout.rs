@@ -19,6 +19,14 @@ use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 
 use crate::Table;
 
+fn is_user_slot(id: i32) -> bool {
+    id >= 0 || id == TOMBSTONE_FIELD_ID
+}
+
+pub(super) fn is_dead_user_slot(id: i32, schema_ids: &HashSet<i32>) -> bool {
+    is_user_slot(id) && !schema_ids.contains(&id)
+}
+
 /// Column-layout statistics for a single fragment.
 ///
 /// This is an experimental API. It may change at any time.
@@ -40,7 +48,7 @@ pub struct FragmentColumnLayoutStats {
     /// The share of the fragment's field slots that hold no live data: slots
     /// tombstoned by a column update or repack, or left by a dropped column.
     /// The reserved ids of spilled row lineage are not counted on either side.
-    /// A fragment rewrite reclaims these slots.
+    /// A fragment rewrite or eligible single-file repack reclaims these slots.
     pub dead_slot_ratio: f64,
     /// Number of overlay files attached to the fragment.
     pub overlay_count: usize,
@@ -90,15 +98,11 @@ impl Table {
                 // ids are spilled row lineage and are left out. Dead slots are
                 // counted directly rather than as user minus live, since
                 // `Schema::validate` lets a schema carry a lineage id.
-                let user_ids = || {
-                    fragment
-                        .files
-                        .iter()
-                        .flat_map(|file| file.fields.iter())
-                        .filter(|id| **id >= 0 || **id == TOMBSTONE_FIELD_ID)
-                };
-                let user_slots = user_ids().count();
-                let dead_slots = user_ids().filter(|id| !schema_ids.contains(id)).count();
+                let field_ids = fragment.files.iter().flat_map(|file| file.fields.iter());
+                let user_slots = field_ids.clone().filter(|id| is_user_slot(**id)).count();
+                let dead_slots = field_ids
+                    .filter(|id| is_dead_user_slot(**id, &schema_ids))
+                    .count();
                 FragmentColumnLayoutStats {
                     fragment_id: fragment.id,
                     live_file_count: fields_per_file.iter().filter(|count| **count > 0).count(),

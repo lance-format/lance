@@ -3,7 +3,7 @@
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
 use crate::block_on;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJString, IntoJava};
 use crate::utils::{to_java_map, to_rust_map};
@@ -179,6 +179,34 @@ fn inner_restore(env: &mut JNIEnv, java_dataset: JObject) -> Result<()> {
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     dataset_guard.restore()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeRestoreFrom(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_restore_from(&mut env, java_dataset, expected_latest_version)
+    )
+}
+
+fn inner_restore_from(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    expected_latest_version: jlong,
+) -> Result<()> {
+    let expected_latest_version = u64::try_from(expected_latest_version).map_err(|_| {
+        Error::input_error(format!(
+            "expected_latest_version must be non-negative, got {expected_latest_version}"
+        ))
+    })?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.restore_from(expected_latest_version))?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -679,7 +707,7 @@ fn inner_checkout_ref<'local>(
         .l()?;
 
     let branch_opt = env.get_string_opt(&branch_opt_obj)?;
-    let version_opt = env.get_u64_opt(&version_opt_obj)?;
+    let version_opt = env.get_u64_bits_opt(&version_opt_obj)?;
     let tag_opt = env.get_string_opt(&tag_opt_obj)?;
 
     let new_dataset = {

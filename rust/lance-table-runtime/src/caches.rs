@@ -470,6 +470,7 @@ impl CacheKey for IndexMetadataKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
+        // v5 validates covered v4 FTS fragment membership on manifest reads.
         // v4 contains only manifest data. Earlier builds could also cache
         // inferred legacy index details under this key.
         // v3 entries carry each segment's clustering reference and metadata;
@@ -480,7 +481,7 @@ impl CacheKey for IndexMetadataKey<'_> {
         // persistent backend shared with another release nothing but this
         // version stops each build from reading the other's entry as its own
         // meaning.
-        CacheKeySchema::new("lance.index.metadata-key", 4)
+        CacheKeySchema::new("lance.index.metadata-key", 5)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {

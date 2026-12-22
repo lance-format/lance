@@ -195,6 +195,42 @@ def test_timestamp_pyarrow_predicates(tmp_path: Path, unit: str, timezone: str |
         assert dataset.to_table(filter=expr) == table.filter(expr)
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+def test_timestamp_filters_with_finer_literals(tmp_path: Path, unit: str):
+    # A literal finer than the column's unit used to be truncated to that unit, so
+    # `ts >= <12:00:00.5>` also matched the row at 12:00:00.
+    start = datetime(2021, 1, 1, 12)
+    table = pa.table(
+        {
+            "id": range(3),
+            "ts": pa.array(
+                [start + timedelta(seconds=i) for i in range(3)], pa.timestamp(unit)
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / unit)
+
+    # Half of the column's unit past row 0.
+    fraction = {"s": "5", "ms": "0005", "us": "0000005"}[unit]
+    literal = f"CAST('2021-01-01 12:00:00.{fraction}' AS TIMESTAMP(9))"
+    expected = {
+        f"ts >= {literal}": [1, 2],
+        f"ts > {literal}": [1, 2],
+        f"ts < {literal}": [0],
+        f"ts <= {literal}": [0],
+        f"ts = {literal}": [],
+        f"ts != {literal}": [0, 1, 2],
+        f"ts IN ({literal})": [],
+    }
+    for predicate, ids in expected.items():
+        assert dataset.to_table(filter=predicate)["id"].to_pylist() == ids, predicate
+        assert dataset.count_rows(predicate) == len(ids), predicate
+
+    # Deleting from the bound on must keep the row before it.
+    dataset.delete(f"ts >= {literal}")
+    assert dataset.to_table()["id"].to_pylist() == [0]
+
+
 def test_sql_current_date(tmp_path: Path):
     table = pa.table(
         {"date": pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32())}
@@ -559,3 +595,55 @@ def test_filter_on_decimal_derived_alias(tmp_path: Path):
     )
     result = ds.to_table(columns={"p": "price"}, filter="p = 10.55")
     assert result["p"].to_pylist() == [Decimal("10.55")]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("_rowoffset > 2", [40, 50]),
+        ("_rowoffset < 2", [10, 20]),
+        ("_rowoffset <> 2", [10, 20, 40, 50]),
+        ("_rowoffset NOT IN (0, 1, 2)", [40, 50]),
+        ("x > 20 AND _rowoffset > 2", [40, 50]),
+        ("x < 20 OR _rowoffset > 3", [10, 50]),
+        ("NOT (_rowoffset <= 2)", [40, 50]),
+        ("_rowoffset IN (1, 3)", [20, 40]),
+        ("x > 20 AND _rowoffset IN (1, 3)", [40]),
+        ("_rowoffset IN (1, 3) AND _rowoffset > 2", [40]),
+        ("_rowoffset > 2 AND _rowoffset IN (3, 4)", [40, 50]),
+    ],
+)
+def test_filter_on_row_offset(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    assert ds.to_table(filter=predicate)["x"].to_pylist() == expected
+
+
+def test_row_offset_filter_keeps_global_numbering(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(
+        columns={"o": "_rowoffset"}, filter="x > 20 AND _rowoffset > 2"
+    )
+    assert result["o"].to_pylist() == [3, 4]
+
+
+def test_row_offset_filter_with_deletions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50, 60]}), tmp_path)
+    ds.delete("x = 20")
+    assert ds.to_table(filter="_rowoffset > 2")["x"].to_pylist() == [50, 60]
+
+
+@pytest.mark.parametrize(
+    "predicate,limit,offset,expected",
+    [
+        ("_rowoffset > 2", 2, None, [40, 50]),
+        ("_rowoffset > 1", 2, 1, [40, 50]),
+        ("x > 20 AND _rowoffset > 2", 1, None, [40]),
+        ("_rowoffset > 2", 1, 1, [50]),
+    ],
+)
+def test_row_offset_filter_applies_limit_after_filter(
+    tmp_path: Path, predicate, limit, offset, expected
+):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(filter=predicate, limit=limit, offset=offset)
+    assert result["x"].to_pylist() == expected

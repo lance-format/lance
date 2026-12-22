@@ -672,6 +672,62 @@ def test_blob_v2_api(tmp_path: Path):
     assert seen == payloads
 
 
+def test_dict_columns(tmp_path: Path):
+    payloads = [bytes([i]) * 64 for i in range(8)]
+    tbl = pa.Table.from_arrays(
+        [pa.array(range(8), pa.int64()), lance.blob_array(payloads)],
+        schema=pa.schema([pa.field("int", pa.int64()), lance.blob_field("val")]),
+    )
+    dataset = lance.write_dataset(
+        tbl, tmp_path / "data.lance", data_storage_version="2.2"
+    )
+
+    # Output names that are not dataset columns, computed expressions, and an
+    # alias of a blob column.
+    columns = {"doubled": "int * 2", "blob": "val"}
+    seen = []
+
+    def to_tensor_fn(batch, *args, **kwargs):
+        seen.extend(blob.read() for blob in batch["blob"])
+        return torch.tensor(batch["doubled"].to_numpy())
+
+    torch_ds = LanceDataset(
+        dataset, batch_size=4, columns=columns, to_tensor_fn=to_tensor_fn
+    )
+    assert torch_ds.schema.field("doubled").type == pa.int64()
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+    assert seen == payloads
+
+    torch_ds = LanceDataset(dataset, batch_size=4, columns={"doubled": "int * 2"})
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+
+    # Blobs are read by _rowid, so a projection must not replace it.
+    with pytest.raises(ValueError, match="_rowid"):
+        LanceDataset(
+            dataset, batch_size=4, columns={"_rowid": "7 - int", "blob": "val"}
+        )
+
+    seen.clear()
+    torch_ds = LanceDataset(
+        dataset,
+        batch_size=4,
+        columns={"doubled": "int * 2", "_rowid": "_rowid", "blob": "val"},
+        to_tensor_fn=to_tensor_fn,
+    )
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+    assert seen == payloads
+
+    # Changing the caller's dict after construction must not change the projection.
+    seen.clear()
+    columns = {"doubled": "int * 2", "blob": "val"}
+    torch_ds = LanceDataset(
+        dataset, batch_size=4, columns=columns, to_tensor_fn=to_tensor_fn
+    )
+    columns["_rowid"] = "7 - int"
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+    assert seen == payloads
+
+
 def test_blob_api(tmp_path: Path):
     ints = pa.array(range(100), type=pa.int64())
     vals = pa.array([b"0" * 1024 for _ in range(100)], pa.large_binary())

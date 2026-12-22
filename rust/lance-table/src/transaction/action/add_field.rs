@@ -3,9 +3,9 @@
 
 //! Mint a new schema field.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
-use super::{Coordinate, FieldRef, Footprint};
+use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
 use lance_core::datatypes::Field;
 use lance_core::deepsize::DeepSizeOf;
@@ -17,18 +17,49 @@ use lance_core::{Error, Result};
 /// `AddField`s -- parent first, each child naming its parent's local token.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct AddField {
-    /// Token standing in for the field id until it is allocated at apply.
-    pub local: u32,
-    /// The parent field, or `None` for a top-level column.
-    pub parent: Option<FieldRef>,
-    /// The field definition. Its `id`, `parent_id`, and `children` are ignored:
-    /// `local` and `parent` carry that structure, and each child is its own
-    /// action.
-    pub def: Field,
+    local: u32,
+    parent: Option<FieldRef>,
+    def: Field,
 }
 
 impl AddField {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    /// Mint a top-level field defined by `def` under the token `local`, which
+    /// stands in for the field id until it is allocated at apply.
+    ///
+    /// The definition's `id`, `parent_id`, and `children` are ignored: `local`
+    /// and [`with_parent`](Self::with_parent) carry that structure, and each
+    /// child is its own action.
+    pub fn new(local: u32, def: Field) -> Self {
+        Self {
+            local,
+            parent: None,
+            def,
+        }
+    }
+
+    /// Nest the field under `parent`: committed, or minted earlier in the same
+    /// operation.
+    pub fn with_parent(mut self, parent: FieldRef) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    /// The token later actions name the field by.
+    pub fn local(&self) -> u32 {
+        self.local
+    }
+
+    /// The parent field, or `None` for a top-level column.
+    pub fn parent(&self) -> Option<FieldRef> {
+        self.parent
+    }
+
+    /// The field definition, with its structural fields ignored.
+    pub fn def(&self) -> &Field {
+        &self.def
+    }
+
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let id = state.mint_field(self.local)?;
         let parent_id = self
             .parent
@@ -53,7 +84,7 @@ impl AddField {
                     .schema_mut()
                     .field_by_id_mut(parent_id)
                     .ok_or_else(|| {
-                        Error::invalid_input(format!(
+                        ApplyError::rejected(format!(
                             "AddField names parent field {parent_id}, which does not exist"
                         ))
                     })?;
@@ -69,31 +100,19 @@ impl AddField {
         false
     }
 
-    /// The field does not exist in the read version, so its definition is not
-    /// a coordinate. Its name is: two writers adding a column by the same name
-    /// would otherwise both land. Attaching it under a committed parent does
-    /// not rewrite the parent's definition, but it does need the parent to
-    /// still be there.
+    /// Nothing concurrent can touch a minted field; a name taken since fails
+    /// the apply, a retryable conflict. A committed parent must still be there.
     ///
-    /// A non-nullable field is also a promise about rows: each must carry a
-    /// value for it. Its data only covers the fragments the writer saw, so
-    /// rows added by a concurrent writer, in either order, would break it.
-    ///
-    /// A child under a committed parent changes the shape of the parent's
-    /// rows, and a stale writer may write the parent packed without the child,
-    /// so it fences new rows too. This is coarse: it does not ask whether the
-    /// parent is packed.
+    /// A non-nullable field's data covers only the fragments the writer saw,
+    /// so rows inserted concurrently break it. Landing first, it changes
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), as does a
+    /// child under a committed parent.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.write(Coordinate::FieldName(self.def.name.clone()));
         if !self.def.nullable {
             footprint.add_required_column();
         }
         if let Some(parent) = self.parent {
-            footprint.require_field_definition(parent);
-            footprint.add_child(parent);
-            if parent.committed().is_some() {
-                footprint.write(Coordinate::NewRowSchema);
-            }
+            footprint.require_field(parent);
         }
     }
 }
@@ -112,10 +131,13 @@ impl TryFrom<pb_actions::AddField> for AddField {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddField) -> Result<Self> {
-        Ok(Self {
-            local: message.local,
-            parent: message.parent.map(FieldRef::try_from).transpose()?,
-            def: Field::from(&required(message.def, "AddField.def")?),
+        let field = Self::new(
+            message.local,
+            Field::from(&required(message.def, "AddField.def")?),
+        );
+        Ok(match message.parent {
+            Some(parent) => field.with_parent(parent.try_into()?),
+            None => field,
         })
     }
 }
@@ -135,16 +157,8 @@ mod tests {
         let next = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("a"),
-                }),
-                Action::AddField(AddField {
-                    local: 1,
-                    parent: None,
-                    def: added_field("b"),
-                }),
+                Action::AddField(AddField::new(0, added_field("a"))),
+                Action::AddField(AddField::new(1, added_field("b"))),
             ],
         )
         .unwrap();
@@ -166,18 +180,17 @@ mod tests {
         let next = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 7,
-                    parent: None,
-                    def: added_field("added"),
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(0),
-                    file: one_column_file("data/added.lance"),
-                    field_ids: vec![FieldRef::Local(7)],
-                    data_change: true,
-                    base: None,
-                }),
+                Action::AddField(AddField::new(7, added_field("added"))),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        one_column_file("data/added.lance"),
+                        vec![FieldRef::Local(7)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
         )
         .unwrap();
@@ -194,21 +207,18 @@ mod tests {
         let next = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: Field::try_from(ArrowField::new(
+                Action::AddField(AddField::new(
+                    0,
+                    Field::try_from(ArrowField::new(
                         "nested",
                         DataType::Struct(Default::default()),
                         true,
                     ))
                     .unwrap(),
-                }),
-                Action::AddField(AddField {
-                    local: 1,
-                    parent: Some(FieldRef::Local(0)),
-                    def: added_field("child"),
-                }),
+                )),
+                Action::AddField(
+                    AddField::new(1, added_field("child")).with_parent(FieldRef::Local(0)),
+                ),
             ],
         )
         .unwrap();
@@ -224,11 +234,9 @@ mod tests {
         let manifest = unbacked_manifest();
         let error = apply(
             &manifest,
-            vec![Action::AddField(AddField {
-                local: 0,
-                parent: Some(FieldRef::Committed(7)),
-                def: added_field("orphan"),
-            })],
+            vec![Action::AddField(
+                AddField::new(0, added_field("orphan")).with_parent(FieldRef::Committed(7)),
+            )],
         )
         .unwrap_err();
 
@@ -243,11 +251,7 @@ mod tests {
         let manifest = unbacked_manifest();
         let error = apply(
             &manifest,
-            vec![Action::AddField(AddField {
-                local: 0,
-                parent: None,
-                def: added_field("id"),
-            })],
+            vec![Action::AddField(AddField::new(0, added_field("id")))],
         )
         .unwrap_err();
 
@@ -268,16 +272,10 @@ mod tests {
         let next = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: nested.clone(),
-                }),
-                Action::AddField(AddField {
-                    local: 1,
-                    parent: Some(FieldRef::Local(0)),
-                    def: added_field("id"),
-                }),
+                Action::AddField(AddField::new(0, nested.clone())),
+                Action::AddField(
+                    AddField::new(1, added_field("id")).with_parent(FieldRef::Local(0)),
+                ),
             ],
         )
         .unwrap();
@@ -286,21 +284,13 @@ mod tests {
         let error = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: nested,
-                }),
-                Action::AddField(AddField {
-                    local: 1,
-                    parent: Some(FieldRef::Local(0)),
-                    def: added_field("child"),
-                }),
-                Action::AddField(AddField {
-                    local: 2,
-                    parent: Some(FieldRef::Local(0)),
-                    def: added_field("child"),
-                }),
+                Action::AddField(AddField::new(0, nested)),
+                Action::AddField(
+                    AddField::new(1, added_field("child")).with_parent(FieldRef::Local(0)),
+                ),
+                Action::AddField(
+                    AddField::new(2, added_field("child")).with_parent(FieldRef::Local(0)),
+                ),
             ],
         )
         .unwrap_err();
@@ -316,16 +306,8 @@ mod tests {
         let error = apply(
             &manifest,
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("a"),
-                }),
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("b"),
-                }),
+                Action::AddField(AddField::new(0, added_field("a"))),
+                Action::AddField(AddField::new(0, added_field("b"))),
             ],
         )
         .unwrap_err();

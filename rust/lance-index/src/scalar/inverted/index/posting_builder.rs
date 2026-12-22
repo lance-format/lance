@@ -397,10 +397,10 @@ impl PostingListBuilder {
 
     /// Append all postings from `other`, shifting its doc ids by `doc_id_offset`.
     ///
-    /// Reuses compressed position blocks verbatim when aligned to block
-    /// boundaries, concatenates tail position deltas directly when no boundary
-    /// is crossed, and otherwise streams delta slices through reusable scratch
-    /// buffers without per-document heap allocations.
+    /// At a block boundary, copies compressed full blocks and shifts the doc-id
+    /// headers. Concatenates tail position deltas directly when no boundary is
+    /// crossed. Otherwise streams delta slices through reusable scratch buffers
+    /// without per-document heap allocations.
     pub(in super::super) fn append_from(
         &mut self,
         other: Self,
@@ -451,20 +451,11 @@ impl PostingListBuilder {
                     .max_block_scratch_bytes
                     .max(other_full.max_block_scratch_bytes);
                 for (block_idx, block) in other_full.encoded_blocks.iter().enumerate() {
-                    scratch.doc_ids.clear();
-                    scratch.frequencies.clear();
-                    decode_full_posting_block(
+                    self_full.encoded_blocks.push_shifted_full_block(
                         block,
-                        &mut scratch.doc_ids,
-                        &mut scratch.frequencies,
+                        doc_id_offset,
                         block_size,
-                    );
-                    for doc_id in &mut scratch.doc_ids {
-                        *doc_id += doc_id_offset;
-                    }
-                    self_full
-                        .encoded_blocks
-                        .push_full_block(&scratch.doc_ids, &scratch.frequencies)?;
+                    )?;
                     if with_positions {
                         self_full.encoded_position_blocks.push_encoded_block_slice(
                             other_full.encoded_position_blocks.block(block_idx),
@@ -643,26 +634,39 @@ impl PostingListBuilder {
     }
 
     pub fn add_occurrence(&mut self, doc_id: u32, position: u32) -> Result<bool> {
+        self.add_occurrence_with_size_delta(doc_id, position)
+            .map(|(is_new_doc, _)| is_new_doc)
+    }
+
+    pub(in super::super) fn add_occurrence_with_size_delta(
+        &mut self,
+        doc_id: u32,
+        position: u32,
+    ) -> Result<(bool, i64)> {
         if !self.with_positions {
             return Err(Error::index(
                 "cannot append streamed positions to a posting list without positions".to_owned(),
             ));
         }
 
+        let allocated_overflow = self.overflow.is_none();
         let overflow = self.overflow_mut();
-        match overflow.open_doc.as_mut() {
+        let old_tail_pos = overflow.tail_positions.size();
+        let is_new_doc = match overflow.open_doc.as_mut() {
             Some(open_doc) if open_doc.doc_id == doc_id => {
                 overflow
                     .tail_positions
                     .append_position(position, Some(open_doc.last_position))?;
                 open_doc.frequency += 1;
                 open_doc.last_position = position;
-                Ok(false)
+                false
             }
-            Some(open_doc) => Err(Error::index(format!(
-                "posting list received doc {} before finishing open doc {}",
-                doc_id, open_doc.doc_id
-            ))),
+            Some(open_doc) => {
+                return Err(Error::index(format!(
+                    "posting list received doc {} before finishing open doc {}",
+                    doc_id, open_doc.doc_id
+                )));
+            }
             None => {
                 overflow.tail_positions.append_position(position, None)?;
                 overflow.open_doc = Some(OpenDoc {
@@ -670,9 +674,16 @@ impl PostingListBuilder {
                     frequency: 1,
                     last_position: position,
                 });
-                Ok(true)
+                true
             }
-        }
+        };
+        let delta = overflow.tail_positions.size() as i64 - old_tail_pos as i64
+            + if allocated_overflow {
+                std::mem::size_of::<PostingListOverflow>() as i64
+            } else {
+                0
+            };
+        Ok((is_new_doc, delta))
     }
 
     pub fn finish_open_doc(&mut self, doc_id: u32) -> Result<()> {

@@ -15,8 +15,8 @@ from ._arrow.bf16 import (  # noqa: F401
     BFloat16,
     BFloat16Array,
     BFloat16Type,
-    PandasBFloat16Array,
 )
+from .dependencies import _PANDAS_AVAILABLE
 from .dependencies import numpy as np
 from .lance import bfloat16_array
 
@@ -24,7 +24,6 @@ __all__ = [
     "BFloat16",
     "BFloat16Array",
     "BFloat16Type",
-    "PandasBFloat16Array",
     "bfloat16_array",
     "cast",
     "EncodedImageType",
@@ -34,6 +33,13 @@ __all__ = [
     "ImageURIArray",
     "ImageURIType",
 ]
+
+# pandas is optional, so its bf16 extension array joins the namespace and __all__
+# only when it is installed.
+if _PANDAS_AVAILABLE:
+    from ._arrow.bf16 import PandasBFloat16Array  # noqa: F401
+
+    __all__.append("PandasBFloat16Array")
 
 
 def _is_pyarrow_string_type(t: pa.DataType) -> bool:
@@ -228,7 +234,9 @@ class ImageURIArray(ImageArray):
         if isinstance(uris, (pa.StringArray, pa.LargeStringArray)):
             storage = uris
         elif isinstance(uris, Iterable):
-            storage = pa.array((str(uri) for uri in uris), type=pa.string())
+            storage = pa.array(
+                (None if uri is None else str(uri) for uri in uris), type=pa.string()
+            )
         else:
             raise TypeError("Cannot build a ImageURIArray from {}".format(type(uris)))
 
@@ -280,13 +288,16 @@ class ImageURIArray(ImageArray):
                     )
 
         images = []
-        for uri in self.storage:
-            parsed_uri = urlparse(uri.as_py())
+        for uri in self.storage.to_pylist():
+            if uri is None:
+                images.append(None)
+                continue
+            parsed_uri = urlparse(uri)
             if parsed_uri.scheme in ("http", "https"):
                 images.append(download(uri))
             else:
                 filesystem, path = fs.FileSystem.from_uri(  # pyright: ignore[reportPrivateImportUsage]
-                    uri.as_py()
+                    uri
                 )
                 with filesystem.open_input_stream(path) as f:
                     images.append(f.read())
@@ -508,6 +519,8 @@ class FixedShapeImageTensorArray(ImageArray):
 
 class ImageScalar(pa.ExtensionScalar):
     def as_py(self, **kwargs):
+        if self.value is None:
+            return None
         return self.value.as_py(**kwargs)
 
 
@@ -560,19 +573,35 @@ def cast(
                 "Only support casting bfloat16 array to floating array,"
                 + f"got: {target_type}"
             )
-        np_arr = arr.to_numpy()
+        # Read the values directly so null slots do not make the conversion
+        # fail; they are masked out again below.
+        storage = arr.storage
+        np_arr = np.frombuffer(
+            storage.buffers()[1],
+            dtype=bfloat16,
+            count=len(storage),
+            offset=storage.offset * 2,
+        )
         float_type = typing.cast("pa.DataType", target_type)
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
-        return pa.array(float_arr)
+        mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
+        return pa.array(float_arr, mask=mask)
     elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"
                 + f"got: {arr.type}"
             )
-        np_arr = arr.to_numpy()
-        bf16_arr = np_arr.astype(bfloat16)
-        return BFloat16Array.from_numpy(bf16_arr)
+        np_arr = arr.to_numpy(zero_copy_only=False)
+        bf16_arr = BFloat16Array.from_numpy(np_arr.astype(bfloat16))
+        if arr.null_count == 0:
+            return bf16_arr
+        return pa.Array.from_buffers(
+            BFloat16Type(),
+            len(arr),
+            [arr.is_valid().buffers()[1], bf16_arr.storage.buffers()[1]],
+            null_count=arr.null_count,
+        )
     elif pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(
         target_type
     ):

@@ -68,11 +68,21 @@ struct CompressedLeafCandidate {
 }
 
 impl FixedSizeListPage<'_> {
-    /// Sparse chunks cover all slots; sparse fixed-width zip only stores the
-    /// materialized rows. Dense pages use the same values for both candidates.
+    pub(crate) fn allows_chunked_candidates(&self, has_compact: bool) -> bool {
+        match self.layouts {
+            FixedSizeListLayouts::Chunked => true,
+            FixedSizeListLayouts::Zipped => false,
+            FixedSizeListLayouts::Auto { flat_is_chunked } => {
+                flat_is_chunked || !(self.is_sparse && has_compact)
+            }
+        }
+    }
+
+    /// Sparse chunks cover all slots. Wide sparse Auto pages can omit the
+    /// all-slot block and evaluate only Zipped with the materialized rows.
     pub(crate) fn try_encode(
         &self,
-        data: &DataBlock,
+        slots: Option<&DataBlock>,
         compact: Option<&DataBlock>,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<Option<EncodedPage>> {
@@ -80,15 +90,23 @@ impl FixedSizeListPage<'_> {
         let _ = row_validity;
         let bitpack = cfg!(feature = "bitpacking")
             && self.strategy.default_integer_fsl_bitpacking(self.field);
-        let leaf_params = if matches!(self.layouts, FixedSizeListLayouts::Zipped) {
-            None
-        } else {
+        let allows_chunked = self.allows_chunked_candidates(compact.is_some());
+        let leaf_params = if allows_chunked {
             self.strategy.fixed_size_list_miniblock_params(self.field)
+        } else {
+            None
         };
         if !bitpack && leaf_params.is_none() {
             return Ok(None);
         }
-        let Some(chunked) = FixedSizeListValues::try_new(data)? else {
+        let data = if allows_chunked {
+            slots.ok_or_else(|| Error::internal("Chunked FSL candidates require all slots"))?
+        } else {
+            compact
+                .or(slots)
+                .ok_or_else(|| Error::internal("Zipped FSL candidate requires row values"))?
+        };
+        let Some(values) = FixedSizeListValues::try_new(data)? else {
             return Ok(None);
         };
         let target = self.strategy.minichunk_size(self.field)?;
@@ -105,20 +123,26 @@ impl FixedSizeListPage<'_> {
         };
         let num_items = data.num_values();
         let leaf = match leaf_params {
-            Some(params) => self.leaf_candidate(&chunked, &params, num_items, context)?,
+            Some(params) => self.leaf_candidate(&values, &params, num_items, context)?,
             None => None,
         };
         let zipped_data = compact.unwrap_or(data);
         let zipped_rows = zipped_data.num_values();
         #[cfg(feature = "bitpacking")]
-        let mut chunked = chunked;
+        let zipped_row_validity = if compact.is_some() {
+            None
+        } else {
+            row_validity
+        };
         #[cfg(feature = "bitpacking")]
-        let (inline, zipped, compact_values) = if bitpack {
-            chunked.clear_masked_values(row_validity)?;
-            let inline = if matches!(self.layouts, FixedSizeListLayouts::Zipped) {
-                None
+        let mut values = values;
+        #[cfg(feature = "bitpacking")]
+        let (inline, zipped, mut compact_values) = if bitpack {
+            let inline = if allows_chunked {
+                values.clear_masked_values(row_validity)?;
+                self.inline_candidate(&values, num_items, context)?
             } else {
-                self.inline_candidate(&chunked, num_items, context)?
+                None
             };
             // An explicit target on a page that would use Flat mini-blocks keeps
             // their sizing contract, including errors when the target is too small.
@@ -126,18 +150,19 @@ impl FixedSizeListPage<'_> {
                 || (target.is_some() && self.layouts.flat_is_chunked()));
             let mut compact_values = None;
             let zipped = if allows_zip {
-                let values = if let Some(compact) = compact {
-                    compact_values = FixedSizeListValues::try_new(compact)?;
-                    if let Some(values) = &mut compact_values {
-                        values.clear_masked_values(None)?;
+                let plan = match (allows_chunked, compact) {
+                    (true, Some(compact)) => {
+                        compact_values = FixedSizeListValues::try_new(compact)?;
+                        if let Some(values) = &compact_values {
+                            values.zipped_plan(None)?
+                        } else {
+                            None
+                        }
                     }
-                    compact_values.as_ref()
-                } else {
-                    Some(&chunked)
+                    (true, None) => values.zipped_plan_from_normalized_values()?,
+                    (false, _) => values.zipped_plan(zipped_row_validity)?,
                 };
-                if let Some(values) = values
-                    && let Some(plan) = values.zipped_plan()?
-                {
+                if let Some(plan) = plan {
                     let cost =
                         self.zipped_cost(zipped_rows, plan.row_bytes, plan.encoding.clone(), true)?;
                     Some((plan, cost))
@@ -186,13 +211,21 @@ impl FixedSizeListPage<'_> {
                 && wins(cost)
                 && zipped.as_ref().is_none_or(|(_, zip_cost)| cost < *zip_cost)
             {
-                let (data, encoding) = chunked.compress_inline(plan);
+                let (data, encoding) = values.compress_inline(plan);
                 return self
                     .finish_chunked(num_items, data, encoding, levels)
                     .map(Some);
             }
             if let Some((plan, _)) = zipped {
-                let values = compact_values.as_ref().unwrap_or(&chunked);
+                let values = if let Some(values) = &mut compact_values {
+                    values.clear_masked_values(None)?;
+                    values
+                } else {
+                    if !allows_chunked {
+                        values.clear_masked_values(zipped_row_validity)?;
+                    }
+                    &mut values
+                };
                 let compressed = values.compress_zipped(&plan);
                 return PrimitiveStructuralEncoder::finish_full_zip(
                     self.column_idx,

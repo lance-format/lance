@@ -21,6 +21,7 @@ ignored = ["tracing-chrome"]
 
 [dependencies]
 arc-swap = { workspace = true }
+async-channel.workspace = true
 lance-arrow = { workspace = true }
 lance-core = { workspace = true }
 lance-datafusion = { workspace = true }
@@ -91,6 +92,7 @@ snafu = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 permutation = { version = "0.4.0" }
 aws-sdk-dynamodb = { workspace = true, optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 tracing.workspace = true
@@ -127,7 +129,6 @@ tracing-mock.workspace = true
 env_logger.workspace = true
 tempfile.workspace = true
 test-log.workspace = true
-sha2.workspace = true
 tracing-chrome = "0.7.1"
 rstest = { workspace = true }
 serial_test = { workspace = true }
@@ -401,6 +402,14 @@ harness = false
 
 [[bench]]
 name = "cleanup"
+harness = false
+
+[[bench]]
+name = "stable_row_ids"
+harness = false
+
+[[bench]]
+name = "srid_workloads"
 harness = false
 
 [lints]

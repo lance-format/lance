@@ -123,6 +123,67 @@ impl Default for FtsSearchParams {
     }
 }
 
+/// Callback mapping a stored legacy row ID to its physical snapshot `_rowaddr`
+/// (`Ok(None)` when the row is deleted/absent, `Err` on row-id-index corruption).
+pub type RowIdToAddrFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
+
+/// Normalize negative zero (`-0.0`) to positive zero (`+0.0`) so FTS score
+/// ordering and [`FtsSearchAfter`] cursor bit comparisons are canonical.
+#[inline]
+pub fn normalize_fts_score(score: f32) -> f32 {
+    if score == 0.0 { 0.0 } else { score }
+}
+
+/// Exclusive cursor bound for exact `(score DESC, _rowaddr ASC)` FTS pagination.
+///
+/// Passed orthogonally to [`FtsSearchParams`] so existing struct-literal callers
+/// remain source-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FtsSearchAfter {
+    /// Canonical IEEE-754 `f32::to_bits` of the last delivered row's normalized score.
+    pub score_bits: u32,
+    /// Physical `_rowaddr` of the last delivered row (tie-breaker in ascending order).
+    pub row_addr: u64,
+}
+
+impl FtsSearchAfter {
+    /// Construct a cursor from a score and physical `_rowaddr`, normalizing `-0.0` to `+0.0`.
+    pub fn new(score: f32, row_addr: u64) -> Self {
+        Self {
+            score_bits: normalize_fts_score(score).to_bits(),
+            row_addr,
+        }
+    }
+
+    /// Construct a cursor from raw IEEE-754 score bits and `_rowaddr`, normalizing `-0.0` bits.
+    pub fn from_raw(score_bits: u32, row_addr: u64) -> Self {
+        Self::new(f32::from_bits(score_bits), row_addr)
+    }
+
+    /// Return the normalized `f32` score of this cursor.
+    #[inline]
+    pub fn score(&self) -> f32 {
+        f32::from_bits(self.score_bits)
+    }
+
+    /// Return `true` iff `(score, row_addr)` comes strictly after this cursor in
+    /// canonical `(score DESC, _rowaddr ASC)` order.
+    #[inline]
+    pub fn accepts(&self, score: f32, row_addr: u64) -> bool {
+        let cursor_score = self.score();
+        let normalized = normalize_fts_score(score);
+        if !cursor_score.is_finite() || !normalized.is_finite() {
+            return false;
+        }
+        match normalized.total_cmp(&cursor_score) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => row_addr > self.row_addr,
+            std::cmp::Ordering::Greater => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum Operator {
     And,

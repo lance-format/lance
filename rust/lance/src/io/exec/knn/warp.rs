@@ -21,7 +21,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -36,8 +36,9 @@ use lance_index::metrics::{LocalMetricsCollector, MetricsCollector, NoOpMetricsC
 use lance_index::vector::quantizer::QuantizationType;
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::vector::warp::{
-    Stride, centroid_similarities, default_imputation_rank, merge_strides, merge_top_k,
-    missing_similarity, probe_partitions, split_row_ids, top_k_documents,
+    PartitionPlan, PartitionedStrides, Stride, centroid_similarities, default_imputation_rank,
+    merge_strides, merge_top_k, missing_similarity, probe_partitions, split_row_ids,
+    top_k_documents, validate_warp_strides,
 };
 use lance_index::vector::{ApproxMode, PreparedPartitionRows, Query, VectorIndex};
 use lance_linalg::distance::{DistanceType, dot_f32};
@@ -232,7 +233,7 @@ pub async fn warp_select(
     let indices = try_join_all(
         segments
             .iter()
-            .map(|segment| dataset.open_vector_index(column, &segment.uuid, metrics)),
+            .map(|segment| dataset.open_vector_index_for_query(column, &segment.uuid, metrics)),
     )
     .await?;
     // Each segment's centroids, cast to f32 once, and their squared norms.
@@ -712,21 +713,137 @@ impl DistanceRange {
     }
 }
 
+/// Counters recording whether [`warp_top_k`] ran partitioned reduction or fell
+/// back to sorted-list merging.
+pub struct WarpReductionMetrics {
+    partitioned: datafusion::physical_plan::metrics::Count,
+    fallback: datafusion::physical_plan::metrics::Count,
+}
+
+impl WarpReductionMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            partitioned: MetricBuilder::new(metrics)
+                .counter("warp_partitioned_reduction", partition),
+            fallback: MetricBuilder::new(metrics).counter("warp_partitioned_fallback", partition),
+        }
+    }
+}
+
 /// The `k` best documents of a WARP query from its strides, best first, as
 /// `(row_id, WARP score)`.
 ///
 /// Only documents whose distance (the number of query tokens minus the score,
 /// as [`WarpExec`] reports it) lies in `distance_range` compete for the top k.
 ///
-/// Each query token's strides are merged on the CPU pool in parallel; the sum
-/// across tokens is then split by row id range, also in parallel.
+/// Uses cache-resident partitioned document-score reduction directly over the
+/// raw per-partition strides when they pass density and descriptor budgets,
+/// falling back to [`merge_strides`] + [`top_k_documents`] on sparse inputs.
 pub async fn warp_top_k(
     strides: Vec<Vec<Stride>>,
     missing_similarities: Vec<f32>,
     distance_range: DistanceRange,
     k: usize,
+    reduction_metrics: Option<&WarpReductionMetrics>,
 ) -> Result<Vec<(u64, f32)>> {
     // Below this many scored rows per range, splitting costs more than it saves.
+    const MIN_ROWS_PER_RANGE: usize = 8192;
+
+    if k == 0 {
+        return spawn_cpu(move || {
+            validate_warp_strides(&strides, &missing_similarities)?;
+            Result::Ok(Vec::new())
+        })
+        .await;
+    }
+
+    let num_cpus = get_num_compute_intensive_cpus();
+    // Plan (and reduce inline for small single-range queries) on the CPU pool so
+    // bucket discovery never blocks a Tokio executor thread.
+    enum PlannedReduction {
+        Done(Vec<(u64, f32)>),
+        Parallel(Arc<PartitionedStrides>, Vec<std::ops::Range<usize>>),
+        Fallback {
+            strides: Vec<Vec<Stride>>,
+            missing_similarities: Vec<f32>,
+        },
+    }
+
+    let planned =
+        spawn_cpu(
+            move || match PartitionedStrides::plan(strides, missing_similarities)? {
+                PartitionPlan::Partitioned(plan) => {
+                    if plan.num_buckets() == 0 {
+                        return Result::Ok(PlannedReduction::Done(Vec::new()));
+                    }
+                    let max_ranges = (plan.total_entries() / MIN_ROWS_PER_RANGE).clamp(1, num_cpus);
+                    let ranges = plan.split_bucket_ranges(max_ranges);
+                    if ranges.len() <= 1 {
+                        let num_query_tokens = plan.num_query_tokens() as f32;
+                        let is_eligible = |score| distance_range.contains(num_query_tokens - score);
+                        let range = ranges.into_iter().next().unwrap_or(0..0);
+                        Result::Ok(PlannedReduction::Done(plan.reduce_buckets(
+                            range,
+                            is_eligible,
+                            k,
+                        )))
+                    } else {
+                        Result::Ok(PlannedReduction::Parallel(Arc::new(plan), ranges))
+                    }
+                }
+                PartitionPlan::Fallback {
+                    strides,
+                    missing_similarities,
+                } => Result::Ok(PlannedReduction::Fallback {
+                    strides,
+                    missing_similarities,
+                }),
+            },
+        )
+        .await?;
+
+    match planned {
+        PlannedReduction::Done(top) => {
+            if let Some(m) = reduction_metrics {
+                m.partitioned.add(1);
+            }
+            Ok(top)
+        }
+        PlannedReduction::Parallel(plan, ranges) => {
+            if let Some(m) = reduction_metrics {
+                m.partitioned.add(1);
+            }
+            let num_query_tokens = plan.num_query_tokens() as f32;
+            let tops = try_join_all(ranges.into_iter().map(|range| {
+                let plan = plan.clone();
+                spawn_cpu(move || {
+                    let is_eligible = |score| distance_range.contains(num_query_tokens - score);
+                    Result::Ok(plan.reduce_buckets(range, is_eligible, k))
+                })
+            }))
+            .await?;
+            Ok(merge_top_k(tops, k))
+        }
+        PlannedReduction::Fallback {
+            strides,
+            missing_similarities,
+        } => {
+            if let Some(m) = reduction_metrics {
+                m.fallback.add(1);
+            }
+            warp_top_k_sorted_merge(strides, missing_similarities, distance_range, k).await
+        }
+    }
+}
+
+/// Sorted-merge fallback for [`warp_top_k`] when raw strides exceed the
+/// partitioned reducer's descriptor or bucket budgets.
+async fn warp_top_k_sorted_merge(
+    strides: Vec<Vec<Stride>>,
+    missing_similarities: Vec<f32>,
+    distance_range: DistanceRange,
+    k: usize,
+) -> Result<Vec<(u64, f32)>> {
     const MIN_ROWS_PER_RANGE: usize = 8192;
     let token_scores = try_join_all(
         strides
@@ -989,6 +1106,7 @@ impl ExecutionPlan for WarpExec {
         let dim = self.dim;
         let params = self.params;
         let metrics = AnnIndexMetrics::new(&self.metrics, partition);
+        let reduction_metrics = WarpReductionMetrics::new(&self.metrics, partition);
 
         let search = async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -1016,7 +1134,14 @@ impl ExecutionPlan for WarpExec {
                 lower: query.lower_bound,
                 upper: query.upper_bound,
             };
-            let top = warp_top_k(strides, missing_similarities, distance_range, k).await?;
+            let top = warp_top_k(
+                strides,
+                missing_similarities,
+                distance_range,
+                k,
+                Some(&reduction_metrics),
+            )
+            .await?;
             let (row_ids, distances): (Vec<_>, Vec<_>) = top
                 .into_iter()
                 .map(|(row_id, score)| (row_id, num_query_tokens - score))
@@ -1146,6 +1271,149 @@ mod tests {
         assert_eq!(missing(1), 0.7);
         assert_eq!(missing(2), 0.1);
         assert_eq!(missing(1000), 0.1);
+    }
+
+    /// `warp_top_k` must validate token-count mismatches and ragged strides even
+    /// when `k == 0`, matching `top_k_documents`.
+    #[tokio::test]
+    async fn test_warp_top_k_k_zero_validates_inputs() {
+        let err = warp_top_k(
+            vec![vec![]],
+            vec![0.1, 0.2],
+            DistanceRange::default(),
+            0,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        let ragged = Stride {
+            row_ids: vec![1, 2].into(),
+            similarities: vec![0.5],
+        };
+        let err = warp_top_k(
+            vec![vec![ragged]],
+            vec![0.1],
+            DistanceRange::default(),
+            0,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        assert!(
+            warp_top_k(vec![vec![]], vec![0.1], DistanceRange::default(), 0, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// `warp_top_k` matches `warp_top_k_sorted_merge` bit-for-bit across both
+    /// multi-range parallel partitioned execution and sparse fallback execution.
+    #[tokio::test]
+    async fn test_warp_top_k_matches_sorted_merge_dense_and_sparse() {
+        // Dense multi-bucket (>= 3 * MIN_ROWS_PER_RANGE) with genuine missing tokens per row
+        // to exercise parallel multi-range `spawn_cpu` + `merge_top_k` execution.
+        let num_tokens = 8usize;
+        let mut observed_tokens: HashMap<u64, HashSet<usize>> = HashMap::new();
+        let dense_strides: Vec<Vec<Stride>> = (0..num_tokens)
+            .map(|token| {
+                (0..3usize)
+                    .map(|part| {
+                        let mut row_ids = Vec::new();
+                        let mut similarities = Vec::new();
+                        for frag in 0..4_u64 {
+                            for off in 0..800_u64 {
+                                // Omit 2 tokens per row across all partitions so every row
+                                // exercises leading, interior, or trailing missing-similarity folds.
+                                if token % 4 == ((off + frag) % 4) as usize {
+                                    continue;
+                                }
+                                if (off + token as u64 + part as u64).is_multiple_of(2) {
+                                    let rid = (frag << 32) | off;
+                                    observed_tokens.entry(rid).or_default().insert(token);
+                                    row_ids.push(rid);
+                                    similarities.push(
+                                        ((off * 13 + token as u64 * 7 + part as u64 * 3 + frag)
+                                            % 997) as f32
+                                            * 0.001,
+                                    );
+                                }
+                            }
+                        }
+                        Stride {
+                            row_ids: row_ids.into(),
+                            similarities,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let total_entries: usize = dense_strides
+            .iter()
+            .flat_map(|ts| ts.iter())
+            .map(|s| s.row_ids.len())
+            .sum();
+        assert!(
+            total_entries >= 3 * 8192,
+            "dense fixture must exceed 2 * MIN_ROWS_PER_RANGE so warp_top_k splits into multiple ranges (got {total_entries})"
+        );
+        assert!(
+            observed_tokens
+                .values()
+                .all(|toks| !toks.is_empty() && toks.len() < num_tokens),
+            "every row in the dense fixture must have at least one missing token"
+        );
+        let missing: Vec<f32> = (0..num_tokens).map(|t| 0.15 + t as f32 * 0.02).collect();
+        let range = DistanceRange {
+            lower: Some(1.5),
+            upper: Some(6.0),
+        };
+        let expected = warp_top_k_sorted_merge(dense_strides.clone(), missing.clone(), range, 20)
+            .await
+            .unwrap();
+        let dense_metrics_set = ExecutionPlanMetricsSet::new();
+        let dense_metrics = WarpReductionMetrics::new(&dense_metrics_set, 0);
+        let actual = warp_top_k(dense_strides, missing, range, 20, Some(&dense_metrics))
+            .await
+            .unwrap();
+        assert_eq!(dense_metrics.partitioned.value(), 1);
+        assert_eq!(dense_metrics.fallback.value(), 0);
+        assert_eq!(actual.len(), expected.len());
+        for (&(ar, ascore), &(er, escore)) in actual.iter().zip(&expected) {
+            assert_eq!((ar, ascore.to_bits()), (er, escore.to_bits()));
+        }
+
+        // Sparse strides (triggering `PartitionPlan::Fallback`) must also match bit-for-bit.
+        let shared_ids: Arc<[u64]> = (0..128_u64).map(|b| b << 14).collect::<Vec<_>>().into();
+        let sparse_strides: Vec<Vec<Stride>> = (0..num_tokens)
+            .map(|token| {
+                vec![Stride {
+                    row_ids: shared_ids.clone(),
+                    similarities: (0..128)
+                        .map(|i| ((i * 19 + token * 11) % 100) as f32 * 0.01)
+                        .collect(),
+                }]
+            })
+            .collect();
+        let missing: Vec<f32> = vec![0.25; num_tokens];
+        let expected = warp_top_k_sorted_merge(sparse_strides.clone(), missing.clone(), range, 20)
+            .await
+            .unwrap();
+        let sparse_metrics_set = ExecutionPlanMetricsSet::new();
+        let sparse_metrics = WarpReductionMetrics::new(&sparse_metrics_set, 0);
+        let actual = warp_top_k(sparse_strides, missing, range, 20, Some(&sparse_metrics))
+            .await
+            .unwrap();
+        assert_eq!(sparse_metrics.partitioned.value(), 0);
+        assert_eq!(sparse_metrics.fallback.value(), 1);
+        assert_eq!(actual.len(), expected.len());
+        for (&(ar, ascore), &(er, escore)) in actual.iter().zip(&expected) {
+            assert_eq!((ar, ascore.to_bits()), (er, escore.to_bits()));
+        }
     }
 
     /// Probed partitions are located through each segment's offset.
@@ -1707,6 +1975,7 @@ mod tests {
             selection.missing_similarities.clone(),
             DistanceRange::default(),
             k,
+            None,
         )
         .await
         .unwrap();

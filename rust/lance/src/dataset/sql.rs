@@ -534,6 +534,7 @@ impl SqlQuery {
             .create_physical_plan()
             .await
             .map_err(planning_error)?;
+        let plan = crate::io::exec::export_blob_descriptors(plan)?;
         let exec_node = execute_stream(plan, task_ctx).map_err(lance_core::Error::from)?;
         Ok(to_logical_stream(exec_node))
     }
@@ -1038,6 +1039,102 @@ mod tests {
         let row_addrs = batch.column(2).as_primitive::<UInt64Type>();
         assert_eq!(row_addrs.value(0), 0);
         assert_eq!(row_addrs.value(1), 1);
+    }
+
+    async fn make_nullable_blob_v2_dataset() -> Dataset {
+        let mut field = blob_field("blob", true);
+        field
+            .metadata_mut()
+            .insert("fixture".into(), "blob-sql".into());
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut blobs = BlobArrayBuilder::new(12);
+        for _ in 0..4 {
+            blobs.push_bytes(b"payload").unwrap();
+            blobs.push_null().unwrap();
+            blobs.push_bytes(b"").unwrap();
+        }
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://test_sql_nullable_blob_v2",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 4,
+                max_rows_per_group: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.count_fragments(), 3);
+        dataset
+    }
+
+    #[rstest]
+    #[case::unfiltered("", (12, 8))]
+    #[case::extension("WHERE arrow_metadata(blob, 'ARROW:extension:name') = 'lance.blob.v2'", (12, 8))]
+    #[case::annotation("WHERE arrow_metadata(blob, 'fixture') = 'blob-sql'", (12, 8))]
+    #[case::non_matching_annotation("WHERE arrow_metadata(blob, 'fixture') = 'other'", (0, 0))]
+    #[tokio::test]
+    async fn test_sql_count_nullable_blob_v2(
+        #[case] predicate: &str,
+        #[case] expected: (i64, i64),
+    ) {
+        let dataset = make_nullable_blob_v2_dataset().await;
+        let sql =
+            format!("SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset {predicate}");
+        let batches = dataset
+            .sql(&sql)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0]["total"].as_primitive::<Int64Type>().value(0),
+            expected.0
+        );
+        assert_eq!(
+            batches[0]["present"].as_primitive::<Int64Type>().value(0),
+            expected.1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_exports_blob_v2_descriptors() {
+        let dataset = make_nullable_blob_v2_dataset().await;
+        // Expressions see the logical metadata. Arrow consumers receive the
+        // physical descriptor, including when a query nests it in a struct.
+        let batches = dataset
+            .sql(
+                "SELECT arrow_metadata(blob, 'ARROW:extension:name') AS ext, blob, \
+                 named_struct('v', blob) AS nested FROM dataset LIMIT 1",
+            )
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let result = &batches[0];
+        assert_eq!(
+            result["ext"].as_string::<i32>().value(0),
+            lance_arrow::BLOB_V2_EXT_NAME
+        );
+        for descriptor in [
+            result.schema().field_with_name("blob").unwrap(),
+            result["nested"].as_struct().fields()[0].as_ref(),
+        ] {
+            assert!(
+                !descriptor
+                    .metadata()
+                    .contains_key(lance_arrow::ARROW_EXT_NAME_KEY)
+            );
+            assert!(
+                matches!(descriptor.data_type(), arrow_schema::DataType::Struct(children) if children.find("size").is_some())
+            );
+        }
     }
 
     #[tokio::test]

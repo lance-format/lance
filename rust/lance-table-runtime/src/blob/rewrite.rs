@@ -8,6 +8,7 @@
 //! offsets while Blob v2 leaves are converted from stored descriptors to the
 //! payload representation accepted by writers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{LargeBinaryBuilder, PrimitiveBuilder, StringBuilder};
@@ -451,12 +452,23 @@ impl BlobV2FieldRewritePlan {
                         input_children.len()
                     )));
                 }
-                let children = field
+                // Child arrays arrive in input order, while Blob field IDs belong to the dataset.
+                let mut dataset_children: HashMap<_, _> = field
                     .children
                     .iter()
-                    .zip(input_children.iter())
-                    .map(|(child, input_child)| Self::try_new(child, input_child, preserve_managed))
-                    .collect::<Result<Vec<_>>>()?;
+                    .map(|child| (child.name.as_str(), child))
+                    .collect();
+                let mut children = Vec::with_capacity(input_children.len());
+                for input_child in input_children {
+                    let name = input_child.name().as_str();
+                    let child = dataset_children.remove(name).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Struct field '{}' has an unknown or repeated input child '{name}'",
+                            field.name
+                        ))
+                    })?;
+                    children.push(Self::try_new(child, input_child, preserve_managed)?);
+                }
                 let output_children = children
                     .iter()
                     .map(|child| child.output_field().clone())
@@ -712,8 +724,9 @@ pub struct BlobV2BatchRewritePlan {
 impl BlobV2BatchRewritePlan {
     /// Build a plan from the dataset schema and scanned batch schema.
     ///
-    /// Input must include `_rowaddr`; Struct children must be complete and in
-    /// dataset order. Scan legacy blobs as binary and Blob v2 as descriptors.
+    /// Input must include `_rowaddr`. Structs containing Blob v2 fields must
+    /// include all children. Children are matched by name and retain their input order.
+    /// Scan legacy blobs as binary and Blob v2 as descriptors.
     /// `keep_row_addr` retains `_rowaddr` in the output.
     ///
     /// `preserve_managed` keeps payload references instead of materializing bytes.

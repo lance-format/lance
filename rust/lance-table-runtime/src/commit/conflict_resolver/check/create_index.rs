@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::format::IndexDetailsType;
 
 impl<'a> TransactionRebase<'a> {
     pub(super) fn check_create_index_txn(
@@ -312,29 +313,21 @@ impl<'a> TransactionRebase<'a> {
                     }
                     // if index remapping is deferred, there is no conflict with
                     // concurrent CreateIndex of column indices: the index keeps covering
-                    // the rewritten rows under their old fragments. On an untagged table
-                    // the remap was deferred if the rewrite carries a reuse update
-                    // (visible only in the process that committed it) or the latest
-                    // reuse index records it. On a stable-row-id table only the latest
-                    // reuse index counts: a cleanup there may have trimmed the record
-                    // since, leaving an index built before the rewrite nothing to
-                    // translate through.
-                    // A frag_reuse_index cleanup is checked against the latest entry in
-                    // `finish_create_index`. A tagged entry (an in-process rewrite on a
-                    // tagged history) takes the durable-evidence path below instead.
-                    let is_recorded = self
-                        .untagged_reuse
-                        .as_ref()
-                        .is_some_and(|reuse| reuse.records(groups));
-                    let has_stable_row_ids = self
-                        .untagged_reuse
-                        .as_ref()
-                        .is_some_and(|reuse| reuse.manifest.uses_stable_row_ids());
-                    let deferred = is_recorded
-                        || (!has_stable_row_ids
-                            && frag_reuse_index
-                                .as_ref()
-                                .is_some_and(|entry| !is_tagged(entry)));
+                    // the rewritten rows under their old fragments. Once the latest
+                    // untagged reuse index has been loaded, only its durable records
+                    // count: a cached in-memory `frag_reuse_index` on an older `Rewrite`
+                    // transaction does not prove the mapping survived a subsequent
+                    // `cleanup_frag_reuse_index`, whether or not stable row ids are on.
+                    // A frag_reuse_index cleanup skips loading `untagged_reuse` and is
+                    // checked against the latest entry in `finish_create_index`. A
+                    // tagged entry (an in-process rewrite on a tagged history) takes
+                    // the durable-evidence path below instead.
+                    let deferred = match &self.untagged_reuse {
+                        Some(reuse) => reuse.records(groups),
+                        None => frag_reuse_index
+                            .as_ref()
+                            .is_some_and(|entry| !is_tagged(entry)),
+                    };
                     if deferred {
                         if let Some(reuse) = &self.untagged_reuse
                             && !reuse.withdraw_folded_overlays(groups, new_indices)
@@ -346,9 +339,8 @@ impl<'a> TransactionRebase<'a> {
                         let ngram_coverage = new_indices
                             .iter()
                             .filter(|idx| {
-                                idx.index_details.as_ref().is_some_and(|details| {
-                                    details.type_url.ends_with("NGramIndexDetails")
-                                })
+                                idx.index_details.as_deref().and_then(IndexDetailsType::backing_type)
+                                    == Some(IndexDetailsType::NGram)
                             })
                             .filter_map(|idx| idx.fragment_bitmap.as_ref())
                             .fold(RoaringBitmap::new(), |coverage, fragments| {
@@ -423,9 +415,16 @@ impl<'a> TransactionRebase<'a> {
                                 if covered == 0 {
                                     continue;
                                 }
-                                let is_ngram = index.index_details.as_ref().is_some_and(|details| {
-                                    details.type_url.ends_with("NGramIndexDetails")
-                                });
+                                // A same-name sibling can cover the rewrite even when
+                                // this NGram segment has no rows to rebuild.
+                                let ngram_covers_source = index
+                                    .index_details
+                                    .as_deref()
+                                    .and_then(IndexDetailsType::backing_type)
+                                    == Some(IndexDetailsType::NGram)
+                                    && index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                                        sources.iter().any(|id| bitmap.contains(*id))
+                                    });
                                 // Partial coverage of a recorded group is not a
                                 // conflict: the segment keeps its provenance and
                                 // the reader claims nothing for that transition
@@ -433,7 +432,7 @@ impl<'a> TransactionRebase<'a> {
                                 // optimize repairs. A covered fragment the
                                 // history does not record (a bare rewrite), or
                                 // an NGram segment, needs the rebuild.
-                                if !recorded || is_ngram {
+                                if !recorded || ngram_covers_source {
                                     return Err(
                                         self.retryable_conflict_err(other_transaction, other_version)
                                     );

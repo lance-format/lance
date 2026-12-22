@@ -60,6 +60,7 @@ fn select_partition_offsets(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn push_candidate_local<T: Eq>(
     res: &mut BinaryHeap<OrderedNode<T>>,
@@ -75,6 +76,34 @@ fn push_candidate_local<T: Eq>(
     } else if res.peek().is_some_and(|node| node.dist > dist) {
         res.pop();
         res.push(OrderedNode::new(candidate, dist));
+    }
+}
+
+/// Inserts a candidate into `res` using a register-cached rejection threshold
+/// while preserving the exact `pop` + `push` heap replacement order for tied
+/// distances.
+#[inline(always)]
+fn push_candidate_with_threshold<T: Eq>(
+    res: &mut BinaryHeap<OrderedNode<T>>,
+    k: usize,
+    max_dist: &mut Option<OrderedFloat>,
+    candidate: impl FnOnce() -> T,
+    dist: OrderedFloat,
+) {
+    if k == 0 {
+        return;
+    }
+    if let Some(worst) = *max_dist {
+        if dist < worst {
+            res.pop();
+            res.push(OrderedNode::new(candidate(), dist));
+            *max_dist = res.peek().map(|node| node.dist);
+        }
+    } else {
+        res.push(OrderedNode::new(candidate(), dist));
+        if res.len() == k {
+            *max_dist = res.peek().map(|node| node.dist);
+        }
     }
 }
 
@@ -191,7 +220,7 @@ fn search_candidates_with_scratch(
             approx_mode: params.approx_mode,
         },
     );
-    let mut candidates = BinaryHeap::with_capacity(candidate_limit);
+    let mut candidates = BinaryHeap::with_capacity(candidate_limit.min(storage.len()));
     metrics.record_comparisons(storage.len());
 
     if prefilter.is_empty() {
@@ -202,33 +231,70 @@ fn search_candidates_with_scratch(
             &mut scratch.u8,
             &mut scratch.u32,
         );
-        let distances = scratch.distances.iter().copied();
-        if is_range_query {
-            let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
-            let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
-            for (offset, (&row_id, distance)) in row_ids.zip(distances).enumerate() {
-                let distance = distance.into();
-                if distance < lower_bound || distance >= upper_bound {
-                    continue;
+        if candidate_limit > 0 {
+            let mut max_dist = None;
+            if let Some(row_ids_slice) = storage.row_ids_slice() {
+                let len = row_ids_slice.len().min(scratch.distances.len());
+                if is_range_query {
+                    let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
+                    let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
+                    for (offset, &distance) in scratch.distances[..len].iter().enumerate() {
+                        let distance: OrderedFloat = distance.into();
+                        if distance < lower_bound || distance >= upper_bound {
+                            continue;
+                        }
+                        push_candidate_with_threshold(
+                            &mut candidates,
+                            candidate_limit,
+                            &mut max_dist,
+                            || (offset as u32, row_ids_slice[offset]),
+                            distance,
+                        );
+                    }
+                } else {
+                    for (offset, &distance) in scratch.distances[..len].iter().enumerate() {
+                        push_candidate_with_threshold(
+                            &mut candidates,
+                            candidate_limit,
+                            &mut max_dist,
+                            || (offset as u32, row_ids_slice[offset]),
+                            distance.into(),
+                        );
+                    }
                 }
-                push_candidate_local(
-                    &mut candidates,
-                    candidate_limit,
-                    (offset as u32, row_id),
-                    distance,
-                );
-            }
-        } else {
-            for (offset, (&row_id, distance)) in row_ids.zip(distances).enumerate() {
-                push_candidate_local(
-                    &mut candidates,
-                    candidate_limit,
-                    (offset as u32, row_id),
-                    distance.into(),
-                );
+            } else {
+                let distances = scratch.distances.iter().copied();
+                if is_range_query {
+                    let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
+                    let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
+                    for (offset, (&row_id, distance)) in row_ids.zip(distances).enumerate() {
+                        let distance = distance.into();
+                        if distance < lower_bound || distance >= upper_bound {
+                            continue;
+                        }
+                        push_candidate_with_threshold(
+                            &mut candidates,
+                            candidate_limit,
+                            &mut max_dist,
+                            || (offset as u32, row_id),
+                            distance,
+                        );
+                    }
+                } else {
+                    for (offset, (&row_id, distance)) in row_ids.zip(distances).enumerate() {
+                        push_candidate_with_threshold(
+                            &mut candidates,
+                            candidate_limit,
+                            &mut max_dist,
+                            || (offset as u32, row_id),
+                            distance.into(),
+                        );
+                    }
+                }
             }
         }
     } else {
+        let mut max_dist = None;
         visit_filtered_rows(
             storage,
             prefilter.as_ref(),
@@ -237,10 +303,11 @@ fn search_candidates_with_scratch(
             &mut scratch.u32,
             &mut scratch.distances,
             |offset, distance| {
-                push_candidate_local(
+                push_candidate_with_threshold(
                     &mut candidates,
                     candidate_limit,
-                    (offset, storage.row_id(offset)),
+                    &mut max_dist,
+                    || (offset, storage.row_id(offset)),
                     distance,
                 )
             },
@@ -316,7 +383,7 @@ impl IvfSubIndex for FlatIndex {
             },
         );
         drop(query_timer);
-        let mut res = BinaryHeap::with_capacity(k);
+        let mut res = BinaryHeap::with_capacity(k.min(storage.len()));
         metrics.record_comparisons(storage.len());
         // Filtering, distance evaluation and heap updates are fused in fast-scan paths.
         let distance_timer = IndexTimer::new(metrics, IndexTiming::DistanceTopK);
@@ -347,27 +414,72 @@ impl IvfSubIndex for FlatIndex {
                     &mut scratch.u8,
                     &mut scratch.u32,
                 );
-                let dists = scratch.distances.iter().copied();
-
-                if is_range_query {
-                    let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
-                    let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
-
-                    for (&row_id, dist) in row_ids.zip(dists) {
-                        let dist = dist.into();
-                        if dist < lower_bound || dist >= upper_bound {
-                            continue;
+                if k > 0 {
+                    let mut max_dist = None;
+                    if let Some(row_ids_slice) = storage.row_ids_slice() {
+                        let len = row_ids_slice.len().min(scratch.distances.len());
+                        if is_range_query {
+                            let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
+                            let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
+                            for (offset, &dist) in scratch.distances[..len].iter().enumerate() {
+                                let dist: OrderedFloat = dist.into();
+                                if dist < lower_bound || dist >= upper_bound {
+                                    continue;
+                                }
+                                push_candidate_with_threshold(
+                                    &mut res,
+                                    k,
+                                    &mut max_dist,
+                                    || row_ids_slice[offset],
+                                    dist,
+                                );
+                            }
+                        } else {
+                            for (offset, &dist) in scratch.distances[..len].iter().enumerate() {
+                                push_candidate_with_threshold(
+                                    &mut res,
+                                    k,
+                                    &mut max_dist,
+                                    || row_ids_slice[offset],
+                                    dist.into(),
+                                );
+                            }
                         }
-                        push_candidate_local(&mut res, k, row_id, dist);
-                    }
-                } else {
-                    for (&row_id, dist) in row_ids.zip(dists) {
-                        let dist = dist.into();
-                        push_candidate_local(&mut res, k, row_id, dist);
+                    } else {
+                        let dists = scratch.distances.iter().copied();
+                        if is_range_query {
+                            let lower_bound = params.lower_bound.unwrap_or(f32::MIN).into();
+                            let upper_bound = params.upper_bound.unwrap_or(f32::MAX).into();
+
+                            for (&row_id, dist) in row_ids.zip(dists) {
+                                let dist = dist.into();
+                                if dist < lower_bound || dist >= upper_bound {
+                                    continue;
+                                }
+                                push_candidate_with_threshold(
+                                    &mut res,
+                                    k,
+                                    &mut max_dist,
+                                    || row_id,
+                                    dist,
+                                );
+                            }
+                        } else {
+                            for (&row_id, dist) in row_ids.zip(dists) {
+                                push_candidate_with_threshold(
+                                    &mut res,
+                                    k,
+                                    &mut max_dist,
+                                    || row_id,
+                                    dist.into(),
+                                );
+                            }
+                        }
                     }
                 }
             }
             false => {
+                let mut max_dist = None;
                 visit_filtered_rows(
                     storage,
                     prefilter.as_ref(),
@@ -376,7 +488,13 @@ impl IvfSubIndex for FlatIndex {
                     &mut scratch.u32,
                     &mut scratch.distances,
                     |offset, distance| {
-                        push_candidate_local(&mut res, k, storage.row_id(offset), distance)
+                        push_candidate_with_threshold(
+                            &mut res,
+                            k,
+                            &mut max_dist,
+                            || storage.row_id(offset),
+                            distance,
+                        )
                     },
                 );
             }
@@ -443,6 +561,10 @@ impl IvfSubIndex for FlatIndex {
 
     fn supports_global_topk_heap() -> bool {
         true
+    }
+
+    fn try_load_empty() -> Option<Self> {
+        Some(Self::default())
     }
 
     fn accumulate_topk(
@@ -1032,6 +1154,74 @@ mod tests {
         results
     }
 
+    #[rstest]
+    #[case::unfiltered(None, None)]
+    #[case::filtered(Some(vec![0, 2, 4]), None)]
+    #[case::range(None, Some((1.0, 10.0)))]
+    #[case::empty_filter(Some(vec![]), None)]
+    fn test_flat_search_large_k(
+        #[case] allowed: Option<Vec<u64>>,
+        #[case] bounds: Option<(f32, f32)>,
+        #[values(2, usize::MAX)] k: usize,
+        #[values(false, true)] collect_candidates: bool,
+    ) {
+        let index = FlatIndex::default();
+        let storage = test_storage();
+        let mut expected = vec![(0, 2.0_f32), (1, 1.0), (2, 0.0), (3, 8.0), (4, 18.0)];
+        expected.retain(|(id, distance)| {
+            allowed.as_ref().is_none_or(|ids| ids.contains(id))
+                && bounds.is_none_or(|(lower, upper)| *distance >= lower && *distance < upper)
+        });
+        expected.sort_by(|left, right| left.1.total_cmp(&right.1));
+        expected.truncate(k);
+        expected.sort_by_key(|row| row.0);
+
+        let filter: Arc<dyn PreFilter> = match allowed {
+            Some(ids) => Arc::new(MaskPreFilter {
+                mask: Arc::new(RowAddrMask::from_allowed(ids.into_iter().collect())),
+                deletions_only: false,
+                offset_calls: AtomicUsize::new(0),
+                prepared: None,
+            }),
+            None => Arc::new(NoFilter),
+        };
+        let params = FlatQueryParams {
+            lower_bound: bounds.map(|(lower, _)| lower),
+            upper_bound: bounds.map(|(_, upper)| upper),
+            ..Default::default()
+        };
+        // This is a valid request for all available matches. An overflowing
+        // capacity fails immediately instead of requiring a large allocation.
+        let batch = if collect_candidates {
+            let result = index
+                .search_with_candidates_with_scratch(
+                    query(),
+                    k,
+                    params,
+                    &storage,
+                    filter,
+                    &NoOpMetricsCollector,
+                    7,
+                    None,
+                    &mut QueryScratch::new(),
+                )
+                .unwrap();
+            assert_eq!(result.candidates.len(), result.batch.num_rows());
+            let row_ids =
+                result.batch[lance_core::ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+            for (candidate, &id) in result.candidates.iter().zip(row_ids.values()) {
+                assert_eq!(candidate.partition_id, 7);
+                assert_eq!(u64::from(candidate.offset_in_partition), id);
+            }
+            result.batch
+        } else {
+            index
+                .search(query(), k, params, &storage, filter, &NoOpMetricsCollector)
+                .unwrap()
+        };
+        assert_eq!(batch_results(batch), expected);
+    }
+
     #[test]
     fn test_flat_search_matches_accumulate_topk_without_prefilter() {
         let index = FlatIndex::default();
@@ -1267,6 +1457,37 @@ mod tests {
         assert_eq!(past_deletions, topk(false));
         let row_ids = past_deletions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         assert_eq!(row_ids, expected);
+    }
+
+    #[test]
+    fn test_push_candidate_with_threshold_preserves_exact_tie_order() {
+        // Explicit tied-score counterexample where peek_mut diverges from pop+push.
+        for &(k, scores) in &[
+            (2usize, &[2.0f32, 1.0, 1.0, 0.0][..]),
+            (2, &[1.0, 1.0, 1.0, 0.5, 0.5, 0.25]),
+            (3, &[5.0, 2.0, 2.0, 2.0, 1.0, 1.0, 0.0, f32::NAN, -0.0, 0.0]),
+            (0, &[1.0, 0.5, 0.0]),
+            (1, &[3.0, 3.0, 2.0, 2.0, 1.0]),
+        ] {
+            let mut expected = BinaryHeap::with_capacity(k);
+            let mut actual = BinaryHeap::with_capacity(k);
+            let mut max_dist = None;
+            for (idx, &d) in scores.iter().enumerate() {
+                let candidate = (idx as u32, idx as u64 + 100);
+                let dist: OrderedFloat = d.into();
+                push_candidate_local(&mut expected, k, candidate, dist);
+                push_candidate_with_threshold(&mut actual, k, &mut max_dist, || candidate, dist);
+            }
+            let expected_vec: Vec<_> = expected
+                .into_iter()
+                .map(|n| (n.id, n.dist.0.to_bits()))
+                .collect();
+            let actual_vec: Vec<_> = actual
+                .into_iter()
+                .map(|n| (n.id, n.dist.0.to_bits()))
+                .collect();
+            assert_eq!(actual_vec, expected_vec, "k={k} scores={scores:?}");
+        }
     }
 
     /// A temporary deleted heap winner used to prune the nearest live row

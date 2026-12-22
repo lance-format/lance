@@ -128,6 +128,51 @@ Common analyzer options include:
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
+### Return identifiers from the index
+
+Use `covering_columns` when a row-level search regularly returns a few fields
+such as an external ID. The index stores those values alongside the postings.
+A search that needs only covered fields, the score, and optionally the row ID
+can skip fetching the winning rows from the data files.
+
+```python
+from lance.query import MatchQuery
+
+dataset.create_scalar_index("body", "FTS", covering_columns=["id", "category"])
+hits = dataset.to_table(
+    full_text_query=MatchQuery("format", "body"),
+    columns=["id", "_score"],
+    limit=10,
+)
+```
+
+Choose top-level scalar fields, including strings, integers, and binary IDs.
+Each field adds storage and build work. Queries load values for the fields they
+request. Small fields can stay in the session's index cache. A field that
+exceeds the available cache budget can still serve individual hits from the
+index when its pages support bounded point reads. Other page encodings,
+additional projected columns, postfilters, and rows outside index coverage
+can require reads from the table.
+
+With a finite DataFusion query memory pool, Lance can use a covered field
+only if the session's metadata cache already contains a verified binding for
+that field ID, the index's source snapshot, and the current table manifest.
+If a read-only session starts without that binding and always uses a finite
+pool, even a query projecting a single covered ID uses `Take` to fetch it
+from the table. Repeated queries still read the table, including after
+`prewarm_index` or with a larger index cache.
+
+Enabling `covering_columns` activates independent covering metadata for the
+dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
+cannot open that snapshot, even for an ordinary table scan. Before enabling
+it, upgrade every reader and writer that needs to open the new version.
+Earlier snapshots retain their original feature flags.
+
+On datasets with stable row IDs, a newly built FTS index stores physical row
+addresses (index version 4). Lance v15 can open a covered dataset version and
+answer searches by scanning the table. Current readers rank and fetch hits by
+physical row address and return stable row IDs when the query projects `_rowid`.
+
 ## Run Keyword Searches
 
 Results are ranked by BM25, with higher `_score` values indicating stronger matches. In Python and Rust, passing a query string searches all indexed text columns:

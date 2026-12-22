@@ -107,6 +107,7 @@ pub(crate) fn index_description_to_java<'a>(
     env: &mut JNIEnv<'a>,
     include_metadata: bool,
     fallback_details: &HashMap<Uuid, Arc<Any>>,
+    stored: &HashMap<Uuid, IndexMetadata>,
 ) -> Result<JObject<'a>> {
     let field_ids = description
         .field_ids()
@@ -121,9 +122,13 @@ pub(crate) fn index_description_to_java<'a>(
     let metadata_list = if include_metadata {
         let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
         for meta in description.metadata() {
+            let mut stored_meta = meta.clone();
+            if let Some(stored) = stored.get(&meta.uuid) {
+                stored_meta.fragment_bitmap = stored.fragment_bitmap.clone();
+            }
             let java_index = index_metadata_to_java(
                 env,
-                meta,
+                &stored_meta,
                 fallback_details.get(&meta.uuid).map(Arc::as_ref),
             )?;
             env.call_method(
@@ -202,7 +207,7 @@ pub(crate) fn index_description_to_java<'a>(
 
 impl IntoJava for &Arc<dyn IndexDescription> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self, env, true, &HashMap::new())
+        index_description_to_java(self, env, true, &HashMap::new(), &HashMap::new())
     }
 }
 
@@ -212,7 +217,7 @@ pub(crate) struct IndexDescriptionSummary<'a>(pub &'a Arc<dyn IndexDescription>)
 
 impl IntoJava for &IndexDescriptionSummary<'_> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self.0, env, false, &HashMap::new())
+        index_description_to_java(self.0, env, false, &HashMap::new(), &HashMap::new())
     }
 }
 

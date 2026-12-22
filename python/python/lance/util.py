@@ -33,9 +33,11 @@ if TYPE_CHECKING:
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
 
 
-def _check_take_indices(indices) -> None:
-    """Reject negative take indices before they reach the unsigned bindings."""
+def _check_take_indices(indices, name: str = "indices") -> None:
+    """Reject negative or null take indices before they reach the bindings."""
     if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if indices.null_count:
+            raise ValueError(f"{name} must not contain nulls")
         if pa.types.is_signed_integer(indices.type) and indices.null_count < len(
             indices
         ):
@@ -44,7 +46,7 @@ def _check_take_indices(indices) -> None:
             smallest = pc.call_function("min", [indices]).as_py()
             if smallest < 0:
                 raise ValueError(
-                    f"indices must be non-negative integers, got {smallest}"
+                    f"{name} must be non-negative integers, got {smallest}"
                 )
         return
     if _check_for_numpy(indices) and isinstance(indices, np.ndarray):
@@ -52,16 +54,24 @@ def _check_take_indices(indices) -> None:
             smallest = indices.min()
             if smallest < 0:
                 raise ValueError(
-                    f"indices must be non-negative integers, got {smallest}"
+                    f"{name} must be non-negative integers, got {smallest}"
                 )
+        return
+    if isinstance(indices, range):
+        # A range is monotonic, so its smallest value is its first or last.
+        if len(indices) and min(indices[0], indices[-1]) < 0:
+            smallest = min(indices[0], indices[-1])
+            raise ValueError(f"{name} must be non-negative integers, got {smallest}")
         return
     if isinstance(indices, (list, tuple)):
         for i in indices:
+            if i is None:
+                raise ValueError(f"{name} must not contain nulls")
             is_integer = isinstance(i, int) or (
                 _check_for_numpy(i) and isinstance(i, np.integer)
             )
             if is_integer and i < 0:
-                raise ValueError(f"indices must be non-negative integers, got {i}")
+                raise ValueError(f"{name} must be non-negative integers, got {i}")
 
 
 def _normalize_metric_type(metric_type: str) -> MetricType:

@@ -21,7 +21,7 @@ async fn plan_scoped_fragments(
         &fixture.dataset,
         options,
         FilteredReadStream::make_scan_scheduler(&fixture.dataset, options),
-        FilteredReadStream::make_base_schedulers(options),
+        FilteredReadStream::make_base_schedulers(&fixture.dataset, options),
         true,
     )
     .unwrap()
@@ -31,13 +31,13 @@ async fn count_fragment_rows(dataset: Arc<Dataset>, scoped: ScopedFragmentRead) 
     let metrics = Arc::new(FilteredReadGlobalMetrics::new(
         &ExecutionPlanMetricsSet::new(),
     ));
-    FilteredReadStream::read_fragment(
+    FragmentOpener {
         dataset,
-        scoped,
-        metrics,
-        None,
-        BlobMaterializationContext::new(None, None),
-    )
+        global_metrics: metrics,
+        soft_limit: None,
+        materialization_context: BlobMaterializationContext::new(None, None),
+    }
+    .read(scoped)
     .await
     .unwrap()
     .try_buffered(1)

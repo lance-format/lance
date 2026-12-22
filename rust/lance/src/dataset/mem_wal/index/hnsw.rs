@@ -225,8 +225,12 @@ impl HnswMemIndex {
     /// Insert vectors from a single batch.
     ///
     /// The vector column is appended by reference; the Arrow values buffer is
-    /// not copied. The graph then indexes the dense id range assigned to this
-    /// batch.
+    /// not copied (including for mixed-null batches, where surviving rows keep
+    /// their original offsets in the retained buffer). Inside a MemTable those
+    /// buffers are already owned and charged by the `BatchStore`; standalone
+    /// callers without a `BatchStore` keep the input's backing values buffer
+    /// pinned until the index is dropped (all-null batches retain nothing). The
+    /// graph then indexes the dense id range assigned to this batch.
     pub fn insert(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
         let (col_idx, _) = batch
             .schema()
@@ -1366,5 +1370,291 @@ mod tests {
         .unwrap();
         index.insert(&batch, 0).unwrap();
         assert_eq!(index.len(), 0, "no nodes for an all-null batch");
+    }
+
+    fn batch_with_opt_vectors(ids: &[i32], rows: &[Option<Vec<f32>>], dim: usize) -> RecordBatch {
+        assert_eq!(ids.len(), rows.len());
+        let mut values: Vec<f32> = Vec::with_capacity(rows.len() * dim);
+        let mut validity: Vec<bool> = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                Some(v) => {
+                    assert_eq!(v.len(), dim);
+                    values.extend_from_slice(v);
+                    validity.push(true);
+                }
+                None => {
+                    values.extend(std::iter::repeat_n(0.0f32, dim));
+                    validity.push(false);
+                }
+            }
+        }
+        let inner = Arc::new(Float32Array::from(values)) as arrow_array::ArrayRef;
+        let nulls = validity
+            .iter()
+            .any(|&v| !v)
+            .then(|| arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::from(validity)));
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+            inner,
+            nulls,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                true,
+            ),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(ids.to_vec())), Arc::new(fsl)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_index_mixed_null_sliced_visibility_and_save_parity() {
+        let dim = 4;
+        let index = HnswMemIndex::with_capacity(
+            1,
+            "vector".to_string(),
+            DistanceType::L2,
+            HnswBuildParams::default().num_edges(8).ef_construction(32),
+            64,
+            16,
+        );
+
+        // 1. Leading all-null batch adds nothing.
+        let all_null = batch_with_opt_vectors(&[0, 1], &[None, None], dim);
+        on_one_thread(|| index.insert(&all_null, 98)).unwrap();
+        assert_eq!(index.len(), 0);
+
+        // 2. Single mixed-null batch `[A, null, B]` at row_offset = 100:
+        //    A -> row position 100, B -> row position 102.
+        let first_mixed = batch_with_opt_vectors(
+            &[100, 101, 102],
+            &[Some(vec![1.0; dim]), None, Some(vec![10.0; dim])],
+            dim,
+        );
+        on_one_thread(|| index.insert(&first_mixed, 100)).unwrap();
+        assert_eq!(index.len(), 2);
+
+        let query_b = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![10.0f32; dim]),
+            dim as i32,
+        )
+        .unwrap();
+        // Capping visibility at 101 must exclude B (at 102) and return only A (at 100).
+        let capped = index.search(&query_b, 2, Some(16), 101).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].1, 100);
+        // Raising visibility to 102 must return B as the exact top hit.
+        let uncapped = index.search(&query_b, 2, Some(16), 102).unwrap();
+        assert_eq!(uncapped[0].1, 102);
+        assert!(uncapped[0].0 < 1e-4);
+
+        // 3. Sliced mixed-null batch (non-byte-aligned bit offset 1) + all-valid batch.
+        let parent = batch_with_opt_vectors(
+            &[0, 1, 2, 3, 4, 5],
+            &[
+                Some(vec![-5.0; dim]), // 0 (sliced away)
+                None,                  // 1 -> local 0
+                Some(vec![20.0; dim]), // 2 -> local 1 (row_offset 201)
+                None,                  // 3 -> local 2
+                Some(vec![30.0; dim]), // 4 -> local 3 (row_offset 203)
+                Some(vec![40.0; dim]), // 5 -> local 4 (row_offset 204)
+            ],
+            dim,
+        );
+        let sliced = parent.slice(1, 5);
+        let all_valid = batch_with_opt_vectors(
+            &[300, 301],
+            &[Some(vec![50.0; dim]), Some(vec![60.0; dim])],
+            dim,
+        );
+        on_one_thread(|| {
+            index.insert(&sliced, 200).unwrap();
+            index.insert(&all_valid, 300).unwrap();
+        });
+        assert_eq!(index.len(), 7);
+
+        let query_20 = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![20.0f32; dim]),
+            dim as i32,
+        )
+        .unwrap();
+        let hit = index.search(&query_20, 1, Some(32), u64::MAX).unwrap();
+        assert_eq!(hit[0].1, 201);
+        assert!(hit[0].0 < 1e-4);
+
+        // 4. `to_lance_hnsw` save parity (forward and reversed row IDs + dense values).
+        let (hnsw, storage_batch) = index.to_lance_hnsw(None).unwrap().unwrap();
+        assert_eq!(hnsw.len(), 7);
+        let row_ids = storage_batch
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        assert_eq!(
+            row_ids.values().as_ref(),
+            &[100u64, 102, 201, 203, 204, 300, 301]
+        );
+        let flat = storage_batch
+            .column_by_name(FLAT_COLUMN)
+            .unwrap()
+            .as_fixed_size_list();
+        assert_eq!(flat.null_count(), 0);
+        let expected_scalars = [1.0f32, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        for (i, &scalar) in expected_scalars.iter().enumerate() {
+            assert_eq!(
+                flat.value(i)
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .as_ref(),
+                &vec![scalar; dim]
+            );
+        }
+
+        let (_hnsw_rev, rev_batch) = index.to_lance_hnsw(Some(400)).unwrap().unwrap();
+        let rev_ids = rev_batch
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        assert_eq!(
+            rev_ids.values().as_ref(),
+            &[299u64, 297, 198, 196, 195, 99, 98]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_mixed_null_flush_round_trip() {
+        use crate::Dataset;
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::manifest::ShardManifestStore;
+        use crate::dataset::mem_wal::memtable::MemTable;
+        use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
+        use crate::index::DatasetIndexExt;
+        use futures::TryStreamExt;
+        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use uuid::Uuid;
+
+        let dim = 4;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("file://{}", temp_dir.path().display());
+        let (store, base_path) = ObjectStore::from_uri_and_params(
+            Default::default(),
+            &base_uri,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+
+        let shard_id = Uuid::new_v4();
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base_path,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+
+        let batch1 = batch_with_opt_vectors(
+            &[0, 1, 2],
+            &[Some(vec![1.0; dim]), None, Some(vec![10.0; dim])],
+            dim,
+        );
+        let parent = batch_with_opt_vectors(
+            &[99, 3, 4, 5, 6],
+            &[
+                Some(vec![-9.0; dim]), // sliced away
+                None,
+                Some(vec![20.0; dim]),
+                None,
+                Some(vec![30.0; dim]),
+            ],
+            dim,
+        );
+        let batch2 = parent.slice(1, 4);
+        let batch3 = batch_with_opt_vectors(&[7, 8], &[None, None], dim);
+
+        let schema = batch1.schema();
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+        let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", DistanceType::L2)];
+
+        let mut memtable = MemTable::new(schema, 1, vec![]).unwrap();
+        memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 100, 16).unwrap());
+        memtable.insert(batch1).await.unwrap();
+        memtable.insert(batch2).await.unwrap();
+        let durable = memtable.insert(batch3).await.unwrap() + 1;
+
+        let result = MemTableFlusher::new(
+            store,
+            base_path,
+            base_uri.clone(),
+            "",
+            shard_id,
+            manifest_store,
+        )
+        .flush_with_indexes(&memtable, epoch, &specs, 1, durable)
+        .await
+        .unwrap();
+
+        let generation = Dataset::open(&format!(
+            "{}/_mem_wal/{}/{}",
+            base_uri.trim_end_matches('/'),
+            shard_id,
+            result.sstable.path
+        ))
+        .await
+        .unwrap();
+
+        let indices = generation.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1, "flushed HNSW index metadata must exist");
+
+        let query = Float32Array::from(vec![20.0f32; dim]);
+        let mut scanner = generation.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &query, 4)
+            .unwrap()
+            .use_index(true);
+        let batches: Vec<RecordBatch> = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(
+            ids[0], 4,
+            "flushed HNSW index must resolve sliced mixed-null row to id=4, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&1)
+                && !ids.contains(&3)
+                && !ids.contains(&5)
+                && !ids.contains(&7)
+                && !ids.contains(&8),
+            "null-vector rows must never appear in flushed HNSW results: {ids:?}"
+        );
     }
 }

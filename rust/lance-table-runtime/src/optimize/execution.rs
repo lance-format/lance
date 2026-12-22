@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use super::binary_copy;
 use super::planning::{
-    CompactionMode, CompactionOptions, CompactionPlan, CompactionTaskKind, TaskData,
-    needs_row_addrs,
+    CompactionMode, CompactionOptions, CompactionPlan, CompactionPlanWithOutputBases,
+    CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
 };
 use super::reader::{RewriteReader, prepare_reader};
 use super::{CompactionHooks, repack};
 use crate::Table;
-use crate::blob::{BlobV2BatchRewritePlan, SidecarRewrite};
+use crate::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan, SidecarRewrite};
 use crate::commit::migrate_fragments;
 use crate::frag_reuse::live_source_row_addrs;
 use crate::fragment::validate_write_version;
@@ -30,7 +30,8 @@ use crate::rowids::{
     place_row_lineage, plan_row_lineage_spill,
 };
 use crate::write::{
-    FragmentWriteOptions, WriteMode, WriteParams, cleanup_data_fragments, write_fragments,
+    FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
+    write_fragments,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -283,6 +284,58 @@ impl CompactionTask {
     }
 }
 
+/// A rewrite task with an explicitly chosen output location.
+///
+/// Serialize this type as JSON on the coordinator and deserialize it on a worker
+/// that supports output bases. The JSON envelope is distinct from the ordinary
+/// task representation and preserves the output destination.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionTaskWithOutputBase {
+    compaction_task: CompactionTask,
+    output_base_id: Option<u32>,
+}
+
+impl CompactionTaskWithOutputBase {
+    /// The registered output base ID, or `None` for primary storage.
+    pub fn output_base_id(&self) -> Option<u32> {
+        self.output_base_id
+    }
+
+    /// Rewrite on the task's read snapshot. Pass the result to
+    /// [`crate::optimize::commit_compaction`] to publish it.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_table_runtime::optimize::{CompactionTaskWithOutputBase, RewriteResult};
+    /// # async fn run(dataset: &lance_table_runtime::Table, task: CompactionTaskWithOutputBase) -> Result<RewriteResult> {
+    /// task.execute(dataset).await
+    /// # }
+    /// ```
+    pub async fn execute(&self, dataset: &Table) -> Result<RewriteResult> {
+        self.execute_with_hooks(dataset, &CompactionHooks::default())
+            .await
+    }
+
+    /// Rewrite with the worker's index and seed hooks.
+    pub async fn execute_with_hooks(
+        &self,
+        dataset: &Table,
+        hooks: &CompactionHooks<'_>,
+    ) -> Result<RewriteResult> {
+        let task = &self.compaction_task;
+        validate_grouped_rewrite_task(&task.task)?;
+        execute_task_with_output_base(
+            dataset,
+            task.read_version,
+            &task.task,
+            &task.options,
+            hooks,
+            self.output_base_id,
+        )
+        .await
+    }
+}
+
 #[doc(hidden)]
 pub async fn execute_task(
     dataset: &Table,
@@ -291,34 +344,92 @@ pub async fn execute_task(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<RewriteResult> {
+    execute_task_with_output_base(dataset, read_version, task, options, hooks, None).await
+}
+
+async fn execute_task_with_output_base(
+    dataset: &Table,
+    read_version: u64,
+    task: &TaskData,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    output_base_id: Option<u32>,
+) -> Result<RewriteResult> {
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let stage_name = match &task.kind {
         CompactionTaskKind::RewriteFragments => "rewrite_files",
         CompactionTaskKind::RepackColumns { .. } => "repack_files",
     };
     let stage = scope.stages().start(stage_name);
-    let result = execute_task_inner(dataset, read_version, task, options, hooks).await?;
+    let snapshot = compaction_snapshot(dataset, read_version).await?;
+    let target_base = if let Some(base_id) = output_base_id {
+        Some(resolve_rewrite_output_base(&snapshot, options, base_id).await?)
+    } else {
+        None
+    };
+    let result =
+        execute_task_inner(&snapshot, task, options, hooks, None, target_base.as_ref()).await?;
     stage.complete();
     scope.finish();
     Ok(result)
 }
 
-pub(super) async fn execute_task_inner(
+pub(super) async fn compaction_snapshot(
     dataset: &Table,
     read_version: u64,
+) -> Result<Cow<'_, Table>> {
+    if dataset.manifest.version == read_version {
+        Ok(Cow::Borrowed(dataset))
+    } else {
+        Ok(Cow::Owned(dataset.checkout_version(read_version).await?))
+    }
+}
+
+pub(super) fn validate_grouped_rewrite_task(task: &TaskData) -> Result<()> {
+    if !matches!(task.kind, CompactionTaskKind::RewriteFragments) {
+        return Err(Error::invalid_input(
+            "a grouped compaction task must rewrite fragments",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn resolve_rewrite_output_base(
+    dataset: &Table,
+    options: &CompactionOptions,
+    base_id: u32,
+) -> Result<TargetBaseInfo> {
+    let base = validate_rewrite_output_base(dataset, options, base_id)?;
+    Ok(TargetBaseInfo {
+        base_id,
+        object_store: dataset.object_store(Some(base_id)).await?,
+        base_dir: dataset.view().blob_base_path(Some(base_id))?,
+        is_dataset_root: base.is_dataset_root,
+    })
+}
+
+pub(super) async fn execute_task_inner(
+    dataset: &Table,
     task: &TaskData,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    target_base: Option<&TargetBaseInfo>,
 ) -> Result<RewriteResult> {
-    let dataset = if dataset.manifest.version == read_version {
-        Cow::Borrowed(dataset)
-    } else {
-        Cow::Owned(dataset.checkout_version(read_version).await?)
-    };
     match &task.kind {
-        CompactionTaskKind::RewriteFragments => rewrite_files(&dataset, task, options, hooks).await,
+        CompactionTaskKind::RewriteFragments => {
+            rewrite_files(
+                dataset,
+                task,
+                options,
+                hooks,
+                created_blob_payloads,
+                target_base,
+            )
+            .await
+        }
         CompactionTaskKind::RepackColumns { files } => {
-            repack::execute_repack(&dataset, task, files, options, hooks).await
+            repack::execute_repack(dataset, task, files, options, hooks).await
         }
     }
 }
@@ -338,6 +449,37 @@ impl CompactionPlan {
     /// The number of tasks in the plan.
     pub fn num_tasks(&self) -> usize {
         self.tasks.len()
+    }
+
+    /// The version of the dataset that was read to produce this plan.
+    pub fn read_version(&self) -> u64 {
+        self.read_version
+    }
+
+    /// The options used to produce this plan.
+    pub fn options(&self) -> &CompactionOptions {
+        &self.options
+    }
+}
+
+impl CompactionPlanWithOutputBases {
+    /// Retrieve standalone tasks carrying each output base ID for distributed execution.
+    pub fn compaction_tasks(&self) -> impl Iterator<Item = CompactionTaskWithOutputBase> + '_ {
+        self.tasks_with_output_bases
+            .iter()
+            .map(|(task, output_base_id)| CompactionTaskWithOutputBase {
+                compaction_task: CompactionTask {
+                    task: task.clone(),
+                    read_version: self.read_version,
+                    options: self.options.clone(),
+                },
+                output_base_id: *output_base_id,
+            })
+    }
+
+    /// The number of tasks in the plan.
+    pub fn num_tasks(&self) -> usize {
+        self.tasks_with_output_bases.len()
     }
 
     /// The version of the dataset that was read to produce this plan.
@@ -461,6 +603,8 @@ async fn rewrite_files(
     task: &TaskData,
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    target_base: Option<&TargetBaseInfo>,
 ) -> Result<RewriteResult> {
     let mut metrics = CompactionMetrics::default();
     let write_version = options.write_version(dataset);
@@ -522,7 +666,8 @@ async fn rewrite_files(
         fragments.len()
     );
     let mode = options.compaction_mode();
-    let can_binary_copy = can_use_binary_copy(dataset, options, &fragments).await;
+    let can_binary_copy =
+        target_base.is_none() && can_use_binary_copy(dataset, options, &fragments).await;
     if !can_binary_copy && matches!(mode, CompactionMode::ForceBinaryCopy) {
         if let Some((path, actual)) = first_binary_copy_version_mismatch(&fragments, write_version)?
         {
@@ -756,8 +901,10 @@ async fn rewrite_files(
             stream,
             params,
             FragmentWriteOptions {
+                target_bases_info: target_base.cloned().map(|base| vec![base]),
                 file_row_counts: Some(file_row_counts),
                 sidecar_rewrite: sidecars,
+                created_blob_payloads,
                 seed_hook: hooks.write_seeds.as_deref(),
                 ..Default::default()
             },
@@ -807,7 +954,7 @@ async fn rewrite_files(
             cleanup_data_fragments(
                 &dataset.state.object_store,
                 &dataset.state.base,
-                None,
+                target_base.map(std::slice::from_ref),
                 &new_fragments,
             )
             .await;
@@ -881,12 +1028,24 @@ async fn compute_row_lineage(
     for (index, frag) in old_fragments.iter().enumerate() {
         if let Some(deletion_file) = &frag.deletion_file {
             let deletions = read_table_deletion_file(dataset, frag.id, deletion_file).await?;
-
-            let mut new_seq = old_sequences[index].as_ref().clone();
-            new_seq.mask(deletions.to_sorted_iter())?;
-            old_sequences[index] = Arc::new(new_seq);
-            old_created_at_sequences[index].mask(deletions.to_sorted_iter())?;
-            old_last_updated_sequences[index].mask(deletions.to_sorted_iter())?;
+            match deletions.as_ref() {
+                lance_core::utils::deletion::DeletionVector::NoDeletions => {}
+                lance_core::utils::deletion::DeletionVector::Bitmap(bitmap) => {
+                    let mut new_seq = old_sequences[index].as_ref().clone();
+                    new_seq.mask(bitmap.iter())?;
+                    old_sequences[index] = Arc::new(new_seq);
+                    old_created_at_sequences[index].mask(bitmap.iter())?;
+                    old_last_updated_sequences[index].mask(bitmap.iter())?;
+                }
+                lance_core::utils::deletion::DeletionVector::Set(_) => {
+                    let sorted: Vec<u32> = deletions.to_sorted_iter().collect();
+                    let mut new_seq = old_sequences[index].as_ref().clone();
+                    new_seq.mask(sorted.iter().copied())?;
+                    old_sequences[index] = Arc::new(new_seq);
+                    old_created_at_sequences[index].mask(sorted.iter().copied())?;
+                    old_last_updated_sequences[index].mask(sorted.iter().copied())?;
+                }
+            }
         }
     }
 

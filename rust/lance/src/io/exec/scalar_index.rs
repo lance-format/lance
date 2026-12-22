@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::{
     Dataset,
-    dataset::rowids::{
-        load_row_id_sequences, translate_addr_treemap_to_row_ids,
-        translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+    dataset::{
+        fragment::FileFragment,
+        rowids::{
+            load_row_id_sequences, translate_addr_treemap_to_row_ids,
+            translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+        },
     },
     index::{
         prefilter::DatasetPreFilter,
@@ -37,7 +40,11 @@ use datafusion_physical_expr::EquivalenceProperties;
 use futures::{
     FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream::BoxStream,
 };
-use lance_core::{Error, ROW_ID_FIELD, Result, deepsize::DeepSizeOf, utils::address::RowAddress};
+use lance_core::{
+    Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result,
+    deepsize::DeepSizeOf,
+    utils::{address::RowAddress, deletion::DeletionVector},
+};
 use lance_datafusion::{
     chunker::break_stream,
     signed_zero::zero_encodings,
@@ -59,7 +66,7 @@ use lance_index::{
 };
 use lance_select::{
     IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrSet, RowAddrMask,
-    RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
+    RowAddrSelection, RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
 };
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -221,7 +228,7 @@ impl ScalarIndex for FragmentScopedScalarIndex {
     }
 }
 
-struct ScopedScalarIndexLoader<'a> {
+pub(crate) struct ScopedScalarIndexLoader<'a> {
     dataset: &'a Dataset,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
@@ -229,7 +236,7 @@ struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    fn for_expr(
+    pub(crate) fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
@@ -787,6 +794,9 @@ fn record_bound(
 pub static INDEX_LOOKUP_SCHEMA: LazyLock<SchemaRef> =
     LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ID_FIELD.clone()])));
 
+static INDEX_LOOKUP_ROW_ADDR_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ADDR_FIELD.clone()])));
+
 /// A single scalar-index lookup used by [`MapIndexExec`].
 ///
 /// `column` identifies a column whose values will be probed against the
@@ -883,6 +893,275 @@ impl IndexLookup {
     }
 }
 
+type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
+
+#[derive(Debug)]
+struct AddressFilterState {
+    dataset: Arc<Dataset>,
+    fragment_bitmap: RoaringBitmap,
+    /// Live manifest fragments keyed by fragment_id (last descriptor wins).
+    live_fragments: HashMap<u32, Fragment>,
+    /// Lazily loaded `(trusted_physical_rows, deletion_vector)` per touched
+    /// fragment, reused across batches within one `MapIndexExec` stream.
+    fragment_cache: tokio::sync::Mutex<HashMap<u32, FragmentFilterEntry>>,
+    overlay_block: Option<RowAddrMask>,
+}
+
+impl AddressFilterState {
+    fn new(
+        dataset: Arc<Dataset>,
+        fragment_bitmap: RoaringBitmap,
+        overlay_block: Option<RowAddrMask>,
+    ) -> Self {
+        let live_fragments = dataset
+            .fragments()
+            .iter()
+            .map(|frag| (frag.id as u32, frag.clone()))
+            .collect();
+        Self {
+            dataset,
+            fragment_bitmap,
+            live_fragments,
+            fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
+            overlay_block,
+        }
+    }
+
+    async fn load_fragments(
+        &self,
+        fragment_ids: &[u32],
+    ) -> Result<HashMap<u32, FragmentFilterEntry>> {
+        let mut resolved = HashMap::with_capacity(fragment_ids.len());
+        let mut missing = Vec::new();
+        {
+            let cache = self.fragment_cache.lock().await;
+            for &frag_id in fragment_ids {
+                if let Some(entry) = cache.get(&frag_id) {
+                    resolved.insert(frag_id, entry.clone());
+                } else if self.live_fragments.contains_key(&frag_id) {
+                    missing.push(frag_id);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(resolved);
+        }
+        let has_writer_version = self.dataset.manifest.writer_version.is_some();
+        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
+            .map(|frag_id| {
+                let dataset = self.dataset.clone();
+                let frag = self.live_fragments[&frag_id].clone();
+                async move {
+                    let file_fragment = FileFragment::new(dataset, frag.clone());
+                    let physical_rows = match (has_writer_version, frag.physical_rows) {
+                        (true, Some(n)) => n as u64,
+                        _ => file_fragment.physical_rows().await? as u64,
+                    };
+                    let deletion_vector = if frag.deletion_file.is_some() {
+                        file_fragment.get_deletion_vector().await?
+                    } else {
+                        None
+                    };
+                    Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
+                }
+            })
+            .buffer_unordered(io_parallelism)
+            .try_collect()
+            .await?;
+
+        let mut cache = self.fragment_cache.lock().await;
+        for (frag_id, physical_rows, deletion_vector) in loaded {
+            let entry = (physical_rows, deletion_vector);
+            cache.insert(frag_id, entry.clone());
+            resolved.insert(frag_id, entry);
+        }
+        Ok(resolved)
+    }
+
+    fn subtract_deletion_vector(offsets: &mut RoaringBitmap, dv: &DeletionVector) {
+        match dv {
+            DeletionVector::NoDeletions => {}
+            DeletionVector::Bitmap(bm) => {
+                *offsets -= bm;
+            }
+            DeletionVector::Set(set) => {
+                if (offsets.len() as usize) <= set.len() {
+                    let to_remove: Vec<u32> =
+                        offsets.iter().filter(|off| set.contains(off)).collect();
+                    for off in to_remove {
+                        offsets.remove(off);
+                    }
+                } else {
+                    for &off in set {
+                        offsets.remove(off);
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_offsets_in_bounds(
+        frag_id: u32,
+        offsets: &RoaringBitmap,
+        physical_rows: u64,
+    ) -> Result<()> {
+        if let Some(max_off) = offsets.max()
+            && u64::from(max_off) >= physical_rows
+        {
+            let first_oob = u32::try_from(physical_rows)
+                .ok()
+                .and_then(|start| offsets.range(start..).next())
+                .unwrap_or(max_off);
+            return Err(Error::internal(format!(
+                "fragment_id={frag_id} index hit physical_offset={first_oob} \
+                 exceeds physical_rows={physical_rows}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_overlay_to_fragment(&self, frag_id: u32, offsets: &mut RoaringBitmap) {
+        let Some(overlay) = self.overlay_block.as_ref() else {
+            return;
+        };
+        match overlay {
+            RowAddrMask::BlockList(blocked) => match blocked.get(&frag_id) {
+                Some(RowAddrSelection::Full) => offsets.clear(),
+                Some(RowAddrSelection::Partial(bm)) => *offsets -= bm,
+                None => {}
+            },
+            RowAddrMask::AllowList(allowed) => match allowed.get(&frag_id) {
+                Some(RowAddrSelection::Full) => {}
+                Some(RowAddrSelection::Partial(bm)) => *offsets &= bm,
+                None => offsets.clear(),
+            },
+        }
+    }
+
+    async fn filter_mask(&self, mask: RowAddrMask) -> Result<RowAddrTreeMap> {
+        let can_fast_path = match &mask {
+            RowAddrMask::AllowList(rows) => !rows.iter().any(|(frag_id, sel)| {
+                self.fragment_bitmap.contains(*frag_id)
+                    && self.live_fragments.contains_key(frag_id)
+                    && matches!(sel, RowAddrSelection::Full)
+            }),
+            RowAddrMask::BlockList(_) => false,
+        };
+
+        if can_fast_path {
+            let RowAddrMask::AllowList(mut rows) = mask else {
+                unreachable!("fast path checked AllowList above")
+            };
+            let kept: Vec<u32> = rows
+                .iter()
+                .map(|(&frag_id, _)| frag_id)
+                .filter(|frag_id| {
+                    self.fragment_bitmap.contains(*frag_id)
+                        && self.live_fragments.contains_key(frag_id)
+                })
+                .collect();
+            rows.retain_fragments(kept);
+            if let Some(overlay) = self.overlay_block.as_ref() {
+                rows.mask(overlay);
+            }
+            let touched: Vec<u32> = rows.iter().map(|(&frag_id, _)| frag_id).collect();
+            if touched.is_empty() {
+                return Ok(RowAddrTreeMap::new());
+            }
+            let states = self.load_fragments(&touched).await?;
+            let mut filtered = RowAddrTreeMap::new();
+            for (&frag_id, sel) in rows.iter() {
+                let Some((physical_rows, dv)) = states.get(&frag_id) else {
+                    continue;
+                };
+                let RowAddrSelection::Partial(offsets) = sel else {
+                    unreachable!("fast path verified no Full entries remain")
+                };
+                let mut surviving = offsets.clone();
+                if let Some(dv) = dv.as_deref() {
+                    Self::subtract_deletion_vector(&mut surviving, dv);
+                }
+                Self::validate_offsets_in_bounds(frag_id, &surviving, *physical_rows)?;
+                if !surviving.is_empty() {
+                    filtered.insert_bitmap(frag_id, surviving);
+                }
+            }
+            return Ok(filtered);
+        }
+
+        // Self-contained fallback for `BlockList` or `AllowList` with `Full`
+        // entries: expand over covered live fragments using trusted physical
+        // row bounds so the output is always a finite enumerable `AllowList`.
+        let covered_live: Vec<u32> = self
+            .fragment_bitmap
+            .iter()
+            .filter(|frag_id| self.live_fragments.contains_key(frag_id))
+            .collect();
+        if covered_live.is_empty() {
+            return Ok(RowAddrTreeMap::new());
+        }
+        let states = self.load_fragments(&covered_live).await?;
+        let mut filtered = RowAddrTreeMap::new();
+        for frag_id in covered_live {
+            let Some((physical_rows, dv)) = states.get(&frag_id) else {
+                continue;
+            };
+            let physical_end = u32::try_from(*physical_rows).map_err(|_| {
+                Error::internal(format!(
+                    "fragment_id={frag_id} physical_rows={physical_rows} exceeds u32::MAX"
+                ))
+            })?;
+            let mut offsets = match &mask {
+                RowAddrMask::AllowList(allow) => match allow.get(&frag_id) {
+                    None => continue,
+                    Some(RowAddrSelection::Full) => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm
+                    }
+                    Some(RowAddrSelection::Partial(p)) => p.clone(),
+                },
+                RowAddrMask::BlockList(block) => match block.get(&frag_id) {
+                    Some(RowAddrSelection::Full) => continue,
+                    None => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm
+                    }
+                    Some(RowAddrSelection::Partial(b)) => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm -= b;
+                        bm
+                    }
+                },
+            };
+            self.apply_overlay_to_fragment(frag_id, &mut offsets);
+            if let Some(dv) = dv.as_deref() {
+                Self::subtract_deletion_vector(&mut offsets, dv);
+            }
+            if matches!(&mask, RowAddrMask::AllowList(allow) if matches!(allow.get(&frag_id), Some(RowAddrSelection::Partial(_))))
+            {
+                Self::validate_offsets_in_bounds(frag_id, &offsets, *physical_rows)?;
+            }
+            if !offsets.is_empty() {
+                filtered.insert_bitmap(frag_id, offsets);
+            }
+        }
+        Ok(filtered)
+    }
+}
+
+#[derive(Clone)]
+enum MapIndexFilterState {
+    RowId {
+        deletion_mask: Option<Arc<RowAddrMask>>,
+        overlay_block: Option<RowAddrMask>,
+    },
+    RowAddress(Arc<AddressFilterState>),
+}
+
 /// An execution node that translates index values into row addresses
 ///
 /// This can be combined with TakeExec to perform an "indexed take".
@@ -901,6 +1180,8 @@ pub struct MapIndexExec {
     dataset: Arc<Dataset>,
     lookups: Vec<IndexLookup>,
     input: Arc<dyn ExecutionPlan>,
+    output_domain: MaskDomain,
+    overlay_block: Option<RowAddrMask>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -942,6 +1223,13 @@ impl MapIndexExec {
         )
     }
 
+    fn output_schema(domain: MaskDomain) -> SchemaRef {
+        match domain {
+            MaskDomain::RowId => INDEX_LOOKUP_SCHEMA.clone(),
+            MaskDomain::RowAddress => INDEX_LOOKUP_ROW_ADDR_SCHEMA.clone(),
+        }
+    }
+
     /// Build a `MapIndexExec` that probes one or more scalar indices and emits
     /// an upper bound on the row addresses matching every one of them (see the
     /// type docs). `lookups` must be non-empty and `input` must produce one
@@ -955,8 +1243,9 @@ impl MapIndexExec {
             !lookups.is_empty(),
             "MapIndexExec requires at least one index lookup"
         );
+        let output_domain = MaskDomain::RowId;
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(INDEX_LOOKUP_SCHEMA.clone()),
+            EquivalenceProperties::new(Self::output_schema(output_domain)),
             Partitioning::RoundRobinBatch(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -965,16 +1254,40 @@ impl MapIndexExec {
             dataset,
             lookups,
             input,
+            output_domain,
+            overlay_block: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
+    /// Emit physical `_rowaddr` values directly instead of translating to
+    /// `_rowid`, avoiding row-id round trips when feeding `FilteredReadExec`.
+    pub(crate) fn with_row_addr_output(mut self) -> Self {
+        self.output_domain = MaskDomain::RowAddress;
+        self.properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Self::output_schema(self.output_domain)),
+            Partitioning::RoundRobinBatch(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        self
+    }
+
+    /// Block overlay-stale rows in this node's output domain.
+    pub(crate) fn with_overlay_block(mut self, block: RowAddrMask) -> Self {
+        self.overlay_block = Some(block);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build_stream(
         input: datafusion::physical_plan::SendableRecordBatchStream,
         partition: usize,
         dataset: Arc<Dataset>,
         lookups: Vec<IndexLookup>,
+        output_domain: MaskDomain,
+        overlay_block: Option<RowAddrMask>,
         index_metrics: Arc<IndexMetrics>,
         metrics_set: ExecutionPlanMetricsSet,
         candidate_reservation: MemoryReservation,
@@ -1008,20 +1321,36 @@ impl MapIndexExec {
             });
         }
         let fragment_bitmap = fragment_bitmap.expect("MapIndexExec built with no lookups");
-        let deletion_mask_fut =
-            DatasetPreFilter::create_restricted_deletion_mask(dataset.clone(), fragment_bitmap);
-        let deletion_mask = if let Some(fut) = deletion_mask_fut {
-            Some(fut.await?)
-        } else {
-            None
+        let output_schema = Self::output_schema(output_domain);
+        let filter_state = match output_domain {
+            MaskDomain::RowId => {
+                let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
+                    dataset.clone(),
+                    fragment_bitmap,
+                );
+                let deletion_mask = if let Some(fut) = deletion_mask_fut {
+                    Some(fut.await?)
+                } else {
+                    None
+                };
+                MapIndexFilterState::RowId {
+                    deletion_mask,
+                    overlay_block,
+                }
+            }
+            MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
+                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+            )),
         };
 
         let baseline = BaselineMetrics::new(&metrics_set, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
+        let map_output_schema = output_schema.clone();
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
             let dataset = dataset.clone();
-            let deletion_mask = deletion_mask.clone();
+            let filter_state = filter_state.clone();
+            let output_schema = map_output_schema.clone();
             let metrics = index_metrics.clone();
             let elapsed_compute = elapsed_compute.clone();
             async move {
@@ -1030,10 +1359,20 @@ impl MapIndexExec {
                 // the per-batch sargable index evaluation, which is the work
                 // we want attributed here.
                 let _t = elapsed_compute.timer();
-                Self::map_batch(lookups, dataset, deletion_mask, batch, metrics).await
+                Self::map_batch(
+                    lookups,
+                    dataset,
+                    output_domain,
+                    filter_state,
+                    output_schema,
+                    batch,
+                    metrics,
+                )
+                .await
             }
         });
         let mut distinct_row_addrs = DistinctRowAddrs::new(candidate_reservation);
+        let dedup_schema = output_schema.clone();
         let stream = stream.and_then(move |batch| {
             // Each batch's index result is already a set. Retain first
             // occurrences here to make the complete candidate stream a set too.
@@ -1041,7 +1380,7 @@ impl MapIndexExec {
             let result = distinct_row_addrs
                 .retain_unseen(row_addrs)
                 .and_then(|unseen| {
-                    RecordBatch::try_new(INDEX_LOOKUP_SCHEMA.clone(), vec![Arc::new(unseen)])
+                    RecordBatch::try_new(dedup_schema.clone(), vec![Arc::new(unseen)])
                         .map_err(datafusion::error::DataFusionError::from)
                 });
             futures::future::ready(result)
@@ -1054,7 +1393,7 @@ impl MapIndexExec {
             }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             stream,
         )))
     }
@@ -1134,7 +1473,9 @@ impl MapIndexExec {
     async fn map_batch(
         lookups: Vec<IndexLookup>,
         dataset: Arc<Dataset>,
-        deletion_mask: Option<Arc<RowAddrMask>>,
+        output_domain: MaskDomain,
+        filter_state: MapIndexFilterState,
+        output_schema: SchemaRef,
         batch: RecordBatch,
         metrics: Arc<IndexMetrics>,
     ) -> datafusion::error::Result<RecordBatch> {
@@ -1214,38 +1555,64 @@ impl MapIndexExec {
             }
             let query = Self::build_key_query(lookup, values);
             let query_result = query.evaluate(dataset.as_ref(), metrics.as_ref()).await?;
-            // This node's contract is a list of row ids (`INDEX_LOOKUP_SCHEMA`
-            // is `ROW_ID_FIELD`, matching `deletion_mask`'s domain below), and
-            // `evaluate` answers in whichever domain its indices used, so
-            // finalize here the same way `MaterializeIndexExec` does.
-            let query_result = finalize_to_row_ids(&dataset, query_result).await?;
+            // Finalize to this node's output domain: `_rowaddr` stays in the
+            // index's native physical domain (zero-cost for BTree v1+), while
+            // legacy `_rowid` mode converts for `TakeExec`.
+            let query_result = match output_domain {
+                MaskDomain::RowId => finalize_to_row_ids(&dataset, query_result).await?,
+                MaskDomain::RowAddress => finalize_to_row_addrs(&dataset, query_result).await?,
+            };
             if !query_result.is_exact() {
                 todo!("Support for non-exact query results as input for merge_insert")
             }
             row_addr_mask = row_addr_mask.intersect(query_result.upper);
         }
 
-        if let Some(deletion_mask) = deletion_mask.as_ref() {
-            // The deletion mask is shared by every batch of the stream, so apply
-            // it to an allow-list probe in place instead of copying it per batch.
-            // Other probes keep the by-value intersection.
-            row_addr_mask = match row_addr_mask {
-                RowAddrMask::AllowList(mut rows) => {
-                    rows.mask(deletion_mask);
-                    RowAddrMask::AllowList(rows)
+        let allow_list: UInt64Array = match filter_state {
+            MapIndexFilterState::RowId {
+                deletion_mask,
+                overlay_block,
+            } => {
+                if let Some(deletion_mask) = deletion_mask.as_ref() {
+                    // The deletion mask is shared by every batch of the stream, so apply
+                    // it to an allow-list probe in place instead of copying it per batch.
+                    // Other probes keep the by-value intersection.
+                    row_addr_mask = match row_addr_mask {
+                        RowAddrMask::AllowList(mut rows) => {
+                            rows.mask(deletion_mask);
+                            RowAddrMask::AllowList(rows)
+                        }
+                        probe => probe & deletion_mask.as_ref().clone(),
+                    };
                 }
-                probe => probe & deletion_mask.as_ref().clone(),
-            };
-        }
-
-        let row_id_iter = row_addr_mask
-            .iter_addrs()
-            .ok_or(datafusion::error::DataFusionError::Internal(
-                "IndexedLookupExec: Cannot iterate over row addresses (BlockList or contains full fragments)".to_string(),
-            ))?;
-        let allow_list: UInt64Array = row_id_iter.map(u64::from).collect();
+                if let Some(overlay_block) = overlay_block.as_ref() {
+                    row_addr_mask = match row_addr_mask {
+                        RowAddrMask::AllowList(mut rows) => {
+                            rows.mask(overlay_block);
+                            RowAddrMask::AllowList(rows)
+                        }
+                        probe => probe & overlay_block.clone(),
+                    };
+                }
+                let row_id_iter = row_addr_mask.iter_addrs().ok_or(
+                    datafusion::error::DataFusionError::Internal(
+                        "IndexedLookupExec: Cannot iterate over row addresses (BlockList or contains full fragments)".to_string(),
+                    ),
+                )?;
+                row_id_iter.map(u64::from).collect()
+            }
+            MapIndexFilterState::RowAddress(state) => {
+                let filtered = state.filter_mask(row_addr_mask).await?;
+                let row_addr_iter = filtered.row_addrs().ok_or(
+                    datafusion::error::DataFusionError::Internal(
+                        "IndexedLookupExec: filtered row-address map unexpectedly contained a full fragment".to_string(),
+                    ),
+                )?;
+                row_addr_iter.map(u64::from).collect()
+            }
+        };
         Ok(RecordBatch::try_new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             vec![Arc::new(allow_list)],
         )?)
     }
@@ -1257,7 +1624,7 @@ impl ExecutionPlan for MapIndexExec {
     }
 
     fn schema(&self) -> SchemaRef {
-        INDEX_LOOKUP_SCHEMA.clone()
+        Self::output_schema(self.output_domain)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -1280,11 +1647,18 @@ impl ExecutionPlan for MapIndexExec {
                 "MapIndexExec requires exactly one child".to_string(),
             ))
         } else {
-            Ok(Arc::new(Self::new_multi(
+            let mut exec = Self::new_multi(
                 self.dataset.clone(),
                 self.lookups.clone(),
                 children.into_iter().next().unwrap(),
-            )))
+            );
+            if self.output_domain == MaskDomain::RowAddress {
+                exec = exec.with_row_addr_output();
+            }
+            if let Some(block) = self.overlay_block.clone() {
+                exec = exec.with_overlay_block(block);
+            }
+            Ok(Arc::new(exec))
         }
     }
 
@@ -1305,18 +1679,21 @@ impl ExecutionPlan for MapIndexExec {
             metrics = metrics.with_segment_tracking(scope.segments.clone());
         }
         let input = self.input.execute(partition, context)?;
+        let output_schema = Self::output_schema(self.output_domain);
         let stream_fut = Self::build_stream(
             input,
             partition,
             self.dataset.clone(),
             self.lookups.clone(),
+            self.output_domain,
+            self.overlay_block.clone(),
             Arc::new(metrics),
             self.metrics.clone(),
             candidate_reservation,
         );
         let stream = futures::stream::once(stream_fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             stream,
         )))
     }
@@ -1714,7 +2091,8 @@ mod tests {
     };
     use lance_datafusion::exec::OneShotExec;
     use lance_datafusion::utils::{
-        MetricsExt, SCALAR_INDEX_MAX_ALLOWED_METRIC, SCALAR_INDEX_MAX_BLOCKED_METRIC,
+        INDICES_LOADED_METRIC, MetricsExt, SCALAR_INDEX_EVALUATIONS_METRIC,
+        SCALAR_INDEX_MAX_ALLOWED_METRIC, SCALAR_INDEX_MAX_BLOCKED_METRIC,
         SCALAR_INDEX_MIN_ALLOWED_METRIC, SCALAR_INDEX_MIN_BLOCKED_METRIC,
     };
     use lance_datagen::gen_batch;
@@ -2497,6 +2875,61 @@ mod tests {
         }));
     }
 
+    /// A cache-served search counts although it loads no index, while an empty
+    /// fragment scope is answered without a search.
+    #[rstest]
+    #[case::unscoped(None, 1)]
+    #[case::scoped(Some(RoaringBitmap::from_iter([3_u32])), 1)]
+    #[case::empty_scope(Some(RoaringBitmap::new()), 0)]
+    #[tokio::test]
+    async fn test_scalar_index_exec_counts_evaluations_apart_from_loads(
+        #[case] scope: Option<RoaringBitmap>,
+        #[case] expected_evaluations: usize,
+    ) {
+        let TestFixture {
+            dataset,
+            _tmp_dir_guard,
+        } = test_fixture().await;
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::UInt64(Some(35)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let run = async || {
+            let mut plan = ScalarIndexExec::new(
+                dataset.clone(),
+                expr.clone(),
+                IndexExprResultWireFormat::default(),
+            );
+            if let Some(scope) = scope.clone() {
+                plan = plan.with_fragment_scope(scope);
+            }
+            plan.execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let metrics = plan.metrics().unwrap();
+            let count = |name| metrics.find_count(name).map(|count| count.value());
+            (
+                count(SCALAR_INDEX_EVALUATIONS_METRIC),
+                count(INDICES_LOADED_METRIC),
+            )
+        };
+
+        let evaluations = (expected_evaluations > 0).then_some(expected_evaluations);
+        let (cold_evaluations, cold_loads) = run().await;
+        let (warm_evaluations, warm_loads) = run().await;
+        assert_eq!(cold_evaluations, evaluations);
+        assert_eq!(cold_loads, Some(expected_evaluations));
+        assert_eq!(warm_evaluations, evaluations);
+        assert_eq!(warm_loads, Some(0));
+    }
+
     /// Every batch of the stream applies the shared deletion mask: deleted
     /// keys in any batch produce no candidates.
     #[tokio::test]
@@ -2543,6 +2976,14 @@ mod tests {
             .collect::<Vec<_>>();
         row_ids.sort_unstable();
         assert_eq!(row_ids, vec![1, 3, 11, 13]);
+        let metrics = plan.metrics().unwrap();
+        assert_eq!(
+            metrics
+                .find_count(SCALAR_INDEX_EVALUATIONS_METRIC)
+                .unwrap()
+                .value(),
+            2
+        );
     }
 
     #[test]
@@ -3165,5 +3606,123 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing_idx"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn map_index_address_filter_handles_full_blocklist_and_oob_fail_closed() {
+        use crate::dataset::WriteParams;
+
+        let tmp = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_dataset_with_params(
+                tmp.as_str(),
+                FragmentCount::from(3),
+                FragmentRowCount::from(4),
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset.delete("id IN (1, 5)").await.unwrap();
+        let dataset = Arc::new(dataset);
+        // Only fragments 0 and 1 are covered; fragment 2 is unindexed.
+        let fragment_bitmap: RoaringBitmap = [0u32, 1].into_iter().collect();
+        let mut overlay = RowAddrTreeMap::new();
+        overlay.insert(u64::from(RowAddress::new_from_parts(0, 2)));
+        let state = super::AddressFilterState::new(
+            dataset.clone(),
+            fragment_bitmap,
+            Some(RowAddrMask::from_block(overlay)),
+        );
+
+        // 1. AllowList with `Full` entry (fragment 0) + `Partial` (fragment 1)
+        // + out-of-scope fragment 2 + retired fragment 99.
+        let mut allow = RowAddrTreeMap::new();
+        allow.insert_fragment(0);
+        allow.insert(u64::from(RowAddress::new_from_parts(1, 0)));
+        allow.insert(u64::from(RowAddress::new_from_parts(1, 1))); // deleted
+        allow.insert(u64::from(RowAddress::new_from_parts(2, 0))); // unindexed
+        allow.insert(u64::from(RowAddress::new_from_parts(99, 0))); // retired
+        let filtered = state
+            .filter_mask(RowAddrMask::AllowList(allow))
+            .await
+            .unwrap();
+        let got: Vec<u64> = filtered.row_addrs().unwrap().map(u64::from).collect();
+        assert_eq!(
+            got,
+            vec![
+                u64::from(RowAddress::new_from_parts(0, 0)),
+                // (0, 1) deleted, (0, 2) overlay-blocked
+                u64::from(RowAddress::new_from_parts(0, 3)),
+                u64::from(RowAddress::new_from_parts(1, 0)),
+            ]
+        );
+
+        // 2. BlockList fallback: block (0, 3) and full fragment 1.
+        let mut block = RowAddrTreeMap::new();
+        block.insert(u64::from(RowAddress::new_from_parts(0, 3)));
+        block.insert_fragment(1);
+        let filtered_block = state
+            .filter_mask(RowAddrMask::BlockList(block))
+            .await
+            .unwrap();
+        let got_block: Vec<u64> = filtered_block.row_addrs().unwrap().map(u64::from).collect();
+        assert_eq!(got_block, vec![u64::from(RowAddress::new_from_parts(0, 0))]);
+
+        // 3. Fail-closed OOB hit on a covered live fragment must return Err
+        // (both in the fast Partial path and in the Full fallback path).
+        let mut oob_fast = RowAddrTreeMap::new();
+        oob_fast.insert(u64::from(RowAddress::new_from_parts(0, 99)));
+        let err = state
+            .filter_mask(RowAddrMask::AllowList(oob_fast))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=99"),
+            "expected fail-closed OOB error, got: {err}"
+        );
+
+        let mut oob_fallback = RowAddrTreeMap::new();
+        oob_fallback.insert_fragment(0);
+        oob_fallback.insert(u64::from(RowAddress::new_from_parts(1, 77)));
+        let err = state
+            .filter_mask(RowAddrMask::AllowList(oob_fallback))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=77"),
+            "expected fail-closed OOB error in fallback path, got: {err}"
+        );
+
+        // 4. `with_new_children` preserves RowAddress output schema and overlay block.
+        let dummy = Arc::new(lance_datafusion::exec::OneShotExec::from_batch(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![arrow_schema::Field::new(
+                    "id",
+                    arrow_schema::DataType::Int32,
+                    false,
+                )])),
+                vec![Arc::new(arrow_array::Int32Array::from(vec![0]))],
+            )
+            .unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            MapIndexExec::new(dataset, "id".into(), "id_idx".into(), dummy.clone())
+                .with_row_addr_output(),
+        );
+        assert_eq!(plan.schema().field(0).name(), lance_core::ROW_ADDR);
+        let rebuilt = plan
+            .replace_children(
+                vec![dummy],
+                datafusion::physical_plan::ReplaceChildrenOptions::new(
+                    datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+                ),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.schema().field(0).name(), lance_core::ROW_ADDR);
     }
 }

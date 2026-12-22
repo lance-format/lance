@@ -3178,6 +3178,10 @@ mod tests {
             BLOOMFILTER_FILENAME, BLOOMFILTER_ITEM_META_KEY, BLOOMFILTER_PROBABILITY_META_KEY,
         };
         use arrow_array::BooleanArray;
+        // Even a legacy index stores a real SBBF payload; only the null bitmap
+        // global buffer is absent. One 32-byte block is the minimum valid filter.
+        let bloom_filter_data = Sbbf::with_log2_num_bytes(5).to_bytes();
+        assert_eq!(bloom_filter_data.len(), 32);
         let schema = Arc::new(Schema::new(vec![
             Field::new("fragment_id", DataType::UInt64, false),
             Field::new("zone_start", DataType::UInt64, false),
@@ -3192,7 +3196,9 @@ mod tests {
                 Arc::new(UInt64Array::from(vec![0u64])) as _,
                 Arc::new(UInt64Array::from(vec![3u64])) as _,
                 Arc::new(BooleanArray::from(vec![has_null])) as _,
-                Arc::new(arrow_array::BinaryArray::from_vec(vec![b"".as_ref()])) as _,
+                Arc::new(arrow_array::BinaryArray::from_vec(vec![
+                    bloom_filter_data.as_slice(),
+                ])) as _,
             ],
         )
         .unwrap();

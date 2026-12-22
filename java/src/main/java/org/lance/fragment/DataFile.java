@@ -29,6 +29,7 @@ public class DataFile implements Serializable {
   private final int fileMinorVersion;
   private final Long fileSizeBytes;
   private final Integer baseId;
+  private final Long fileMetadataSizeBytes;
 
   public DataFile(
       String path,
@@ -38,6 +39,26 @@ public class DataFile implements Serializable {
       int fileMinorVersion,
       Long fileSizeBytes,
       Integer baseId) {
+    this(
+        path,
+        fields,
+        columnIndices,
+        fileMajorVersion,
+        fileMinorVersion,
+        fileSizeBytes,
+        baseId,
+        null);
+  }
+
+  private DataFile(
+      String path,
+      int[] fields,
+      int[] columnIndices,
+      int fileMajorVersion,
+      int fileMinorVersion,
+      Long fileSizeBytes,
+      Integer baseId,
+      Long fileMetadataSizeBytes) {
     this.path = path;
     this.fields = fields;
     this.columnIndices = columnIndices;
@@ -45,6 +66,7 @@ public class DataFile implements Serializable {
     this.fileMinorVersion = fileMinorVersion;
     this.fileSizeBytes = fileSizeBytes;
     this.baseId = baseId;
+    this.fileMetadataSizeBytes = fileMetadataSizeBytes;
   }
 
   public String getPath() {
@@ -71,6 +93,16 @@ public class DataFile implements Serializable {
     return fileSizeBytes;
   }
 
+  /**
+   * Returns the file's metadata suffix size as an unsigned byte count, or null if unknown. The
+   * suffix starts at global buffer 0 (the file descriptor) and ends at EOF. For example, a value of
+   * 4096 describes the last 4096 bytes of the file. Lance readers use this size as a hint and
+   * validate it against the file footer.
+   */
+  public Long getFileMetadataSizeBytes() {
+    return fileMetadataSizeBytes;
+  }
+
   public Optional<Integer> getBaseId() {
     return Optional.ofNullable(baseId);
   }
@@ -86,12 +118,15 @@ public class DataFile implements Serializable {
         && Arrays.equals(fields, that.fields)
         && Arrays.equals(columnIndices, that.columnIndices)
         && Objects.equals(fileSizeBytes, that.fileSizeBytes)
-        && Objects.equals(baseId, that.baseId);
+        && Objects.equals(baseId, that.baseId)
+        && Objects.equals(fileMetadataSizeBytes, that.fileMetadataSizeBytes);
   }
 
   @Override
   public int hashCode() {
-    int result = Objects.hash(path, fileMajorVersion, fileMinorVersion, fileSizeBytes, baseId);
+    int result =
+        Objects.hash(
+            path, fileMajorVersion, fileMinorVersion, fileSizeBytes, baseId, fileMetadataSizeBytes);
     result = 31 * result + Arrays.hashCode(fields);
     result = 31 * result + Arrays.hashCode(columnIndices);
     return result;
@@ -107,6 +142,7 @@ public class DataFile implements Serializable {
         .add("fileMinorVersion", fileMinorVersion)
         .add("fileSizeBytes", fileSizeBytes)
         .add("baseId", baseId)
+        .add("fileMetadataSizeBytes", fileMetadataSizeBytes)
         .toString();
   }
 }

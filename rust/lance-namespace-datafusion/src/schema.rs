@@ -12,6 +12,7 @@ use datafusion::error::Result;
 use crate::error::to_datafusion_error;
 use crate::namespace_level::NamespaceLevel;
 use lance::datafusion::LanceTableProvider;
+use lance_namespace::error::NamespaceError;
 
 /// A dynamic [`SchemaProvider`] backed directly by a [`NamespaceLevel`].
 ///
@@ -35,17 +36,31 @@ impl LanceSchemaProvider {
         &self,
         table_name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        let dataset = self
-            .ns_level
-            .load_dataset(table_name)
-            .await
-            .map_err(to_datafusion_error)?;
+        let dataset = match self.ns_level.load_dataset(table_name).await {
+            Ok(dataset) => dataset,
+            // DataFusion asks the schema about every relation name in a query,
+            // table functions included, and expects `None` for a missing table.
+            Err(error) if is_table_not_found(&error) => return Ok(None),
+            Err(error) => return Err(to_datafusion_error(error)),
+        };
         let dataset = Arc::new(dataset);
         let table_provider = Arc::new(LanceTableProvider::new(dataset, false, false));
         self.tables
             .insert(table_name.to_string(), Arc::clone(&table_provider));
         Ok(Some(table_provider as Arc<dyn TableProvider>))
     }
+}
+
+/// Whether `error` is the namespace reporting that the table does not exist.
+fn is_table_not_found(error: &lance::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(error) = error.downcast_ref::<NamespaceError>() {
+            return matches!(error, NamespaceError::TableNotFound { .. });
+        }
+        source = error.source();
+    }
+    false
 }
 
 #[async_trait]

@@ -22,6 +22,7 @@ pub mod query;
 #[doc(hidden)]
 pub use fuzzy::select_fuzzy_terms;
 mod scorer;
+mod search_memory;
 pub mod tokenizer;
 mod wand;
 
@@ -55,10 +56,89 @@ use documents::DocumentRemapping;
 pub use index::*;
 use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
+pub use query::{FtsSearchAfter, RowIdToAddrFn, normalize_fts_score};
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
+#[doc(hidden)]
+pub use search_memory::{
+    FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+};
 pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+
+/// Snapshot that supplied the optional stored values. Byte copies and row remaps
+/// preserve this hint. A reader without a verifiable source can still use table Take.
+pub const COVERING_SOURCE: &str = "lance.fts.covering_source";
+
+/// Physical names reserved for FTS document roles or dataset system columns.
+pub fn is_reserved_document_column(name: &str) -> bool {
+    lance_core::is_system_column(name)
+        || matches!(name, NUM_TOKEN_COL | DOC_INDEX_COL | SCORE_COL)
+        || name.starts_with(DOC_INDEX_STORAGE_PREFIX)
+}
+
+/// Only unextended document files carry list coordinates. In a row-level
+/// covering file, even an invalid physical payload name must never affect scoring.
+fn stored_document_coordinates(
+    schema: &lance_core::datatypes::Schema,
+) -> &[lance_core::datatypes::Field] {
+    if schema.metadata.contains_key("covering_field_ids") {
+        return &[];
+    }
+    let [row, tokens, trailing @ ..] = schema.fields.as_slice() else {
+        return &[];
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR) || tokens.name != NUM_TOKEN_COL {
+        return &[];
+    }
+    let rank = trailing
+        .iter()
+        .enumerate()
+        .take_while(|(rank, field)| {
+            field.name == doc_index_storage_column(*rank)
+                && field.data_type() == DataType::UInt32
+                && !field.nullable
+        })
+        .count();
+    &trailing[..rank]
+}
+
+/// Bind the carried columns in a row-level document file to their logical
+/// dataset field IDs. Files without a complete unambiguous mapping can still
+/// serve ordinary FTS queries.
+pub fn covering_document_fields<'a>(
+    schema: &'a lance_core::datatypes::Schema,
+    declared: &[i32],
+) -> Option<HashMap<i32, &'a lance_core::datatypes::Field>> {
+    let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
+        return None;
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR)
+        || row.data_type() != DataType::UInt64
+        || tokens.name != NUM_TOKEN_COL
+        || tokens.data_type() != DataType::UInt32
+        || payload.is_empty()
+    {
+        return None;
+    }
+    let mut ids = schema.metadata.get("covering_field_ids")?.split(',');
+    let mut names = HashSet::with_capacity(payload.len());
+    let mut mapping = HashMap::with_capacity(payload.len());
+    for field in payload {
+        let text = ids.next()?;
+        let id = text.parse::<i32>().ok()?;
+        if id < 0
+            || !declared.contains(&id)
+            || text != id.to_string()
+            || is_reserved_document_column(&field.name)
+            || !names.insert(field.name.as_str())
+            || mapping.insert(id, field).is_some()
+        {
+            return None;
+        }
+    }
+    ids.next().is_none().then_some(mapping)
+}
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
@@ -722,6 +802,74 @@ impl BasicTrainer for InvertedIndexPlugin {
     }
 }
 
+impl InvertedIndexPlugin {
+    /// Load an inverted index restricted to an explicit non-empty subset of
+    /// physical postings-partition IDs, validating declared document granularity
+    /// and sharing `segment_cache / part-{id}` entries with whole-segment loads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_index_partitions(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        partition_ids: Arc<[u64]>,
+        segment_cache: &LanceCache,
+    ) -> Result<Arc<InvertedIndex>> {
+        let index = match batch_remapping {
+            Some(remapping) => {
+                InvertedIndex::load_with_remapping(index_store, Some(remapping), segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+            None => {
+                InvertedIndex::load(index_store, frag_reuse_index, segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+        };
+        let details = decode_inverted_details(index_details)?;
+        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
+        let physical_granularity = index.params().get_document_granularity();
+        if physical_granularity != expected_granularity {
+            return Err(Error::index(format!(
+                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Rebind a cached [`InvertedIndex`] snapshot to a new store, optional
+    /// remapper, and live segment-scoped `segment_cache` (so partition posting
+    /// and document readers stay attached to a live cache across session turnover).
+    pub fn rebind_cached_index(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        segment_cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let remapping = match (batch_remapping, frag_reuse_index) {
+            (Some(batch), _) => {
+                lance_index_core::remapping::check_batch_remapping_entry()?;
+                Some(DocumentRemapping::Batch(batch))
+            }
+            (None, Some(sync)) => Some(DocumentRemapping::Sync(sync)),
+            (None, None) => None,
+        };
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(index_store, remapping, Some(segment_cache))
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
+    }
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for InvertedIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -824,6 +972,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let rebind_store = index_store.clone();
+        let rebind_cache = cache.clone();
         single_flight_store_bound_open_with_snapshot(
             index_store,
             cache,
@@ -834,7 +983,11 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
                     .downcast_ref::<InvertedIndex>()
                     .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?;
                 index
-                    .with_store(rebind_store, frag_reuse_index.map(DocumentRemapping::Sync))
+                    .with_store_and_cache(
+                        rebind_store,
+                        frag_reuse_index.map(DocumentRemapping::Sync),
+                        Some(&rebind_cache),
+                    )
                     .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
             },
             |index| self.cache_snapshot(index),
@@ -886,6 +1039,26 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(
+                index_store,
+                remapping.map(DocumentRemapping::Batch),
+                Some(cache),
+            )
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
+    }
+
     async fn get_from_cache(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -903,7 +1076,11 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .as_any()
             .downcast_ref::<InvertedIndex>()
             .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
-            .with_store(index_store, frag_reuse_index.map(DocumentRemapping::Sync))
+            .with_store_and_cache(
+                index_store,
+                frag_reuse_index.map(DocumentRemapping::Sync),
+                Some(cache),
+            )
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 

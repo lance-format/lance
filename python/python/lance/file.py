@@ -353,6 +353,7 @@ class LanceFileSession:
         )
         return LanceFileWriter(
             None,  # pyright: ignore[reportArgumentType]
+            schema,
             _inner_writer=inner,
         )
 
@@ -627,6 +628,8 @@ class LanceFileWriter:
             )
         self.closed = False
         self.size_bytes: Optional[int] = None
+        # A writer opened without a schema takes it from the first batch.
+        self._schema_known = schema is not None
 
     def write_batch(self, batch: Union[pa.RecordBatch, pa.Table]) -> None:
         """
@@ -638,10 +641,17 @@ class LanceFileWriter:
             The data to write to the file
         """
         if isinstance(batch, pa.Table):
-            for batch in batch.to_batches():
-                self._writer.write_batch(batch)
+            batches = batch.to_batches()
+            if not batches and not self._schema_known:
+                # An empty table can have no batches. Still pass its schema to
+                # a writer that has none yet, or the file cannot be created.
+                batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
+            for record_batch in batches:
+                self._writer.write_batch(record_batch)
+                self._schema_known = True
         else:
             self._writer.write_batch(batch)
+            self._schema_known = True
 
     def close(self) -> Optional[int]:
         """

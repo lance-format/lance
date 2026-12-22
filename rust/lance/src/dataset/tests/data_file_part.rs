@@ -626,14 +626,17 @@ async fn restores_target_and_completed_parts_from_checkpoint(
         serde_json::to_vec(&(target, part, dataset.version_id())).unwrap()
     };
 
+    let reopen = |version| {
+        let builder = crate::DatasetBuilder::from_uri(&dataset_uri).with_version(version);
+        if base_id.is_some() {
+            builder.with_base_store_params(format!("{}/output", dir.path_str()), Default::default())
+        } else {
+            builder
+        }
+    };
     let (target, first, snapshot): (DataFileTarget, DataFilePart, u64) =
         serde_json::from_slice(&checkpoint).unwrap();
-    let dataset = Dataset::open(&dataset_uri)
-        .await
-        .unwrap()
-        .checkout_version(snapshot)
-        .await
-        .unwrap();
+    let dataset = reopen(snapshot).load().await.unwrap();
     assert_eq!(target.0.schema(), dataset.schema());
     assert_eq!(target.0.base_id(), base_id);
     let data_dir = dataset.data_file_dir_for_base(base_id).unwrap();
@@ -656,12 +659,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
     // Assembly reconstructs its own target and opens files only from descriptors.
     let (target, parts, snapshot): (DataFileTarget, Vec<DataFilePart>, u64) =
         serde_json::from_slice(&checkpoint).unwrap();
-    let dataset = Dataset::open(&dataset_uri)
-        .await
-        .unwrap()
-        .checkout_version(snapshot)
-        .await
-        .unwrap();
+    let dataset = reopen(snapshot).load().await.unwrap();
     let store = dataset.object_store(base_id).await.unwrap();
     let blob_dir = data_dir.clone().join(target.data_file_key());
     let blobs_before = store
@@ -1162,7 +1160,10 @@ async fn completed_blob_uploads_round_trip_through_nested_columns(
         store.delete(&absolute).await.unwrap();
         store.delete(&empty_absolute).await.unwrap();
     }
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&published)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.version_id(), published.version_id());
     assert_eq!(reopened.manifest.has_managed_blobs(), managed);
     let descriptors = reopened.scan().try_into_batch().await.unwrap();

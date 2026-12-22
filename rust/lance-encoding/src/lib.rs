@@ -32,6 +32,18 @@ pub mod utils;
 #[cfg(not(target_endian = "little"))]
 compile_error!("Lance encodings only support little-endian systems.");
 
+/// Result of attempting to fulfill an I/O request synchronously via
+/// [`EncodingsIo::submit_request_or_sync`].
+pub enum SubmittedIoRequest {
+    /// Every range was served synchronously. The optional guard holds any
+    /// scheduler backpressure reservation and must stay alive until the
+    /// returned bytes are consumed or cancelled.
+    Ready(Result<Vec<Bytes>>, Option<Arc<dyn Send + Sync>>),
+    /// At least one range could not be served synchronously (or backpressure
+    /// prevented synchronous admission).
+    Pending(BoxFuture<'static, Result<Vec<Bytes>>>),
+}
+
 /// A trait for an I/O service
 ///
 /// This represents the I/O API that the encoders and decoders need in order to operate.
@@ -62,6 +74,14 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         range: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>>;
+
+    /// Attempt to fulfill an I/O request synchronously without entering the
+    /// async scheduler or allocating a future, falling back to asynchronous
+    /// submission when any range misses or backpressure prevents synchronous
+    /// admission.
+    fn submit_request_or_sync(&self, ranges: Vec<Range<u64>>, priority: u64) -> SubmittedIoRequest {
+        SubmittedIoRequest::Pending(self.submit_request(ranges, priority))
+    }
 
     /// Submit an I/O request with a single range
     ///
@@ -141,6 +161,19 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
     fn io_buffer_size(&self) -> Option<u64> {
         None
     }
+
+    /// Maximum size of a speculative single-range read that fits the I/O
+    /// budget and is submitted without splitting. `None` if unsupported.
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// The ranges of one request at most this many bytes apart are read
+    /// together, including the bytes between them. 0 when the implementation
+    /// reads every range on its own.
+    fn coalesce_gap(&self) -> u64 {
+        0
+    }
 }
 
 /// An implementation of EncodingsIo that serves data from an in-memory buffer
@@ -160,6 +193,20 @@ impl BufferScheduler {
 }
 
 impl EncodingsIo for BufferScheduler {
+    fn submit_request_or_sync(
+        &self,
+        ranges: Vec<Range<u64>>,
+        _priority: u64,
+    ) -> SubmittedIoRequest {
+        SubmittedIoRequest::Ready(
+            Ok(ranges
+                .into_iter()
+                .map(|range| self.satisfy_request(range))
+                .collect()),
+            None,
+        )
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

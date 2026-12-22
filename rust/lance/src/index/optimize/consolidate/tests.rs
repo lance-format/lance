@@ -3,16 +3,21 @@
 
 use super::*;
 use crate::dataset::WriteParams;
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
 use crate::index::{CreateIndexBuilder, vector::VectorIndexParams};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+    UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use chrono::DateTime;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_core::{ROW_ID, utils::address::RowAddress};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::pq::{PQBuildParams, ProductQuantizer};
@@ -259,6 +264,159 @@ async fn bounded_consolidation_preserves_base_and_model(#[case] stable: bool) {
     assert_eq!(model(&dataset, &merged[1]).await, target);
     assert_eq!(files(&dir, old[0].uuid), base_files);
     assert_query(&dataset, BASE + 2 * SMALL + 64).await;
+}
+
+#[rstest]
+#[case::unchanged(false)]
+#[case::rewritten(true)]
+#[tokio::test]
+async fn serialized_consolidation_of_v1_compacted_fragment(#[case] rewrite: bool) {
+    let dir = TempStrDir::default();
+    let first = batch(0, BASE);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some(NAME.into()),
+            &VectorIndexParams::ivf_flat(2, MetricType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    append(&mut dataset, BASE, SMALL).await;
+    append(&mut dataset, BASE + SMALL, SMALL).await;
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 2 * SMALL,
+            excluded_fragment_ids: vec![0],
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let compacted = dataset.fragment_bitmap().max().unwrap();
+    let compacted_version = dataset.version_id();
+    let expected = RoaringBitmap::from_iter([0, compacted]);
+    assert!(compacted > 2);
+    assert_eq!(dataset.fragment_bitmap().as_ref(), &expected);
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let options = OptimizeOptions::consolidate((BASE + 2 * SMALL) as u64);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert!(plan.tasks.is_empty());
+    assert_eq!(plan.merges.len(), 1);
+    append(&mut dataset, BASE + 2 * SMALL, 16).await;
+    let checked_out = DatasetBuilder::from_uri(dir.as_str())
+        .with_version(plan.read_version)
+        .load()
+        .await
+        .unwrap();
+    assert!(checked_out.manifest_location().e_tag.is_none());
+    let worker = Dataset::open(dir.as_str()).await.unwrap();
+    let results = execute(&worker, &plan).await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].segment.dataset_version < compacted_version);
+    assert_eq!(results[0].segment.fragment_bitmap.as_ref(), Some(&expected));
+    let payload = serde_json::to_vec(&results).unwrap();
+
+    if rewrite {
+        let mut fragment = dataset.get_fragment(compacted as usize).unwrap();
+        let vectors = batch(BASE, 1);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            vectors.schema().field(1).clone(),
+        ]));
+        let update = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![u64::from(
+                    RowAddress::new_from_parts(compacted, 0),
+                )])),
+                vectors.column(1).clone(),
+            ],
+        )
+        .unwrap();
+        let changed = fragment
+            .update_columns_with_offsets(
+                RecordBatchIterator::new(vec![Ok(update)], schema),
+                ROW_ID,
+                ROW_ID,
+            )
+            .await
+            .unwrap();
+        Dataset::commit(
+            dir.as_str(),
+            Operation::Update {
+                removed_fragment_ids: vec![],
+                updated_fragments: vec![changed.fragment],
+                new_fragments: vec![],
+                fields_modified: changed.fields_modified,
+                mem_wal_dir_id: None,
+                compacted_sstables: Vec::new(),
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: Some(UpdateMode::RewriteColumns),
+                inserted_rows_filter: None,
+                updated_fragment_offsets: Some(UpdatedFragmentOffsets(HashMap::from([(
+                    compacted as u64,
+                    changed.matched_offsets,
+                )]))),
+            },
+            Some(dataset.version_id()),
+            None,
+            None,
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut driver = Dataset::open(dir.as_str()).await.unwrap();
+    let version = driver.version_id();
+    let results = serde_json::from_slice(&payload).unwrap();
+    let committed = commit_optimize_indices(&mut driver, results, &options).await;
+    if rewrite {
+        let error = committed.unwrap_err();
+        assert!(
+            error.to_string().contains("replan before committing"),
+            "{error}"
+        );
+        assert_eq!(
+            Dataset::open(dir.as_str()).await.unwrap().version_id(),
+            version
+        );
+        return;
+    }
+    committed.unwrap();
+    let driver = Dataset::open(dir.as_str()).await.unwrap();
+    let merged = segments(&driver).await;
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].fragment_bitmap.as_ref(), Some(&expected));
+    let mut scan = driver.scan();
+    let query = Float32Array::from(vec![0.2; DIM]);
+    scan.nearest("vector", &query, BASE + 2 * SMALL + 16)
+        .unwrap()
+        .nprobes(2)
+        .fast_search();
+    let indexed = scan.try_into_batch().await.unwrap();
+    let mut ids = indexed["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..(BASE + 2 * SMALL) as i32).collect::<Vec<_>>());
 }
 
 #[tokio::test]

@@ -1144,6 +1144,36 @@ def test_invalid_subvectors(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "param",
+    ["num_partitions", "num_sub_vectors", "num_bits", "sample_rate", "max_iters"],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_create_index_rejects_out_of_range_params(tmp_path, param, value):
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    params = dict(num_partitions=2, num_sub_vectors=2)
+    params[param] = value
+    # Python checks num_sub_vectors against the dimension before Rust reads it,
+    # so match only the option name and the value.
+    with pytest.raises(ValueError, match=f"{param}.*{value}"):
+        dataset.create_index("vector", index_type="IVF_PQ", **params)
+
+
+@pytest.mark.parametrize("value,error", [(256, ValueError), ("invalid", TypeError)])
+def test_create_index_num_bits_validation(tmp_path, value, error):
+    # 256 is one past the u8 limit; a wrong type still raises TypeError.
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    message = f"^num_bits is out of range: {value}$" if error is ValueError else None
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=2,
+            num_bits=value,
+        )
+
+
 @pytest.mark.cuda
 def test_invalid_subvectors_cuda(tmp_path):
     tbl = create_table()
@@ -2446,32 +2476,17 @@ def test_sq_quantized_refinement_empty(index_type, rows):
         pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
         "memory://",
     )
-    if rows:
-        with pytest.raises(
-            RuntimeError, match="cannot train 1 centroids with 0 vectors"
-        ):
-            ds.create_index("vector", index_type=index_type, num_partitions=1)
-        return
     ds.create_index("vector", index_type=index_type, num_partitions=1)
-    result = ds.to_table(
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        }
-    )
+    nearest = {
+        "column": "vector",
+        "q": [0.5] * 8,
+        "k": 5,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest)
     assert result.num_rows == 0
     segment = ds.describe_indices()[0].segments[0].uuid
-    selected = ds.scanner(
-        index_segments=[segment],
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        },
-    ).to_table()
+    selected = ds.scanner(index_segments=[segment], nearest=nearest).to_table()
     assert selected.num_rows == 0
 
 
@@ -5268,10 +5283,35 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     )
 
     merged = ds.merge_existing_index_segments([first, second])
+    merged_files = {f.path: f for f in (merged.files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in merged_files
+        assert merged_files[name].file_metadata_size_bytes is not None
+        assert (
+            0
+            < merged_files[name].file_metadata_size_bytes
+            <= merged_files[name].size_bytes
+        )
+
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
+    reopened = lance.dataset(ds.uri)
+    committed_txn = reopened.get_transactions(1)[0]
+    assert committed_txn is not None and committed_txn.operation is not None
+    committed_indices = [
+        idx for idx in committed_txn.operation.new_indices if idx.name == "vector_idx"
+    ]
+    assert len(committed_indices) == 1
+    committed_files = {f.path: f for f in (committed_indices[0].files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in committed_files
+        assert (
+            committed_files[name].file_metadata_size_bytes
+            == merged_files[name].file_metadata_size_bytes
+        )
+
     q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
+    results = reopened.to_table(nearest={"column": "vector", "q": q, "k": 5})
     assert 0 < len(results) <= 5
 
 

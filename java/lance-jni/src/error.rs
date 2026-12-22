@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::Utf8Error;
 
 use arrow_schema::ArrowError;
@@ -12,6 +13,7 @@ use serde_json::Error as JsonError;
 #[derive(Debug, PartialEq, Eq)]
 pub enum JavaExceptionClass {
     IllegalArgumentException,
+    IllegalStateException,
     IOException,
     RuntimeException,
     UnsupportedOperationException,
@@ -26,6 +28,7 @@ impl JavaExceptionClass {
     pub fn as_str(&self) -> &str {
         match self {
             Self::IllegalArgumentException => "java/lang/IllegalArgumentException",
+            Self::IllegalStateException => "java/lang/IllegalStateException",
             Self::IOException => "java/io/IOException",
             Self::RuntimeException => "java/lang/RuntimeException",
             Self::UnsupportedOperationException => "java/lang/UnsupportedOperationException",
@@ -185,6 +188,20 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Contain Rust unwinding before it reaches a JNI entry point.
+pub(crate) fn catch_panic<T>(context: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic payload");
+        Err(Error::runtime_error(format!(
+            "Rust panic while {context}: {reason}"
+        )))
+    })
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.java_class.as_str(), self.message)
@@ -268,7 +285,64 @@ impl From<Utf8Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use arrow_array::{RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use rstest::rstest;
+
     use super::*;
+    use crate::blocking_dataset::BlockingDataset;
+
+    #[rstest]
+    #[case::borrowed(Box::new("unaligned buffer"), "unaligned buffer")]
+    #[case::owned(Box::new(String::from("unaligned buffer")), "unaligned buffer")]
+    #[case::opaque(Box::new(42_u32), "unknown panic payload")]
+    fn test_catch_panic(#[case] payload: Box<dyn Any + Send>, #[case] expected: &str) {
+        let error = catch_panic::<()>("importing an Arrow stream", || {
+            std::panic::resume_unwind(payload)
+        })
+        .unwrap_err();
+        assert_eq!(error.java_class, JavaExceptionClass::RuntimeException);
+        assert_eq!(
+            error.message,
+            format!("Rust panic while importing an Arrow stream: {expected}")
+        );
+    }
+
+    #[test]
+    fn test_catch_panic_preserves_results() {
+        assert_eq!(catch_panic("writing a dataset", || Ok(42)).unwrap(), 42);
+        let error = catch_panic::<()>("writing a dataset", || {
+            Err(Error::input_error("invalid stream".to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.java_class,
+            JavaExceptionClass::IllegalArgumentException
+        );
+        assert_eq!(error.message, "invalid stream");
+    }
+
+    #[test]
+    fn test_catch_panic_from_write_worker() {
+        let reader = RecordBatchIterator::new(
+            std::iter::once_with(|| -> std::result::Result<RecordBatch, ArrowError> {
+                std::panic::resume_unwind(Box::new("write worker panic"))
+            }),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+        );
+        let error = catch_panic::<()>("writing a dataset", || {
+            BlockingDataset::write(reader, "memory://", None).map(|_| ())
+        })
+        .unwrap_err();
+        assert_eq!(error.java_class, JavaExceptionClass::RuntimeException);
+        assert_eq!(
+            error.message,
+            "Rust panic while writing a dataset: write worker panic"
+        );
+    }
 
     // Helper: extract the java_class from an Error via Display output
     fn java_class(err: &Error) -> &JavaExceptionClass {

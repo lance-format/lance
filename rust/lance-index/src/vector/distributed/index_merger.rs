@@ -7,12 +7,18 @@ use crate::progress::IndexBuildProgress;
 use crate::vector::shared::partition_merger::{
     SupportedIvfIndexType, write_unified_ivf_and_index_metadata,
 };
-use arrow::{compute::concat_batches, datatypes::Float32Type};
+use crate::vector::shared::partition_writer::{
+    DEFAULT_MERGE_READ_BATCH_ROWS, RQ_PACK_BLOCK_ROWS, SpillPqPartitionTransposer,
+    StreamingRqPartitionWriter, byte_bounded_batch_rows, estimate_schema_row_bytes,
+    merge_chunk_target_bytes, merge_window_byte_budget_for_limit, pq_spill_chunk_bytes,
+    write_pq_batches_in_memory,
+};
+use arrow::datatypes::Float32Type;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
-use lance_arrow::{DataTypeExt, FixedSizeListArrayExt, RecordBatchExt};
+use lance_arrow::DataTypeExt;
 use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -21,9 +27,11 @@ use std::sync::Arc;
 use crate::IndexMetadata as IndexMetaSchema;
 use crate::pb;
 use crate::scalar::OldIndexDataFilter;
+#[cfg(test)]
+use crate::vector::bq::storage::RABIT_CODE_COLUMN;
 use crate::vector::bq::storage::{
-    RABIT_CODE_COLUMN, RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQueryEstimator,
-    pack_codes, rabit_binary_code_field, rabit_ex_code_field,
+    RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQueryEstimator, rabit_binary_code_field,
+    rabit_ex_code_field,
 };
 use crate::vector::bq::transform::{
     ADD_FACTORS_FIELD, ERROR_FACTORS_FIELD, EX_ADD_FACTORS_FIELD, EX_SCALE_FACTORS_FIELD,
@@ -32,7 +40,7 @@ use crate::vector::bq::transform::{
 use crate::vector::bq::validate_rq_num_bits;
 use crate::vector::flat::index::FlatMetadata;
 use crate::vector::ivf::storage::{IVF_METADATA_KEY, IvfModel as IvfStorageModel};
-use crate::vector::pq::storage::{PQ_METADATA_KEY, ProductQuantizationMetadata, transpose};
+use crate::vector::pq::storage::{PQ_METADATA_KEY, ProductQuantizationMetadata};
 use crate::vector::quantizer::QuantizerMetadata;
 use crate::vector::sq::storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata};
 use crate::vector::storage::STORAGE_METADATA_KEY;
@@ -56,20 +64,76 @@ use std::sync::LazyLock;
 const DEFAULT_PARTITION_WINDOW_SIZE: usize = 512;
 const PARTITION_WINDOW_SIZE_ENV: &str = "LANCE_IVF_PQ_MERGE_PARTITION_WINDOW_SIZE";
 const DEFAULT_PARTITION_PREFETCH_WINDOW_COUNT: usize = 2;
+const CONSTRAINED_PARTITION_PREFETCH_WINDOW_COUNT: usize = 1;
 const PARTITION_PREFETCH_WINDOW_COUNT_ENV: &str =
     "LANCE_IVF_PQ_MERGE_PARTITION_PREFETCH_WINDOW_COUNT";
+const DEFAULT_MAX_SHARD_CONCURRENCY: usize = 16;
+const CONSTRAINED_MAX_SHARD_CONCURRENCY: usize = 2;
+
 static PARTITION_WINDOW_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var(PARTITION_WINDOW_SIZE_ENV)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_PARTITION_WINDOW_SIZE)
 });
-static PARTITION_PREFETCH_WINDOW_COUNT: LazyLock<usize> = LazyLock::new(|| {
+static PARTITION_PREFETCH_WINDOW_COUNT_OVERRIDE: LazyLock<Option<usize>> = LazyLock::new(|| {
     std::env::var(PARTITION_PREFETCH_WINDOW_COUNT_ENV)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PARTITION_PREFETCH_WINDOW_COUNT)
 });
+
+#[derive(Debug, Clone, Copy)]
+struct MergeMemoryConfig {
+    partition_window_size: usize,
+    window_byte_budget: usize,
+    chunk_target_bytes: usize,
+    pq_spill_chunk_bytes: usize,
+    prefetch_window_count: usize,
+    max_shard_concurrency: usize,
+    stream_readahead: u32,
+}
+
+impl MergeMemoryConfig {
+    fn from_env_and_cgroup() -> Self {
+        Self::for_memory_limit(
+            lance_core::memory::cgroup_memory_limit_bytes(),
+            *PARTITION_WINDOW_SIZE,
+            *PARTITION_PREFETCH_WINDOW_COUNT_OVERRIDE,
+        )
+    }
+
+    fn for_memory_limit(
+        memory_limit: Option<u64>,
+        partition_window_size: usize,
+        prefetch_override: Option<usize>,
+    ) -> Self {
+        let is_constrained =
+            lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some();
+        let window_byte_budget = merge_window_byte_budget_for_limit(memory_limit);
+        let chunk_target_bytes = merge_chunk_target_bytes(window_byte_budget);
+        let spill_chunk_bytes = pq_spill_chunk_bytes(window_byte_budget);
+        let prefetch_window_count = prefetch_override.unwrap_or(if is_constrained {
+            CONSTRAINED_PARTITION_PREFETCH_WINDOW_COUNT
+        } else {
+            DEFAULT_PARTITION_PREFETCH_WINDOW_COUNT
+        });
+        let max_shard_concurrency = if is_constrained {
+            CONSTRAINED_MAX_SHARD_CONCURRENCY
+        } else {
+            DEFAULT_MAX_SHARD_CONCURRENCY
+        };
+        let stream_readahead = if is_constrained { 1u32 } else { 2u32 };
+        Self {
+            partition_window_size: partition_window_size.max(1),
+            window_byte_budget,
+            chunk_target_bytes,
+            pq_spill_chunk_bytes: spill_chunk_bytes,
+            prefetch_window_count: prefetch_window_count.max(1),
+            max_shard_concurrency,
+            stream_readahead,
+        }
+    }
+}
 
 /// Strict bitwise equality check for FixedSizeListArray values.
 /// Returns true only if length, value_length and all underlying primitive values are equal.
@@ -403,14 +467,7 @@ pub async fn init_writer_for_sq(
     Ok(w)
 }
 
-/// Create and initialize a unified writer for RQ storage.
-pub async fn init_writer_for_rq(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
-    dt: DistanceType,
-    rq_meta: &RabitQuantizationMetadata,
-    format_version: ConcreteFileVersion,
-) -> Result<FileWriter> {
+fn rq_output_schema(rq_meta: &RabitQuantizationMetadata) -> Result<ArrowSchema> {
     let mut fields = vec![
         (*ROW_ID_FIELD).clone(),
         rabit_binary_code_field(rq_meta.rotated_dim()),
@@ -425,7 +482,18 @@ pub async fn init_writer_for_rq(
         fields.push(EX_ADD_FACTORS_FIELD.clone());
         fields.push(EX_SCALE_FACTORS_FIELD.clone());
     }
-    let arrow_schema = ArrowSchema::new(fields);
+    Ok(ArrowSchema::new(fields))
+}
+
+/// Create and initialize a unified writer for RQ storage.
+pub async fn init_writer_for_rq(
+    object_store: &lance_io::object_store::ObjectStore,
+    aux_out: &object_store::path::Path,
+    dt: DistanceType,
+    rq_meta: &RabitQuantizationMetadata,
+    format_version: ConcreteFileVersion,
+) -> Result<FileWriter> {
+    let arrow_schema = rq_output_schema(rq_meta)?;
     let writer = object_store.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
@@ -450,6 +518,20 @@ pub async fn init_writer_for_rq(
 /// as one batch, so memory grows with the partition instead of staying flat.
 const MERGE_READ_BATCH_ROWS: u32 = 10_240;
 
+fn non_transformed_stream_read_params(
+    schema: &ArrowSchema,
+    memory_config: MergeMemoryConfig,
+) -> (u32, u32) {
+    let row_bytes = estimate_schema_row_bytes(schema);
+    let batch_rows = byte_bounded_batch_rows(
+        row_bytes,
+        memory_config.chunk_target_bytes,
+        MERGE_READ_BATCH_ROWS,
+        1,
+    );
+    (batch_rows, memory_config.stream_readahead.max(1))
+}
+
 /// Stream and write a range of rows from reader into writer.
 ///
 /// The caller is responsible for ensuring that `range` corresponds to a
@@ -459,11 +541,24 @@ pub async fn write_partition_rows(
     w: &mut FileWriter,
     range: Range<usize>,
 ) -> Result<()> {
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    let (batch_rows, readahead) =
+        non_transformed_stream_read_params(&schema, MergeMemoryConfig::from_env_and_cgroup());
+    write_partition_rows_with_limits(reader, w, range, batch_rows, readahead).await
+}
+
+async fn write_partition_rows_with_limits(
+    reader: &V2Reader,
+    w: &mut FileWriter,
+    range: Range<usize>,
+    batch_rows: u32,
+    readahead: u32,
+) -> Result<()> {
     let mut stream = reader
         .read_stream(
             lance_io::ReadBatchParams::Range(range),
-            MERGE_READ_BATCH_ROWS,
-            4,
+            batch_rows.max(1),
+            readahead.max(1),
             lance_encoding::decoder::FilterExpression::no_filter(),
         )
         .await?;
@@ -481,12 +576,14 @@ async fn write_filtered_partition_rows(
     w: &mut FileWriter,
     range: Range<usize>,
     row_filter: &OldIndexDataFilter,
+    batch_rows: u32,
+    readahead: u32,
 ) -> Result<usize> {
     let mut stream = reader
         .read_stream(
             lance_io::ReadBatchParams::Range(range),
-            MERGE_READ_BATCH_ROWS,
-            4,
+            batch_rows.max(1),
+            readahead.max(1),
             lance_encoding::decoder::FilterExpression::no_filter(),
         )
         .await?;
@@ -502,86 +599,6 @@ async fn write_filtered_partition_rows(
         w.write_batch(&batch).await?;
     }
     Ok(written_rows)
-}
-
-/// Transpose the PQ code column for a batch and write it to the unified writer.
-///
-/// This helper assumes `batch` contains a contiguous range of rows for a single
-/// IVF partition.
-async fn write_partition_rows_pq_transposed(
-    w: &mut FileWriter,
-    mut batch: RecordBatch,
-) -> Result<()> {
-    let num_rows = batch.num_rows();
-    if num_rows == 0 {
-        return Ok(());
-    }
-
-    let pq_col = batch.column_by_name(PQ_CODE_COLUMN).ok_or_else(|| {
-        Error::index(format!(
-            "PQ column {} missing in auxiliary shard",
-            PQ_CODE_COLUMN
-        ))
-    })?;
-    let pq_fsl = pq_col.as_fixed_size_list_opt().ok_or_else(|| {
-        Error::index(format!(
-            "PQ column {} is not a FixedSizeList in auxiliary shard, got {}",
-            PQ_CODE_COLUMN,
-            pq_col.data_type(),
-        ))
-    })?;
-    let num_bytes = pq_fsl.value_length() as usize;
-    let values = pq_fsl.values().as_primitive::<UInt8Type>();
-    let transposed_codes = transpose(values, num_rows, num_bytes);
-    let transposed_fsl = Arc::new(FixedSizeListArray::try_new_from_values(
-        transposed_codes,
-        num_bytes as i32,
-    )?);
-    batch = batch.replace_column_by_name(PQ_CODE_COLUMN, transposed_fsl)?;
-
-    // Write in reasonably sized chunks to avoid huge batches.
-    let batch_size: usize = 10_240;
-    for offset in (0..num_rows).step_by(batch_size) {
-        let len = std::cmp::min(batch_size, num_rows - offset);
-        let slice = batch.slice(offset, len);
-        w.write_batch(&slice).await?;
-    }
-    Ok(())
-}
-
-/// Pack the RQ code column for a batch and write it to the unified writer.
-///
-/// This helper assumes `batch` contains a contiguous range of rows for a single
-/// IVF partition and that the shard batch stores row-major RQ codes.
-async fn write_partition_rows_rq_packed(w: &mut FileWriter, mut batch: RecordBatch) -> Result<()> {
-    let num_rows = batch.num_rows();
-    if num_rows == 0 {
-        return Ok(());
-    }
-
-    let rq_col = batch.column_by_name(RABIT_CODE_COLUMN).ok_or_else(|| {
-        Error::index(format!(
-            "RQ column {} missing in auxiliary shard",
-            RABIT_CODE_COLUMN
-        ))
-    })?;
-    let rq_fsl = rq_col.as_fixed_size_list_opt().ok_or_else(|| {
-        Error::index(format!(
-            "RQ column {} is not a FixedSizeList in auxiliary shard, got {}",
-            RABIT_CODE_COLUMN,
-            rq_col.data_type(),
-        ))
-    })?;
-    let packed_codes = pack_codes(rq_fsl);
-    batch = batch.replace_column_by_name(RABIT_CODE_COLUMN, Arc::new(packed_codes))?;
-
-    let batch_size: usize = 10_240;
-    for offset in (0..num_rows).step_by(batch_size) {
-        let len = std::cmp::min(batch_size, num_rows - offset);
-        let slice = batch.slice(offset, len);
-        w.write_batch(&slice).await?;
-    }
-    Ok(())
 }
 
 /// Detect and return supported index type from reader and schema.
@@ -619,12 +636,17 @@ async fn stream_shard_partition(
     shard: &ShardInfo,
     writer: &mut FileWriter,
     range: Range<usize>,
+    memory_config: MergeMemoryConfig,
 ) -> Result<usize> {
+    let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+    let (batch_rows, readahead) = non_transformed_stream_read_params(&schema, memory_config);
     if let Some(filter) = shard.row_filter.as_deref() {
-        write_filtered_partition_rows(&shard.reader, writer, range, filter).await
+        write_filtered_partition_rows(&shard.reader, writer, range, filter, batch_rows, readahead)
+            .await
     } else {
         let rows = range.len();
-        write_partition_rows(&shard.reader, writer, range).await?;
+        write_partition_rows_with_limits(&shard.reader, writer, range, batch_rows, readahead)
+            .await?;
         Ok(rows)
     }
 }
@@ -654,6 +676,7 @@ impl ShardReadAhead {
         writer: &mut FileWriter,
         range: Range<usize>,
         read_ahead_rows: usize,
+        memory_config: MergeMemoryConfig,
     ) -> Result<usize> {
         if self.batches.is_empty() {
             // Stop on a partition boundary. Reading ahead is useful only if
@@ -669,13 +692,15 @@ impl ShardReadAhead {
                 shard.partition_offsets[end - 1]
             };
             if end <= range.end {
-                return stream_shard_partition(shard, writer, range).await;
+                return stream_shard_partition(shard, writer, range, memory_config).await;
             }
+            let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+            let (batch_rows, _) = non_transformed_stream_read_params(&schema, memory_config);
             let mut stream = shard
                 .reader
                 .read_stream(
                     lance_io::ReadBatchParams::Range(range.start..end),
-                    MERGE_READ_BATCH_ROWS,
+                    batch_rows,
                     1,
                     lance_encoding::decoder::FilterExpression::no_filter(),
                 )
@@ -747,12 +772,25 @@ struct PartitionWindowBatches {
 
 type PartitionWindowFuture = Pin<Box<dyn Future<Output = Result<PartitionWindowBatches>> + Send>>;
 
+#[derive(Debug)]
+enum PartitionWork {
+    Windowed {
+        partition_id: usize,
+        batches: Vec<RecordBatch>,
+    },
+    StreamDirect {
+        partition_id: usize,
+    },
+}
+
 struct ShardMergeReader {
     shard_infos: Arc<Vec<ShardInfo>>,
     nlist: usize,
-    partition_window_size: usize,
-    prefetch_window_count: usize,
+    partition_estimated_bytes: Vec<usize>,
+    memory_config: MergeMemoryConfig,
+    read_batch_rows: u32,
     next_window_start: usize,
+    pending_direct_partition: Option<usize>,
     in_flight_windows: futures::stream::FuturesOrdered<PartitionWindowFuture>,
     current_window: Option<PartitionWindowBatches>,
     current_partition_offset: usize,
@@ -760,17 +798,20 @@ struct ShardMergeReader {
 
 impl ShardMergeReader {
     fn new(
-        shard_infos: Vec<ShardInfo>,
+        shard_infos: Arc<Vec<ShardInfo>>,
         nlist: usize,
-        partition_window_size: usize,
-        prefetch_window_count: usize,
+        partition_estimated_bytes: Vec<usize>,
+        memory_config: MergeMemoryConfig,
+        read_batch_rows: u32,
     ) -> Self {
         let mut this = Self {
-            shard_infos: Arc::new(shard_infos),
+            shard_infos,
             nlist,
-            partition_window_size: partition_window_size.max(1),
-            prefetch_window_count: prefetch_window_count.max(1),
+            partition_estimated_bytes,
+            memory_config,
+            read_batch_rows: read_batch_rows.max(1),
             next_window_start: 0,
+            pending_direct_partition: None,
             in_flight_windows: futures::stream::FuturesOrdered::new(),
             current_window: None,
             current_partition_offset: 0,
@@ -780,23 +821,62 @@ impl ShardMergeReader {
     }
 
     fn fill_prefetch(&mut self) {
-        while self.in_flight_windows.len() < self.prefetch_window_count
+        // Do not prefetch windows past an oversized partition until that
+        // partition has been drained and streamed directly.
+        while self.pending_direct_partition.is_none()
+            && self.in_flight_windows.len() < self.memory_config.prefetch_window_count
             && self.next_window_start < self.nlist
         {
             let window_start = self.next_window_start;
-            let window_end = std::cmp::min(window_start + self.partition_window_size, self.nlist);
+            let first_bytes = self.partition_estimated_bytes[window_start];
+            if first_bytes > self.memory_config.window_byte_budget {
+                self.pending_direct_partition = Some(window_start);
+                self.next_window_start = window_start + 1;
+                break;
+            }
+
+            let max_end = std::cmp::min(
+                window_start + self.memory_config.partition_window_size,
+                self.nlist,
+            );
+            let mut window_end = window_start + 1;
+            let mut window_bytes = first_bytes;
+            while window_end < max_end {
+                let next_bytes = self.partition_estimated_bytes[window_end];
+                if next_bytes > self.memory_config.window_byte_budget {
+                    break;
+                }
+                let combined = window_bytes.saturating_add(next_bytes);
+                if combined > self.memory_config.window_byte_budget {
+                    break;
+                }
+                window_bytes = combined;
+                window_end += 1;
+            }
             self.next_window_start = window_end;
 
             let shard_infos = Arc::clone(&self.shard_infos);
             let nlist = self.nlist;
+            let max_shard_concurrency = self.memory_config.max_shard_concurrency;
+            let read_batch_rows = self.read_batch_rows;
+            let stream_readahead = self.memory_config.stream_readahead;
             let fut: PartitionWindowFuture = Box::pin(async move {
-                read_partition_window(shard_infos, nlist, window_start, window_end).await
+                read_partition_window(
+                    shard_infos,
+                    nlist,
+                    window_start,
+                    window_end,
+                    max_shard_concurrency,
+                    read_batch_rows,
+                    stream_readahead,
+                )
+                .await
             });
             self.in_flight_windows.push_back(fut);
         }
     }
 
-    async fn next_partition(&mut self) -> Result<Option<(usize, Vec<RecordBatch>)>> {
+    async fn next_partition(&mut self) -> Result<Option<PartitionWork>> {
         loop {
             if let Some(window) = self.current_window.as_mut() {
                 if self.current_partition_offset < window.per_partition_batches.len() {
@@ -810,20 +890,32 @@ impl ShardMergeReader {
                         self.current_partition_offset = 0;
                     }
                     self.fill_prefetch();
-                    return Ok(Some((partition_id, batches)));
+                    return Ok(Some(PartitionWork::Windowed {
+                        partition_id,
+                        batches,
+                    }));
                 }
                 self.current_window = None;
                 self.current_partition_offset = 0;
                 continue;
             }
 
+            if let Some(window) = self.in_flight_windows.next().await {
+                self.current_window = Some(window?);
+                self.current_partition_offset = 0;
+                continue;
+            }
+
+            // All prior prefetched windows are completely drained; yield the
+            // oversized partition for direct streaming with zero concurrent
+            // prefetch competition.
+            if let Some(partition_id) = self.pending_direct_partition.take() {
+                return Ok(Some(PartitionWork::StreamDirect { partition_id }));
+            }
+
             self.fill_prefetch();
-            match self.in_flight_windows.next().await {
-                Some(window) => {
-                    self.current_window = Some(window?);
-                    self.current_partition_offset = 0;
-                }
-                None => return Ok(None),
+            if self.in_flight_windows.is_empty() && self.pending_direct_partition.is_none() {
+                return Ok(None);
             }
         }
     }
@@ -834,6 +926,9 @@ async fn read_partition_window(
     nlist: usize,
     window_start: usize,
     window_end: usize,
+    max_shard_concurrency: usize,
+    read_batch_rows: u32,
+    stream_readahead: u32,
 ) -> Result<PartitionWindowBatches> {
     let window_len = window_end - window_start;
 
@@ -860,12 +955,18 @@ async fn read_partition_window(
         })
         .collect();
 
-    let shard_parallelism = shard_jobs.len().max(1);
+    let shard_parallelism = shard_jobs.len().clamp(1, max_shard_concurrency.max(1));
     let mut shard_results_stream = futures::stream::iter(shard_jobs.into_iter().enumerate().map(
         |(shard_idx, shard_job)| async move {
-            let per_partition_batches =
-                read_shard_window_partitions(shard_job, window_start, window_end, window_len)
-                    .await?;
+            let per_partition_batches = read_shard_window_partitions(
+                shard_job,
+                window_start,
+                window_end,
+                window_len,
+                read_batch_rows,
+                stream_readahead,
+            )
+            .await?;
             Ok::<(usize, Vec<Vec<RecordBatch>>), Error>((shard_idx, per_partition_batches))
         },
     ))
@@ -897,6 +998,8 @@ async fn read_shard_window_partitions(
     window_start: usize,
     window_end: usize,
     window_len: usize,
+    read_batch_rows: u32,
+    stream_readahead: u32,
 ) -> Result<Vec<Vec<RecordBatch>>> {
     let mut per_partition_batches: Vec<Vec<RecordBatch>> = vec![Vec::new(); window_len];
     if shard_job.window_total_rows == 0 {
@@ -907,8 +1010,8 @@ async fn read_shard_window_partitions(
         .reader
         .read_stream(
             lance_io::ReadBatchParams::Range(shard_job.start_offset..shard_job.end_offset),
-            u32::MAX,
-            4,
+            read_batch_rows,
+            stream_readahead.max(1),
             lance_encoding::decoder::FilterExpression::no_filter(),
         )
         .await?;
@@ -1047,6 +1150,27 @@ async fn merge_partial_vector_auxiliary_files_inner(
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
+) -> Result<lance_table::format::IndexFile> {
+    merge_partial_vector_auxiliary_files_with_config(
+        object_store,
+        aux_paths,
+        target_dir,
+        row_filters,
+        progress,
+        allow_read_ahead,
+        MergeMemoryConfig::from_env_and_cgroup(),
+    )
+    .await
+}
+
+async fn merge_partial_vector_auxiliary_files_with_config(
+    object_store: &lance_io::object_store::ObjectStore,
+    aux_paths: &[object_store::path::Path],
+    target_dir: &object_store::path::Path,
+    row_filters: Option<&[OldIndexDataFilter]>,
+    progress: Arc<dyn IndexBuildProgress>,
+    allow_read_ahead: bool,
+    memory_config: MergeMemoryConfig,
 ) -> Result<lance_table::format::IndexFile> {
     if aux_paths.is_empty() {
         return Err(Error::index(
@@ -1767,26 +1891,90 @@ async fn merge_partial_vector_auxiliary_files_inner(
     match idx_type_final {
         SupportedIvfIndexType::IvfPq | SupportedIvfIndexType::IvfHnswPq => {
             // For PQ-backed indices, transpose PQ codes while merging partitions
-            // so that the unified file stores column-major PQ codes.
-            let partition_window_size = *PARTITION_WINDOW_SIZE;
-            let prefetch_window_count = *PARTITION_PREFETCH_WINDOW_COUNT;
+            // so that the unified file stores column-major PQ codes. Normal
+            // partitions transpose in a single copy in memory; oversized skewed
+            // partitions bypass window buffering and stream through a 2-FD
+            // chunk-transposed local spill.
+            let estimated_row_bytes = shard_infos
+                .iter()
+                .map(|shard| {
+                    let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+                    estimate_schema_row_bytes(&schema)
+                })
+                .max()
+                .unwrap_or(1);
+            let read_batch_rows = byte_bounded_batch_rows(
+                estimated_row_bytes,
+                memory_config.chunk_target_bytes,
+                DEFAULT_MERGE_READ_BATCH_ROWS,
+                1,
+            );
+            let partition_estimated_bytes: Vec<usize> = accumulated_lengths
+                .iter()
+                .map(|&len| (len as usize).saturating_mul(estimated_row_bytes))
+                .collect();
+            let shard_infos = Arc::new(shard_infos);
             let mut shard_merge_reader = ShardMergeReader::new(
-                shard_infos,
+                Arc::clone(&shard_infos),
                 nlist,
-                partition_window_size,
-                prefetch_window_count,
+                partition_estimated_bytes,
+                memory_config,
+                read_batch_rows,
             );
 
-            while let Some((pid, batches)) = shard_merge_reader.next_partition().await? {
-                let partition_len = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            while let Some(work) = shard_merge_reader.next_partition().await? {
+                let (pid, partition_len) = match work {
+                    PartitionWork::Windowed {
+                        partition_id,
+                        batches,
+                    } => {
+                        let written = if let Some(w) = v2w_opt.as_mut() {
+                            write_pq_batches_in_memory(w, batches, read_batch_rows as usize).await?
+                        } else {
+                            0
+                        };
+                        (partition_id, written)
+                    }
+                    PartitionWork::StreamDirect { partition_id } => {
+                        let mut transposer = SpillPqPartitionTransposer::try_new(
+                            memory_config.pq_spill_chunk_bytes,
+                            read_batch_rows as usize,
+                        )?;
+                        for shard in shard_infos.iter() {
+                            let source_len = shard.lengths[partition_id] as usize;
+                            if source_len == 0 {
+                                continue;
+                            }
+                            let offset = shard.partition_offsets[partition_id];
+                            let mut stream = shard
+                                .reader
+                                .read_stream(
+                                    lance_io::ReadBatchParams::Range(offset..offset + source_len),
+                                    read_batch_rows,
+                                    memory_config.stream_readahead.max(1),
+                                    lance_encoding::decoder::FilterExpression::no_filter(),
+                                )
+                                .await?;
+                            while let Some(batch) = stream.next().await {
+                                let mut batch = batch?;
+                                if let Some(filter) = shard.row_filter.as_deref() {
+                                    batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                }
+                                if batch.num_rows() > 0 {
+                                    transposer.push_batch(&batch)?;
+                                }
+                            }
+                        }
+                        let written = if let Some(w) = v2w_opt.as_mut() {
+                            transposer.finish(w).await?
+                        } else {
+                            0
+                        };
+                        (partition_id, written)
+                    }
+                };
                 if partition_len == 0 {
                     continue;
-                }
-
-                let schema = batches[0].schema();
-                let partition_batch = concat_batches(&schema, batches.iter())?;
-                if let Some(w) = v2w_opt.as_mut() {
-                    write_partition_rows_pq_transposed(w, partition_batch).await?;
                 }
                 merged_lengths[pid] = u32::try_from(partition_len).map_err(|_| {
                     Error::index(format!("Merged partition {pid} exceeds u32 row capacity"))
@@ -1798,44 +1986,98 @@ async fn merge_partial_vector_auxiliary_files_inner(
             }
         }
         SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq => {
-            let partition_window_size = *PARTITION_WINDOW_SIZE;
-            let prefetch_window_count = *PARTITION_PREFETCH_WINDOW_COUNT;
+            let rq_meta_ref = rq_meta.as_ref().ok_or_else(|| {
+                Error::index("RQ metadata missing during partition merge".to_string())
+            })?;
+            let rq_target_schema = Arc::new(rq_output_schema(rq_meta_ref)?);
+            let estimated_row_bytes = estimate_schema_row_bytes(&rq_target_schema).max(
+                shard_infos
+                    .iter()
+                    .map(|shard| {
+                        let schema: ArrowSchema = shard.reader.schema().as_ref().into();
+                        estimate_schema_row_bytes(&schema)
+                    })
+                    .max()
+                    .unwrap_or(1),
+            );
+            let read_batch_rows = byte_bounded_batch_rows(
+                estimated_row_bytes,
+                memory_config.chunk_target_bytes,
+                DEFAULT_MERGE_READ_BATCH_ROWS,
+                RQ_PACK_BLOCK_ROWS,
+            );
+            let partition_estimated_bytes: Vec<usize> = accumulated_lengths
+                .iter()
+                .map(|&len| (len as usize).saturating_mul(estimated_row_bytes))
+                .collect();
+            let shard_infos = Arc::new(shard_infos);
             let mut shard_merge_reader = ShardMergeReader::new(
-                shard_infos,
+                Arc::clone(&shard_infos),
                 nlist,
-                partition_window_size,
-                prefetch_window_count,
+                partition_estimated_bytes,
+                memory_config,
+                read_batch_rows,
             );
 
-            while let Some((pid, batches)) = shard_merge_reader.next_partition().await? {
-                let partition_len = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            while let Some(work) = shard_merge_reader.next_partition().await? {
+                let mut rq_writer = StreamingRqPartitionWriter::new(
+                    Arc::clone(&rq_target_schema),
+                    rq_meta_ref.rotated_dim(),
+                    rq_meta_ref.num_bits,
+                    read_batch_rows as usize,
+                );
+                let pid = match work {
+                    PartitionWork::Windowed {
+                        partition_id,
+                        batches,
+                    } => {
+                        if let Some(w) = v2w_opt.as_mut() {
+                            for batch in batches {
+                                rq_writer.push_batch(w, batch).await?;
+                            }
+                        }
+                        partition_id
+                    }
+                    PartitionWork::StreamDirect { partition_id } => {
+                        if let Some(w) = v2w_opt.as_mut() {
+                            for shard in shard_infos.iter() {
+                                let source_len = shard.lengths[partition_id] as usize;
+                                if source_len == 0 {
+                                    continue;
+                                }
+                                let offset = shard.partition_offsets[partition_id];
+                                let mut stream = shard
+                                    .reader
+                                    .read_stream(
+                                        lance_io::ReadBatchParams::Range(
+                                            offset..offset + source_len,
+                                        ),
+                                        read_batch_rows,
+                                        memory_config.stream_readahead.max(1),
+                                        lance_encoding::decoder::FilterExpression::no_filter(),
+                                    )
+                                    .await?;
+                                while let Some(batch) = stream.next().await {
+                                    let mut batch = batch?;
+                                    if let Some(filter) = shard.row_filter.as_deref() {
+                                        batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                    }
+                                    if batch.num_rows() > 0 {
+                                        rq_writer.push_batch(w, batch).await?;
+                                    }
+                                }
+                            }
+                        }
+                        partition_id
+                    }
+                };
+                let partition_len = if let Some(w) = v2w_opt.as_mut() {
+                    rq_writer.finish(w).await?
+                } else {
+                    0
+                };
                 if partition_len == 0 {
                     continue;
-                }
-
-                // Shards written by older lance versions carry sequential ex
-                // codes; normalize every batch to the blocked layout before
-                // concatenation so mixed-version shards merge correctly
-                // (concat_batches combines columns by position and would
-                // otherwise mix the two layouts silently).
-                let batches = match rq_meta.as_ref() {
-                    Some(meta) if meta.num_bits > 1 => batches
-                        .into_iter()
-                        .map(|batch| {
-                            crate::vector::bq::storage::load_blocked_ex_codes(
-                                batch,
-                                meta.rotated_dim(),
-                                meta.num_bits,
-                            )
-                            .map(|(batch, _)| batch)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    _ => batches,
-                };
-                let schema = batches[0].schema();
-                let partition_batch = concat_batches(&schema, batches.iter())?;
-                if let Some(w) = v2w_opt.as_mut() {
-                    write_partition_rows_rq_packed(w, partition_batch).await?;
                 }
                 merged_lengths[pid] = u32::try_from(partition_len).map_err(|_| {
                     Error::index(format!("Merged partition {pid} exceeds u32 row capacity"))
@@ -1876,9 +2118,11 @@ async fn merge_partial_vector_auxiliary_files_inner(
                         buffers.get_mut(shard_id).map(|buffer| (buffer, *rows))
                     });
                     let written = if let Some((buffer, rows)) = retained {
-                        buffer.write_partition(shard, writer, range, rows).await?
+                        buffer
+                            .write_partition(shard, writer, range, rows, memory_config)
+                            .await?
                     } else {
-                        stream_shard_partition(shard, writer, range).await?
+                        stream_shard_partition(shard, writer, range, memory_config).await?
                     };
                     partition_len = partition_len.checked_add(written).ok_or_else(|| {
                         Error::index(format!("Merged partition {pid} exceeds usize row capacity"))
@@ -1914,13 +2158,13 @@ async fn merge_partial_vector_auxiliary_files_inner(
         }
         let dt2 = distance_type.ok_or_else(|| Error::index("Distance type missing".to_string()))?;
         write_unified_ivf_and_index_metadata(w, &ivf_model, dt2, idx_type_final).await?;
-        let summary = w.finish().await?;
+        let result = w.finish_with_metadata_size().await?;
         progress.stage_progress("write_auxiliary_index", 1).await?;
         progress.stage_complete("write_auxiliary_index").await?;
         Ok(lance_table::format::IndexFile {
             path: INDEX_AUXILIARY_FILE_NAME.to_string(),
-            size_bytes: summary.size_bytes,
-            file_metadata_size_bytes: None,
+            size_bytes: result.summary().size_bytes,
+            file_metadata_size_bytes: Some(result.metadata_size_bytes()),
         })
     } else {
         Err(Error::index(
@@ -3737,5 +3981,552 @@ mod tests {
         assert_eq!(row_ids.len(), 8);
         let first_partition_ids = &row_ids[..4];
         assert_eq!(first_partition_ids, &[0, 1, 1_000, 1_001]);
+    }
+
+    #[tokio::test]
+    async fn test_merge_ivf_pq_forced_spill_matches_in_memory() {
+        let object_store = ObjectStore::memory();
+        let aux_a = Path::from("index/pq_spill_test/shard_a").join(INDEX_AUXILIARY_FILE_NAME);
+        let aux_b = Path::from("index/pq_spill_test/shard_b").join(INDEX_AUXILIARY_FILE_NAME);
+
+        // 4-bit PQ (physical byte width = num_sub_vectors / 2 = 4 bytes) with skewed
+        // partition 1 (120 rows across shards) and partition 2 filtered to empty.
+        let nbits = 4_u32;
+        let num_sub_vectors = 8_usize;
+        let dimension = 16_usize;
+        let num_centroids = 1_usize << nbits;
+        let total_values = num_centroids * num_sub_vectors * dimension;
+        let codebook = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter((0..total_values).map(|v| v as f32 * 0.1)),
+            dimension as i32,
+        )
+        .unwrap();
+
+        write_pq_partial_aux(
+            &object_store,
+            &aux_a,
+            nbits,
+            num_sub_vectors,
+            dimension,
+            &[15, 70, 5],
+            0,
+            DistanceType::L2,
+            &codebook,
+            false,
+        )
+        .await
+        .unwrap();
+        write_pq_partial_aux(
+            &object_store,
+            &aux_b,
+            nbits,
+            num_sub_vectors,
+            dimension,
+            &[10, 50, 4],
+            10_000,
+            DistanceType::L2,
+            &codebook,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Filter retains owned rows only: drops all rows of partition 2 (85..90 in shard_a,
+        // 10060..10064 in shard_b) plus 3 rows of skewed partition 1 (20, 21, 10015).
+        let keep_a = lance_select::RowAddrTreeMap::from_iter(
+            (0_u64..85).filter(|id| *id != 20 && *id != 21),
+        );
+        let keep_b = lance_select::RowAddrTreeMap::from_iter(
+            (10_000_u64..10_060).filter(|id| *id != 10_015),
+        );
+        let filters = vec![
+            OldIndexDataFilter::RowIds(keep_a),
+            OldIndexDataFilter::RowIds(keep_b),
+        ];
+
+        // 1. Reference merge: large window budget (all in-memory).
+        let ref_dir = Path::from("index/pq_spill_test/out_ref");
+        merge_partial_vector_auxiliary_files_with_config(
+            &object_store,
+            &[aux_a.clone(), aux_b.clone()],
+            &ref_dir,
+            Some(&filters),
+            crate::progress::noop_progress(),
+            false,
+            MergeMemoryConfig::for_memory_limit(None, 512, Some(2)),
+        )
+        .await
+        .unwrap();
+
+        // 2. Forced spill merge: tiny window budget forces partition 1 onto StreamDirect
+        //    with multi-chunk SpillPqPartitionTransposer while partition 0 stays windowed.
+        let spill_dir = Path::from("index/pq_spill_test/out_spill");
+        let spill_cfg = MergeMemoryConfig {
+            partition_window_size: 512,
+            window_byte_budget: 600,
+            chunk_target_bytes: 256,
+            pq_spill_chunk_bytes: 128,
+            prefetch_window_count: 1,
+            max_shard_concurrency: 2,
+            stream_readahead: 1,
+        };
+        merge_partial_vector_auxiliary_files_with_config(
+            &object_store,
+            &[aux_a, aux_b],
+            &spill_dir,
+            Some(&filters),
+            crate::progress::noop_progress(),
+            false,
+            spill_cfg,
+        )
+        .await
+        .unwrap();
+
+        let sched = ScanScheduler::new(
+            Arc::new(object_store.clone()),
+            SchedulerConfig::max_bandwidth(&object_store),
+        );
+        let open_aux = |dir: Path| {
+            let sched = sched.clone();
+            async move {
+                let path = dir.join(INDEX_AUXILIARY_FILE_NAME);
+                let fh = sched
+                    .open_file(&path, &CachedFileSize::unknown())
+                    .await
+                    .unwrap();
+                V2Reader::try_open(
+                    fh,
+                    None,
+                    Arc::default(),
+                    &lance_core::cache::LanceCache::no_cache(),
+                    V2ReaderOptions::default(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let ref_reader = open_aux(ref_dir).await;
+        let spill_reader = open_aux(spill_dir).await;
+
+        let ref_ivf = try_read_ivf_proto(&ref_reader).await.unwrap().unwrap();
+        let spill_ivf = try_read_ivf_proto(&spill_reader).await.unwrap().unwrap();
+        assert_eq!(ref_ivf.lengths, vec![25, 117, 0]);
+        assert_eq!(spill_ivf.lengths, ref_ivf.lengths);
+
+        let read_all = |reader: V2Reader| async move {
+            let schema: Arc<ArrowSchema> = Arc::new(reader.schema().as_ref().into());
+            let batches: Vec<RecordBatch> = reader
+                .read_stream(
+                    lance_io::ReadBatchParams::RangeFull,
+                    1024,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+                .await;
+            arrow::compute::concat_batches(&schema, batches.iter()).unwrap()
+        };
+        let ref_batch = read_all(ref_reader).await;
+        let spill_batch = read_all(spill_reader).await;
+        assert_eq!(spill_batch.num_rows(), ref_batch.num_rows());
+        assert_eq!(
+            spill_batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+            ref_batch[ROW_ID].as_primitive::<UInt64Type>().values()
+        );
+        assert_eq!(
+            spill_batch[PQ_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values(),
+            ref_batch[PQ_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pq_merge_preserves_null_row_ids_in_memory_and_spill() {
+        use arrow::buffer::ScalarBuffer;
+        use arrow_array::builder::NullBufferBuilder;
+        use arrow_schema::DataType;
+
+        let object_store = lance_io::object_store::ObjectStore::memory();
+        let dim = 16usize;
+        let num_sub_vectors = 4usize;
+        let num_bits = 8u32;
+        let nlist = 2usize;
+        let centroids_f32: Vec<f32> = (0..nlist * dim).map(|i| i as f32 * 0.1).collect();
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(centroids_f32), dim as i32)
+                .unwrap();
+        let codebook_f32: Vec<f32> = (0..256 * dim).map(|i| (i % 97) as f32 * 0.01).collect();
+        let codebook =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(codebook_f32), dim as i32)
+                .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new(ROW_ID, DataType::UInt64, true),
+            arrow_schema::Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                    num_sub_vectors as i32,
+                ),
+                true,
+            ),
+        ]));
+
+        // Single PQ shard containing null `_rowid` entries backed by raw `0` values.
+        let p0_expected: Vec<Option<u64>> = vec![Some(10), None, Some(20), None, Some(30)];
+        let p1_expected: Vec<Option<u64>> = (0..40)
+            .map(|i| {
+                if i % 5 == 0 {
+                    None
+                } else {
+                    Some(1000 + i as u64)
+                }
+            })
+            .collect();
+        let all_expected: Vec<Option<u64>> = p0_expected
+            .iter()
+            .chain(p1_expected.iter())
+            .copied()
+            .collect();
+
+        let shard_dir = Path::from("index/pq_null_rowid_test/shard_0");
+        let shard_aux = shard_dir.join(INDEX_AUXILIARY_FILE_NAME);
+        let pq_meta = ProductQuantizationMetadata {
+            codebook_position: 0,
+            nbits: num_bits,
+            num_sub_vectors,
+            dimension: dim,
+            codebook: Some(codebook),
+            codebook_tensor: Vec::new(),
+            transposed: false,
+        };
+        let mut w = init_writer_for_pq(
+            &object_store,
+            &shard_aux,
+            DistanceType::L2,
+            &pq_meta,
+            ConcreteFileVersion::V2_1,
+        )
+        .await
+        .unwrap();
+
+        let mut raw_ids = Vec::with_capacity(all_expected.len());
+        let mut nulls = NullBufferBuilder::new(all_expected.len());
+        let mut codes = Vec::with_capacity(all_expected.len() * num_sub_vectors);
+        for (r, opt) in all_expected.iter().enumerate() {
+            match opt {
+                Some(v) => {
+                    raw_ids.push(*v);
+                    nulls.append_non_null();
+                }
+                None => {
+                    raw_ids.push(0);
+                    nulls.append_null();
+                }
+            }
+            for s in 0..num_sub_vectors {
+                codes.push(((r * 13 + s * 7 + 3) & 0xFF) as u8);
+            }
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::new(
+                    ScalarBuffer::from(raw_ids),
+                    nulls.finish(),
+                )),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(
+                        UInt8Array::from(codes),
+                        num_sub_vectors as i32,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        w.write_batch(&batch).await.unwrap();
+        let mut ivf_model = IvfStorageModel::new(centroids, None);
+        ivf_model.add_partition(p0_expected.len() as u32);
+        ivf_model.add_partition(p1_expected.len() as u32);
+        write_unified_ivf_and_index_metadata(
+            &mut w,
+            &ivf_model,
+            DistanceType::L2,
+            SupportedIvfIndexType::IvfPq,
+        )
+        .await
+        .unwrap();
+        w.finish().await.unwrap();
+
+        // Merge the same shard via BOTH in-memory windowed PQ merge and spill PQ merge.
+        let mem_dir = Path::from("index/pq_null_rowid_test/out_mem");
+        merge_partial_vector_auxiliary_files_with_config(
+            &object_store,
+            std::slice::from_ref(&shard_aux),
+            &mem_dir,
+            None,
+            crate::progress::noop_progress(),
+            false,
+            MergeMemoryConfig::for_memory_limit(None, 512, Some(2)),
+        )
+        .await
+        .unwrap();
+
+        let spill_dir = Path::from("index/pq_null_rowid_test/out_spill");
+        let spill_cfg = MergeMemoryConfig {
+            partition_window_size: 512,
+            window_byte_budget: 100,
+            chunk_target_bytes: 64,
+            pq_spill_chunk_bytes: 32,
+            prefetch_window_count: 1,
+            max_shard_concurrency: 1,
+            stream_readahead: 1,
+        };
+        merge_partial_vector_auxiliary_files_with_config(
+            &object_store,
+            std::slice::from_ref(&shard_aux),
+            &spill_dir,
+            None,
+            crate::progress::noop_progress(),
+            false,
+            spill_cfg,
+        )
+        .await
+        .unwrap();
+
+        let sched = ScanScheduler::new(
+            Arc::new(object_store.clone()),
+            SchedulerConfig::max_bandwidth(&object_store),
+        );
+        for (label, out_dir) in [("in-memory", mem_dir), ("spill", spill_dir)] {
+            let fh = sched
+                .open_file(
+                    &out_dir.join(INDEX_AUXILIARY_FILE_NAME),
+                    &CachedFileSize::unknown(),
+                )
+                .await
+                .unwrap();
+            let reader = V2Reader::try_open(
+                fh,
+                None,
+                Arc::default(),
+                &lance_core::cache::LanceCache::no_cache(),
+                V2ReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            let out_schema: Arc<ArrowSchema> = Arc::new(reader.schema().as_ref().into());
+            let batches: Vec<RecordBatch> = reader
+                .read_stream(
+                    lance_io::ReadBatchParams::RangeFull,
+                    1024,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+                .await;
+            let merged = arrow::compute::concat_batches(&out_schema, batches.iter()).unwrap();
+            let ids = merged[ROW_ID].as_primitive::<UInt64Type>();
+            assert_eq!(ids.len(), all_expected.len(), "{label}: merged row count");
+            let expected_nulls = all_expected.iter().filter(|x| x.is_none()).count();
+            assert_eq!(ids.null_count(), expected_nulls, "{label}: null count");
+            for (i, exp) in all_expected.iter().enumerate() {
+                match exp {
+                    Some(v) => {
+                        assert!(ids.is_valid(i), "{label}: row {i} must remain valid");
+                        assert_eq!(ids.value(i), *v, "{label}: row {i} id mismatch");
+                    }
+                    None => {
+                        assert!(ids.is_null(i), "{label}: row {i} must remain null");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_transformed_stream_read_params_and_flat_merge_bounded() {
+        use arrow_schema::DataType;
+
+        // 16,384-dim Float32 FLAT schema (~64 KiB/row): previously decoded 10,240 rows
+        // (~640 MiB) per batch, exceeding a 384 MiB cgroup in a single decode batch.
+        let wide_flat_schema = ArrowSchema::new(vec![
+            arrow_schema::Field::new(ROW_ID, DataType::UInt64, true),
+            arrow_schema::Field::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+                    16_384,
+                ),
+                true,
+            ),
+        ]);
+        let cfg_384m = MergeMemoryConfig::for_memory_limit(Some(384 * 1024 * 1024), 512, None);
+        let (rows_384m, ra_384m) = non_transformed_stream_read_params(&wide_flat_schema, cfg_384m);
+        assert_eq!(ra_384m, 1);
+        assert!((1..=100).contains(&rows_384m), "rows_384m={rows_384m}");
+        assert!(
+            (rows_384m as usize) * estimate_schema_row_bytes(&wide_flat_schema)
+                <= cfg_384m.chunk_target_bytes
+        );
+
+        let cfg_uncapped = MergeMemoryConfig::for_memory_limit(None, 512, None);
+        let (rows_uncapped, ra_uncapped) =
+            non_transformed_stream_read_params(&wide_flat_schema, cfg_uncapped);
+        assert_eq!(ra_uncapped, 2);
+        assert!(
+            (1..=130).contains(&rows_uncapped),
+            "rows_uncapped={rows_uncapped}"
+        );
+
+        // Narrow 256-dim UInt8 SQ keeps full MERGE_READ_BATCH_ROWS.
+        let narrow_sq_schema = ArrowSchema::new(vec![
+            arrow_schema::Field::new(ROW_ID, DataType::UInt64, true),
+            arrow_schema::Field::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
+                    256,
+                ),
+                true,
+            ),
+        ]);
+        let (rows_sq, _) = non_transformed_stream_read_params(&narrow_sq_schema, cfg_384m);
+        assert_eq!(rows_sq, MERGE_READ_BATCH_ROWS);
+
+        // End-to-end FLAT merge across unfiltered and filtered paths with tight byte budget
+        // (exercising both local streaming and large-partition read-ahead fallback).
+        let object_store = lance_io::object_store::ObjectStore::memory();
+        let dim = 256usize;
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0f32; 2 * dim]),
+            dim as i32,
+        )
+        .unwrap();
+        let flat_schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new(ROW_ID, DataType::UInt64, true),
+            arrow_schema::Field::new(
+                crate::vector::flat::storage::FLAT_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                true,
+            ),
+        ]));
+        let shard_aux = Path::from("index/flat_bounded_test/shard_0/auxiliary.idx");
+        let mut w = init_writer_for_flat(
+            &object_store,
+            &shard_aux,
+            dim,
+            &arrow_schema::DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_1,
+        )
+        .await
+        .unwrap();
+        let n_rows = 30usize;
+        let ids: Vec<u64> = (0..n_rows as u64).collect();
+        let vecs: Vec<f32> = (0..n_rows * dim).map(|i| (i % 19) as f32).collect();
+        let batch = RecordBatch::try_new(
+            flat_schema,
+            vec![
+                Arc::new(UInt64Array::from(ids)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(vecs), dim as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        w.write_batch(&batch).await.unwrap();
+        let mut ivf_model = IvfStorageModel::new(centroids, None);
+        ivf_model.add_partition(25);
+        ivf_model.add_partition(5);
+        write_unified_ivf_and_index_metadata(
+            &mut w,
+            &ivf_model,
+            DistanceType::L2,
+            SupportedIvfIndexType::IvfFlat,
+        )
+        .await
+        .unwrap();
+        w.finish().await.unwrap();
+
+        let tight_cfg = MergeMemoryConfig {
+            partition_window_size: 512,
+            window_byte_budget: 4 * 1024,
+            chunk_target_bytes: 4 * 1024,
+            pq_spill_chunk_bytes: 4 * 1024,
+            prefetch_window_count: 1,
+            max_shard_concurrency: 1,
+            stream_readahead: 1,
+        };
+        let keep = lance_select::RowAddrTreeMap::from_iter((0u64..30).filter(|id| id % 2 == 0));
+        let filters = vec![OldIndexDataFilter::RowIds(keep)];
+
+        for (label, allow_ra, row_filters, expected_len) in [
+            ("unfiltered_local", false, None, 30usize),
+            (
+                "filtered_readahead",
+                true,
+                Some(filters.as_slice()),
+                15usize,
+            ),
+        ] {
+            let out_dir = Path::from(format!("index/flat_bounded_test/out_{label}"));
+            merge_partial_vector_auxiliary_files_with_config(
+                &object_store,
+                std::slice::from_ref(&shard_aux),
+                &out_dir,
+                row_filters,
+                crate::progress::noop_progress(),
+                allow_ra,
+                tight_cfg,
+            )
+            .await
+            .unwrap();
+            let sched = ScanScheduler::new(
+                Arc::new(object_store.clone()),
+                SchedulerConfig::max_bandwidth(&object_store),
+            );
+            let fh = sched
+                .open_file(
+                    &out_dir.join(INDEX_AUXILIARY_FILE_NAME),
+                    &CachedFileSize::unknown(),
+                )
+                .await
+                .unwrap();
+            let reader = V2Reader::try_open(
+                fh,
+                None,
+                Arc::default(),
+                &lance_core::cache::LanceCache::no_cache(),
+                V2ReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            let ivf = try_read_ivf_proto(&reader).await.unwrap().unwrap();
+            assert_eq!(
+                ivf.lengths.iter().map(|&x| x as usize).sum::<usize>(),
+                expected_len,
+                "{label}: merged row count"
+            );
+        }
     }
 }

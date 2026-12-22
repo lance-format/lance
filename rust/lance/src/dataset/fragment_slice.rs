@@ -34,7 +34,8 @@ pub(super) async fn physical_rows_from_slices(
     let mut rows = RowAddrTreeMap::new();
     for (fragment_id, slices) in grouped {
         let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| Error::invalid_input(format!(
-            "fragment slice references fragment_id={fragment_id}, which is not present in dataset version={}", dataset.version().version
+            "fragment slice references a fragment that is not present: fragment_id={fragment_id}, row_offset={}, row_count={}, physical_row_count=unknown, dataset_version={}",
+            slices[0].row_offset, slices[0].row_count, dataset.version().version
         )))?;
         let physical_row_count = fragment.physical_rows().await? as u64;
         let mut offsets = RoaringBitmap::new();

@@ -224,6 +224,7 @@ pub struct PrimitiveStructuralEncoder {
     buffer_alignment: u64,
     flush_next: bool,
     accumulated_repdefs: Vec<RepDefBuilder>,
+    accumulated_repdef_summary: crate::repdef::RepDefSummary,
     page_encodings: Arc<[PrimitivePageEncoding]>,
     column_index: u32,
     field: Field,
@@ -488,11 +489,36 @@ impl PrimitiveStructuralEncoder {
             buffer_alignment: options.buffer_alignment,
             flush_next: false,
             accumulated_repdefs: Vec::new(),
+            accumulated_repdef_summary: crate::repdef::RepDefSummary::default(),
             column_index,
             page_encodings,
             field,
             encoding_metadata,
         })
+    }
+
+    fn should_encode_inline(page: &PrimitivePageData) -> bool {
+        // Avoid rayon task-spawn and channel wakeup overhead when encoding
+        // genuinely small dense pages (e.g., wide tables with many tiny
+        // columns), while accounting for structural rep/def stream sizes so
+        // empty-leaf pages with huge rep/def streams stay off the caller thread.
+        const INLINE_ENCODE_BYTE_THRESHOLD: usize = 16 * 1024;
+        let array_bytes: usize = page.arrays.iter().map(|a| a.get_array_memory_size()).sum();
+        let structural_bytes = match &page.structure {
+            PrimitivePageStructure::Dense { repdef, .. } => {
+                let rep_bytes = repdef
+                    .repetition_levels
+                    .as_ref()
+                    .map_or(0, |levels| levels.len().saturating_mul(size_of::<u16>()));
+                let def_bytes = repdef
+                    .definition_levels
+                    .as_ref()
+                    .map_or(0, |levels| levels.len().saturating_mul(size_of::<u16>()));
+                rep_bytes.saturating_add(def_bytes)
+            }
+            PrimitivePageStructure::Sparse { .. } => return false,
+        };
+        array_bytes.saturating_add(structural_bytes) < INLINE_ENCODE_BYTE_THRESHOLD
     }
 
     fn encode_page_async(
@@ -502,7 +528,8 @@ impl PrimitiveStructuralEncoder {
     ) -> BoxFuture<'static, Result<EncodedPage>> {
         async move {
             let field_name = ctx.field.name.clone();
-            let attempt = spawn_cpu(move || {
+            let encode_inline = Self::should_encode_inline(&page);
+            let run_encode = move || {
                 let mut page = page;
                 for page_encoding in page_encodings.iter() {
                     match page_encoding.behavior.try_encode_page(&ctx, page)? {
@@ -518,8 +545,12 @@ impl PrimitiveStructuralEncoder {
                 Err(Error::invalid_input_source(
                     format!("No primitive page encoding atom supports field '{field_name}'").into(),
                 ))
-            })
-            .await?;
+            };
+            let attempt = if encode_inline {
+                run_encode()?
+            } else {
+                spawn_cpu(run_encode).await?
+            };
             match attempt {
                 PrimitiveEncodeAttempt::Encoded(page) => Ok(page),
                 PrimitiveEncodeAttempt::FullZip(request) => {
@@ -1082,6 +1113,46 @@ impl PrimitiveStructuralEncoder {
         })
     }
 
+    /// Compute the effective validity of every visible leaf slot (`def == 0` among `def <= max_visible_level`).
+    ///
+    /// Unlike [`Self::leaf_validity`], this intersects ancestor and leaf validity so layers like
+    /// `[AllValidItem, NullableItem]` (non-nullable leaf inside a nullable parent struct) still
+    /// exclude ancestor-null placeholder slots from per-value sampling and packing.
+    fn visible_row_validity(
+        repdef: &crate::repdef::SerializedRepDefs,
+        num_visible_items: usize,
+    ) -> Result<Option<BooleanBuffer>> {
+        let Some(def_levels) = repdef.definition_levels.as_deref() else {
+            return Ok(None);
+        };
+        let max_visible_level = repdef.max_visible_level.unwrap_or(u16::MAX);
+        // When `max_visible_level == 0` (e.g. `NullableList<AllValidItem>`), every visible slot
+        // already has `def == 0` and is valid.
+        if max_visible_level == 0 {
+            return Ok(None);
+        }
+        let mut validity = BooleanBufferBuilder::new(num_visible_items);
+        let mut has_invalid = false;
+        for &def in def_levels {
+            if def <= max_visible_level {
+                let is_valid = def == 0;
+                has_invalid |= !is_valid;
+                validity.append(is_valid);
+            }
+        }
+        if validity.len() != num_visible_items {
+            return Err(Error::internal(format!(
+                "Visible row validity count {} does not match {} visible items",
+                validity.len(),
+                num_visible_items
+            )));
+        }
+        if !has_invalid {
+            return Ok(None);
+        }
+        Ok(Some(validity.finish()))
+    }
+
     pub(super) fn leaf_validity(
         repdef: &crate::repdef::SerializedRepDefs,
         num_values: usize,
@@ -1553,6 +1624,25 @@ impl PrimitiveStructuralEncoder {
             ));
         }
 
+        let bytes_per_value = fixed.bits_per_value as usize / 8;
+        if repdef.bytes_per_word() == 0 && !repdef.has_repetition() {
+            let expected_len = (num_values as usize)
+                .checked_mul(bytes_per_value)
+                .ok_or_else(|| {
+                    Error::invalid_input("Full-zip fixed-width byte length overflows usize")
+                })?;
+            if fixed.data.len() != expected_len {
+                return Err(Error::invalid_input(format!(
+                    "Full-zip fixed-width buffer holds {} bytes, expected {expected_len}",
+                    fixed.data.len()
+                )));
+            }
+            return Ok(SerializedFullZip {
+                values: fixed.data,
+                repetition_index: None,
+            });
+        }
+
         let len = fixed.data.len() + repdef.bytes_per_word() * num_values as usize;
         let mut zipped_data = Vec::with_capacity(len);
 
@@ -1565,7 +1655,6 @@ impl PrimitiveStructuralEncoder {
         let mut rep_index_builder =
             BytepackedIntegerEncoder::with_capacity(num_values as usize + 1, max_rep_index_val);
 
-        let bytes_per_value = fixed.bits_per_value as usize / 8;
         let mut offset = 0;
 
         if bytes_per_value == 0 {
@@ -1889,7 +1978,7 @@ impl PrimitiveStructuralEncoder {
         let compressor: Arc<dyn PerValueCompressor> =
             Arc::from(compression_strategy.create_per_value(field, &data)?);
         let validity = if compressor.needs_row_validity() {
-            Self::leaf_validity(&repdef, data.num_values() as usize)?
+            Self::visible_row_validity(&repdef, data.num_values() as usize)?
         } else {
             None
         };
@@ -2714,7 +2803,13 @@ impl PrimitiveStructuralEncoder {
                 .map(DensePageEncoding::Encoded);
         }
 
-        let data_block = DataBlock::from_arrays(&arrays, num_values);
+        let data_block = if dictionary_policy == DictionaryEncodingPolicy::Planar
+            && matches!(field.data_type(), DataType::FixedSizeList(_, _))
+        {
+            DataBlock::from_arrays_with_deferred_bit_width(&arrays, num_values)
+        } else {
+            DataBlock::from_arrays(&arrays, num_values)
+        };
         // The data block owns the normalized page buffers.  Release any
         // detached source snapshots before compression allocates its output.
         drop(arrays);
@@ -2921,7 +3016,7 @@ impl PrimitiveStructuralEncoder {
                 layouts,
                 is_sparse: false,
             })
-            .try_encode(&data_block, None, leaf_validity.as_ref())?
+            .try_encode(Some(&data_block), None, leaf_validity.as_ref())?
         {
             return Ok(DensePageEncoding::Encoded(encoded));
         }
@@ -3113,6 +3208,16 @@ impl PrimitiveStructuralEncoder {
         repdef: &mut RepDefBuilder,
         keep_original_array: bool,
     ) -> Result<Arc<dyn Array>> {
+        // Primitive list item fields read back as nullable. Use that
+        // representation for every chunk so a page can gather chunks
+        // with and without masked item nulls together.
+        let nullable_list_type = match array.data_type() {
+            DataType::FixedSizeList(item, size) if !item.is_nullable() => {
+                let item = Arc::new(item.as_ref().clone().with_nullable(true));
+                Some(DataType::FixedSizeList(item, *size))
+            }
+            _ => None,
+        };
         if let Some(validity) = array.nulls() {
             if keep_original_array {
                 repdef.add_validity_bitmap(validity.clone());
@@ -3127,12 +3232,17 @@ impl PrimitiveStructuralEncoder {
             {
                 return Ok(array);
             }
-            let data_no_nulls = array.to_data().into_builder().nulls(None).build()?;
-            Ok(make_array(data_no_nulls))
         } else {
             repdef.add_no_null(array.len());
-            Ok(array)
+            if nullable_list_type.is_none() {
+                return Ok(array);
+            }
         }
+        let mut builder = array.to_data().into_builder().nulls(None);
+        if let Some(data_type) = nullable_list_type {
+            builder = builder.data_type(data_type);
+        }
+        Ok(make_array(builder.build()?))
     }
 
     fn extract_validity(
@@ -3344,17 +3454,49 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         num_rows: u64,
     ) -> Result<Vec<EncodeTask>> {
         let array = Self::extract_validity(array, &mut repdef, self.keep_original_array)?;
+        let logical_leaf_bytes = match array.data_type() {
+            DataType::Null => 0,
+            DataType::Boolean => array.len().div_ceil(8) as u64,
+            DataType::FixedSizeBinary(width) => {
+                (array.len() as u64).saturating_mul((*width).max(0) as u64)
+            }
+            dt if dt.primitive_width().is_some() => {
+                (array.len() as u64).saturating_mul(dt.primitive_width().unwrap_or(1) as u64)
+            }
+            _ => array.get_array_memory_size() as u64,
+        };
+        let chunk_summary = repdef.summary(logical_leaf_bytes);
+        let standalone_extra_bytes = chunk_summary.estimated_serialization_bytes();
+        let combined_summary = self.accumulated_repdef_summary.merge(chunk_summary);
+        let coalesce_extra_bytes = combined_summary
+            .estimated_serialization_bytes()
+            .saturating_sub(
+                self.accumulated_repdef_summary
+                    .estimated_serialization_bytes(),
+            );
         self.accumulated_repdefs.push(repdef);
 
         let pages = if self.flush_next {
             self.flush_next = false;
             self.accumulation_queue
-                .insert_for_page_boundary(array, row_number, num_rows)
+                .insert_for_page_boundary_with_extra_bytes(
+                    array,
+                    row_number,
+                    num_rows,
+                    coalesce_extra_bytes,
+                    standalone_extra_bytes,
+                )
         } else {
-            self.accumulation_queue
-                .insert_with_pages(array, row_number, num_rows)
+            self.accumulation_queue.insert_with_pages_and_extra_bytes(
+                array,
+                row_number,
+                num_rows,
+                coalesce_extra_bytes,
+                standalone_extra_bytes,
+            )
         };
         if pages.is_empty() {
+            self.accumulated_repdef_summary = combined_summary;
             return Ok(vec![]);
         }
 
@@ -3362,6 +3504,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         match pages.as_slice() {
             [page] if page.includes_inserted_array => {
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
+                self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
                 tasks.extend(self.do_flush(
                     page.arrays.clone(),
                     repdefs,
@@ -3372,6 +3515,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
             [page] => {
                 let current_repdef = self.accumulated_repdefs.pop();
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
+                self.accumulated_repdef_summary = chunk_summary;
                 tasks.extend(self.do_flush(
                     page.arrays.clone(),
                     repdefs,
@@ -3388,6 +3532,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                     .pop()
                     .ok_or_else(|| Error::internal("missing current repdef"))?;
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
+                self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
                 tasks.extend(self.do_flush(
                     previous.arrays.clone(),
                     repdefs,
@@ -3419,6 +3564,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
     fn flush(&mut self, _external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         if let Some((arrays, row_number, num_rows)) = self.accumulation_queue.flush() {
             let accumulated_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+            self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
             Ok(self.do_flush(arrays, accumulated_repdefs, row_number, num_rows)?)
         } else {
             Ok(vec![])
@@ -3440,3 +3586,48 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests;
+
+#[cfg(test)]
+mod inline_threshold_tests {
+    use std::sync::Arc;
+
+    use arrow_array::Int32Array;
+
+    use super::{PrimitivePageData, PrimitivePageStructure, PrimitiveStructuralEncoder};
+    use crate::repdef::SerializedRepDefs;
+
+    #[test]
+    fn test_should_encode_inline_counts_structural_repdef_bytes() {
+        let small_dense = PrimitivePageData {
+            arrays: vec![Arc::new(Int32Array::from_iter_values(0..64))],
+            structure: PrimitivePageStructure::Dense {
+                repdef: SerializedRepDefs::empty(Vec::new()),
+                single_row_miniblock_repdef_levels: None,
+            },
+            row_number: 0,
+            num_rows: 64,
+        };
+        assert!(PrimitiveStructuralEncoder::should_encode_inline(
+            &small_dense
+        ));
+
+        // Empty leaf array paired with a > 16 KiB rep/def level stream must
+        // not run inline on the caller thread.
+        let empty_leaf_large_repdef = PrimitivePageData {
+            arrays: vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+            structure: PrimitivePageStructure::Dense {
+                repdef: SerializedRepDefs::new(
+                    Some(vec![1u16; 10_000]),
+                    Some(vec![1u16; 10_000]),
+                    Vec::new(),
+                ),
+                single_row_miniblock_repdef_levels: None,
+            },
+            row_number: 0,
+            num_rows: 10_000,
+        };
+        assert!(!PrimitiveStructuralEncoder::should_encode_inline(
+            &empty_leaf_large_repdef
+        ));
+    }
+}

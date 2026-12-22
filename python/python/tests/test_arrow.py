@@ -161,6 +161,25 @@ def test_bf16_array_cast():
         assert casted == floats
 
 
+def test_bf16_array_cast_with_nulls():
+    for dt in [pa.float16(), pa.float32(), pa.float64()]:
+        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        bf16_arr = lance.arrow.cast(floats, "bfloat16")
+        assert isinstance(bf16_arr, BFloat16Array)
+        assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
+        assert bf16_arr[1] == BFloat16(3.0)
+
+        casted = lance.arrow.cast(bf16_arr.slice(1), dt)
+        assert casted.type == dt
+        assert casted.to_pylist() == [3.0, 4.0, None]
+
+    # Element nulls inside a fixed size list survive the cast as well.
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array([1.0, None, 3.0, 4.0]), 2)
+    bf16_fsl = lance.arrow.cast(fsl, pa.list_(lance.arrow.BFloat16Type(), 2))
+    assert bf16_fsl.values.is_null().to_pylist() == [False, True, False, False]
+    assert lance.arrow.cast(bf16_fsl, fsl.type) == fsl
+
+
 def test_bf16_fixed_size_list_cast():
     for dt in [np.float16, np.float32, np.float64]:
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
@@ -313,6 +332,19 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
     large_array = encoded_image_array.storage.cast(pa.large_binary())
     large_array = ImageArray.from_array(large_array)
     assert large_array.to_pylist() == encoded_image_array.to_pylist()
+
+
+def test_image_uri_arrays_with_nulls(png_uris):
+    image_path = Path(__file__).parent / "images" / "1.png"
+    uris = [png_uris[0], None, image_path]
+    image_array = ImageURIArray.from_uris(uris)
+    assert image_array.to_pylist() == [png_uris[0], None, str(image_path)]
+    assert image_array.null_count == 1
+
+    encoded = image_array.read_uris()
+    assert encoded.is_null().to_pylist() == [False, True, False]
+    expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
+    assert encoded.to_pylist() == [expected, None, expected]
 
 
 def test_image_tensor_arrays(tmp_path: Path, png_uris):

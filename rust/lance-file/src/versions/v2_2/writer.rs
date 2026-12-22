@@ -6,19 +6,18 @@ use std::{collections::VecDeque, sync::Arc};
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
 use futures::stream::FuturesOrdered;
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
 use object_store::path::Path;
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     format::{MAGIC, pbfile},
     writer::{
-        FileWriteSummary, FileWriterOptions,
+        FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
             EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
             encode_batch_body, unusable_writer_error,
@@ -211,7 +210,7 @@ impl Writer {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
-        Ok(())
+        self.sink.check_not_poisoned()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -257,6 +256,10 @@ impl Writer {
 
     /// Finish the v2.2 file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    pub(crate) async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         self.flush_pending().await?;
         // The order below is the v2.2 wire contract.
         self.encoding.flush(&mut self.sink).await?;
@@ -264,6 +267,10 @@ impl Writer {
 
         let descriptor = self.encoding.make_file_descriptor()?;
         let global_buffer_offsets = self.sink.write_global_buffers(descriptor).await?;
+        let metadata_start = global_buffer_offsets
+            .first()
+            .map(|(position, _)| *position)
+            .ok_or_else(|| Error::internal("schema descriptor was not written"))?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
         let column_metadata_start = self.sink.tell().await?;
@@ -274,22 +281,22 @@ impl Writer {
             .await?;
         let global_buffer_offsets_start =
             self.sink.write_offset_table(&global_buffer_offsets).await?;
-        let num_columns = self.sink.num_columns();
+        self.sink
+            .write_footer(
+                column_metadata_start,
+                column_metadata_offsets_start,
+                global_buffer_offsets_start,
+                num_global_buffers,
+                2,
+                2,
+            )
+            .await?;
 
-        let output = self.sink.output_mut();
-        output.write_u64_le(column_metadata_start).await?;
-        output.write_u64_le(column_metadata_offsets_start).await?;
-        output.write_u64_le(global_buffer_offsets_start).await?;
-        output.write_u32_le(num_global_buffers).await?;
-        output.write_u32_le(num_columns).await?;
-        output.write_u16_le(2).await?;
-        output.write_u16_le(2).await?;
-        output.write_all(MAGIC).await?;
-
-        Ok(FileWriteSummary {
+        let summary = FileWriteSummary {
             num_rows: self.encoding.rows_written(),
             size_bytes: self.sink.shutdown().await?,
-        })
+        };
+        FileWriteResult::try_new(summary, metadata_start)
     }
 
     /// Abandon this write.

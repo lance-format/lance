@@ -28,10 +28,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
-from ..fragment import LanceFragment
+from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
     ScanStatistics,
@@ -41,7 +41,7 @@ from ..lance import (
     _serialize_row_addrs,
 )
 from ..query import FullTextQuery, MinHashQuery
-from ..types import _coerce_source, _WriteSource
+from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
 if TYPE_CHECKING:
@@ -158,16 +158,19 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     handling modes or injects `_rowaddr` for lazy blob export.
     """
 
-    def snapshot_value(value: Any) -> Any:
+    def snapshot_value(key: str, value: Any) -> Any:
+        if key == "_scan_stats_callback":
+            # A bound callback must still notify the caller's original object.
+            return value
+        if key == "_fragments" and value is not None:
+            return tuple(value)
         try:
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
 
     return {
-        key: tuple(value)
-        if key == "_fragments" and value is not None
-        else snapshot_value(value)
+        key: snapshot_value(key, value)
         for key, value in vars(builder).items()
         if key != "ds"
     }
@@ -189,6 +192,36 @@ def _scanner_from_snapshot(
         else:
             setattr(builder, key, value)
     return builder.to_scanner()
+
+
+def _without_pagination_and_ordering(scanner: Any) -> Any:
+    """Drop limit, offset, and ordering from an ordinary scan before counting.
+
+    They shape the output without changing which rows match, and the count
+    aggregate rejects them. Search scans keep them because limit can decide
+    how many results are ranked.
+    """
+    if type(scanner) is not LanceScanner or scanner._snapshot is None:
+        return scanner
+    snapshot = scanner._snapshot
+    output_options = ("_limit", "_offset", "_orderings")
+    search_options = (
+        "_nearest",
+        "_minhash_query",
+        "_full_text_query",
+        "_search_filter",
+    )
+    if all(snapshot.get(key) is None for key in output_options) or any(
+        snapshot.get(key) is not None for key in search_options
+    ):
+        return scanner
+    # Clone the native scan to keep the dataset version it captured; the
+    # Python dataset handle may have moved to another version since.
+    return LanceScanner(
+        scanner._scanner.without_pagination_and_ordering(),
+        scanner._ds,
+        {**snapshot, **dict.fromkeys(output_options)},
+    )
 
 
 def _is_null_blob_description(description: Any) -> bool:
@@ -291,7 +324,7 @@ def _fetch_blob_files_for_paths(
 def _place_blob_files(
     dataframe: "pd.DataFrame",
     blob_files: dict[str, list[Optional[BlobFile]]],
-    schema: pa.Schema,
+    column_names: list[str],
 ) -> None:
     top_level: dict[str, list[Optional[BlobFile]]] = {}
     nested: dict[str, list[Optional[BlobFile]]] = {}
@@ -302,9 +335,9 @@ def _place_blob_files(
         else:
             nested[path] = values
 
-    for index, field in enumerate(schema):
-        if field.name in top_level:
-            dataframe.insert(index, field.name, top_level[field.name])
+    for index, name in enumerate(column_names):
+        if name in top_level:
+            dataframe.insert(index, name, top_level[name])
 
     for path, values in nested.items():
         _replace_in_struct_column(dataframe, path, values)
@@ -467,16 +500,16 @@ def _coerce_query_vector(
         return query.cast(query_type), dim
 
     # Convert nested Python inputs to a ListArray.
-    if (
-        hasattr(query, "__getitem__")
-        and hasattr(query, "__len__")
-        and len(query)
-        and (
-            isinstance(query[0], (list, tuple, pa.Array))
-            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
-        )
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -780,6 +813,16 @@ def _build_vector_search_query(
     }
 
 
+def _check_positive(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+
+
+def _check_non_negative(name: str, value: Optional[int]) -> None:
+    if value is not None and int(value) < 0:
+        raise ValueError(f"{name} must be non-negative")
+
+
 class ScannerBuilder:
     def __init__(self, ds: LanceDataset):
         self.ds = ds
@@ -804,6 +847,7 @@ class ScannerBuilder:
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
         self._fragments: Optional[list[LanceFragment]] = None
+        self._fragment_slices: Optional[list[FragmentSlice]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -825,6 +869,9 @@ class ScannerBuilder:
         for key, value in default_opts.items():
             if key == "fragments":
                 self.with_fragments(value)
+                continue
+            if key == "fragment_slices":
+                self.with_fragment_slices(value)
                 continue
             if key == "index_segments":
                 self.with_index_segments(value)
@@ -859,6 +906,7 @@ class ScannerBuilder:
         If a byte limit is also configured, both limits apply and the one
         reached first determines the batch size.
         """
+        _check_positive("batch_size", batch_size)
         self._batch_size = batch_size
         return self
 
@@ -873,6 +921,7 @@ class ScannerBuilder:
         ``FileReaderOptions``.  A scanner-level setting takes precedence
         over the dataset-level default.
         """
+        _check_non_negative("batch_size_bytes", batch_size_bytes)
         self._batch_size_bytes = batch_size_bytes
         return self
 
@@ -895,6 +944,7 @@ class ScannerBuilder:
 
         This parameter is only used when reading v2 files
         """
+        _check_non_negative("io_buffer_size", io_buffer_size)
         self._io_buffer_size = io_buffer_size
         return self
 
@@ -1166,6 +1216,24 @@ class ScannerBuilder:
                     f"Got {type(fragment)} instead."
                 )
         self._fragments = scope
+        return self
+
+    def with_fragment_slices(
+        self, fragment_slices: Optional[Iterable[FragmentSlice]]
+    ) -> ScannerBuilder:
+        """Restrict the scan to physical row ranges, or clear them with None.
+
+        An empty iterable yields no rows. See ``fragment_slices`` in
+        :meth:`LanceDataset.scanner` for the semantics.
+        """
+        slices = None if fragment_slices is None else list(fragment_slices)
+        for fragment_slice in slices or ():
+            if not isinstance(fragment_slice, FragmentSlice):
+                raise TypeError(
+                    f"fragment_slices must be an iterable of FragmentSlice. "
+                    f"Got {type(fragment_slice)} instead."
+                )
+        self._fragment_slices = slices
         return self
 
     def with_index_segments(
@@ -1542,6 +1610,14 @@ class ScannerBuilder:
             if self._fragments is None
             else [fragment._fragment for fragment in self._fragments]
         )
+        fragment_slices = (
+            None
+            if self._fragment_slices is None
+            else [
+                (s.fragment_id, s.row_offset, s.row_count)
+                for s in self._fragment_slices
+            ]
+        )
         scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
@@ -1580,6 +1656,7 @@ class ScannerBuilder:
             self._minhash_query,
             self._ordered_results,
             self._ordered_index,
+            fragment_slices,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -1659,12 +1736,39 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )
-        if non_blob_table.num_columns == 0:
+        non_blob_schema = non_blob_table.schema
+        if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
+            if not kwargs.get("ignore_metadata"):
+                # Restore only the row range so the blob column labels stay flat.
+                try:
+                    match non_blob_schema.pandas_metadata:
+                        case {"index_columns": [{"kind": "range"} as descriptor]}:
+                            index = pd.RangeIndex(
+                                descriptor["start"],
+                                descriptor["stop"],
+                                descriptor["step"],
+                                name=descriptor["name"],
+                            )
+                            if len(index) == table.num_rows:
+                                dataframe.index = index
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Blob handles remain readable if pandas cannot restore the range.
+                    pass
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
-        _place_blob_files(dataframe, blob_files, schema)
+        column_names = schema.names
+        if len(dataframe.columns) < len(non_blob_schema):
+            # Arrow moved stored index fields out of the DataFrame's data columns.
+            metadata = non_blob_schema.pandas_metadata or {}
+            index_fields = {
+                name
+                for name in metadata.get("index_columns", [])
+                if isinstance(name, str) and non_blob_schema.get_field_index(name) >= 0
+            }
+            column_names = [name for name in column_names if name not in index_fields]
+        _place_blob_files(dataframe, blob_files, column_names)
         return dataframe
 
     @property
@@ -1960,6 +2064,10 @@ class VectorSearchQuery:
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
+    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+
+
+def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
     snapshot = data_obj._snapshot

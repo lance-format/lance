@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -240,6 +241,7 @@ fn inner_add_columns_by_reader(
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
 
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
 
     let transform = NewColumnTransform::Reader(Box::new(reader));
 

@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::io::commit::InitialHistoryLock;
 use lance_table::transaction::Operation;
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
@@ -20,6 +21,7 @@ use crate::index::field_dependencies::input_field_ids;
 use crate::index::frag_reuse_reader::segment_supports_batch_remapping;
 use crate::index::frag_reuse_with_stable_row_ids::validate_stable_row_id_user_indices;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::provenance::unverified_coverage_at_commit;
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::validate_committed_vector_segments;
@@ -28,11 +30,34 @@ use crate::{Dataset, session::Session};
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
+    read_dataset: Option<Arc<Dataset>>,
+    transaction_read_version: Option<u64>,
+    initial_history_lock: Option<InitialHistoryLock>,
 }
 
 impl LanceCommitHook {
     pub(crate) fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            read_dataset: None,
+            transaction_read_version: None,
+            initial_history_lock: None,
+        }
+    }
+
+    pub(crate) fn with_read_dataset(
+        mut self,
+        dataset: Option<Arc<Dataset>>,
+        transaction_read_version: Option<u64>,
+    ) -> Self {
+        self.read_dataset = dataset;
+        self.transaction_read_version = transaction_read_version;
+        self
+    }
+
+    pub(crate) fn with_initial_history_lock(mut self, lock: Option<InitialHistoryLock>) -> Self {
+        self.initial_history_lock = lock;
+        self
     }
 
     pub(crate) fn hooks(&self) -> CommitHooks<'_> {
@@ -97,8 +122,31 @@ impl CommitIndexHook for LanceCommitHook {
         candidate: &Manifest,
         indices: &[IndexMetadata],
     ) -> Result<()> {
-        validate_committed_vector_segments(&self.dataset(table), operation, candidate, indices)
-            .await
+        let dataset = self.dataset(table);
+        if let Operation::CreateIndex { new_indices, .. } = operation {
+            let rebased_from = self.transaction_read_version.filter(|version| {
+                !is_detached_version(candidate.version) && *version < table.version_id()
+            });
+            for index in indices.iter().filter(|index| {
+                !lance_table::system_index::is_system_index(index)
+                    && new_indices.iter().any(|new| new.uuid == index.uuid)
+            }) {
+                let unverified = unverified_coverage_at_commit(
+                    &dataset,
+                    index,
+                    self.read_dataset.as_deref(),
+                    rebased_from,
+                )
+                .await?;
+                if !unverified.is_empty() {
+                    return Err(Error::invalid_input(format!(
+                        "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
+                        unverified, index.uuid
+                    )));
+                }
+            }
+        }
+        validate_committed_vector_segments(&dataset, operation, candidate, indices).await
     }
 
     async fn supports_batch_remapping(
@@ -124,6 +172,10 @@ impl CommitIndexHook for LanceCommitHook {
 
 #[async_trait]
 impl CommitLifecycleHook for LanceCommitHook {
+    fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
+        self.initial_history_lock.as_ref()
+    }
+
     async fn copy_managed_blobs(
         &self,
         source: Table,
@@ -139,6 +191,7 @@ impl CommitLifecycleHook for LanceCommitHook {
             destination_base.clone(),
             destination_uri,
             manifest,
+            self.initial_history_lock.as_ref(),
         )
         .await
     }

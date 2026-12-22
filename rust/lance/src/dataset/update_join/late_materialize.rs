@@ -16,7 +16,7 @@ use lance_core::ROW_ADDR;
 
 use crate::io::exec::take::batch::array_size;
 
-pub(super) fn unique_column_name(schema: &SchemaRef, base: &str) -> String {
+pub(in crate::dataset) fn unique_column_name(schema: &SchemaRef, base: &str) -> String {
     let contains = |name: &str| schema.fields().iter().any(|field| field.name() == name);
     if !contains(base) {
         return base.to_string();
@@ -82,12 +82,47 @@ pub(super) fn project_stream(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
 }
 
-pub(super) fn materialize_payloads(
+pub(in crate::dataset) fn materialize_payloads(
     mappings: SendableRecordBatchStream,
     payloads: SendableRecordBatchStream,
     row_id_name: &str,
     payload_schema: SchemaRef,
     max_batch_bytes: usize,
+) -> DataFusionResult<SendableRecordBatchStream> {
+    materialize_payloads_with_options(
+        mappings,
+        payloads,
+        row_id_name,
+        payload_schema,
+        max_batch_bytes,
+        false,
+    )
+}
+
+pub(in crate::dataset) fn materialize_payloads_allowing_oversized_row(
+    mappings: SendableRecordBatchStream,
+    payloads: SendableRecordBatchStream,
+    row_id_name: &str,
+    payload_schema: SchemaRef,
+    max_batch_bytes: usize,
+) -> DataFusionResult<SendableRecordBatchStream> {
+    materialize_payloads_with_options(
+        mappings,
+        payloads,
+        row_id_name,
+        payload_schema,
+        max_batch_bytes,
+        true,
+    )
+}
+
+fn materialize_payloads_with_options(
+    mappings: SendableRecordBatchStream,
+    payloads: SendableRecordBatchStream,
+    row_id_name: &str,
+    payload_schema: SchemaRef,
+    max_batch_bytes: usize,
+    allow_oversized_single_row: bool,
 ) -> DataFusionResult<SendableRecordBatchStream> {
     let mapping_schema = mappings.schema();
     let address_index = mapping_schema.index_of(ROW_ADDR)?;
@@ -113,13 +148,14 @@ pub(super) fn materialize_payloads(
     ));
     let state = PayloadMaterializationState {
         mappings,
-        payloads,
+        payloads: Some(payloads),
         output_schema: output_schema.clone(),
         address_index,
         mapping_row_id_index,
         payload_row_id_index,
         payload_indices,
         max_batch_bytes,
+        allow_oversized_single_row,
         current_payload: None,
         current_payload_row_sizes: Vec::new(),
         current_payload_position: 0,
@@ -165,13 +201,14 @@ struct EnumerateState {
 
 struct PayloadMaterializationState {
     mappings: SendableRecordBatchStream,
-    payloads: SendableRecordBatchStream,
+    payloads: Option<SendableRecordBatchStream>,
     output_schema: SchemaRef,
     address_index: usize,
     mapping_row_id_index: usize,
     payload_row_id_index: usize,
     payload_indices: Vec<usize>,
     max_batch_bytes: usize,
+    allow_oversized_single_row: bool,
     current_payload: Option<RecordBatch>,
     current_payload_row_sizes: Vec<usize>,
     current_payload_position: usize,
@@ -230,6 +267,10 @@ impl PayloadMaterializationState {
             }
 
             let Some(mapping) = self.mappings.next().await else {
+                // Release the payload spill handle immediately on completion so downstream
+                // sort-merge stages do not hold the RHS payload spill file open on disk.
+                self.payloads = None;
+                self.current_payload = None;
                 return Ok(None);
             };
             let mapping = mapping?;
@@ -282,7 +323,7 @@ impl PayloadMaterializationState {
                     "Update payload row size for RHS row ID {row_id} overflowed"
                 ))
             })?;
-        if output_bytes > self.max_batch_bytes {
+        if !self.allow_oversized_single_row && output_bytes > self.max_batch_bytes {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "Update payload row for RHS row ID {row_id} requires {output_bytes} bytes, \
                  exceeding the materialization batch budget of {} bytes",
@@ -434,7 +475,14 @@ impl PayloadMaterializationState {
 
     async fn load_next_payload(&mut self) -> DataFusionResult<()> {
         loop {
-            let Some(payload) = self.payloads.next().await else {
+            let Some(stream) = self.payloads.as_mut() else {
+                self.current_payload = None;
+                return Ok(());
+            };
+            let Some(payload) = stream.next().await else {
+                // Drop the exhausted spill reader immediately so its backing spill file can
+                // be unlinked before downstream sort-merge phases run.
+                self.payloads = None;
                 self.current_payload = None;
                 return Ok(());
             };
@@ -485,10 +533,18 @@ impl PayloadMaterializationState {
 }
 
 fn payload_row_size(batch: &RecordBatch, row: usize) -> DataFusionResult<usize> {
-    batch.columns().iter().try_fold(0usize, |total, column| {
-        let size = array_size(&column.slice(row, 1))?;
-        Ok(total.saturating_add(size.max(1)))
-    })
+    batch
+        .columns()
+        .iter()
+        .try_fold(std::mem::size_of::<(usize, usize)>(), |total, column| {
+            let size = array_size(&column.slice(row, 1))?;
+            let workspace = crate::dataset::merge_join::interleave_selection_workspace_bytes(
+                column.as_ref(),
+                row,
+                1,
+            );
+            Ok(total.saturating_add(size.max(1)).saturating_add(workspace))
+        })
 }
 
 #[cfg(test)]
@@ -792,5 +848,70 @@ mod tests {
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].num_rows(), 1);
         assert!(logical_batch_size(&output[0]) <= MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn test_materialization_bounds_list_boolean_interleave_workspace() {
+        use arrow_array::{BooleanArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        // 65,536-element List<Boolean>: ~8 KiB physical output, but 1 MiB temporary
+        // `Vec<(usize, usize)>` child-index workspace per replicated row in `interleave_batches`.
+        let n = 65_536usize;
+        let mappings = 200usize;
+        let budget = 16 * 1024 * 1024usize;
+        let payload_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "mask",
+            DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+            true,
+        )]));
+        let full_payload_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "mask",
+                DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+                true,
+            ),
+            Field::new("row_id", DataType::UInt64, false),
+        ]));
+        let list_bool = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            OffsetBuffer::new(vec![0i32, n as i32].into()),
+            Arc::new(BooleanArray::from(vec![true; n])),
+            None,
+        ));
+        let payload = RecordBatch::try_new(
+            full_payload_schema,
+            vec![list_bool, Arc::new(UInt64Array::from(vec![0u64]))],
+        )
+        .unwrap();
+        let mapping = mapping_batch(&vec![0u64; mappings]);
+        let output = materialize_payloads_allowing_oversized_row(
+            batches(mapping.schema(), vec![mapping]),
+            batches(payload.schema(), vec![payload]),
+            "row_id",
+            payload_schema,
+            budget,
+        )
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            mappings
+        );
+        assert!(
+            output.len() >= 13,
+            "expected >= 13 bounded chunks across 200 x 1 MiB interleave rows under 16 MiB budget, got {}",
+            output.len()
+        );
+        for batch in &output {
+            assert!(
+                batch.num_rows() <= 16,
+                "each late-materialization chunk must stay <= 16 rows (<= 16 MiB interleave workspace), got {}",
+                batch.num_rows()
+            );
+        }
     }
 }

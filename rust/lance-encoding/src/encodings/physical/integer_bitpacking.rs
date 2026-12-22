@@ -66,7 +66,9 @@ pub fn validate_leaf_type(encoding: &CompressiveEncoding, ty: &DataType) -> Resu
     Ok(())
 }
 
-trait Word: ArrowNativeType + BitPackingUninit + Pod + PrimInt + WrappingAdd + WrappingSub {
+pub trait Word:
+    ArrowNativeType + BitPackingUninit + Pod + PrimInt + WrappingAdd + WrappingSub
+{
     fn from_bits(value: u64) -> Self;
     fn bits(self) -> u64;
 }
@@ -614,11 +616,59 @@ impl<'a, T: Word> Chunk<'a, T> {
 
     fn decode(self, selection: Range<usize>) -> Vec<T> {
         let mut output = Vec::with_capacity(selection.len());
+        self.decode_into(selection, &mut output);
+        output
+    }
+
+    fn decode_single(self, index: usize) -> T {
+        match self.frame {
+            Frame::For { base } if self.width == 0 => base,
+            Frame::For { base } => match &self.residuals {
+                Residuals::FastLanes(words) => {
+                    self.fastlanes_residual(words, index).wrapping_add(&base)
+                }
+                Residuals::Consecutive(bytes) => {
+                    consecutive_residuals::<T>(bytes, self.width, index..index + 1)
+                        .next()
+                        .unwrap()
+                        .wrapping_add(&base)
+                }
+            },
+            Frame::Delta {
+                first,
+                reference_delta,
+            } => {
+                let mut value = first.wrapping_add(&T::from_bits(
+                    reference_delta.bits().wrapping_mul(index as u64),
+                ));
+                if self.width > 0 && index > 0 {
+                    match &self.residuals {
+                        Residuals::FastLanes(words) => {
+                            for i in 0..index {
+                                value = value.wrapping_add(&self.fastlanes_residual(words, i));
+                            }
+                        }
+                        Residuals::Consecutive(bytes) => {
+                            for residual in consecutive_residuals::<T>(bytes, self.width, 0..index)
+                            {
+                                value = value.wrapping_add(&residual);
+                            }
+                        }
+                    }
+                }
+                value
+            }
+        }
+    }
+
+    fn decode_into(&self, selection: Range<usize>, output: &mut Vec<T>) {
         if selection.is_empty() {
-            return output;
+            return;
         }
         match self.frame {
-            Frame::For { base } if self.width == 0 => output.resize(selection.len(), base),
+            Frame::For { base } if self.width == 0 => {
+                output.resize(output.len() + selection.len(), base);
+            }
             Frame::For { base } => match &self.residuals {
                 Residuals::FastLanes(words)
                     if selection.len() as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD =>
@@ -649,7 +699,7 @@ impl<'a, T: Word> Chunk<'a, T> {
                 ));
                 if self.width == 0 {
                     let mut value = first;
-                    output.resize_with(selection.len(), || {
+                    output.resize_with(output.len() + selection.len(), || {
                         let current = value;
                         value = value.wrapping_add(&reference_delta);
                         current
@@ -667,7 +717,7 @@ impl<'a, T: Word> Chunk<'a, T> {
                                 reference_delta,
                                 unpacked[residual_range].iter().copied(),
                                 selection.start,
-                                &mut output,
+                                output,
                             );
                         }
                         Residuals::FastLanes(words) => append_delta(
@@ -675,20 +725,72 @@ impl<'a, T: Word> Chunk<'a, T> {
                             reference_delta,
                             residual_range.map(|index| self.fastlanes_residual(words, index)),
                             selection.start,
-                            &mut output,
+                            output,
                         ),
                         Residuals::Consecutive(bytes) => append_delta(
                             first,
                             reference_delta,
                             consecutive_residuals::<T>(bytes, self.width, residual_range),
                             selection.start,
-                            &mut output,
+                            output,
                         ),
                     }
                 }
             }
         }
-        output
+    }
+
+    fn decode_ranges_into(&self, selections: &[Range<usize>], output: &mut Vec<T>) {
+        if selections.is_empty() {
+            return;
+        }
+        if selections.len() == 1 {
+            self.decode_into(selections[0].clone(), output);
+            return;
+        }
+        match self.frame {
+            Frame::Delta { .. } if self.width > 0 => {
+                // Decode the prefix once up to the furthest selected index so
+                // multiple ranges within the same delta chunk do not repeat
+                // prefix accumulation or FastLanes unpacking.
+                let max_end = selections.iter().map(|r| r.end).max().unwrap_or(0);
+                if max_end == 0 {
+                    return;
+                }
+                let mut prefix = Vec::with_capacity(max_end);
+                self.decode_into(0..max_end, &mut prefix);
+                for sel in selections {
+                    output.extend_from_slice(&prefix[sel.clone()]);
+                }
+            }
+            Frame::For { base } => match &self.residuals {
+                Residuals::FastLanes(words)
+                    if self.width > 0
+                        && selections.iter().map(|r| r.len() as u64).sum::<u64>()
+                            > InlineBitpacking::SPARSE_UNPACK_THRESHOLD =>
+                {
+                    let mut unpacked = [T::zero(); LANES_VALUES];
+                    self.unpack_fastlanes(words, &mut unpacked);
+                    for sel in selections {
+                        output.extend(
+                            unpacked[sel.clone()]
+                                .iter()
+                                .map(|word| word.wrapping_add(&base)),
+                        );
+                    }
+                }
+                _ => {
+                    for sel in selections {
+                        self.decode_into(sel.clone(), output);
+                    }
+                }
+            },
+            Frame::Delta { .. } => {
+                for sel in selections {
+                    self.decode_into(sel.clone(), output);
+                }
+            }
+        }
     }
 }
 
@@ -727,6 +829,41 @@ impl IntegerMiniBlockDecompressor {
         Ok(Self { bits_per_value })
     }
 
+    pub(crate) fn append_selected<T: Word>(
+        data: &[u8],
+        num_values: u64,
+        selection: Range<u64>,
+        output: &mut Vec<T>,
+    ) -> Result<()> {
+        Self::append_selected_ranges(data, num_values, std::slice::from_ref(&selection), output)
+    }
+
+    pub(crate) fn append_selected_ranges<T: Word>(
+        data: &[u8],
+        num_values: u64,
+        selections: &[Range<u64>],
+        output: &mut Vec<T>,
+    ) -> Result<()> {
+        if !(1..=ELEMS_PER_CHUNK).contains(&num_values) {
+            return Err(Error::corrupt_file_named(
+                CODEC,
+                format!("invalid chunk count {num_values}, expected 1..={ELEMS_PER_CHUNK}"),
+            ));
+        }
+        let mut usize_selections = Vec::with_capacity(selections.len());
+        for selection in selections {
+            if selection.start > selection.end || selection.end > num_values {
+                return Err(Error::corrupt_file_named(
+                    CODEC,
+                    format!("selection {selection:?} exceeds {num_values} values"),
+                ));
+            }
+            usize_selections.push(selection.start as usize..selection.end as usize);
+        }
+        Chunk::<T>::parse(data, num_values as usize)?.decode_ranges_into(&usize_selections, output);
+        Ok(())
+    }
+
     fn decode<T: Word>(
         &self,
         data: &[u8],
@@ -744,6 +881,51 @@ impl IntegerMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for IntegerMiniBlockDecompressor {
+    fn integer_bitpacking_width(&self) -> Option<u32> {
+        Some(self.bits_per_value)
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 1
+            || !(1..=ELEMS_PER_CHUNK).contains(&num_values)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let data = buffers[0];
+        let n = num_values as usize;
+        let idx = row_idx as usize;
+        match (self.bits_per_value, out.len()) {
+            (8, 1) => Some((|| {
+                let val = Chunk::<u8>::parse(data, n)?.decode_single(idx);
+                out[0] = val;
+                Ok(())
+            })()),
+            (16, 2) => Some((|| {
+                let val = Chunk::<u16>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (32, 4) => Some((|| {
+                let val = Chunk::<u32>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (64, 8) => Some((|| {
+                let val = Chunk::<u64>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            _ => None,
+        }
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         self.decompress_range(data, num_values, 0..num_values)
     }
@@ -1009,5 +1191,54 @@ mod tests {
             error.to_string().contains("nonzero delta padding"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn integer_bitpacking_append_selected_ranges_matches_delta_and_for() {
+        // Non-zero bitwidth delta chunk (monotonic with jitter)
+        let mut delta_vals = Vec::with_capacity(1024);
+        let mut cur = 10_000u32;
+        for i in 0..1024u32 {
+            cur += 5 + (i % 7);
+            delta_vals.push(cur);
+        }
+        let (delta_plan, delta_bytes) = encode(&delta_vals);
+        assert_eq!(delta_plan.frame.mode(), 1);
+        assert!(delta_plan.width > 0);
+
+        let ranges = vec![0u64..1, 7..10, 511..515, 900..903, 1020..1024];
+        let mut out = Vec::new();
+        IntegerMiniBlockDecompressor::append_selected_ranges::<u32>(
+            &delta_bytes,
+            1024,
+            &ranges,
+            &mut out,
+        )
+        .unwrap();
+        let expected: Vec<u32> = ranges
+            .iter()
+            .flat_map(|r| delta_vals[r.start as usize..r.end as usize].iter().copied())
+            .collect();
+        assert_eq!(out, expected);
+
+        // Non-zero bitwidth FOR chunk
+        let for_vals: Vec<u32> = (0..1024u32).map(|i| 500 + ((i * 13) % 29)).collect();
+        let (for_plan, for_bytes) = encode(&for_vals);
+        assert_eq!(for_plan.frame.mode(), 0);
+        assert!(for_plan.width > 0);
+
+        let mut for_out = Vec::new();
+        IntegerMiniBlockDecompressor::append_selected_ranges::<u32>(
+            &for_bytes,
+            1024,
+            &ranges,
+            &mut for_out,
+        )
+        .unwrap();
+        let for_expected: Vec<u32> = ranges
+            .iter()
+            .flat_map(|r| for_vals[r.start as usize..r.end as usize].iter().copied())
+            .collect();
+        assert_eq!(for_out, for_expected);
     }
 }

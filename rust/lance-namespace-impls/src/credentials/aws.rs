@@ -216,7 +216,15 @@ impl AwsCredentialVendor {
             })?
             .to_string();
 
-        let prefix = url.path().trim_start_matches('/').to_string();
+        // The URL path is percent-encoded, while the policy names raw object
+        // keys. Decode it the same way lance-io maps a URI to an object path.
+        let prefix = object_store::path::Path::from_url_path(url.path())
+            .map_err(|err| {
+                lance_core::Error::from(NamespaceError::InvalidInput {
+                    message: format!("S3 URI '{}' has an invalid path: {}", uri, err),
+                })
+            })?
+            .to_string();
 
         Ok((bucket, prefix))
     }
@@ -228,6 +236,9 @@ impl AwsCredentialVendor {
     /// - `Write`: Full read and write access (no delete)
     /// - `Admin`: Full read, write, and delete access
     fn build_policy(bucket: &str, prefix: &str, permission: VendedPermission) -> String {
+        // An object key may contain `*`, `?` or `$`, which are wildcards or start
+        // a policy variable in IAM, so the credentials could reach other keys.
+        let prefix = escape_policy_literal(prefix);
         let prefix_trimmed = prefix.trim_end_matches('/');
         let base_path = if prefix.is_empty() {
             format!("arn:aws:s3:::{}/*", bucket)
@@ -655,6 +666,24 @@ impl CredentialVendor for AwsCredentialVendor {
     }
 }
 
+/// Escape `*`, `?` and `$` so an IAM policy matches them literally.
+///
+/// See <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#policy-vars-specialchars>.
+fn escape_policy_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '*' | '?' | '$' => {
+                escaped.push_str("${");
+                escaped.push(c);
+                escaped.push('}');
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +704,54 @@ mod tests {
             AwsCredentialVendor::parse_s3_uri("s3://my-bucket").expect("should parse");
         assert_eq!(bucket, "my-bucket");
         assert_eq!(prefix, "");
+    }
+
+    /// The policy must name the object keys lance reads, which are the decoded
+    /// URL path: `s3://bucket/my data/t.lance` stores keys under `my data/`.
+    #[test]
+    fn test_parse_s3_uri_decodes_the_path() {
+        let (bucket, prefix) =
+            AwsCredentialVendor::parse_s3_uri("s3://my-bucket/my data/表/t.lance")
+                .expect("should parse");
+        assert_eq!(bucket, "my-bucket");
+        assert_eq!(prefix, "my data/表/t.lance");
+
+        let (_, prefix) = AwsCredentialVendor::parse_s3_uri("s3://my-bucket/my%20data/t.lance")
+            .expect("should parse");
+        assert_eq!(prefix, "my data/t.lance");
+
+        let policy = AwsCredentialVendor::build_policy(&bucket, &prefix, VendedPermission::Read);
+        assert!(
+            policy.contains("arn:aws:s3:::my-bucket/my data/t.lance/*"),
+            "unexpected policy: {policy}"
+        );
+    }
+
+    /// `*`, `?` and `$` in a key are IAM wildcards or start a policy variable,
+    /// so the policy must match them literally to stay within the table.
+    #[test]
+    fn test_build_policy_matches_wildcard_characters_literally() {
+        let (bucket, prefix) = AwsCredentialVendor::parse_s3_uri("s3://my-bucket/a%2A/b%3F%24c")
+            .expect("should parse");
+        assert_eq!(prefix, "a*/b?$c");
+
+        let policy: serde_json::Value = serde_json::from_str(&AwsCredentialVendor::build_policy(
+            &bucket,
+            &prefix,
+            VendedPermission::Admin,
+        ))
+        .unwrap();
+        let statements = policy["Statement"].as_array().unwrap();
+        assert_eq!(
+            statements[0]["Condition"]["StringLike"]["s3:prefix"],
+            "a${*}/b${?}${$}c/*"
+        );
+        for statement in &statements[2..] {
+            assert_eq!(
+                statement["Resource"],
+                "arn:aws:s3:::my-bucket/a${*}/b${?}${$}c/*"
+            );
+        }
     }
 
     #[test]

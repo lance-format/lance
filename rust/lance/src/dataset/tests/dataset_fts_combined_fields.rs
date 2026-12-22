@@ -25,12 +25,12 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema};
-use lance_core::ROW_ID;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
-    Language,
+    InvertedListFormatVersion, Language,
     query::{MatchQuery, Operator},
     tokenizer::InvertedIndexParams,
 };
@@ -263,6 +263,68 @@ async fn combined_fields_zero_boost_breaks_top_k_ties_by_row_id() {
     assert_eq!(
         fts_result_id_scores(&dataset, zero.into(), Some(1)).await,
         [(0, 0.0)]
+    );
+}
+
+/// Page through `query` one row at a time, `pages` pages deep, and return the
+/// ids each page yielded in page order.
+async fn fts_single_row_pages(dataset: &Dataset, query: FtsQuery, pages: i64) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for offset in 0..pages {
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .limit(Some(1), Some(offset))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        ids.extend(
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+    }
+    ids
+}
+
+/// The pagination contract for a tied FTS result: every one-row page visits a
+/// row the earlier pages did not, and the pages agree with the order the same
+/// query returns unpaginated.
+///
+/// It deliberately does not pin a particular id sequence. Ties are ordered by
+/// the identifier the index stores -- a physical row address -- which a rewrite
+/// moves, so the sequence is not stable across compaction and Lance does not
+/// promise that it is. What ties do need is same-version determinism and pages
+/// that neither skip nor repeat, which is what this asserts. (Nothing stronger
+/// is available anyway: a delete shifts `docCount`/`avgdl`/`docFreq` and so
+/// moves the scores themselves.)
+async fn assert_tied_pages_visit_each_row_once(
+    dataset: &Dataset,
+    query: FtsQuery,
+    pages: i64,
+    context: &str,
+) {
+    let paged = fts_single_row_pages(dataset, query.clone(), pages).await;
+    let distinct = paged.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(
+        distinct.len(),
+        paged.len(),
+        "{context}: one-row pages repeated a row: {paged:?}"
+    );
+    let unpaginated = fts_result_id_scores(dataset, query, Some(pages))
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paged, unpaginated,
+        "{context}: paging disagrees with the unpaginated order of the same query"
     );
 }
 
@@ -2855,11 +2917,13 @@ async fn fts_query_error(ds: &Dataset, query: FtsQuery) -> String {
 }
 
 /// Rebuilding one column's FTS index after the row-address migration leaves
-/// its sibling column on the older domain. A multi-column query merges the two
-/// columns' postings on the stored identifier alone, so row id `2` from one
-/// index and row address `1 << 32` from the other would score as two unrelated
-/// documents and an AND query would silently return nothing. Both query shapes
-/// that span columns have to reject the mix instead.
+/// its sibling column on the older domain. The whole FTS path ranks and pages
+/// on the identifier the postings store, so a row-id-domain segment cannot
+/// answer at all under stable row ids -- and a multi-column query merges two
+/// columns' postings on that identifier alone, so row id `2` from one index and
+/// row address `1 << 32` from the other would score as two unrelated documents
+/// and an AND query would silently return nothing. Both query shapes that span
+/// columns have to reject the stale index instead.
 #[rstest]
 #[case::combined_fields(false)]
 #[case::cross_column_compound(true)]
@@ -2895,13 +2959,242 @@ async fn test_fts_mixed_domain_across_columns_is_rejected(#[case] compound: bool
     };
 
     let err = fts_query_error(&ds, query).await;
+    assert!(err.contains("stores row ids"), "unexpected error: {err}");
     assert!(
-        err.contains("disagree on the identity domain"),
-        "unexpected error: {err}"
+        err.contains("title_idx"),
+        "error should name the index to rebuild: {err}"
     );
     assert!(
-        err.contains("title_idx") && err.contains("body_idx"),
-        "error should name both disagreeing indexes: {err}"
+        err.contains("create_index"),
+        "error should say how to fix it: {err}"
+    );
+}
+
+/// **Legacy.** An index written wholly before the row-address migration still
+/// answers queries on a dataset with stable row ids: its hits are translated
+/// from row ids to row addresses once they are selected, which is bounded by
+/// the search's limit rather than the match set.
+///
+/// The fixture is two fragments with stable row ids on purpose: on one
+/// fragment, or without stable row ids, a row id *is* a row address and there
+/// would be no translation to exercise. Row id 2 is the only "alpha", and it
+/// lives in the second fragment, whose address (`1 << 32`) differs from its row
+/// id -- so a plan that skipped the translation would fetch the wrong row.
+#[tokio::test]
+async fn test_fts_row_id_domain_segment_is_queryable_under_stable_row_ids() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+    ds.commit_existing_index_segments("title_idx", "title", vec![legacy])
+        .await
+        .unwrap();
+
+    let query: FtsQuery = MatchQuery::new("alpha".into())
+        .with_column(Some("title".into()))
+        .into();
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .limit(Some(10), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .expect("a wholly row-id-domain index should still answer queries");
+    let ids = batch["id"]
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, vec![2]);
+}
+
+/// Paging a tie over a *legacy* index has to visit each row once, the same as
+/// over an address-domain one.
+///
+/// A legacy segment cuts its top-k on the row ids it stores, and its hits are
+/// converted to addresses before they leave the node, so the order it selected
+/// in is not the order the plan sorts by. Without tie completion and the
+/// address re-rank, widening a page admits a hit that sorts ahead of one
+/// already returned: the four tied rows below came back as `[0, 0, 0, 3]`.
+///
+/// The update moves row id 0's address to the end while leaving its row id
+/// first, which is what pulls the two orders apart; the appended fourth row
+/// gives the plan a flat arm to merge against the indexed one.
+#[rstest]
+#[case::combined_fields(false)]
+#[case::multi_match(true)]
+#[tokio::test]
+async fn test_fts_legacy_segment_tie_pagination_visits_each_row_once(#[case] multi_match: bool) {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2], vec!["alpha"; 3], vec!["beta"; 3]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    // Remap each column's index back into the row ids it would have stored
+    // before `INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let addrs = batch[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+    let mapping: HashMap<u64, Option<u64>> = (0..batch.num_rows())
+        .map(|row| (addrs.value(row), Some(row_ids.value(row))))
+        .collect();
+    assert!(
+        mapping.iter().any(|(addr, id)| Some(*addr) != *id),
+        "the fixture must make at least one address differ from its row id, \
+         or the two orders cannot disagree and this proves nothing"
+    );
+    for column in ["title", "body"] {
+        let name = format!("{column}_idx");
+        let legacy = legacy_row_id_segment(&ds, &name, column, mapping.clone()).await;
+        ds.commit_existing_index_segments(&name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![3], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+    let query: FtsQuery = if multi_match {
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into()
+    } else {
+        combined_query("alpha beta", Operator::And)
+    };
+    assert_tied_pages_visit_each_row_once(&ds, query, 4, "legacy stored row IDs").await;
+}
+
+/// Make every target column of the two-fragment fixture a legacy row-id-domain
+/// segment. Each column's index is replaced in place, so a query spanning them
+/// sees one agreed (legacy) domain rather than a mixed one.
+async fn commit_legacy_segments_for(ds: &mut Dataset, columns: &[&str]) {
+    for column in columns {
+        let index_name = format!("{column}_idx");
+        let legacy =
+            legacy_row_id_segment(ds, &index_name, column, second_fragment_addr_to_row_id()).await;
+        ds.commit_existing_index_segments(&index_name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+}
+
+/// A `combined_fields` query over legacy segments has to leave the node in the
+/// row addresses the plan fetches by.
+///
+/// `combined_fields_search` returns the identifiers its segments store, which
+/// for a legacy index are row ids. Emitting those under `FTS_SCHEMA`'s
+/// `_rowaddr` would have the take read row id 2 as a physical address, and the
+/// only matching row -- which lives at `1 << 32` -- would vanish.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let hits =
+        fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a legacy combined_fields query lost its only matching row"
+    );
+}
+
+/// The WAND exactness certificate must not convert a legacy segment's hits on
+/// its own: every outcome of that branch leaves through the node's single
+/// conversion boundary, and converting twice looks a row address up as a row
+/// id and drops the hit.
+#[tokio::test]
+async fn test_fts_multi_match_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let query: FtsQuery =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into();
+    // Bounded, so the certificate path runs; it is the path that used to
+    // convert early.
+    let hits = fts_result_id_scores(&ds, query, Some(1)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a bounded legacy MultiMatch query lost its only matching row"
+    );
+}
+
+/// An overlay that rewrites a row with the same text must not move anyone's
+/// score: the index subtracts the row's pre-overlay statistics and the flat arm
+/// folds its current ones back in, so it counts once either way.
+///
+/// The subtraction set reaches a legacy index in the row ids it stores. Handing
+/// it row addresses instead would miss every lookup, subtract nothing, and
+/// leave the flat arm's copy double-counted.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_overlay_stats_subtract_once() {
+    use super::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let before = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    // Fragment 1, row offset 0 (id = 2): rewritten with the text it already
+    // has. Fields 1 and 2 are `title` and `body`.
+    let ds = commit_overlay(
+        ds,
+        "legacy_same_value_overlay",
+        1,
+        &[1, 2],
+        OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha"])),
+            Arc::new(StringArray::from(vec!["beta"])),
+        ],
+    )
+    .await;
+
+    let after = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    assert_eq!(
+        after, before,
+        "an overlay that changed no searchable value moved the BM25F scores"
     );
 }
 
@@ -2939,16 +3232,165 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
     );
 }
 
-/// The same pagination guarantee for a tie larger than the re-rank budget.
-/// Equal scores across many short documents are an ordinary FTS case, so a
-/// fixed margin is not enough on its own: 131 identical rows exceed it, and
-/// truncating them at an arbitrary address made the one-row pages return
-/// `[1, 2, 2]`. The cutoff tie has to be completed exactly instead.
 #[rstest]
-#[case::within_budget(8)]
-#[case::exceeds_budget(131)]
+#[case::single_segment(false)]
+#[case::multiple_partitions_and_segments(true)]
 #[tokio::test]
-async fn test_fts_combined_fields_tied_pagination_completes_large_ties(#[case] rows: i32) {
+async fn covering_match_pages_preserve_tied_rows_across_projections(
+    #[values(false, true)] stable_row_ids: bool,
+    #[case] multiple_segments: bool,
+) -> crate::Result<()> {
+    use crate::index::scalar::{load_segments, open_inverted_index_partitions};
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::inverted::DocumentGranularity;
+
+    let dir = TempStrDir::default();
+    let first_rows: usize = if multiple_segments { 128 } else { 2 };
+    let total = first_rows + if multiple_segments { 2 } else { 0 };
+    let is_hit = |row: usize| !multiple_segments || row.is_multiple_of(16) || row >= first_rows - 1;
+    // The first fragment has 128 * 64 distinct filler terms. Their 256-byte
+    // prefixes alone occupy 2 MiB in the builder's token buffer, so the single
+    // 1 MiB worker must flush between the first and last tied hits.
+    let prefix = "x".repeat(256);
+    let titles: Vec<_> = (0..total)
+        .map(|row| {
+            let mut title = if is_hit(row) { "needle" } else { "absent" }.to_owned();
+            if multiple_segments {
+                use std::fmt::Write;
+                for term in 0..64 {
+                    write!(title, " {prefix}{row:03}x{term:02}").unwrap();
+                }
+            }
+            title
+        })
+        .collect();
+    let batch = combined_fields_batch(
+        (10..10 + total as i32).collect(),
+        titles.iter().map(String::as_str).collect(),
+        vec!["extra"; total],
+    );
+    let mut ds = write_fts_dataset(
+        &dir,
+        batch.slice(0, first_rows),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let params = combined_fields_test_params()
+        .num_workers(1)
+        .memory_limit_mb(1)
+        .with_covering_columns(vec!["id".into()]);
+    create_inverted_indices(&mut ds, &["title"], &params).await;
+    if multiple_segments {
+        let first = load_segments(&ds, "title", DocumentGranularity::Row)
+            .await?
+            .unwrap();
+        let [first] = first.as_slice() else {
+            panic!("expected one initial segment")
+        };
+        let index =
+            open_inverted_index_partitions(&ds, "title", &first.uuid, None, &NoOpMetricsCollector)
+                .await?;
+        let partitions = index.partition_ids();
+        assert!(
+            partitions.len() > 1,
+            "expected multiple partitions, got {partitions:?}"
+        );
+        ds = append_fts_dataset(&dir, batch.slice(first_rows, total - first_rows), None).await;
+        ds.optimize_indices(&OptimizeOptions::append()).await?;
+        assert_eq!(
+            load_segments(&ds, "title", DocumentGranularity::Row)
+                .await?
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // Exercise both a fixed candidate set and a top-k that grows with the page offset.
+    let query = FullTextSearchQuery::new("needle".into())
+        .with_column("title".into())?
+        .limit((!multiple_segments).then_some(2));
+    let page = async |offset, covered| -> crate::Result<_> {
+        let fields: &[&str] = if covered {
+            &["id", "_score"]
+        } else {
+            &["id", "body", "_score"]
+        };
+        let mut scan = ds.scan();
+        scan.full_text_search(query.clone())?
+            .project(fields)?
+            .with_row_id()
+            .limit(Some(1), Some(offset))?;
+        let plan = scan.explain_plan(false).await?;
+        assert_eq!(plan.contains("FtsCoveringExec"), covered, "{plan}");
+        let batch = scan.try_into_batch().await?;
+        assert_eq!(batch.num_rows(), 1);
+        Ok((
+            batch[ROW_ID].as_primitive::<UInt64Type>().value(0),
+            batch["id"].as_primitive::<Int32Type>().value(0),
+            batch["_score"]
+                .as_primitive::<Float32Type>()
+                .value(0)
+                .to_bits(),
+        ))
+    };
+    let expected: Vec<_> = (0..total)
+        .filter(|&row| is_hit(row))
+        .map(|row| {
+            let row_id = if row >= first_rows && !stable_row_ids {
+                (1u64 << 32) + (row - first_rows) as u64
+            } else {
+                row as u64
+            };
+            (row_id, 10 + row as i32)
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut score_bits = None;
+    for offset in 0..expected.len() {
+        let ordinary = page(offset as i64, false).await?;
+        let covering = page(offset as i64, true).await?;
+        assert_eq!(covering, ordinary, "offset {offset}");
+        let (row_id, payload, score) = if offset.is_multiple_of(2) {
+            covering
+        } else {
+            ordinary
+        };
+        assert_eq!(
+            *score_bits.get_or_insert(score),
+            score,
+            "expected a score tie"
+        );
+        rows.push((row_id, payload));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
+    let mut scan = ds.scan();
+    scan.full_text_search(query)?
+        .project(&["id"])?
+        .limit(Some(expected.len() as i64), None)?;
+    let metrics = scan.analyze_plan().await?;
+    assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+    Ok(())
+}
+
+/// The same pagination guarantee for a large tie. Equal scores across many
+/// short documents are an ordinary FTS case, not a corner one, so the
+/// guarantee cannot rest on holding a bounded number of tied candidates: 131
+/// identical rows would exceed any fixed margin. It holds instead because
+/// top-k selection and the plan's sort rank on the same identifier, so no tie
+/// group has to be held at all.
+#[rstest]
+#[case::small_tie(8, 1.0)]
+#[case::large_tie(131, 1.0)]
+#[case::large_tie_zero_boost(131, 0.0)]
+#[tokio::test]
+async fn test_fts_combined_fields_tied_pagination_completes_large_ties(
+    #[case] rows: i32,
+    #[case] boost: f32,
+) {
     let dir = TempStrDir::default();
     let ds = write_fts_dataset(
         &dir,
@@ -2984,44 +3426,43 @@ async fn test_fts_combined_fields_tied_pagination_completes_large_ties(#[case] r
     )
     .await;
 
-    let mut pages = Vec::new();
-    for offset in 0..3 {
-        let batch = ds
-            .scan()
-            .project(&["id"])
+    let query: FtsQuery =
+        CombinedFieldsQuery::try_new("alpha beta".into(), vec!["title".into(), "body".into()])
             .unwrap()
-            .full_text_search(FullTextSearchQuery::new_query(combined_query(
-                "alpha beta",
-                Operator::And,
-            )))
+            .with_operator(Operator::And)
+            .try_with_boost(boost)
             .unwrap()
-            .limit(Some(1), Some(offset))
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        pages.extend(
-            batch["id"]
-                .as_primitive::<Int32Type>()
-                .values()
-                .iter()
-                .copied(),
-        );
+            .into();
+    if boost == 0.0 {
+        // A zero boost scores every match 0.0, so the tie spans the whole match
+        // set and the order rests entirely on the ranked identifier.
+        for (id, score) in fts_result_id_scores(&ds, query.clone(), Some(i64::from(rows) + 1)).await
+        {
+            assert_eq!(
+                score.to_bits(),
+                0.0_f32.to_bits(),
+                "row {id} scored {score} under a zero boost"
+            );
+        }
     }
-    assert_eq!(
-        pages,
-        vec![0, 1, 2],
-        "one-row pages over a {rows}-row tie must walk every row once, in row-id order"
-    );
+
+    // Page through every matching row, not just the first few: a tie that
+    // straddles the cutoff is only visible at the page boundary it crosses.
+    assert_tied_pages_visit_each_row_once(
+        &ds,
+        query,
+        i64::from(rows) + 1,
+        &format!("{rows}-row tie, boost {boost}"),
+    )
+    .await;
 }
 
-/// Top-k selection ranks ties by the identifier the index stores, which is now
-/// a row address, while the plan above sorts by `_rowid`. An update moves a
-/// row's address without moving its row id, so the two orders disagree and
-/// paging through a tie skipped row 0 and returned row 1 twice. Each page must
-/// be the page the plan's own `(score DESC, _rowid ASC)` order implies.
+/// Paging a tie on a dataset whose row ids and row addresses deliberately
+/// disagree: the update below rewrites row id 0 into a new fragment, so its
+/// address sorts after row id 1's while its row id still sorts before. A
+/// single-fragment fixture would pass under either domain and prove nothing.
 #[tokio::test]
-async fn test_fts_combined_fields_tied_pagination_follows_row_id_order() {
+async fn test_fts_combined_fields_tied_pagination_visits_each_row_once() {
     let dir = TempStrDir::default();
     let ds = write_fts_dataset(
         &dir,
@@ -3053,48 +3494,28 @@ async fn test_fts_combined_fields_tied_pagination_follows_row_id_order() {
     )
     .await;
 
-    let page = async |offset: i64| -> Vec<i32> {
-        let batch = ds
-            .scan()
-            .project(&["id"])
-            .unwrap()
-            .full_text_search(FullTextSearchQuery::new_query(combined_query(
-                "alpha beta",
-                Operator::And,
-            )))
-            .unwrap()
-            .limit(Some(1), Some(offset))
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        batch["id"].as_primitive::<Int32Type>().values().to_vec()
-    };
+    assert_tied_pages_visit_each_row_once(
+        &ds,
+        combined_query("alpha beta", Operator::And),
+        3,
+        "moved row address",
+    )
+    .await;
 
-    let mut pages = Vec::new();
-    for offset in 0..3 {
-        pages.extend(page(offset).await);
-    }
-    assert_eq!(
-        pages,
-        vec![0, 1, 2],
-        "one-row pages over a tie must walk every row once, in row-id order"
-    );
-
-    // The same rows, unpaginated, in the same order.
+    // The same three rows come back whichever order they are in, so a reader
+    // that pages the whole tie sees the whole tie.
     let all = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10))
         .await
         .into_iter()
         .map(|(id, _)| id)
-        .collect::<Vec<_>>();
-    assert_eq!(all, vec![0, 1, 2]);
+        .collect::<HashSet<_>>();
+    assert_eq!(all, HashSet::from([0, 1, 2]));
 }
 
 /// The same large-tie guarantee for the query shapes that do not go through
 /// `combined_fields`: a cross-column MUST query, a single-column boolean, and
-/// a bare Match. Each reaches a different collector, and `cross_column`'s
-/// rejects an unbounded limit outright -- so completing its cutoff tie needs a
-/// bound no result set can exceed rather than "no limit".
+/// a bare Match. Each reaches a different collector, so each needs its own
+/// check that selection and the sort above it rank on the same identifier.
 #[rstest]
 #[case::cross_column_must(true, false)]
 #[case::single_column_boolean(false, true)]
@@ -3128,47 +3549,120 @@ async fn test_fts_large_tie_pagination_across_query_shapes(
     let mut ds = updated.new_dataset.as_ref().clone();
     create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
 
-    let mut pages = Vec::new();
-    for offset in 0..3 {
-        let title: FtsQuery = MatchQuery::new("alpha".into())
-            .with_column(Some("title".into()))
-            .into();
-        let query: FtsQuery = if cross_column {
-            BooleanQuery::new([
-                (Occur::Must, title),
-                (
-                    Occur::Must,
-                    MatchQuery::new("beta".into())
-                        .with_column(Some("body".into()))
-                        .into(),
-                ),
-            ])
-            .into()
-        } else if single_boolean {
-            BooleanQuery::new([(Occur::Must, title.clone()), (Occur::Should, title)]).into()
-        } else {
-            title
-        };
+    let title: FtsQuery = MatchQuery::new("alpha".into())
+        .with_column(Some("title".into()))
+        .into();
+    let query: FtsQuery = if cross_column {
+        BooleanQuery::new([
+            (Occur::Must, title),
+            (
+                Occur::Must,
+                MatchQuery::new("beta".into())
+                    .with_column(Some("body".into()))
+                    .into(),
+            ),
+        ])
+        .into()
+    } else if single_boolean {
+        BooleanQuery::new([(Occur::Must, title.clone()), (Occur::Should, title)]).into()
+    } else {
+        title
+    };
+    assert_tied_pages_visit_each_row_once(&ds, query, 131, "131-row tie").await;
+}
+
+/// Every row here ties on score, so the plan's second sort key alone decides
+/// the order -- and that key is now `_rowaddr`, the identifier the postings
+/// store and selection cuts on, not `_rowid`.
+///
+/// The update below rewrites row id 0, which moves its address to the end
+/// without touching its score, so the two orders genuinely disagree: paging
+/// visits it last rather than first. What the test pins is that paging follows
+/// one total order and visits each row once, whichever order that is, so the
+/// expected ids are read back in address order rather than assumed.
+#[tokio::test]
+async fn test_fts_v3_multi_match_tie_pagination_follows_row_addr_order() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..300).collect(), vec!["alpha"; 300], vec!["beta"; 300]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Move row id 0 to the end of address order without changing its score.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    let query =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()]).unwrap();
+    // Exercise page depths where a bounded WAND completion can or cannot see
+    // the whole tie before truncating its candidates.
+    let offsets = [0u32, 1, 2, 170, 171, 172];
+
+    // The ids of every row, in ascending `_rowaddr` -- the order the paged
+    // scan has to walk.
+    let by_address = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut address_order: Vec<(u64, i32)> = {
+        let addrs = by_address[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+        let ids = by_address["id"].as_primitive::<Int32Type>();
+        (0..by_address.num_rows())
+            .map(|row| (addrs.value(row), ids.value(row)))
+            .collect()
+    };
+    address_order.sort_unstable();
+    let expected: Vec<i32> = offsets
+        .iter()
+        .map(|offset| address_order[*offset as usize].1)
+        .collect();
+    // The update really did pull the two orders apart; without that this test
+    // would pass whether or not paging keyed on the address.
+    assert_ne!(
+        expected,
+        offsets
+            .iter()
+            .map(|offset| *offset as i32)
+            .collect::<Vec<_>>(),
+        "row-id order and address order agree, so this fixture proves nothing"
+    );
+
+    let mut pages = Vec::with_capacity(offsets.len());
+    for offset in offsets {
         let batch = ds
             .scan()
             .project(&["id"])
             .unwrap()
-            .full_text_search(FullTextSearchQuery::new_query(query))
+            .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
             .unwrap()
-            .limit(Some(1), Some(offset))
+            .limit(Some(1), Some(i64::from(offset)))
             .unwrap()
             .try_into_batch()
             .await
             .unwrap();
-        pages.extend(
-            batch["id"]
-                .as_primitive::<Int32Type>()
-                .values()
-                .iter()
-                .copied(),
-        );
+        assert_eq!(batch.num_rows(), 1, "page at offset {offset}");
+        pages.push(batch["id"].as_primitive::<Int32Type>().value(0));
     }
-    assert_eq!(pages, vec![0, 1, 2]);
+    assert_eq!(pages, expected);
 }
 
 /// The identity column in `docs.lance` has to be named for the domain the
@@ -3376,10 +3870,10 @@ async fn test_fts_whole_fragment_mask_without_stable_row_ids(#[case] allow: bool
     assert_eq!(ids, expected);
 }
 
-/// `HybridCompoundQueryExec` widens its limit for tie re-ranking, so its final
-/// truncation has to use the limit the caller asked for. With a mixed
-/// indexed/residual plan and no outer scanner limit, truncating to the widened
-/// bound returned up to the whole tie margin past `k`.
+/// `HybridCompoundQueryExec` merges an indexed arm with a residual one, each
+/// holding up to `k` rows, so its own truncation is the only thing bounding the
+/// result when there is no outer scanner limit: without it a `k = 1` query
+/// returns both arms' candidates.
 #[tokio::test]
 async fn test_fts_hybrid_compound_respects_requested_limit() {
     use lance_index::scalar::inverted::query::{BooleanQuery, Occur};

@@ -92,4 +92,12 @@ pub trait IoStatsRecorder: std::fmt::Debug + Send + Sync {
     /// `read_time` starts when the scheduler starts the storage read.
     /// Implementors that only need request counts can keep the default no-op.
     fn record_read_completed(&self, _read_time: Duration) {}
+
+    /// Record already-aggregated physical I/O counts folded in from another
+    /// scheduler (for example, one-time index-open I/O captured before this
+    /// recorder existed).
+    ///
+    /// Because the source is already an aggregate snapshot, per-range, retry,
+    /// and lifecycle events are not reconstructed. The default is a no-op.
+    fn record_aggregated_stats(&self, _iops: u64, _requests: u64, _bytes_read: u64) {}
 }

@@ -592,14 +592,14 @@ impl<'a> Selector<'a> {
         match op {
             UnaryOperator::Add => {
                 for num in nums {
-                    let owned_num = OwnedJsonb::new(Value::Number(num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
             UnaryOperator::Subtract => {
                 for num in nums {
                     let neg_num = num.neg()?;
-                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
@@ -631,7 +631,7 @@ impl<'a> Selector<'a> {
             BinaryOperator::Modulo => lnum.rem(rnum)?,
             _ => return Ok(vec![]),
         };
-        let owned_num = OwnedJsonb::new(Value::Number(num_val).to_vec());
+        let owned_num = OwnedJsonb::new(Value::Number(num_val).try_to_vec()?);
         Ok(vec![JsonbItem::Owned(owned_num)])
     }
 
@@ -647,7 +647,7 @@ impl<'a> Selector<'a> {
         };
         // Literals are wrapped in a single-element array so they compare like
         // the array of values selected by the other side of the expression.
-        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).to_vec());
+        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).try_to_vec()?);
         Ok(JsonbItem::Owned(owned_val))
     }
 

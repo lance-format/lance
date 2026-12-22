@@ -4,7 +4,6 @@
 //! Builder of Hnsw Graph.
 
 use arrow::array::{AsArray, ListBuilder, UInt32Builder};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, UInt32Type};
 use arrow_array::{Array, ArrayRef, Float32Array, ListArray, RecordBatch, UInt64Array};
 use crossbeam_queue::ArrayQueue;
@@ -2183,35 +2182,42 @@ impl IvfSubIndex for HNSW {
             }
         };
 
-        let mut vector_id_builder = UInt32Builder::with_capacity(self.len());
-        let mut neighbors_builder = ListBuilder::with_capacity(UInt32Builder::new(), self.len());
-        let mut distances_builder =
-            ListBuilder::with_capacity(arrow_array::builder::Float32Builder::new(), self.len());
-        let mut batches = Vec::with_capacity(self.max_level() as usize);
-        for level in 0..self.max_level() {
-            let level = level as usize;
+        let max_level = self.max_level() as usize;
+        let total_rows: usize = self.inner.level_count.iter().take(max_level).sum();
+        let (total_neighbors, total_distances) =
+            nodes.iter().fold((0usize, 0usize), |(n_acc, d_acc), node| {
+                let levels = node.level_neighbors.len().min(max_level);
+                let n: usize = node.level_neighbors[..levels].iter().map(|v| v.len()).sum();
+                let d: usize = node.level_neighbors_ranked[..levels]
+                    .iter()
+                    .map(|v| v.len())
+                    .sum();
+                (n_acc + n, d_acc + d)
+            });
+
+        let mut vector_id_builder = UInt32Builder::with_capacity(total_rows);
+        let mut neighbors_builder =
+            ListBuilder::with_capacity(UInt32Builder::with_capacity(total_neighbors), total_rows);
+        let mut distances_builder = ListBuilder::with_capacity(
+            arrow_array::builder::Float32Builder::with_capacity(total_distances),
+            total_rows,
+        );
+        for level in 0..max_level {
             for (id, node) in nodes.iter().enumerate() {
                 if level >= node.level_neighbors.len() {
                     continue;
                 }
-                let neighbors = node.level_neighbors[level].iter().map(|n| Some(*n));
-                let distances = node.level_neighbors_ranked[level]
-                    .iter()
-                    .map(|n| Some(n.dist.0));
                 vector_id_builder.append_value(id as u32);
-                neighbors_builder.append_value(neighbors);
-                distances_builder.append_value(distances);
+                neighbors_builder
+                    .values()
+                    .append_slice(&node.level_neighbors[level]);
+                neighbors_builder.append(true);
+                let dist_values = distances_builder.values();
+                for neighbor in &node.level_neighbors_ranked[level] {
+                    dist_values.append_value(neighbor.dist.0);
+                }
+                distances_builder.append(true);
             }
-
-            let batch = RecordBatch::try_new(
-                Self::schema(),
-                vec![
-                    Arc::new(vector_id_builder.finish()),
-                    Arc::new(neighbors_builder.finish()),
-                    Arc::new(distances_builder.finish()),
-                ],
-            )?;
-            batches.push(batch);
         }
 
         let metadata = self.metadata();
@@ -2223,8 +2229,14 @@ impl IvfSubIndex for HNSW {
                 HNSW_METADATA_KEY.to_string(),
                 metadata,
             )]));
-        let batch = concat_batches(&Self::schema(), batches.iter())?;
-        let batch = batch.with_schema(Arc::new(schema))?;
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(vector_id_builder.finish()),
+                Arc::new(neighbors_builder.finish()),
+                Arc::new(distances_builder.finish()),
+            ],
+        )?;
         Ok(batch)
     }
 }
@@ -5241,6 +5253,127 @@ mod tests {
                 baseline, with_prefetch,
                 "results changed with prefetch_distance={prefetch_distance:?}"
             );
+        }
+    }
+
+    /// Single-pass `HNSW::to_batch()` must produce byte-for-byte identical
+    /// columns and metadata to per-level `RecordBatch` construction +
+    /// `concat_batches` across empty, single-level, and multi-level graphs,
+    /// and must round-trip cleanly through `HNSW::load`.
+    #[test]
+    fn test_hnsw_to_batch_single_pass_matches_per_level_and_roundtrips() {
+        use std::collections::HashMap;
+
+        use arrow::array::{ListBuilder, UInt32Builder};
+        use arrow::compute::concat_batches;
+
+        fn reference_per_level_to_batch(hnsw: &HNSW) -> RecordBatch {
+            let HnswGraph::Built(nodes) = &hnsw.inner.graph else {
+                panic!("expected freshly built HNSW graph");
+            };
+            let mut vector_id_builder = UInt32Builder::with_capacity(hnsw.len());
+            let mut neighbors_builder =
+                ListBuilder::with_capacity(UInt32Builder::new(), hnsw.len());
+            let mut distances_builder =
+                ListBuilder::with_capacity(arrow_array::builder::Float32Builder::new(), hnsw.len());
+            let mut batches = Vec::with_capacity(hnsw.max_level() as usize);
+            for level in 0..hnsw.max_level() {
+                let level = level as usize;
+                for (id, node) in nodes.iter().enumerate() {
+                    if level >= node.level_neighbors.len() {
+                        continue;
+                    }
+                    let neighbors = node.level_neighbors[level].iter().map(|n| Some(*n));
+                    let distances = node.level_neighbors_ranked[level]
+                        .iter()
+                        .map(|n| Some(n.dist.0));
+                    vector_id_builder.append_value(id as u32);
+                    neighbors_builder.append_value(neighbors);
+                    distances_builder.append_value(distances);
+                }
+                batches.push(
+                    RecordBatch::try_new(
+                        HNSW::schema(),
+                        vec![
+                            Arc::new(vector_id_builder.finish()),
+                            Arc::new(neighbors_builder.finish()),
+                            Arc::new(distances_builder.finish()),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            let metadata = hnsw.metadata();
+            let metadata = serde_json::to_string(&metadata).unwrap();
+            let schema = HNSW::schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::from([(HNSW_METADATA_KEY.to_string(), metadata)]));
+            let batch = concat_batches(&HNSW::schema(), batches.iter()).unwrap();
+            batch.with_schema(Arc::new(schema)).unwrap()
+        }
+
+        const DIM: usize = 16;
+        for (label, total, max_level) in [
+            ("empty", 0usize, 1u16),
+            ("single_level", 64usize, 1u16),
+            ("multi_level", 256usize, 7u16),
+        ] {
+            let fsl = FixedSizeListArray::try_new_from_values(
+                generate_random_array(total * DIM),
+                DIM as i32,
+            )
+            .unwrap();
+            let storage = FlatFloatStorage::new(fsl.clone(), DistanceType::L2);
+            let hnsw = HNSW::index_vectors(
+                &storage,
+                HnswBuildParams {
+                    max_level,
+                    ..HnswBuildParams::default()
+                },
+            )
+            .unwrap();
+
+            let actual = hnsw.to_batch().unwrap();
+            let expected = reference_per_level_to_batch(&hnsw);
+
+            assert_eq!(
+                actual.schema(),
+                expected.schema(),
+                "{label}: schema mismatch"
+            );
+            assert_eq!(
+                actual.num_rows(),
+                expected.num_rows(),
+                "{label}: row count mismatch"
+            );
+            for col in 0..expected.num_columns() {
+                assert_eq!(
+                    actual.column(col).as_ref(),
+                    expected.column(col).as_ref(),
+                    "{label}: column {col} mismatch"
+                );
+            }
+
+            let loaded = HNSW::load(actual).unwrap();
+            assert_eq!(loaded.len(), hnsw.len(), "{label}: loaded len mismatch");
+            if total > 0 {
+                let query_params = HnswQueryParams {
+                    ef: 32,
+                    lower_bound: None,
+                    upper_bound: None,
+                    dist_q_c: 0.0,
+                    use_acorn: false,
+                    rq_graph_scoring: Default::default(),
+                };
+                let (built_res, _) = hnsw
+                    .search_basic(fsl.value(0), 5, &query_params, None, &storage)
+                    .unwrap();
+                let (loaded_res, _) = loaded
+                    .search_basic(fsl.value(0), 5, &query_params, None, &storage)
+                    .unwrap();
+                assert_eq!(built_res, loaded_res, "{label}: loaded search mismatch");
+            }
         }
     }
 }

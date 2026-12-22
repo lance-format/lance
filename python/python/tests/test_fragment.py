@@ -647,8 +647,13 @@ def test_fragment_meta():
 
     assert meta.id == 0
     assert len(meta.files) == 2
+    first_path = meta.files[0].path
+    assert type(first_path) is type(meta.files[1].path)
     with pytest.warns(DeprecationWarning):
-        assert meta.files[0].path() == "0.lance"
+        assert first_path() == "0.lance"
+    restored_path = pickle.loads(pickle.dumps(first_path))
+    assert type(restored_path) is str
+    assert restored_path == "0.lance"
     assert meta.files[0].file_metadata_size_bytes == 25
     assert meta.files[1].path == "1.lance"
     assert meta.files[1].file_metadata_size_bytes is None
@@ -820,6 +825,87 @@ def test_fragment_merge(tmp_path):
         tmp_path, merge, read_version=dataset.latest_version
     )
     assert [f.name for f in dataset.schema] == ["a", "b", "c", "d"]
+
+
+def test_fragment_merge_filtered_parquet_row_group_selection(tmp_path: Path):
+    import pyarrow.dataset as pads
+    import pyarrow.fs as pafs
+    import pyarrow.parquet as pq
+
+    pq_dir = tmp_path / "frag_subset_pq"
+    pq_dir.mkdir()
+    pq_path = pq_dir / "part.parquet"
+    pq_schema = pa.schema([("key", pa.int64()), ("payload", pa.large_binary())])
+    with pq.ParquetWriter(pq_path, pq_schema) as writer:
+        writer.write_table(
+            pa.table({"key": [0], "payload": [b"excluded_rg0"]}, schema=pq_schema)
+        )
+        writer.write_table(
+            pa.table(
+                {"key": [-1, 1], "payload": [b"filtered_out", b"included_rg1"]},
+                schema=pq_schema,
+            )
+        )
+
+    sub_fs = pafs.SubTreeFileSystem(str(pq_dir), pafs.LocalFileSystem())
+    fmt = pads.ParquetFileFormat()
+    rg1_frag = fmt.make_fragment("part.parquet", filesystem=sub_fs).subset(
+        row_group_ids=[1]
+    )
+    filtered_ds = pads.FileSystemDataset([rg1_frag], pq_schema, fmt, sub_fs).filter(
+        pc.field("key") >= 0
+    )
+
+    ds = write_dataset(
+        pa.table({"key": pa.array([0, 1], type=pa.int64())}), tmp_path / "frag_ds"
+    )
+    frag = ds.get_fragments()[0]
+    merged_frag, new_schema = frag.merge(filtered_ds, "key")
+    committed = lance.LanceDataset.commit(
+        tmp_path / "frag_ds",
+        lance.LanceOperation.Merge([merged_frag], new_schema),
+        read_version=ds.latest_version,
+    )
+    assert committed.to_table() == pa.table(
+        {
+            "key": pa.array([0, 1], type=pa.int64()),
+            "payload": pa.array([None, b"included_rg1"], type=pa.large_binary()),
+        }
+    )
+
+
+def test_fragment_merge_fully_filtered_parquet(tmp_path: Path):
+    import pyarrow.dataset as pads
+    import pyarrow.parquet as pq
+
+    pq_path = tmp_path / "frag_empty_filter.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array([1, 2], type=pa.int64()),
+                "payload": pa.array(["a", "b"], type=pa.string()),
+            }
+        ),
+        pq_path,
+    )
+    rhs = pads.dataset(pq_path, format="parquet").filter(pc.field("key") > 100)
+    ds = write_dataset(
+        pa.table({"key": pa.array([1, 2], type=pa.int64())}),
+        tmp_path / "frag_empty_filter_ds",
+    )
+    frag = ds.get_fragments()[0]
+    merged_frag, new_schema = frag.merge(rhs, "key")
+    committed = lance.LanceDataset.commit(
+        tmp_path / "frag_empty_filter_ds",
+        lance.LanceOperation.Merge([merged_frag], new_schema),
+        read_version=ds.latest_version,
+    )
+    assert committed.to_table() == pa.table(
+        {
+            "key": pa.array([1, 2], type=pa.int64()),
+            "payload": pa.array([None, None], type=pa.string()),
+        }
+    )
 
 
 def test_fragment_count_rows(tmp_path: Path):
@@ -1332,6 +1418,11 @@ def test_fragment_update_columns_preserves_external_blob_v2(tmp_path):
         read_version=dataset.version,
     )
 
+    updated_dataset = lance.dataset(
+        dataset_uri,
+        version=updated_dataset.version,
+        read_params={"allow_external_blob_outside_bases": True},
+    )
     result = updated_dataset.to_table(blob_handling="all_binary")
     assert result["payload"].to_pylist() == [b"outside", b"NEW"]
 
@@ -1478,6 +1569,62 @@ def test_fragment_update_columns_with_offsets_rewrite_columns(tmp_path):
     # Only the matched rows carry the commit's version.
     versions = result["_row_last_updated_at_version"].to_pylist()
     assert versions == [1, 1, 1, 1, 1, 2, 1, 2]
+
+
+@pytest.mark.parametrize("skip_null", [False, True])
+def test_fragment_update_columns_skip_null(tmp_path, skip_null):
+    data = pa.table(
+        {
+            "id": list(range(8)),
+            "name": [f"old{i}" for i in range(8)],
+            "score": list(range(8)),
+        }
+    )
+    dataset_uri = tmp_path / "test_dataset_update_columns_skip_null"
+    dataset = lance.write_dataset(
+        data, dataset_uri, max_rows_per_file=4, enable_stable_row_ids=True
+    )
+
+    # id 6 has nulls in every updated column; id 7 is not in the stream.
+    update_data = pa.table(
+        {
+            "id": [4, 5, 6],
+            "name": [None, "new5", None],
+            "score": [400, None, None],
+        }
+    )
+    fragment = dataset.get_fragments()[1]
+    updated_fragment, fields_modified, matched_offsets = fragment.update_columns(
+        update_data,
+        left_on="id",
+        with_offsets=True,
+        skip_null=skip_null,
+    )
+    op = LanceOperation.Update(
+        updated_fragments=[updated_fragment],
+        fields_modified=fields_modified,
+        update_mode="rewrite_columns",
+        updated_fragment_offsets={updated_fragment.id: matched_offsets},
+    )
+    dataset = lance.LanceDataset.commit(
+        str(dataset_uri), op, read_version=dataset.version
+    )
+
+    result = dataset.to_table(
+        columns=["id", "name", "score", "_row_last_updated_at_version"]
+    ).sort_by("id")
+    names = result["name"].to_pylist()
+    versions = result["_row_last_updated_at_version"].to_pylist()
+    assert names[:4] == ["old0", "old1", "old2", "old3"]
+    if skip_null:
+        assert names[4:] == ["old4", "new5", "old6", "old7"]
+        assert result["score"].to_pylist() == [0, 1, 2, 3, 400, 5, 6, 7]
+        # An all-null update row is not a match, so its version is unchanged.
+        assert versions == [1, 1, 1, 1, 2, 2, 1, 1]
+    else:
+        assert names[4:] == [None, "new5", None, "old7"]
+        assert result["score"].to_pylist() == [0, 1, 2, 3, 400, None, None, 7]
+        assert versions == [1, 1, 1, 1, 2, 2, 2, 1]
 
 
 def test_fragment_update_columns_no_match(tmp_path):
@@ -2191,6 +2338,27 @@ def test_fragment_scanner_include_deleted_rows_requires_row_id(tmp_path: Path):
     fragment = _fragment_with_deletions(tmp_path)
     with pytest.raises(ValueError, match="with_row_id"):
         fragment.scanner(include_deleted_rows=True).to_table()
+
+
+def test_fragment_to_pandas_scan_options(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(8)}), tmp_path, max_rows_per_file=4)
+    dataset.delete("a = 5")
+    fragment = dataset.get_fragments()[1]
+
+    frame = fragment.to_pandas(
+        with_row_id=True,
+        include_deleted_rows=True,
+        use_scalar_index=False,
+        ignored_scalar_indices=["a_idx"],
+        io_buffer_size=8192,
+        late_materialization=False,
+        strict_batch_size=True,
+        types_mapper=pd.ArrowDtype,
+    )
+
+    assert frame["a"].tolist() == [4, 5, 6, 7]
+    assert frame["_rowid"].isna().tolist() == [False, True, False, False]
+    assert frame["_rowid"].dtype == pd.ArrowDtype(pa.uint64())
 
 
 def test_fragment_scanner_include_deleted_rows_matches_dataset_scanner(tmp_path: Path):

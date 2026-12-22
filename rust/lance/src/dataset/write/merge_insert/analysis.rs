@@ -377,10 +377,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_sort_spills_are_attributed_once() {
-        let batch = record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
+        // Each batch owns its buffer: the sorter reserves a shared buffer only
+        // once, which would understate what sorting the clones needs.
+        let new_batch =
+            || record_batch!(("x", Int32, (0..128).rev().collect::<Vec<i32>>())).unwrap();
+        let batch = new_batch();
         let input = OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
-            futures::stream::iter((0..128).map(|_| Ok(batch.clone())).collect::<Vec<_>>()),
+            futures::stream::iter((0..128).map(|_| Ok(new_batch())).collect::<Vec<_>>()),
         )));
         let ordering = LexOrdering::new([PhysicalSortExpr::new_default(
             col("x", &batch.schema()).unwrap(),

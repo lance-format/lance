@@ -21,6 +21,7 @@ pub mod frag_reuse_reader;
 mod frag_reuse_remapping;
 mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;
+pub(crate) mod fts_covering;
 mod lifecycle;
 pub(crate) mod loading;
 pub mod mem_wal;

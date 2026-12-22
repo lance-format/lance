@@ -1721,13 +1721,10 @@ mod tests {
             assert_eq!(store.metrics().snapshot().bytes_read, 0);
             release.send(()).unwrap();
             blocker.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while quota.used.load(Ordering::Relaxed) != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            // The single blocking worker drains the read and its cleanup before
+            // this job runs. Cleanup restores quota before updating metrics.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert_eq!(quota.used.load(Ordering::Relaxed), 0);
             assert_eq!(store.metrics().snapshot().bytes_read, 100);
             assert_eq!(store.metrics().snapshot().charged_bytes, 0);
             let (writer, _spill) = store.new_spill().await.unwrap();
@@ -1765,13 +1762,9 @@ mod tests {
             assert_eq!(pending.live_files, 1);
             release.send(()).unwrap();
             blocker.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while quota.used.load(Ordering::Relaxed) != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            // Wait for the queued write and its cleanup on the single worker.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert_eq!(quota.used.load(Ordering::Relaxed), 0);
             let reclaimed = store.metrics().snapshot();
             assert_eq!(reclaimed.charged_bytes, 0);
             assert_eq!(reclaimed.live_files, 0);

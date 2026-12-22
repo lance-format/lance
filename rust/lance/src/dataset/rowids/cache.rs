@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, Weak};
 use lance_core::cache::{CacheKey, CacheNamespace, InternalCacheKey, KeyBuilder};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
-use lance_table::format::{Fragment, ROW_ID_FIELD_ID, RowIdMeta};
+use lance_core::utils::tokio::spawn_cpu;
+use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
 use lance_table::io::deletion::read_deletion_file;
+use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
 use crate::session::index_caches::RowIdFragmentDeletionKey;
@@ -261,6 +263,48 @@ fn write_base_identity(
     } else {
         builder.write_str(&dataset.table_state.uri);
         builder.write_u64(1);
+    }
+    Ok(())
+}
+
+/// Validate that an external deletion file's `base_id`, if present, exists in
+/// the manifest's `base_paths` without performing any I/O or hashing.
+pub(super) fn validate_deletion_base_id(dataset: &Dataset, fragment: &Fragment) -> Result<()> {
+    if let Some(file) = &fragment.deletion_file
+        && file.inline.is_none()
+        && let Some(base_id) = file.base_id
+        && !dataset.manifest.base_paths.contains_key(&base_id)
+    {
+        return Err(Error::invalid_input(format!(
+            "row id index references unknown base_id {base_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Precompute memoized BLAKE3 digests in parallel for large unhashed inline
+/// row-ID sequences so cold cache-key generation scales across CPU cores.
+pub(super) async fn precompute_inline_digests<'a>(
+    fragments: impl IntoIterator<Item = &'a Fragment>,
+    min_bytes: usize,
+) -> Result<()> {
+    let unhashed: Vec<InlineRowIds> = fragments
+        .into_iter()
+        .filter_map(|fragment| match &fragment.row_id_meta {
+            Some(RowIdMeta::Inline(inline)) if inline.len() > min_bytes && !inline.has_digest() => {
+                Some(inline.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if unhashed.len() >= 2 {
+        spawn_cpu(move || {
+            unhashed.into_par_iter().for_each(|inline| {
+                let _ = inline.digest();
+            });
+            Ok::<_, Error>(())
+        })
+        .await?;
     }
     Ok(())
 }

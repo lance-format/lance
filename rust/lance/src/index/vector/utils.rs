@@ -48,30 +48,61 @@ fn samples_by_scan(num_rows: usize, sample_rows: usize, byte_width: usize) -> bo
         <= sample_rows.saturating_mul(DENSE_SAMPLE_SCAN_BYTES_PER_ROW)
 }
 
-/// Bound each training read to about 64 MiB of fixed-width vector values.
+/// Bound each training read to about 64 MiB of fixed-width vector values,
+/// shrinking to the constrained cgroup batch budget when `< 2 GiB`.
 /// A vector wider than the target still needs one complete row per batch.
-fn training_sample_batch_rows(byte_width: usize) -> Result<usize> {
+fn training_sample_batch_rows_for_limit(
+    byte_width: usize,
+    memory_limit: Option<u64>,
+) -> Result<usize> {
     if byte_width == 0 {
         return Err(Error::invalid_input(
             "Training vector byte width must be greater than zero, got 0".to_string(),
         ));
     }
-    Ok((TRAINING_SAMPLE_BATCH_BYTES / byte_width).max(1))
+    let batch_bytes = super::builder::constrained_vector_batch_bytes_for_limit(memory_limit)
+        .unwrap_or(TRAINING_SAMPLE_BATCH_BYTES);
+    Ok((batch_bytes / byte_width).max(1))
+}
+
+fn training_sample_batch_rows(byte_width: usize) -> Result<usize> {
+    training_sample_batch_rows_for_limit(
+        byte_width,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
 }
 
 /// Budget prefetched vector values to one output sample, separately from the
-/// output buffer itself. A sample smaller than 64 MiB reads one partial batch.
-fn training_sample_readahead(
+/// output buffer itself. Under constrained cgroups (`< 2 GiB`), keep readahead
+/// at 1 so prefetch does not stack multiple raw chunks alongside `values_buf`.
+fn training_sample_readahead_for_limit(
     sample_size: usize,
     byte_width: usize,
     io_parallelism: usize,
+    memory_limit: Option<u64>,
 ) -> Result<usize> {
     let prefetch_budget = sample_size.checked_mul(byte_width).ok_or_else(|| {
         Error::invalid_input(format!(
             "Training sample byte size overflows usize: sample_size={sample_size}, byte_width={byte_width}"
         ))
     })?;
+    if super::builder::constrained_vector_batch_bytes_for_limit(memory_limit).is_some() {
+        return Ok(1);
+    }
     Ok(io_parallelism.min((prefetch_budget / TRAINING_SAMPLE_BATCH_BYTES).max(1)))
+}
+
+fn training_sample_readahead(
+    sample_size: usize,
+    byte_width: usize,
+    io_parallelism: usize,
+) -> Result<usize> {
+    training_sample_readahead_for_limit(
+        sample_size,
+        byte_width,
+        io_parallelism,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
 }
 
 /// Sets how many consecutive rows each random draw of a FixedSizeList IVF
@@ -105,12 +136,45 @@ fn ivf_training_sample_block_rows() -> Result<usize> {
     )
 }
 
+/// Returns true when the leaf field or any enclosing parent struct along
+/// `column` is nullable in `schema`.
+pub(crate) fn field_path_is_nullable(schema: &Schema, column: &str) -> bool {
+    if let Some(field) = schema.fields.iter().find(|f| f.name == column) {
+        return field.nullable;
+    }
+    let Ok(parts) = lance_core::datatypes::parse_field_path(column) else {
+        return schema.field(column).is_none_or(|f| f.nullable);
+    };
+    let Some((root, rest)) = parts.split_first() else {
+        return true;
+    };
+    let Some(mut field) = schema.fields.iter().find(|f| f.name == *root) else {
+        return true;
+    };
+    if field.nullable {
+        return true;
+    }
+    for part in rest {
+        let Some(child) = field.children.iter().find(|c| c.name == *part) else {
+            return true;
+        };
+        if child.nullable {
+            return true;
+        }
+        field = child;
+    }
+    false
+}
+
 /// Helper function to extract a column from a RecordBatch, supporting nested field paths.
 ///
 /// This function handles:
 /// - Simple column names: "column"
 /// - Nested paths: "parent.child" or "parent.child.grandchild"
 /// - Backtick-escaped field names: "parent.`field.with.dots`"
+///
+/// Any null validity on enclosing `StructArray` parents is unioned onto the
+/// returned leaf array so rows under a null parent struct stay null.
 pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
     // Try to get the column directly first (fast path for simple columns)
     if let Some(col) = batch.column_by_name(column) {
@@ -140,7 +204,9 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result
         })?
         .clone();
 
-    // Navigate through nested struct fields
+    let mut validity: Option<arrow_buffer::NullBuffer> = None;
+
+    // Navigate through nested struct fields, propagating enclosing struct nulls
     for part in &parts[1..] {
         let struct_array = current_array
             .as_any()
@@ -152,6 +218,8 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result
                 ))
             })?;
 
+        validity = arrow_buffer::NullBuffer::union(validity.as_ref(), struct_array.nulls());
+
         current_array = struct_array
             .column_by_name(part)
             .ok_or_else(|| {
@@ -161,6 +229,40 @@ pub(crate) fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result
                 ))
             })?
             .clone();
+    }
+
+    if validity.is_some() {
+        let merged = arrow_buffer::NullBuffer::union(validity.as_ref(), current_array.nulls());
+        current_array = match current_array.data_type().clone() {
+            DataType::FixedSizeList(field, size) => {
+                let fsl = current_array.as_fixed_size_list();
+                let values = if fsl.offset() == 0 {
+                    fsl.values().clone()
+                } else {
+                    fsl.values()
+                        .slice(fsl.offset() * size as usize, fsl.len() * size as usize)
+                };
+                Arc::new(FixedSizeListArray::try_new(field, size, values, merged)?)
+            }
+            DataType::List(field) => {
+                let list = current_array.as_list::<i32>();
+                let offsets = list.offsets().slice(list.offset(), list.len());
+                Arc::new(arrow_array::ListArray::try_new(
+                    field,
+                    offsets,
+                    list.values().clone(),
+                    merged,
+                )?)
+            }
+            _ => {
+                let owned = if current_array.offset() == 0 {
+                    current_array
+                } else {
+                    arrow::compute::concat(&[current_array.as_ref()])?
+                };
+                arrow_array::make_array(owned.to_data().into_builder().nulls(merged).build()?)
+            }
+        };
     }
 
     Ok(current_array)
@@ -303,6 +405,14 @@ pub fn get_vector_type(
     ))
 }
 
+// Multivector columns use cosine distance for training and index builds.
+pub(super) fn vector_shape_supports_metric(
+    vector_type: &DataType,
+    distance_type: DistanceType,
+) -> bool {
+    !matches!(vector_type, DataType::List(_)) || distance_type == DistanceType::Cosine
+}
+
 /// Returns the default distance type for the given vector element type.
 pub fn default_distance_type_for(element_type: &arrow_schema::DataType) -> DistanceType {
     match element_type {
@@ -436,7 +546,7 @@ async fn sample_or_scan_training_data(
 
     let num_rows = count_rows(dataset, fragment_ids).await?;
 
-    let is_nullable = vector_field.nullable;
+    let is_nullable = field_path_is_nullable(dataset.schema(), column);
 
     let sample_size_hint = match vector_field.data_type() {
         arrow::datatypes::DataType::List(_) => {
@@ -497,6 +607,20 @@ async fn sample_or_scan_training_data(
             "Sample training data: scanning all {} rows for column {}",
             num_rows, column
         );
+        if matches!(vector_field.data_type(), DataType::FixedSizeList(_, _))
+            && let Some(batch_bytes) = super::builder::constrained_vector_batch_bytes()
+        {
+            return scan_all_fsl_training_data_constrained(
+                dataset,
+                column,
+                vector_field,
+                is_nullable,
+                num_rows,
+                fragment_ids,
+                batch_bytes,
+            )
+            .await;
+        }
         let batch = scan_all_training_data(dataset, column, is_nullable, fragment_ids).await?;
         vector_column_to_fsl(&batch, column)
     }
@@ -660,6 +784,20 @@ pub(crate) async fn sample_unseen_training_data(
     .await
 }
 
+// Quantizers operate on normalized coordinates for cosine. Sampling has already
+// excluded nulls, and normalization can produce non-finite values.
+pub(super) fn prepare_quantizer_training_data(
+    data: FixedSizeListArray,
+    distance_type: DistanceType,
+) -> Result<FixedSizeListArray> {
+    let data = if distance_type == DistanceType::Cosine {
+        lance_linalg::kernels::normalize_fsl_owned(data)?
+    } else {
+        data
+    };
+    filter_finite_training_data(data)
+}
+
 /// Filter out non-finite vectors from sampled training data.
 ///
 /// This is a no-op when all rows are finite, avoiding an unnecessary copy.
@@ -780,6 +918,52 @@ async fn scan_all_training_data(
     Ok(batch)
 }
 
+/// Stream a full FixedSizeList column directly into a single flat buffer under
+/// constrained cgroups (`< 2 GiB`), avoiding `try_into_batch()` holding all
+/// source batches alongside a concatenated copy.
+async fn scan_all_fsl_training_data_constrained(
+    dataset: &Dataset,
+    column: &str,
+    vector_field: &lance_core::datatypes::Field,
+    is_nullable: bool,
+    num_rows: usize,
+    fragment_ids: Option<&[u32]>,
+    batch_bytes: usize,
+) -> Result<FixedSizeListArray> {
+    let byte_width = vector_field
+        .data_type()
+        .byte_width_opt()
+        .unwrap_or(4 * 1024);
+    let mut scanner = dataset.scan();
+    scanner.project(&[column])?;
+    if let Some(fragment_ids) = fragment_ids {
+        scanner.with_fragments(resolve_scan_fragments(dataset, fragment_ids)?);
+    }
+    if is_nullable {
+        let column_expr = lance_datafusion::logical_expr::field_path_to_expr(column)?;
+        scanner.filter_expr(column_expr.is_not_null());
+    }
+    super::builder::configure_constrained_vector_scan(&mut scanner, dataset, column, batch_bytes)?;
+    let mut stream = scanner.try_into_stream().await?;
+    let mut values_buf = MutableBuffer::with_capacity(num_rows.saturating_mul(byte_width));
+    let mut total_rows = 0usize;
+    while let Some(batch) = stream.try_next().await? {
+        let array = get_column_from_batch(&batch, column)?;
+        copy_valid_fsl_rows(
+            &mut values_buf,
+            &mut total_rows,
+            &array,
+            byte_width,
+            usize::MAX,
+        )?;
+    }
+    info!(
+        "Sample training data: retrieved {} valid rows streaming full dataset under constrained cgroup",
+        total_rows
+    );
+    fsl_values_to_array(vector_field, values_buf, total_rows)
+}
+
 /// Sample training data from the dataset.
 ///
 /// Dispatches to the most efficient strategy based on column type and nullability:
@@ -810,10 +994,12 @@ async fn sample_training_data(
     )?;
 
     if let Some(fragment_ids) = fragment_ids {
-        // `Dataset::sample` draws rows independently, so block sampling takes
-        // the index scan below even without nulls.
+        // `Dataset::sample` draws rows independently and buffers the full sample
+        // without constrained batch/readahead bounds, so block sampling and
+        // constrained FSL reads take the bounded index scan below.
         let is_fsl = matches!(vector_field.data_type(), DataType::FixedSizeList(_, _));
-        if !is_nullable && !(is_fsl && block_rows > 1) {
+        let constrained = super::builder::constrained_vector_batch_bytes().is_some();
+        if !is_nullable && !(is_fsl && (block_rows > 1 || constrained)) {
             let projection = dataset.schema().project(&[column])?;
             let batch = dataset
                 .sample(sample_size_hint, &projection, Some(fragment_ids))
@@ -1310,6 +1496,14 @@ async fn sample_fsl_by_scan(
 ) -> Result<FixedSizeListArray> {
     let mut scanner = dataset.scan();
     scanner.project(&[column])?.scan_in_order(true);
+    if let Some(batch_bytes) = super::builder::constrained_vector_batch_bytes() {
+        super::builder::configure_constrained_vector_scan(
+            &mut scanner,
+            dataset,
+            column,
+            batch_bytes,
+        )?;
+    }
     let mut stream = scanner.try_into_stream().await?;
     let mut values_buf = MutableBuffer::with_capacity(indices.len() * byte_width);
     let mut total_rows = 0;
@@ -1323,14 +1517,19 @@ async fn sample_fsl_by_scan(
             // would copy it twice, once into a fresh array per batch.
             let array = get_column_from_batch(&batch, column)?;
             let fsl = array.as_fixed_size_list();
+            let has_nulls = fsl.null_count() > 0 || fsl.values().null_count() > 0;
             let values = fsl.values().to_data();
             let elem_size = byte_width / fsl.value_length() as usize;
             let bytes = &values.buffers()[0].as_slice()[values.offset() * elem_size..];
             for &index in &remaining[..in_batch] {
-                let start = (index - batch_start) as usize * byte_width;
+                let local_row = (index - batch_start) as usize;
+                if has_nulls && !fsl_row_is_valid(fsl, local_row) {
+                    continue;
+                }
+                let start = (fsl.value_offset(local_row) as usize) * elem_size;
                 values_buf.extend_from_slice(&bytes[start..start + byte_width]);
+                total_rows += 1;
             }
-            total_rows += in_batch;
             remaining = &remaining[in_batch..];
         }
         if remaining.is_empty() {
@@ -1352,11 +1551,73 @@ async fn sample_fsl_by_scan(
     fsl_values_to_array(vector_field, values_buf, total_rows)
 }
 
+/// Returns true when row `row` of `fsl` is non-null AND every inner element of
+/// that vector is non-null.
+fn fsl_row_is_valid(fsl: &FixedSizeListArray, row: usize) -> bool {
+    if !fsl.is_valid(row) {
+        return false;
+    }
+    let values = fsl.values();
+    if values.null_count() == 0 {
+        return true;
+    }
+    let dim = fsl.value_length() as usize;
+    let start = fsl.value_offset(row) as usize;
+    (start..start + dim).all(|idx| values.is_valid(idx))
+}
+
+/// Append valid FixedSizeList rows into a flat byte buffer, filtering out both
+/// null vectors and vectors with any null inner element before dropping
+/// validity bitmaps.
+pub(crate) fn copy_valid_fsl_rows(
+    values_buf: &mut MutableBuffer,
+    num_rows: &mut usize,
+    array: &ArrayRef,
+    byte_width: usize,
+    max_rows: usize,
+) -> Result<()> {
+    if max_rows == 0 {
+        return Ok(());
+    }
+    let fsl = array.as_fixed_size_list();
+    if fsl.is_empty() {
+        return Ok(());
+    }
+    let values = fsl.values();
+    let values_data = values.to_data();
+    let elem_size = byte_width / fsl.value_length() as usize;
+    let bytes = &values_data.buffers()[0].as_slice()[values_data.offset() * elem_size..];
+
+    if fsl.null_count() == 0 && values.null_count() == 0 {
+        let take = fsl.len().min(max_rows);
+        let start = (fsl.value_offset(0) as usize) * elem_size;
+        let total_bytes = take * byte_width;
+        values_buf.extend_from_slice(&bytes[start..start + total_bytes]);
+        *num_rows += take;
+        return Ok(());
+    }
+
+    let mut appended = 0usize;
+    for row in 0..fsl.len() {
+        if appended >= max_rows {
+            break;
+        }
+        if !fsl_row_is_valid(fsl, row) {
+            continue;
+        }
+        let start = (fsl.value_offset(row) as usize) * elem_size;
+        values_buf.extend_from_slice(&bytes[start..start + byte_width]);
+        appended += 1;
+    }
+    *num_rows += appended;
+    Ok(())
+}
+
 /// Append values from a FixedSizeList array into a flat byte buffer.
 ///
-/// When `filter_nulls` is false and there are no nulls, copies raw bytes
-/// directly from the FSL values buffer (accounting for child array offset).
-/// When `filter_nulls` is true, uses Arrow's `filter` kernel to remove nulls.
+/// Always checks both outer list validity and inner element validity before
+/// dropping validity bitmaps; when both null counts are zero, copies raw bytes
+/// directly in one slice copy.
 /// At most `max_rows` rows are appended so callers can stop copying once their
 /// sample is full; otherwise one oversized source batch can grow `values_buf`
 /// far beyond the intended cap.
@@ -1365,44 +1626,10 @@ fn accumulate_fsl_values(
     num_rows: &mut usize,
     array: &ArrayRef,
     byte_width: usize,
-    filter_nulls: bool,
+    _filter_nulls: bool,
     max_rows: usize,
 ) -> Result<()> {
-    if max_rows == 0 {
-        return Ok(());
-    }
-    let needs_filter = filter_nulls && array.null_count() > 0;
-
-    if needs_filter {
-        let nulls = array.nulls().unwrap();
-        let mask = arrow_array::BooleanArray::from(nulls.inner().clone());
-        let filtered = arrow::compute::filter(array, &mask)?;
-        let fsl = filtered.as_fixed_size_list();
-        let take = fsl.len().min(max_rows);
-        if take == 0 {
-            return Ok(());
-        }
-        let values_data = fsl.values().to_data();
-        let value_bytes = &values_data.buffers()[0].as_slice()[..take * byte_width];
-        values_buf.extend_from_slice(value_bytes);
-        *num_rows += take;
-    } else {
-        // No nulls: copy raw bytes directly, accounting for child array offset.
-        let fsl = array.as_fixed_size_list();
-        let take = fsl.len().min(max_rows);
-        if take == 0 {
-            return Ok(());
-        }
-        let values = fsl.values();
-        let values_data = values.to_data();
-        let elem_size = byte_width / fsl.value_length() as usize;
-        let offset_bytes = values_data.offset() * elem_size;
-        let total_bytes = take * byte_width;
-        let buf = &values_data.buffers()[0].as_slice()[offset_bytes..offset_bytes + total_bytes];
-        values_buf.extend_from_slice(buf);
-        *num_rows += take;
-    }
-    Ok(())
+    copy_valid_fsl_rows(values_buf, num_rows, array, byte_width, max_rows)
 }
 
 /// Fallback sampling for non-FixedSizeList columns (e.g. multivector List
@@ -2772,5 +2999,166 @@ mod tests {
 
         assert_eq!(num_rows, max_rows);
         assert_eq!(buf.len(), max_rows * byte_width);
+    }
+
+    #[test]
+    fn test_training_sample_batch_and_readahead_for_limit() {
+        let byte_width = 256 * 4;
+        // Uncapped / >= 2 GiB preserves the 64 MiB default chunk & parallel readahead.
+        assert_eq!(
+            training_sample_batch_rows_for_limit(byte_width, None).unwrap(),
+            TRAINING_SAMPLE_BATCH_BYTES / byte_width
+        );
+        assert_eq!(
+            training_sample_readahead_for_limit(131_072, byte_width, 8, None).unwrap(),
+            2
+        );
+        // Constrained 384 MiB cgroup shrinks batch to limit/64 (6 MiB) and readahead to 1.
+        let limit_384m = Some(384 * 1024 * 1024);
+        assert_eq!(
+            training_sample_batch_rows_for_limit(byte_width, limit_384m).unwrap(),
+            (6 * 1024 * 1024) / byte_width
+        );
+        assert_eq!(
+            training_sample_readahead_for_limit(131_072, byte_width, 8, limit_384m).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_get_column_from_batch_merges_parent_struct_nulls() {
+        use arrow_array::StructArray;
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{Fields, Schema as ArrowSchema};
+
+        let dim = 2;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let vec_field = Arc::new(Field::new(
+            "embedding",
+            DataType::FixedSizeList(item_field.clone(), dim),
+            false,
+        ));
+        // 4 rows, all finite child values; row 1 has a null parent struct.
+        let values = Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let child =
+            Arc::new(FixedSizeListArray::try_new(item_field, dim, Arc::new(values), None).unwrap());
+        let parent_nulls = NullBuffer::from(vec![true, false, true, true]);
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![vec_field.clone()]),
+            vec![child as ArrayRef],
+            Some(parent_nulls),
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "data",
+            struct_arr.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(struct_arr)]).unwrap();
+
+        let extracted = get_column_from_batch(&batch, "data.embedding").unwrap();
+        assert_eq!(extracted.len(), 4);
+        assert!(extracted.is_valid(0));
+        assert!(extracted.is_null(1));
+        assert!(extracted.is_valid(2));
+        assert!(extracted.is_valid(3));
+
+        // Sliced batch preserves parent validity alignment.
+        let sliced = batch.slice(1, 3);
+        let extracted_sliced = get_column_from_batch(&sliced, "data.embedding").unwrap();
+        assert_eq!(extracted_sliced.len(), 3);
+        assert!(extracted_sliced.is_null(0));
+        assert!(extracted_sliced.is_valid(1));
+        assert!(extracted_sliced.is_valid(2));
+    }
+
+    #[tokio::test]
+    async fn test_sample_fsl_by_scan_excludes_parent_and_element_nulls() {
+        use arrow_array::{RecordBatchIterator, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{Fields, Schema as ArrowSchema};
+
+        let dim = 2i32;
+        let byte_width = (dim as usize) * std::mem::size_of::<f32>();
+
+        // Case A: Non-null FSL with nullable child element where row 1 has a null component.
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let values_with_null = Float32Array::from(vec![
+            Some(10.0),
+            Some(11.0), // row 0 valid
+            Some(20.0),
+            None, // row 1 inner null -> must be excluded
+            Some(30.0),
+            Some(31.0), // row 2 valid
+            Some(40.0),
+            Some(41.0), // row 3 valid
+        ]);
+        let fsl =
+            FixedSizeListArray::try_new(item_field.clone(), dim, Arc::new(values_with_null), None)
+                .unwrap();
+        let schema_a = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            fsl.data_type().clone(),
+            false,
+        )]));
+        let batch_a = RecordBatch::try_new(schema_a.clone(), vec![Arc::new(fsl)]).unwrap();
+        let ds_a = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch_a)], schema_a),
+            "memory://sample_fsl_by_scan_elem_null",
+            None,
+        )
+        .await
+        .unwrap();
+        let field_a = ds_a.schema().field("vec").unwrap();
+        let sampled_a = sample_fsl_by_scan(&ds_a, "vec", &[0, 1, 2, 3], byte_width, field_a)
+            .await
+            .unwrap();
+        assert_eq!(sampled_a.len(), 3);
+        let flat_a = sampled_a.values().as_primitive::<Float32Type>().values();
+        assert_eq!(flat_a, &[10.0, 11.0, 30.0, 31.0, 40.0, 41.0]);
+
+        // Case B: Nullable parent struct with finite child values where row 1 parent is null.
+        let vec_field = Arc::new(Field::new(
+            "embedding",
+            DataType::FixedSizeList(item_field.clone(), dim),
+            false,
+        ));
+        let finite_child = FixedSizeListArray::try_new(
+            item_field,
+            dim,
+            Arc::new(Float32Array::from(vec![
+                1.0, 2.0, 99.0, 99.0, 5.0, 6.0, 7.0, 8.0,
+            ])),
+            None,
+        )
+        .unwrap();
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![vec_field]),
+            vec![Arc::new(finite_child) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        )
+        .unwrap();
+        let schema_b = Arc::new(ArrowSchema::new(vec![Field::new(
+            "data",
+            struct_arr.data_type().clone(),
+            true,
+        )]));
+        let batch_b = RecordBatch::try_new(schema_b.clone(), vec![Arc::new(struct_arr)]).unwrap();
+        let ds_b = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch_b)], schema_b),
+            "memory://sample_fsl_by_scan_parent_null",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(field_path_is_nullable(ds_b.schema(), "data.embedding"));
+        let field_b = ds_b.schema().field("data.embedding").unwrap();
+        let sampled_b =
+            sample_fsl_by_scan(&ds_b, "data.embedding", &[0, 1, 2, 3], byte_width, field_b)
+                .await
+                .unwrap();
+        assert_eq!(sampled_b.len(), 3);
+        let flat_b = sampled_b.values().as_primitive::<Float32Type>().values();
+        assert_eq!(flat_b, &[1.0, 2.0, 5.0, 6.0, 7.0, 8.0]);
     }
 }

@@ -18,7 +18,7 @@ use std::{
 use arrow_array::{Array, ArrayRef, cast::AsArray, types::UInt8Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{TryStreamExt, future::join_all};
 use lance_arrow::FieldExt;
 use lance_core::{
     Error, Result,
@@ -746,6 +746,10 @@ fn check_compatibility(
     Ok(None)
 }
 
+/// Bound the number of open payload reads and their retained file bytes per concat.
+const MAX_CONCURRENT_PART_READS: usize = 8;
+const MAX_PART_READ_AHEAD_BYTES: usize = 128 * 1024 * 1024;
+
 struct PageBufferReader<'a> {
     scheduler: &'a FileScheduler,
     prefetched: Option<VecDeque<Bytes>>,
@@ -1019,40 +1023,57 @@ where
             .take(column_count)
             .collect::<Vec<Vec<PageInfo>>>();
         let mut row_offset = 0u64;
+        let read_batch_bytes = options.read_batch_bytes as u64;
+        let parts_per_read = (MAX_PART_READ_AHEAD_BYTES / options.read_batch_bytes)
+            .clamp(1, MAX_CONCURRENT_PART_READS);
+        for (group_index, inputs) in prepared.chunks(parts_per_read).enumerate() {
+            // Release the scheduler reservations for this group before copying.
+            // A large input can then stream page batches without waiting on
+            // unconsumed prefetch responses from a different input.
+            let readers = join_all(
+                inputs
+                    .iter()
+                    .map(|input| PageBufferReader::new(input, read_batch_bytes)),
+            )
+            .await;
+            for (index, (prepared_input, reader)) in inputs.iter().zip(readers).enumerate() {
+                let input_index = group_index * parts_per_read + index;
+                let mut reader = reader?;
+                for (column_index, column) in
+                    prepared_input.metadata.column_infos.iter().enumerate()
+                {
+                    let has_existing_pages = !output_pages[column_index].is_empty();
+                    versions::copy_external_metadata_column(
+                        target.version,
+                        target.schema.as_ref(),
+                        column_index,
+                        has_existing_pages,
+                        || async {
+                            let pages = copy_page_buffers(
+                                &mut writer,
+                                &mut reader,
+                                &column.page_infos,
+                                read_batch_bytes,
+                                input_index,
+                                column_index,
+                                row_offset,
+                            )
+                            .await?;
+                            output_pages[column_index].extend(pages);
 
-        for (input_index, prepared_input) in prepared.iter().enumerate() {
-            let mut reader =
-                PageBufferReader::new(prepared_input, options.read_batch_bytes as u64).await?;
-            for (column_index, column) in prepared_input.metadata.column_infos.iter().enumerate() {
-                let has_existing_pages = !output_pages[column_index].is_empty();
-                versions::copy_external_metadata_column(
-                    target.version,
-                    target.schema.as_ref(),
-                    column_index,
-                    has_existing_pages,
-                    || async {
-                        let pages = copy_page_buffers(
-                            &mut writer,
-                            &mut reader,
-                            &column.page_infos,
-                            options.read_batch_bytes as u64,
-                            input_index,
-                            column_index,
-                            row_offset,
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                }
+                row_offset = row_offset
+                    .checked_add(prepared_input.metadata.num_rows)
+                    .ok_or_else(|| {
+                        Error::invalid_input_source(
+                            "concat_files physical row offset overflows".into(),
                         )
-                        .await?;
-                        output_pages[column_index].extend(pages);
-
-                        Ok(())
-                    },
-                )
-                .await?;
+                    })?;
             }
-            row_offset = row_offset
-                .checked_add(prepared_input.metadata.num_rows)
-                .ok_or_else(|| {
-                    Error::invalid_input_source("concat_files physical row offset overflows".into())
-                })?;
         }
 
         let mut columns = Vec::with_capacity(column_count);
@@ -1247,15 +1268,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arrow_array::RecordBatch;
-    use lance_core::utils::tempfile::TempObjFile;
+    use futures::future::{BoxFuture, ready};
+    use lance_core::{deepsize::DeepSizeOf, utils::tempfile::TempObjFile};
     use lance_encoding::encoder::{EncodingOptions, encode_batch};
     use lance_io::{
         object_store::{ObjectStore, ObjectStoreParams},
         scheduler::{ScanScheduler, SchedulerConfig},
-        traits::Writer,
+        traits::{Reader, Writer},
         utils::CachedFileSize,
     };
-    use tokio::io::AsyncWriteExt;
+    use object_store::{ObjectStoreExt, path::Path};
+    use tokio::{io::AsyncWriteExt, sync::Notify};
 
     use super::*;
 
@@ -1786,6 +1809,131 @@ mod tests {
                 .to_string()
                 .contains("descriptor reports 2 physical rows")
         );
+    }
+
+    #[derive(Debug)]
+    struct OrderedTestReader {
+        path: Path,
+        bytes: Bytes,
+        later_read_started: Arc<Notify>,
+        is_first: bool,
+    }
+
+    impl DeepSizeOf for OrderedTestReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+
+    impl Reader for OrderedTestReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn io_parallelism(&self) -> usize {
+            2
+        }
+
+        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            Box::pin(ready(Ok(self.bytes.len())))
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            let bytes = self.bytes.slice(range);
+            let later_read_started = self.later_read_started.clone();
+            let is_first = self.is_first;
+            Box::pin(async move {
+                if is_first {
+                    later_read_started.notified().await;
+                } else {
+                    later_read_started.notify_one();
+                }
+                Ok(bytes)
+            })
+        }
+
+        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            Box::pin(ready(Ok(self.bytes.clone())))
+        }
+    }
+
+    #[tokio::test]
+    async fn data_file_parts_overlap_payload_reads_and_keep_input_order() {
+        let store = Arc::new(ObjectStore::memory().with_io_parallelism(2).unwrap());
+        let first_path = Path::from("first.lance");
+        let second_path = Path::from("second.lance");
+        let output_path = Path::from("output.lance");
+        let version = ConcreteFileVersion::V2_2;
+        let schema = write_file(&store, &first_path, version, &[1, 3, 5]).await;
+        write_file(&store, &second_path, version, &[2, 4, 6]).await;
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
+        let later_read_started = Arc::new(Notify::new());
+        let mut parts = Vec::new();
+        for (is_first, path) in [(true, first_path), (false, second_path)] {
+            let mut part = DataFilePart::open(input(store.clone(), &path, 3).await, None, None)
+                .await
+                .unwrap();
+            let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            let reader = Arc::new(OrderedTestReader {
+                path,
+                bytes,
+                later_read_started: later_read_started.clone(),
+                is_first,
+            });
+            part.input = EncodedFileInput::new(scheduler.open_reader(reader));
+            parts.push(part);
+        }
+
+        // The first payload cannot finish until the second starts. The timeout
+        // keeps a regression to serial reads from hanging the test.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            concat_data_file_parts(
+                &FileConcatTarget::new(version, schema),
+                &parts,
+                || store.create(&output_path),
+                FileConcatOptions::default(),
+            ),
+        )
+        .await
+        .expect("second part's payload read did not start")
+        .unwrap();
+        assert!(matches!(
+            result,
+            FileConcatResult::Written(FileConcatOutput { num_rows: 6, .. })
+        ));
+        let output = input(store, &output_path, 6).await;
+        let reader = FileReader::try_open(
+            output.scheduler(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let batches = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                6,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let expected = arrow_array::record_batch!(("value", Int32, [1, 3, 5, 2, 4, 6])).unwrap();
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

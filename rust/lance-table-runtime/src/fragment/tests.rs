@@ -198,6 +198,56 @@ async fn read_ranges_validates_before_counting_rows(
 }
 
 #[tokio::test]
+async fn zero_batch_size_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::local();
+    let base = Path::from_filesystem_path(dir.path()).unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
+    let mut manifest = Manifest::new(
+        Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
+        Arc::new(vec![Fragment {
+            files: vec![file],
+            physical_rows: Some(4),
+            ..Fragment::new(0)
+        }]),
+        DataStorageFormat::new(FILE_VERSION),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+    let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+    let fragment = table.get_fragment(0).unwrap();
+
+    // The empty projection exercises the system-columns-only path, which
+    // advances over rows with `step_by(batch_size)`.
+    for system_columns_only in [false, true] {
+        let projection = if system_columns_only {
+            Schema::default()
+        } else {
+            table.schema().clone()
+        };
+        let reader = fragment
+            .open(
+                &projection,
+                FragReadConfig::default().with_row_address(true),
+            )
+            .await
+            .unwrap();
+        let errors = [
+            reader.read_all(0).await.err(),
+            reader.read_range(0..1, 0).await.err(),
+            reader.take_range(0..1, 0).await.err(),
+            reader.read_ranges(Arc::from([0u64..1]), 0).await.err(),
+        ];
+        for error in errors {
+            let error = error.expect("zero batch size must be rejected");
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("batch_size"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
@@ -430,11 +480,13 @@ mod open_cache {
 
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
+    use lance_io::scheduler::IoStats;
     use lance_table::format::DataFile;
     use rstest::rstest;
 
     use super::super::FileFragment;
     use super::super::open_cache::FileOpenState;
+    use crate::FragReadConfig;
     use crate::fragment::FragmentOpenCache;
     use crate::test_util::test_commit_table;
 
@@ -636,5 +688,57 @@ mod open_cache {
             .file_open_state(&data_file, Some(projection.as_ref()), config)
             .unwrap();
         assert_eq!(cache.num_entries(), 0);
+    }
+
+    #[rstest]
+    #[case::range(false)]
+    #[case::priority_take(true)]
+    #[tokio::test]
+    async fn test_open_with_io_stats_and_shared_reader_isolate_concurrent_reads(
+        #[case] priority_take: bool,
+    ) {
+        let (table, fragment, _) = first_file(1).await;
+        let projection = table.schema().clone();
+        let open_stats = IoStats::new();
+        let shared = fragment
+            .open_with_io_stats(
+                &projection,
+                FragReadConfig::default(),
+                Some(open_stats.recorder()),
+            )
+            .await
+            .unwrap();
+        let open_snap = open_stats.snapshot();
+        assert!(open_snap.bytes_read > 0);
+
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder());
+        let reader_b = shared.with_io_stats(stats_b.recorder());
+        assert_eq!(stats_a.snapshot().iops, 0);
+        assert_eq!(stats_b.snapshot().iops, 0);
+
+        let (batch_a, batch_b) = if priority_take {
+            tokio::join!(
+                reader_a.take_as_batch(&[0, 1, 2], Some(1)),
+                reader_b.take_as_batch(&[3, 4, 5, 6, 7, 8, 9], Some(2)),
+            )
+        } else {
+            tokio::join!(
+                reader_a.read_range_as_batch(0..3),
+                reader_b.read_range_as_batch(3..10),
+            )
+        };
+        assert_eq!(batch_a.unwrap().num_rows(), 3);
+        assert_eq!(batch_b.unwrap().num_rows(), 7);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reads through rebound clones must not leak back into `open_stats`.
+        let open_after = open_stats.snapshot();
+        assert_eq!(open_after.bytes_read, open_snap.bytes_read);
+        assert_eq!(open_after.iops, open_snap.iops);
     }
 }

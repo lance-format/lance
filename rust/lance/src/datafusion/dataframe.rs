@@ -7,19 +7,20 @@ use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, streaming::StreamingTable},
+    common::tree_node::TreeNode,
     dataframe::DataFrame,
     datasource::TableProvider,
-    error::DataFusionError,
     execution::{TaskContext, context::SessionContext},
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
 use lance_arrow::SchemaExt;
-use lance_core::datatypes::Projection;
+use lance_core::datatypes::{Field, Projection};
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
 use crate::dataset::scanner::Scanner;
+use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -42,6 +43,7 @@ pub struct LanceTableProvider {
     row_addr_idx: Option<usize>,
     row_created_at_idx: Option<usize>,
     ordered: bool,
+    has_blob_v2: bool,
     blob_handling: Option<lance_core::datatypes::BlobHandling>,
     batch_size: Option<usize>,
     batch_size_bytes: Option<u64>,
@@ -58,7 +60,27 @@ impl LanceTableProvider {
         with_row_addr: bool,
         ordered: bool,
     ) -> Self {
-        let mut full_schema = Schema::from(dataset.schema());
+        // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
+        // against this schema before it asks the scanner for its physical plan.
+        fn prepare_sql_field(field: &mut Field) -> bool {
+            if field.is_blob_v2() {
+                let annotations = field.metadata.clone();
+                field.unload();
+                field.metadata.extend(annotations);
+                return true;
+            }
+            let mut has_blob = false;
+            for child in &mut field.children {
+                has_blob |= prepare_sql_field(child);
+            }
+            has_blob
+        }
+        let mut scan_schema = dataset.schema().clone();
+        let mut has_blob_v2 = false;
+        for field in &mut scan_schema.fields {
+            has_blob_v2 |= prepare_sql_field(field);
+        }
+        let mut full_schema = Schema::from(&scan_schema);
         let mut row_id_idx = None;
         let mut row_addr_idx = None;
         if with_row_id {
@@ -76,10 +98,32 @@ impl LanceTableProvider {
             row_addr_idx,
             row_created_at_idx: None,
             ordered,
+            has_blob_v2,
             blob_handling: None,
             batch_size: None,
             batch_size_bytes: None,
         }
+    }
+
+    /// Use Arrow-compatible descriptor annotations when exposing this provider to
+    /// an external engine. The descriptor cannot be imported as a logical Blob
+    /// extension array because it has a different storage type.
+    ///
+    /// ```
+    /// # use lance::{Dataset, datafusion::LanceTableProvider};
+    /// # use std::sync::Arc;
+    /// # fn provider(dataset: Arc<Dataset>) -> LanceTableProvider {
+    /// LanceTableProvider::new(dataset, false, false).with_arrow_output()
+    /// # }
+    /// ```
+    pub fn with_arrow_output(mut self) -> Self {
+        if let Some(fields) = arrow_descriptor_fields(self.full_schema.fields()) {
+            self.full_schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                self.full_schema.metadata().clone(),
+            ));
+        }
+        self
     }
 
     /// Overrides how blob columns are read during [`TableProvider::scan`].
@@ -215,22 +259,33 @@ impl TableProvider for LanceTableProvider {
         scan.limit(limit.map(|l| l as i64), None)?;
         scan.scan_in_order(self.ordered);
 
-        scan.create_plan_with_session(state)
-            .await
-            .map_err(DataFusionError::from)
+        let plan = scan.create_plan_with_session(state).await?;
+        if self.blob_handling.is_none() && self.has_blob_v2 {
+            with_field_metadata(plan, &self.full_schema)
+        } else {
+            Ok(plan)
+        }
     }
 
-    // Since we are using datafusion itself to apply the filters it should
-    // be safe to assume that we can exactly apply any of the given pushdown
-    // filters.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
+        filters
             .iter()
-            .map(|_| TableProviderFilterPushDown::Exact)
-            .collect())
+            .map(|filter| {
+                // A pushed predicate sees the scanner's field metadata before the
+                // provider restores the annotations exposed to SQL.
+                let uses_field_metadata = filter.exists(|expr| {
+                    Ok(matches!(expr, Expr::ScalarFunction(func) if func.name() == "arrow_metadata"))
+                })?;
+                Ok(if uses_field_metadata {
+                    TableProviderFilterPushDown::Unsupported
+                } else {
+                    TableProviderFilterPushDown::Exact
+                })
+            })
+            .collect()
     }
 }
 

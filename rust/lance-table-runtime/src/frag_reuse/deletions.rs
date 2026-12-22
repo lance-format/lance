@@ -110,20 +110,7 @@ pub(super) async fn validate_folded_deletions(
         }
         Some(Mapping::StablePartition(reference)) => {
             // Open the row map exactly as the reader does (base-aware).
-            let base = match reference.base_id {
-                None => dataset.state.base.clone(),
-                Some(id) => dataset
-                    .manifest
-                    .base_paths
-                    .get(&id)
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "mapping {} references missing base {id}",
-                            reference.map_id
-                        ))
-                    })?
-                    .extract_path(dataset.state.session.store_registry())?,
-            };
+            let base = dataset.view().blob_base_path(reference.base_id)?;
             let directory = base.join(FRAG_REUSE_DIR).join(reference.map_id.as_str());
             let store = dataset.object_store(reference.base_id).await?;
             let metadata_cache = dataset.state.metadata_cache.file_metadata_cache(&directory);

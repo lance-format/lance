@@ -64,6 +64,17 @@ pub trait Writer: AsyncWrite + Unpin + Send {
     /// Flush all buffered data and finalize the write, returning metadata about
     /// the written object.
     async fn shutdown(&mut self) -> Result<WriteResult>;
+
+    /// Whether callers should flush the writer after each batch to surface
+    /// asynchronous upload errors promptly.
+    ///
+    /// Cloud multipart writers return `true` so failed background uploads are
+    /// attributed to the batch that triggered them. Local buffered writers
+    /// return `false` to avoid forcing a blocking `write(2)` syscall on every
+    /// batch before [`Self::shutdown`].
+    fn needs_batch_flush(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]
@@ -74,6 +85,10 @@ impl Writer for Box<dyn Writer> {
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
         self.as_mut().shutdown().await
+    }
+
+    fn needs_batch_flush(&self) -> bool {
+        self.as_ref().needs_batch_flush()
     }
 }
 
@@ -283,6 +298,39 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
             Ok(range) => self.get_range(range),
             Err(error) => futures::future::ready(Err(error)).boxed(),
         }
+    }
+
+    /// Attempt to read a half-open byte range synchronously without entering
+    /// the async I/O scheduler or blocking thread pool.
+    ///
+    /// Returns `Some(result)` when the bytes can be served immediately (for
+    /// example from an in-memory store or a Linux page-cache hit via
+    /// `preadv2(RWF_NOWAIT)`), and `None` when the caller should fall back to
+    /// asynchronous I/O.
+    fn try_get_range_sync(&self, _range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        None
+    }
+
+    /// Async fallback for [`Self::get_range_u64`] after the caller already
+    /// probed [`Self::try_get_range_sync`] for `range` and observed `None`.
+    ///
+    /// Readers whose [`Self::get_range_u64`] starts with a synchronous cache
+    /// probe can override this to skip repeating that probe on a miss.
+    fn get_range_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64(range)
+    }
+
+    /// Async fallback for [`Self::get_range_with_stats_u64`] after the caller
+    /// already probed [`Self::try_get_range_sync`] for `range` and observed `None`.
+    fn get_range_with_stats_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_with_stats_u64(range, stats)
     }
 
     /// Read a file range while reporting transport attempts to the supplied recorder.

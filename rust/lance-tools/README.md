@@ -25,8 +25,22 @@ cargo build -p lance-tools --features aws
 ```
 
 The `azure`, `gcp`, and `tos` features enable the corresponding providers.
-All dataset commands accept `--storage-options` as a JSON object of string
-values and `-s` / `--source` as the dataset URI or local directory.
+All dataset commands accept `-s` / `--source` as the dataset URI or local directory,
+and `--storage-options` as a JSON object of string values for its own storage.
+
+Use `--base-storage-options` to authorize reads from registered storage bases
+outside the dataset, such as the source of a shallow clone. The argument maps
+base URI prefixes to JSON objects with string values. Each object configures its
+base independently of `--storage-options`. An empty object for a prefix uses
+that base's default storage options. Reads from external bases require a matching
+grant.
+
+To verify a local shallow clone, grant reads under the source directory.
+
+```shell
+lance-tools dataset verify-data-files -s /path/to/clone.lance --deep --fail \
+  --base-storage-options '{"/path/to/source.lance":{}}'
+```
 
 Check every data file referenced by the latest manifest:
 

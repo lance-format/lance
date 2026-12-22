@@ -194,6 +194,9 @@ pub(super) async fn replay_memtable_from_wal(
 
                     // Re-label to the current storage schema; entries written
                     // before deletes existed also need `_tombstone = false`.
+                    if entry.target.is_some() {
+                        active.record_replayed_target(position, entry.batches[0].schema());
+                    }
                     let storage_schema = active.schema().clone();
                     let batches = entry
                         .batches
@@ -202,9 +205,7 @@ pub(super) async fn replay_memtable_from_wal(
                         .collect::<Result<Vec<_>>>()?;
                     // Reconstruct the target's allocator state from the
                     // prepared descriptors persisted in the WAL. Reservations
-                    // are idempotent across rows and batches that share a pack,
-                    // while the allocator skips every recovered ID for new
-                    // sidecars written by this successor.
+                    // are idempotent across rows and batches that share a pack.
                     if active.target().is_some() {
                         let allocator = active.blob_id_allocator();
                         for batch in &batches {

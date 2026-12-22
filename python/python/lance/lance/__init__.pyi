@@ -586,6 +586,7 @@ class _Dataset:
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
+        fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -597,9 +598,11 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
@@ -686,6 +689,7 @@ class _Dataset:
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
     def restore(self): ...
+    def restore_from(self, expected_latest_version: int) -> None: ...
     def cleanup_old_versions(
         self,
         older_than_micros: Optional[int] = None,
@@ -810,6 +814,8 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
+        *,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -822,6 +828,7 @@ class _Dataset:
         detached: Optional[bool] = None,
         max_retries: Optional[int] = None,
         commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
@@ -932,6 +939,7 @@ class _Scanner:
     def explain_plan(self, verbose: bool) -> str: ...
     def analyze_plan(self, count_rows: bool = False) -> str: ...
     def count_rows(self) -> int: ...
+    def without_pagination_and_ordering(self) -> _Scanner: ...
     def take_sorted_positions(
         self, positions: list[int]
     ) -> tuple[list[pa.RecordBatch], int]: ...
@@ -1282,9 +1290,15 @@ class ScanStatistics:
     not resident and had to be materialised, typically from storage). See
     the sibling ``index_cache_hits`` for the paired counter and the list of
     instrumented boundaries."""
-    all_counts: Dict[
-        str, int
-    ]  # Additional metrics for debugging purposes. Subject to change.
+    all_counts: Dict[str, int]
+    """Additional counters for debugging. Keys are subject to change.
+
+    ``scalar_index_evaluations`` counts the scalar index searches the scan
+    started, including those served from the index cache, which
+    ``indices_loaded`` does not count. It counts searches, not indices or
+    predicates: ``a = 1 OR a = 2`` searches one index twice, and a predicate
+    that an ``AND`` short-circuit skips counts nothing. A scan that searched
+    no scalar index omits the key."""
     all_times: Dict[str, int]
     """Additional debugging timings in nanoseconds. Keys are subject to change.
 

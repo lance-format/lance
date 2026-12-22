@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 //! High-performance [Apache Arrow](https://docs.rs/arrow/latest/arrow/) native Linear Algebra algorithms.
 
 #![deny(clippy::unused_async)]
-#![cfg_attr(target_arch = "loongarch64", feature(stdarch_loongarch))]
 
 use arrow_schema::ArrowError;
 

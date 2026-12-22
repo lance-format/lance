@@ -873,6 +873,8 @@ impl DistCalculator for SQDistCalculator<'_> {
             let dim = chunk.dim();
             let base_ptr = chunk.sq_code_slice(id - offset).as_ptr();
 
+            // SAFETY: sq_code_slice returns dim readable bytes; each offset is
+            // below dim, and x86_64 provides the SSE prefetch instruction.
             unsafe {
                 // Loop over the sq_code to prefetch each cache line
                 for offset in (0..dim).step_by(CACHE_LINE_SIZE) {

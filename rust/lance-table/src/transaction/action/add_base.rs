@@ -3,9 +3,9 @@
 
 //! Mint a new base path.
 
-use super::apply::ApplyState;
+use super::Footprint;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
-use super::{Coordinate, Footprint};
 use crate::format::{BasePath, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -13,14 +13,29 @@ use lance_core::{Error, Result};
 /// Mint a new base path.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct AddBase {
-    /// Token standing in for the base id until it is allocated at apply.
-    pub local: u32,
-    /// The base path. Its `id` is ignored and stamped in at apply.
-    pub base: BasePath,
+    local: u32,
+    base: BasePath,
 }
 
 impl AddBase {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    /// Mint `base` under the token `local`, which stands in for the base id
+    /// until it is allocated at apply. The base's `id` is ignored and stamped
+    /// in at apply.
+    pub fn new(local: u32, base: BasePath) -> Self {
+        Self { local, base }
+    }
+
+    /// The token later actions name the base by.
+    pub fn local(&self) -> u32 {
+        self.local
+    }
+
+    /// The base path, with its `id` not yet stamped.
+    pub fn base(&self) -> &BasePath {
+        &self.base
+    }
+
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let id = state.mint_base(self.local)?;
 
         // Two separate uniqueness rules, reported separately: a caller that
@@ -29,7 +44,7 @@ impl AddBase {
             // Only a name that is actually set: the name is an optional alias,
             // and the format puts no uniqueness rule on its absence.
             if let Some(conflicting) = state.bases().find(|base| base.name.as_ref() == Some(name)) {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "a base path named {:?} already exists (id {}, at '{}'); base names are \
                      unique within a dataset",
                     name, conflicting.id, conflicting.path
@@ -37,7 +52,7 @@ impl AddBase {
             }
         }
         if let Some(conflicting) = state.bases().find(|base| base.path == self.base.path) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "a base path at '{}' already exists (id {}, named {:?}); base locations \
                  are unique within a dataset",
                 self.base.path, conflicting.id, conflicting.name
@@ -55,14 +70,9 @@ impl AddBase {
         false
     }
 
-    /// The base id is minted, but the name and location are not: both must be
-    /// unique, so two operations claiming either collide. An unset name claims
-    /// nothing -- it is an optional alias, not a name to share.
+    /// The base id is minted, but the name and location are not.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        if let Some(name) = &self.base.name {
-            footprint.write(Coordinate::BaseName(name.clone()));
-        }
-        footprint.write(Coordinate::BaseLocation(self.base.path.clone()));
+        footprint.add_base(&self.base);
     }
 }
 
@@ -79,10 +89,10 @@ impl TryFrom<pb_actions::AddBase> for AddBase {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddBase) -> Result<Self> {
-        Ok(Self {
-            local: message.local,
-            base: BasePath::from(required(message.base, "AddBase.base")?),
-        })
+        Ok(Self::new(
+            message.local,
+            BasePath::from(required(message.base, "AddBase.base")?),
+        ))
     }
 }
 
@@ -97,10 +107,10 @@ mod tests {
         let manifest = unbacked_manifest();
         let next = apply(
             &manifest,
-            vec![Action::AddBase(AddBase {
-                local: 0,
-                base: BasePath::new(0, "s3://bucket/a".into(), Some("a".into()), false),
-            })],
+            vec![Action::AddBase(AddBase::new(
+                0,
+                BasePath::new(0, "s3://bucket/a".into(), Some("a".into()), false),
+            ))],
         )
         .unwrap();
         assert_eq!(next.base_paths.len(), 1);
@@ -109,10 +119,10 @@ mod tests {
         // A fresh name, but the location is taken.
         let error = apply(
             &next,
-            vec![Action::AddBase(AddBase {
-                local: 0,
-                base: BasePath::new(0, "s3://bucket/a".into(), Some("other".into()), false),
-            })],
+            vec![Action::AddBase(AddBase::new(
+                0,
+                BasePath::new(0, "s3://bucket/a".into(), Some("other".into()), false),
+            ))],
         )
         .unwrap_err();
         assert!(
@@ -132,14 +142,14 @@ mod tests {
         let next = apply(
             &manifest,
             vec![
-                Action::AddBase(AddBase {
-                    local: 0,
-                    base: BasePath::new(0, "s3://bucket/a".into(), None, false),
-                }),
-                Action::AddBase(AddBase {
-                    local: 1,
-                    base: BasePath::new(0, "s3://bucket/b".into(), None, false),
-                }),
+                Action::AddBase(AddBase::new(
+                    0,
+                    BasePath::new(0, "s3://bucket/a".into(), None, false),
+                )),
+                Action::AddBase(AddBase::new(
+                    1,
+                    BasePath::new(0, "s3://bucket/b".into(), None, false),
+                )),
             ],
         )
         .unwrap();
@@ -155,14 +165,14 @@ mod tests {
         let error = apply(
             &manifest,
             vec![
-                Action::AddBase(AddBase {
-                    local: 0,
-                    base: BasePath::new(0, "s3://bucket/a".into(), Some("a".into()), false),
-                }),
-                Action::AddBase(AddBase {
-                    local: 1,
-                    base: BasePath::new(0, "s3://bucket/b".into(), Some("a".into()), false),
-                }),
+                Action::AddBase(AddBase::new(
+                    0,
+                    BasePath::new(0, "s3://bucket/a".into(), Some("a".into()), false),
+                )),
+                Action::AddBase(AddBase::new(
+                    1,
+                    BasePath::new(0, "s3://bucket/b".into(), Some("a".into()), false),
+                )),
             ],
         )
         .unwrap_err();

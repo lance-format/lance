@@ -34,8 +34,8 @@ use crate::format::pbfile;
 use crate::format::pbfile::DirectEncoding;
 use crate::writer::structural::{drain_pending_encodes, unusable_writer_error};
 use crate::writer::{
-    ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteSummary, FileWriterOptions,
-    PAGE_BUFFER_ALIGNMENT,
+    ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteResult, FileWriteSummary,
+    FileWriterOptions, PAGE_BUFFER_ALIGNMENT,
 };
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
@@ -900,6 +900,10 @@ impl Writer {
     ///
     /// Returns a summary of the completed file write.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    pub(crate) async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         // 1. flush any remaining data and write out those pages
         self.flush_pending().await?;
         let mut external_buffers =
@@ -924,6 +928,10 @@ impl Writer {
 
         // 3. write global buffers (we write the schema here)
         let global_buffer_offsets = self.write_global_buffers().await?;
+        let metadata_start = global_buffer_offsets
+            .first()
+            .map(|(position, _)| *position)
+            .ok_or_else(|| Error::internal("schema descriptor was not written"))?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
         // 4. write the column metadatas
@@ -957,10 +965,11 @@ impl Writer {
         // 7. close the writer
         let write_result = ObjectWriter::shutdown(self.writer.as_mut()).await?;
 
-        Ok(FileWriteSummary {
+        let summary = FileWriteSummary {
             num_rows: self.rows_written,
             size_bytes: write_result.size as u64,
-        })
+        };
+        FileWriteResult::try_new(summary, metadata_start)
     }
 
     pub async fn abort(&mut self) {

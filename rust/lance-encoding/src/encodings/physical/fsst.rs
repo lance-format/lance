@@ -214,6 +214,15 @@ impl VariablePerValueDecompressor for FsstPerValueDecompressor {
         true
     }
 
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
+    }
+
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let decompressor = get_fsst_decompressor(&self.decompressor)?;
 
@@ -312,6 +321,15 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
         self.inner_decompressor.num_buffers()
     }
 
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .decompressor
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<FsstDecompressor>())
+            + self.inner_decompressor.estimated_size_bytes()
+    }
+
     fn decoded_bytes_from_chunk(
         &self,
         chunk_buffers: &[LanceBuffer],
@@ -320,6 +338,18 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
     ) -> Option<u64> {
         self.inner_decompressor
             .decoded_bytes_from_chunk(chunk_buffers, offset_in_chunk, num_rows)?
+            .checked_mul(8)
+    }
+
+    fn decoded_bytes_from_buffer_sizes(
+        &self,
+        buffer_sizes: &[u64],
+        offset_in_chunk: u64,
+        num_rows: u64,
+    ) -> Option<u64> {
+        // FSST expands values by at most 8x; scaling offset bytes too is conservative.
+        self.inner_decompressor
+            .decoded_bytes_from_buffer_sizes(buffer_sizes, offset_in_chunk, num_rows)?
             .checked_mul(8)
     }
 
@@ -371,8 +401,53 @@ mod tests {
     use lance_core::Error;
     use lance_datagen::{ByteCount, RowCount};
 
-    use super::map_fsst_error;
-    use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
+    use super::{FsstMiniBlockDecompressor, map_fsst_error};
+    use crate::{
+        compression::MiniBlockDecompressor,
+        encodings::physical::{binary::BinaryMiniBlockDecompressor, value::ValueDecompressor},
+        format::metadata,
+        testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data},
+    };
+
+    #[rstest::rstest]
+    #[case::valid(&[64], 1, 2, Some(512))]
+    #[case::empty_selection(&[16], 1, 0, Some(128))]
+    #[case::largest_aligned_bound(&[u64::MAX / 8 - 7], 0, 1, Some(u64::MAX - 63))]
+    #[case::expansion_overflow(&[u64::MAX / 8 + 1], 0, 1, None)]
+    #[case::missing_buffer(&[], 0, 1, None)]
+    #[case::extra_buffer(&[16, 16], 0, 1, None)]
+    #[case::unaligned(&[15], 0, 1, None)]
+    #[case::missing_offsets(&[0], 0, 1, None)]
+    #[case::range_exceeds_buffer(&[16], 3, 1, None)]
+    #[case::range_overflow(&[16], u64::MAX, 1, None)]
+    fn test_fsst_miniblock_buffer_size_estimate(
+        #[case] sizes: &[u64],
+        #[case] offset: u64,
+        #[case] num_rows: u64,
+        #[case] expected: Option<u64>,
+        #[values(32, 64)] bits_per_offset: u8,
+    ) {
+        let decoder = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst::default(),
+            Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap()),
+        );
+        assert_eq!(
+            decoder.decoded_bytes_from_buffer_sizes(sizes, offset, num_rows),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_fsst_miniblock_buffer_size_estimate_requires_inner_bound() {
+        let decoder = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst::default(),
+            Box::new(ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value: 32,
+                data: None,
+            })),
+        );
+        assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 0, 1), None);
+    }
 
     #[rstest::rstest]
     #[test_log::test(tokio::test)]

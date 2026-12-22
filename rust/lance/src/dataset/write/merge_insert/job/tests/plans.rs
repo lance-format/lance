@@ -307,7 +307,7 @@ async fn test_source_stats_uses_optimized_target_projection(
     for fragment in fragments {
         fragment.physical_rows = Some(target_rows / 2);
     }
-    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)));
+    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)).unwrap());
     let source = if full_source {
         target.slice(0, 1)
     } else {

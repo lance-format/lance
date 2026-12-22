@@ -936,13 +936,30 @@ impl ScalarIndex for NGramIndex {
         &self,
         new_data: SendableRecordBatchStream,
         dest_store: &dyn IndexStore,
-        _old_data_filter: Option<super::OldIndexDataFilter>,
+        old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         let spill_files = builder.train(new_data).await?;
 
+        let reader = self.list_reader.as_ref();
+        let old_data_filter = old_data_filter.as_ref();
+        let old_postings = NGramIndexBuilder::stream_spill_reader(
+            reader.reader.clone(),
+            MAX_POSTING_LIST_BATCH_BYTES,
+        )?
+        .and_then(|mut state| async move {
+            if let Some(remapper) = reader.batch_remapper.as_deref() {
+                for bitmap in &mut state.bitmaps {
+                    *bitmap = remap_row_ids_roaring_tree_map_async(remapper, bitmap).await?;
+                }
+            }
+            Ok(state.remap_and_filter_rows(reader.frag_reuse_index.as_deref(), old_data_filter))
+        });
+        let mut writer = dest_store
+            .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
+            .await?;
         let file = builder
-            .write_index(dest_store, spill_files, Some(self.store.clone()))
+            .merge_new_data_with_postings(spill_files, Box::pin(old_postings), writer.as_mut())
             .await?;
 
         Ok(CreatedIndex {
@@ -1980,6 +1997,22 @@ impl NGramIndexBuilder {
         Ok(Box::pin(stream))
     }
 
+    async fn merge_new_data_with_postings(
+        &mut self,
+        new_data_spills: Vec<usize>,
+        old_postings: impl Stream<Item = Result<NGramIndexSpillState>> + Unpin,
+        writer: &mut dyn IndexWriter,
+    ) -> Result<IndexFile> {
+        let new_postings: Pin<Box<dyn Stream<Item = Result<NGramIndexSpillState>> + Send>> =
+            if new_data_spills.is_empty() {
+                Box::pin(stream::empty())
+            } else {
+                let new_data = self.merge_spills(new_data_spills).await?;
+                Box::pin(Self::stream_spill(self.spill_store.clone(), new_data).await?)
+            };
+        Self::merge_spill_streams(old_postings, new_postings, writer).await
+    }
+
     /// Merge the source segments' posting files with any new-data spills into a
     /// single canonical posting file in `dest_store`.
     async fn merge_indices(
@@ -2016,14 +2049,9 @@ impl NGramIndexBuilder {
                 old_data_filters[0].clone(),
             )
             .await?;
-            let new_data_stream: Pin<Box<dyn Stream<Item = Result<NGramIndexSpillState>> + Send>> =
-                if new_data_spills.is_empty() {
-                    Box::pin(stream::empty::<Result<NGramIndexSpillState>>())
-                } else {
-                    let new_data = self.merge_spills(new_data_spills).await?;
-                    Box::pin(Self::stream_spill(self.spill_store.clone(), new_data).await?)
-                };
-            return Self::merge_spill_streams(seg_stream, new_data_stream, writer.as_mut()).await;
+            return self
+                .merge_new_data_with_postings(new_data_spills, seg_stream, writer.as_mut())
+                .await;
         }
 
         let mut spills = new_data_spills;

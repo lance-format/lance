@@ -29,6 +29,7 @@ use super::schema_evolution::optimize::{
 use super::statistics::FieldStatistics;
 use super::write::GenericWriter;
 use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
+use crate::io::exec::read_budget::ScanBudget;
 use crate::io::exec::{
     AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceScanConfig, LanceStream, TakeExec,
 };
@@ -44,6 +45,7 @@ pub fn create_scan_stream(
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
     config: LanceScanConfig,
+    scan_budget: Option<ScanBudget>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
     fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
@@ -63,7 +65,14 @@ pub fn create_scan_stream(
         | ConcreteFileVersion::V2_1
         | ConcreteFileVersion::V2_2
         | ConcreteFileVersion::V2_3 => LanceStream::try_new_v2(
-            dataset, fragments, offsets, projection, config, metrics, partition,
+            dataset,
+            fragments,
+            offsets,
+            projection,
+            config,
+            scan_budget,
+            metrics,
+            partition,
         ),
     }
 }

@@ -51,6 +51,8 @@ impl TryFrom<&DataType> for JsonDataType {
             | DataType::Float16
             | DataType::Float32
             | DataType::Float64
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
             | DataType::Decimal128(_, _)
             | DataType::Decimal256(_, _)
             | DataType::Utf8
@@ -63,10 +65,26 @@ impl TryFrom<&DataType> for JsonDataType {
             | DataType::Time64(_)
             | DataType::Timestamp(_, _)
             | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::Dictionary(_, _) => {
+            | DataType::Interval(_) => {
                 let logical_type: LogicalType = dt.try_into()?;
                 (logical_type.to_string(), None)
+            }
+            DataType::Dictionary(key_type, value_type) => {
+                // Validate dictionary encode/parse constraints via LogicalType first,
+                // then preserve View value layouts that LogicalType normalizes away.
+                let logical_type: LogicalType = dt.try_into()?;
+                let type_name = match value_type.as_ref() {
+                    DataType::Utf8View => {
+                        let index_logical = LogicalType::try_from(key_type.as_ref())?;
+                        format!("dict:string_view:{index_logical}:false")
+                    }
+                    DataType::BinaryView => {
+                        let index_logical = LogicalType::try_from(key_type.as_ref())?;
+                        format!("dict:binary_view:{index_logical}:false")
+                    }
+                    _ => logical_type.to_string(),
+                };
+                (type_name, None)
             }
             DataType::List(f) => {
                 let fields = vec![JsonField::try_from(f.as_ref())?];
@@ -91,6 +109,10 @@ impl TryFrom<&DataType> for JsonDataType {
                     length: Some(*len as usize),
                 });
             }
+            // Lance table LogicalType normalizes views to `string`/`binary`, so
+            // encode them explicitly here to preserve the Arrow layout on round-trip.
+            DataType::Utf8View => ("string_view".to_string(), None),
+            DataType::BinaryView => ("binary_view".to_string(), None),
             DataType::Struct(fields) => {
                 let fields = fields
                     .iter()
@@ -129,12 +151,12 @@ impl TryFrom<&JsonDataType> for DataType {
                 || dt.starts_with("time64:")
                 || dt.starts_with("timestamp:")
                 || dt.starts_with("duration:")
-                || dt.starts_with("dict:")
                 || dt.starts_with("decimal:") =>
             {
                 let logical_type: LogicalType = dt.into();
                 (&logical_type).try_into()
             }
+            dt if dt.starts_with("dict:") => parse_dict_type(dt),
             "list" | "large_list" | "fixed_size_list" | "struct" => {
                 let fields = value
                     .fields
@@ -179,6 +201,8 @@ impl TryFrom<&JsonDataType> for DataType {
                     _ => unreachable!(),
                 }
             }
+            "string_view" => Ok(Self::Utf8View),
+            "binary_view" => Ok(Self::BinaryView),
             "fixed_size_binary" => {
                 let length = value.length.ok_or_else(|| {
                     Error::arrow(
@@ -192,6 +216,37 @@ impl TryFrom<&JsonDataType> for DataType {
             ))),
         }
     }
+}
+
+/// Parse a Lance JSON dictionary type (`dict:{value}:{index}:{ordered}`),
+/// preserving Arrow View value layouts that [`LogicalType`] normalizes to
+/// `Utf8`/`Binary`.
+fn parse_dict_type(type_name: &str) -> Result<DataType> {
+    let mut splits = type_name.split(':');
+    if let (Some("dict"), Some(value_str), Some(index_str), Some(_), None) = (
+        splits.next(),
+        splits.next(),
+        splits.next(),
+        splits.next(),
+        splits.next(),
+    ) {
+        let view_value_type = match value_str {
+            "string_view" => Some(DataType::Utf8View),
+            "binary_view" => Some(DataType::BinaryView),
+            _ => None,
+        };
+        if let Some(value_type) = view_value_type {
+            let index_type = DataType::try_from(&LogicalType::from(index_str))?;
+            return Ok(DataType::Dictionary(
+                Box::new(index_type),
+                Box::new(value_type),
+            ));
+        }
+    }
+    // Delegate all non-view and malformed dictionary strings to LogicalType so
+    // existing value types and error messages remain unchanged.
+    let logical_type: LogicalType = type_name.into();
+    (&logical_type).try_into()
 }
 
 /// The width of a fixed-size type as read from JSON. Arrow widths are `i32`,
@@ -331,6 +386,7 @@ mod test {
     use super::*;
 
     use arrow_schema::TimeUnit;
+    use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
     use serde_json::{Value, json};
 
     fn assert_type_json_str(dt: DataType, val: Value) {
@@ -364,15 +420,35 @@ mod test {
         assert_primitive_types(DataType::Float64, "double");
         assert_primitive_types(DataType::Utf8, "string");
         assert_primitive_types(DataType::LargeUtf8, "large_string");
+        assert_primitive_types(DataType::Utf8View, "string_view");
         assert_primitive_types(DataType::Binary, "binary");
         assert_primitive_types(DataType::LargeBinary, "large_binary");
+        assert_primitive_types(DataType::BinaryView, "binary_view");
         assert_primitive_types(DataType::Date32, "date32:day");
         assert_primitive_types(DataType::Date64, "date64:ms");
         assert_primitive_types(DataType::Time32(TimeUnit::Second), "time32:s");
+        assert_primitive_types(DataType::Decimal32(9, 2), "decimal:32:9:2");
+        assert_primitive_types(DataType::Decimal64(18, 4), "decimal:64:18:4");
         assert_primitive_types(DataType::Decimal128(38, 10), "decimal:128:38:10");
         assert_primitive_types(DataType::Decimal256(76, 20), "decimal:256:76:20");
         assert_primitive_types(DataType::Decimal128(18, 6), "decimal:128:18:6");
         assert_primitive_types(DataType::Decimal256(50, 15), "decimal:256:50:15");
+        assert_primitive_types(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            "dict:string:int32:false",
+        );
+        assert_primitive_types(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+            "dict:string_view:int32:false",
+        );
+        assert_primitive_types(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+            "dict:binary:int32:false",
+        );
+        assert_primitive_types(
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::BinaryView)),
+            "dict:binary_view:int32:false",
+        );
     }
 
     #[test]
@@ -592,5 +668,260 @@ mod test {
 
         assert_eq!(actual.field(0).metadata(), &field1_metadata);
         assert_eq!(actual.field(1).metadata(), &HashMap::new());
+    }
+
+    #[test]
+    fn test_view_types_schema_roundtrip() {
+        let ext_meta = |name: &str, meta: &str| {
+            HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), name.to_string()),
+                (ARROW_EXT_META_KEY.to_string(), meta.to_string()),
+            ])
+        };
+
+        let mut text_meta = ext_meta("example.text", r#"{"lang":"en"}"#);
+        text_meta.insert("custom_key".to_string(), "custom_val".to_string());
+        let bin_meta = ext_meta("example.blob", "v1");
+        let list_item_meta = ext_meta("example.item", "list");
+        let large_list_item_meta = HashMap::from([("ll_key".to_string(), "ll_val".to_string())]);
+        let fixed_list_item_meta = HashMap::from([("fl_key".to_string(), "fl_val".to_string())]);
+        let struct_text_meta = ext_meta("example.nested_text", "s1");
+        let struct_bin_meta = HashMap::from([("sb_key".to_string(), "sb_val".to_string())]);
+        let schema_meta = HashMap::from([("schema_key".to_string(), "schema_val".to_string())]);
+
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("text_view", DataType::Utf8View, false).with_metadata(text_meta.clone()),
+                Field::new("bin_view", DataType::BinaryView, true).with_metadata(bin_meta.clone()),
+                Field::new(
+                    "list_view",
+                    DataType::List(Arc::new(
+                        Field::new("item", DataType::Utf8View, false)
+                            .with_metadata(list_item_meta.clone()),
+                    )),
+                    true,
+                ),
+                Field::new(
+                    "large_list_view",
+                    DataType::LargeList(Arc::new(
+                        Field::new("item", DataType::BinaryView, true)
+                            .with_metadata(large_list_item_meta.clone()),
+                    )),
+                    false,
+                ),
+                Field::new(
+                    "fixed_list_view",
+                    DataType::FixedSizeList(
+                        Arc::new(
+                            Field::new("item", DataType::Utf8View, false)
+                                .with_metadata(fixed_list_item_meta.clone()),
+                        ),
+                        3,
+                    ),
+                    true,
+                ),
+                Field::new(
+                    "nested_struct",
+                    DataType::Struct(
+                        vec![
+                            Field::new("s_text", DataType::Utf8View, true)
+                                .with_metadata(struct_text_meta.clone()),
+                            Field::new("s_bin", DataType::BinaryView, false)
+                                .with_metadata(struct_bin_meta.clone()),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                ),
+            ],
+            schema_meta.clone(),
+        );
+
+        let json_str = schema.to_json().unwrap();
+        let json_val: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json_val["fields"][0]["type"]["type"], "string_view");
+        assert_eq!(json_val["fields"][1]["type"]["type"], "binary_view");
+        assert_eq!(
+            json_val["fields"][2]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][3]["type"]["fields"][0]["type"]["type"],
+            "binary_view"
+        );
+        assert_eq!(
+            json_val["fields"][4]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][5]["type"]["fields"][0]["type"]["type"],
+            "string_view"
+        );
+        assert_eq!(
+            json_val["fields"][5]["type"]["fields"][1]["type"]["type"],
+            "binary_view"
+        );
+
+        let roundtrip = Schema::from_json(&json_str).unwrap();
+        assert_eq!(roundtrip, schema);
+        assert_eq!(roundtrip.metadata, schema_meta);
+        assert_eq!(roundtrip.field(0).metadata(), &text_meta);
+        assert_eq!(roundtrip.field(1).metadata(), &bin_meta);
+    }
+
+    #[test]
+    fn test_dictionary_view_schema_roundtrip() {
+        let ext_meta = HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                "example.dict_text".to_string(),
+            ),
+            (ARROW_EXT_META_KEY.to_string(), "v1".to_string()),
+        ]);
+        let schema = Schema::new(vec![
+            Field::new(
+                "string_dict_view",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+                false,
+            )
+            .with_metadata(ext_meta),
+            Field::new(
+                "binary_dict_view",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::BinaryView)),
+                true,
+            ),
+            Field::new(
+                "string_dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new(
+                "binary_dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+                true,
+            ),
+            Field::new(
+                "list_of_dict_view",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8View)),
+                    true,
+                ))),
+                false,
+            ),
+            Field::new(
+                "struct_of_dict_view",
+                DataType::Struct(
+                    vec![Field::new(
+                        "nested_bin",
+                        DataType::Dictionary(
+                            Box::new(DataType::Int8),
+                            Box::new(DataType::BinaryView),
+                        ),
+                        false,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+
+        let json_str = schema.to_json().unwrap();
+        let json_val: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(
+            json_val["fields"][0]["type"]["type"],
+            "dict:string_view:int32:false"
+        );
+        assert_eq!(
+            json_val["fields"][1]["type"]["type"],
+            "dict:binary_view:int32:false"
+        );
+        assert_eq!(
+            json_val["fields"][2]["type"]["type"],
+            "dict:string:int32:false"
+        );
+        assert_eq!(
+            json_val["fields"][3]["type"]["type"],
+            "dict:binary:int32:false"
+        );
+        assert_eq!(
+            json_val["fields"][4]["type"]["fields"][0]["type"]["type"],
+            "dict:string_view:uint16:false"
+        );
+        assert_eq!(
+            json_val["fields"][5]["type"]["fields"][0]["type"]["type"],
+            "dict:binary_view:int8:false"
+        );
+
+        let roundtrip = Schema::from_json(&json_str).unwrap();
+        assert_eq!(roundtrip, schema, "json={json_str}");
+    }
+
+    #[rstest::rstest]
+    fn test_dictionary_view_accepts_every_integer_index(
+        #[values(
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64
+        )]
+        key_type: DataType,
+        #[values(DataType::Utf8View, DataType::BinaryView)] value_type: DataType,
+    ) {
+        let dt = DataType::Dictionary(Box::new(key_type), Box::new(value_type));
+        let json_dt = JsonDataType::try_new(&dt).unwrap();
+        let roundtrip = DataType::try_from(&json_dt).unwrap();
+        assert_eq!(roundtrip, dt, "encoded={}", json_dt.type_);
+    }
+
+    #[rstest::rstest]
+    #[case::decimal_key(DataType::Decimal128(10, 2), DataType::Utf8View)]
+    #[case::date32_key(DataType::Date32, DataType::BinaryView)]
+    fn test_dictionary_view_rejects_unparsable_index_on_encode(
+        #[case] key_type: DataType,
+        #[case] value_type: DataType,
+    ) {
+        let dt = DataType::Dictionary(Box::new(key_type), Box::new(value_type));
+        let err = JsonDataType::try_new(&dt).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema { .. }),
+            "expected Error::Schema, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("does not parse back"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::too_few_segments("dict:string_view:int32", "Unsupported dictionary type")]
+    #[case::too_many_segments("dict:string_view:int32:false:extra", "Unsupported dictionary type")]
+    #[case::invalid_index_type("dict:string_view:not_a_type:false", "Unsupported logical type")]
+    #[case::view_as_index_type("dict:binary_view:string_view:false", "Unsupported logical type")]
+    fn test_dictionary_view_rejects_malformed_json_type(
+        #[case] type_name: &str,
+        #[case] expected_msg: &str,
+    ) {
+        let json_str = json!({
+            "fields": [{
+                "name": "x",
+                "type": { "type": type_name },
+                "nullable": true
+            }]
+        })
+        .to_string();
+        let err = Schema::from_json(&json_str).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema { .. }),
+            "expected Error::Schema, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(expected_msg),
+            "expected `{expected_msg}` in error: {err}"
+        );
     }
 }

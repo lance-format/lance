@@ -390,7 +390,18 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.create_table(request, request_data).await;
+            let identity = request.identity.clone();
+            let mut response = manifest_ns.create_table(request, request_data).await?;
+            // The manifest namespace returns its own storage options, which can hold
+            // the namespace's static credentials. Hand out what describe_table would.
+            response.storage_options = match response.location.as_deref() {
+                Some(location) => {
+                    self.get_storage_options_for_table(location, true, identity.as_deref())
+                        .await?
+                }
+                None => None,
+            };
+            return Ok(response);
         }
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
@@ -426,10 +437,13 @@ impl LanceNamespace for DirectoryNamespace {
             }
             return Err(err);
         }
+        let storage_options = self
+            .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
+            .await?;
         Ok(CreateTableResponse {
             version: Some(1),
             location: Some(table_uri),
-            storage_options: self.storage_options.clone(),
+            storage_options,
             properties: request.properties,
             ..Default::default()
         })
@@ -1587,8 +1601,11 @@ impl LanceNamespace for DirectoryNamespace {
         tables = self
             .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
             .await?;
-        Self::apply_pagination(&mut tables, request.page_token, request.limit);
-        Ok(ListTablesResponse::new(tables))
+        let next_page_token =
+            Self::apply_pagination(&mut tables, request.page_token, request.limit);
+        let mut response = ListTablesResponse::new(tables);
+        response.page_token = next_page_token;
+        Ok(response)
     }
 
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {

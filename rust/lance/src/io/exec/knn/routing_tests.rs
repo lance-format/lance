@@ -354,7 +354,9 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
     #[case] concurrency: usize,
 ) {
     let mut fixture = Fixture::new(models).await;
-    let exec = fixture.exec();
+    let mut exec = fixture.exec();
+    let opened_indices: OpenedIndicesMap = Arc::new(Mutex::new(HashMap::new()));
+    exec.opened_indices = Some(opened_indices.clone());
     let mut stream = exec.execute(0, context(concurrency)).unwrap();
     let mut started = HashSet::new();
     for _ in 0..concurrency {
@@ -381,6 +383,13 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
             .unwrap()
             .unwrap();
         assert_eq!(batch_uuid(&batch), fixture.indices[i].uuid);
+        // The downstream search can reuse each handle as soon as its batch emits.
+        assert!(
+            opened_indices
+                .lock()
+                .unwrap()
+                .contains_key(&fixture.indices[i].uuid)
+        );
     }
     assert!(stream.next().await.is_none());
     assert_eq!(fixture.opens.active.load(Ordering::SeqCst), 0);

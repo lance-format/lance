@@ -972,15 +972,17 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
 }
 
 #[rstest]
-#[case::btree(IndexType::BTree, "id", "page_lookup.lance", false)]
-#[case::fts(IndexType::Inverted, "text", "tokens.lance", false)]
-#[case::fts_036(IndexType::Inverted, "text", "tokens.lance", true)]
+#[case::btree(IndexType::BTree, "id", "page_lookup.lance", false, false)]
+#[case::fts(IndexType::Inverted, "text", "tokens.lance", false, false)]
+#[case::fts_036(IndexType::Inverted, "text", "tokens.lance", true, false)]
+#[case::fts_streamed(IndexType::Inverted, "text", "tokens.lance", false, true)]
 #[tokio::test]
 async fn test_optimize_reports_segment_open_errors(
     #[case] index_type: IndexType,
     #[case] column: &str,
     #[case] file_suffix: &str,
     #[case] has_036_type_url: bool,
+    #[case] second_segment: bool,
     #[values(false, true)] is_missing_file: bool,
 ) {
     let test_dir = TempStrDir::default();
@@ -1038,18 +1040,28 @@ async fn test_optimize_reports_segment_open_errors(
         .into_reader_rows(RowCount::from(4), BatchCount::from(1));
     dataset.append(appended, None).await.unwrap();
 
+    let options = if second_segment {
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        OptimizeOptions::merge(2)
+    } else {
+        OptimizeOptions::default()
+    };
+
     // Reopen with a fresh session so a cached index cannot hide the missing file.
     let mut dataset = Dataset::open(&test_dir).await.unwrap();
     let original = dataset.load_indices_by_name("test_idx").await.unwrap();
     let version = dataset.version().version;
-    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].reference.name, "test_idx");
 
+    let segment = &original[usize::from(second_segment)];
     if is_missing_file {
-        let segment = &original[0];
         let file = segment
             .files
             .as_ref()
@@ -1069,7 +1081,7 @@ async fn test_optimize_reports_segment_open_errors(
             .unwrap();
     }
 
-    let result = dataset.optimize_indices(&OptimizeOptions::default()).await;
+    let result = dataset.optimize_indices(&options).await;
     let dataset = Dataset::open(&test_dir).await.unwrap();
     let indices = dataset.load_indices_by_name("test_idx").await.unwrap();
     if is_missing_file {
@@ -1078,6 +1090,10 @@ async fn test_optimize_reports_segment_open_errors(
         let message = error.to_string();
         assert!(message.contains("index 'test_idx'"), "{message}");
         assert!(message.contains(&format!("column '{column}'")), "{message}");
+        assert!(
+            message.contains(&format!("segment {}", segment.uuid)),
+            "{message}"
+        );
         assert!(message.contains(file_suffix), "{message}");
         assert!(
             message.to_ascii_lowercase().contains("not found"),
@@ -1093,6 +1109,160 @@ async fn test_optimize_reports_segment_open_errors(
             .collect();
         assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
     }
+}
+
+#[tokio::test]
+async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+    let mut dataset = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_ram_dataset(FragmentCount(4), FragmentRowCount(2))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Fm,
+            Some("text_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::ReserveFragments { num_fragments: 2 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let old_fragments = dataset.fragments()[..2].to_vec();
+    let (transition, new_fragments) = prepare_partition(&dataset, &[0, 1], 4).await;
+    let frag_reuse_index = Some(
+        frag_reuse_entry_appending(&dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index,
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(
+        before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3]))
+    );
+    assert_eq!(
+        segment_coverage_reason(&dataset, &before[0]).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+        2
+    );
+
+    // Repeated maintenance must keep the directly readable segment rather than
+    // replace it with one the reader excludes for covering destinations 4 and 5.
+    for _ in 0..2 {
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap(),
+            before
+        );
+        assert_eq!(
+            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+            2
+        );
+        dataset.index_statistics("text_idx").await.unwrap();
+    }
+
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty());
+    assert!(plan.merges.is_empty());
+
+    let error = dataset
+        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("cannot be translated"),
+        "{error}"
+    );
+
+    // Retaining history must not block a rebuild once its destinations are gone.
+    dataset.delete("i < 4").await.unwrap();
+    assert!(
+        dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+    );
+    let appended = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["hello world", "lance"]),
+        )
+        .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+    dataset.append(appended, None).await.unwrap();
+
+    let bounded = OptimizeOptions::default().max_rows_per_task(Some(2));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+    let error = dataset
+        .optimize_indices(&bounded.index_names(vec!["text_idx".into()]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("as a split build"), "{error}");
+
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    dataset.index_statistics("text_idx").await.unwrap();
 }
 
 #[rstest]

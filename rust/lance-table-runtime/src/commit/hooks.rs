@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Operation;
 use object_store::path::Path;
@@ -98,6 +99,11 @@ pub trait CommitIndexHook: Send + Sync {
 #[doc(hidden)]
 #[async_trait]
 pub trait CommitLifecycleHook: Send + Sync {
+    /// The native history lock held while copying files for a deep clone.
+    fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
+        None
+    }
+
     /// Copy managed blob payloads and rewrite their descriptors before
     /// publishing a deep clone.
     async fn copy_managed_blobs(

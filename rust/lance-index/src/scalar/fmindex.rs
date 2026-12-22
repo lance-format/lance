@@ -40,19 +40,22 @@ use lance_core::utils::tokio::{
     get_global_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, Result};
-use lance_index_core::remapping::RowAddrTranslator;
+use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use roaring::RoaringBitmap;
+use tokio::sync::OnceCell;
 
 use crate::metrics::MetricsCollector;
 use crate::pb;
+use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use crate::scalar::expression::{ContainsQuerySupport, ScalarQueryParser, TextQueryParser};
 use crate::scalar::registry::{
     BasicTrainer, DefaultTrainingRequest, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
     TrainingRequest, VALUE_COLUMN_NAME,
 };
 use crate::scalar::{
-    AnyQuery, BuiltinIndexType, CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter,
-    RowIdRemapper, ScalarIndex, ScalarIndexParams, SearchResult, TextQuery, UpdateCriteria,
+    AnyQuery, BuiltinIndexType, CreatedIndex, IndexFile, IndexReader, IndexStore,
+    OldIndexDataFilter, RowIdRemapper, ScalarIndex, ScalarIndexParams, SearchResult, TextQuery,
+    UpdateCriteria,
 };
 use crate::{Index, IndexType};
 
@@ -1392,44 +1395,58 @@ impl LazyFMIndex {
 
 #[derive(Debug)]
 struct FMIndexPartition {
-    #[allow(dead_code)]
-    id: u64,
-    fm: LazyFMIndex,
+    path: String,
+    bwt_len: usize,
+    num_docs: usize,
+    query_bytes: usize,
+    query: OnceCell<Arc<LazyFMIndex>>,
 }
 
 #[derive(Debug)]
 pub struct FMIndexScalarIndex {
+    store: Arc<dyn IndexStore>,
     partitions: Vec<Arc<FMIndexPartition>>,
+    fri: Option<Arc<dyn RowIdRemapper>>,
     io_parallelism: usize,
 }
 
 impl DeepSizeOf for FMIndexScalarIndex {
     fn deep_size_of_children(&self, _ctx: &mut lance_core::deepsize::Context) -> usize {
-        self.partitions.iter().map(|p| p.fm.deep_size()).sum()
+        // The cache weighs this index before its first query. Reserve the
+        // decoded query state even when no partition has been initialized.
+        self.partitions
+            .iter()
+            .map(|partition| {
+                size_of::<FMIndexPartition>()
+                    + partition.path.capacity()
+                    + partition
+                        .query
+                        .get()
+                        .map_or(partition.query_bytes, |query| query.deep_size())
+            })
+            .sum()
     }
+}
+
+fn partition_metadata_usize(metadata: &HashMap<String, String>, key: &str) -> Result<usize> {
+    metadata
+        .get(key)
+        .ok_or_else(|| Error::invalid_input(format!("FMIndex partition is missing {key}")))?
+        .parse()
+        .map_err(|error| Error::invalid_input(format!("invalid FMIndex {key}: {error}")))
 }
 
 impl FMIndexScalarIndex {
     async fn load_partition(
-        store: &dyn IndexStore,
-        filename: &str,
-        pid: u64,
-    ) -> Result<FMIndexPartition> {
-        let reader = store.open_index_file(filename).await?;
+        reader: Arc<dyn IndexReader>,
+        row_addrs: Vec<u64>,
+    ) -> Result<LazyFMIndex> {
         let md = &reader.schema().metadata;
-
-        let parse = |key: &str| -> Result<usize> {
-            md.get(key)
-                .ok_or_else(|| Error::invalid_input(format!("missing {key}")))?
-                .parse()
-                .map_err(|e| Error::invalid_input(format!("invalid {key}: {e}")))
-        };
-
-        let num_bwt_nodes = parse("num_bwt_nodes")?;
-        let bwt_len = parse("bwt_len")?;
-        let num_sa_blocks = parse("num_sa_blocks")?;
-        let sa_samples_len = parse("sa_samples_len")?;
-        let total_wavelet_rows = parse("total_wavelet_rows")?;
+        let num_bwt_nodes = partition_metadata_usize(md, "num_bwt_nodes")?;
+        let bwt_len = partition_metadata_usize(md, "bwt_len")?;
+        let num_sa_blocks = partition_metadata_usize(md, "num_sa_blocks")?;
+        let sa_samples_len = partition_metadata_usize(md, "sa_samples_len")?;
+        let total_wavelet_rows = partition_metadata_usize(md, "total_wavelet_rows")?;
 
         let c_table = FMIndex::deserialize_c_table(&hex_decode(
             md.get("c_table")
@@ -1444,18 +1461,6 @@ impl FMIndexScalarIndex {
                 .ok_or_else(|| Error::invalid_input("missing tree_topology"))?,
         )?);
 
-        // row_ids and doc_start_positions stored in metadata (small)
-        let row_ids_hex = md
-            .get("row_ids")
-            .ok_or_else(|| Error::invalid_input("missing row_ids"))?;
-        let row_ids_bytes = hex_decode(row_ids_hex)?;
-        let row_ids: Vec<u64> = row_ids_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-
         let doc_starts_hex = md
             .get("doc_start_positions")
             .ok_or_else(|| Error::invalid_input("missing doc_start_positions"))?;
@@ -1467,7 +1472,7 @@ impl FMIndexScalarIndex {
             .map(|c| u64::from_le_bytes(*c))
             .collect();
 
-        let fm = Box::pin(LazyFMIndex::from_reader(
+        Box::pin(LazyFMIndex::from_reader(
             reader,
             num_bwt_nodes,
             huffman_codes,
@@ -1477,11 +1482,10 @@ impl FMIndexScalarIndex {
             total_wavelet_rows,
             num_sa_blocks,
             sa_samples_len,
-            row_ids,
+            row_addrs,
             doc_start_positions,
         ))
-        .await?;
-        Ok(FMIndexPartition { id: pid, fm })
+        .await
     }
 
     async fn load(
@@ -1489,46 +1493,282 @@ impl FMIndexScalarIndex {
         fri: Option<Arc<dyn RowIdRemapper>>,
         _cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        let files = store.list_files_with_sizes().await?;
-        let mut pfiles: Vec<(u64, String)> = Vec::new();
-        for f in &files {
-            if let Some(id) = fmindex_partition_id_from_path(&f.path) {
-                pfiles.push((id, f.path.clone()));
-            }
-        }
-        if pfiles.is_empty() {
+        let mut files = store
+            .list_files_with_sizes()
+            .await?
+            .into_iter()
+            .filter_map(|file| fmindex_partition_id_from_path(&file.path).map(|id| (id, file.path)))
+            .collect::<Vec<_>>();
+        if files.is_empty() {
             return Err(Error::invalid_input("no FM-Index partition files found"));
         }
-        pfiles.sort_by_key(|(id, _)| *id);
+        files.sort_by_key(|(id, _)| *id);
         let io_parallelism = store.io_parallelism().max(1);
-        let mut parts = futures::stream::iter(pfiles)
-            .map(|(id, name)| {
-                let store = Arc::clone(&store);
-                let fri = fri.clone();
+        let partitions = futures::stream::iter(files)
+            .map(|(_, path)| {
+                let store = &store;
                 async move {
-                    let mut partition = Self::load_partition(store.as_ref(), &name, id).await?;
-                    if let Some(fri) = fri {
-                        for row_id in &mut partition.fm.row_ids {
-                            *row_id = fri
-                                .remap_row_id(*row_id)
-                                .unwrap_or(RowAddress::TOMBSTONE_ROW);
-                        }
-                    }
-                    Result::<_>::Ok((id, Arc::new(partition)))
+                    let reader = store.open_index_file(&path).await?;
+                    let metadata = &reader.schema().metadata;
+                    let row_addrs = metadata.get("row_ids").ok_or_else(|| {
+                        Error::invalid_input(format!("FMIndex partition {path} is missing row_ids"))
+                    })?;
+                    let num_docs = row_addrs.len() / (2 * size_of::<u64>());
+                    let bwt_len = partition_metadata_usize(metadata, "bwt_len")?;
+                    let sa_samples_len = partition_metadata_usize(metadata, "sa_samples_len")?;
+                    let wavelet_rows = partition_metadata_usize(metadata, "total_wavelet_rows")?;
+                    let query_bytes =
+                        sa_samples_len
+                            .saturating_mul(size_of::<u64>())
+                            .saturating_add(num_docs.saturating_mul(2 * size_of::<u64>()))
+                            .saturating_add(wavelet_rows.saturating_mul(
+                                size_of::<u64>() + size_of::<OnceLock<RankBitVec>>(),
+                            ));
+                    Ok::<_, Error>(Arc::new(FMIndexPartition {
+                        path,
+                        bwt_len,
+                        num_docs,
+                        query_bytes,
+                        query: OnceCell::new(),
+                    }))
                 }
             })
-            .buffer_unordered(io_parallelism)
-            .try_collect::<Vec<_>>()
+            .buffered(io_parallelism)
+            .try_collect()
             .await?;
-        parts.sort_by_key(|(id, _)| *id);
-        let parts = parts
-            .into_iter()
-            .map(|(_, partition)| partition)
-            .collect::<Vec<_>>();
         Ok(Arc::new(Self {
-            partitions: parts,
+            store,
+            partitions,
+            fri,
             io_parallelism,
         }))
+    }
+
+    fn row_addresses(&self, reader: &dyn IndexReader) -> Result<Vec<u64>> {
+        let encoded = reader
+            .schema()
+            .metadata
+            .get("row_ids")
+            .ok_or_else(|| Error::invalid_input("FMIndex partition is missing row_ids"))?;
+        let bytes = hex_decode(encoded)?;
+        let (addresses, remainder) = bytes.as_chunks::<8>();
+        if !remainder.is_empty() {
+            return Err(Error::invalid_input(
+                "FMIndex partition contains a truncated row address",
+            ));
+        }
+        Ok(addresses
+            .iter()
+            .map(|bytes| {
+                let address = u64::from_le_bytes(*bytes);
+                match &self.fri {
+                    Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
+                        .remap_row_id(address)
+                        .unwrap_or(RowAddress::TOMBSTONE_ROW),
+                    _ => address,
+                }
+            })
+            .collect())
+    }
+
+    async fn query_partition<'a>(
+        &self,
+        partition: &'a FMIndexPartition,
+    ) -> Result<&'a Arc<LazyFMIndex>> {
+        partition
+            .query
+            .get_or_try_init(|| async {
+                let reader = self.store.open_index_file(&partition.path).await?;
+                let row_addrs = self.row_addresses(reader.as_ref())?;
+                Self::load_partition(reader, row_addrs).await.map(Arc::new)
+            })
+            .await
+    }
+
+    // The suffix array locates documents by slot. Keep the blocks and document
+    // offsets intact, changing only the physical address for each slot.
+    async fn write_partition_addresses(
+        &self,
+        source_path: &str,
+        dest_path: &str,
+        reader: Arc<dyn IndexReader>,
+        addresses: &[u64],
+        dest: &dyn IndexStore,
+    ) -> Result<IndexFile> {
+        let addresses = hex_encode(&FMIndex::u64_to_bytes(addresses));
+        let metadata = &reader.schema().metadata;
+        if metadata.get("row_ids") == Some(&addresses) {
+            return self
+                .store
+                .copy_index_file_to(source_path, dest_path, dest)
+                .await;
+        }
+
+        let mut metadata = metadata.clone();
+        metadata.insert("row_ids".into(), addresses);
+        // After a remap this partition no longer represents its training input.
+        metadata.remove(FMINDEX_PARTITION_FINGERPRINT_KEY);
+        let mut writer = dest.new_index_file(dest_path, BLOCK_SCHEMA.clone()).await?;
+        // A row contains at most one 32 KiB block, so each batch has at most
+        // 2 MiB of block payload.
+        let mut batches = reader.read_record_batch_stream(64, 1).await?;
+        while let Some(batch) = batches.try_next().await? {
+            writer.write_record_batch(batch).await?;
+        }
+        writer.finish_with_metadata(metadata).await
+    }
+
+    /// Merge independent partitions, optionally adding newly indexed text.
+    ///
+    /// Filters apply to row addresses. Removed documents retain their positions
+    /// as tombstones so suffix-array offsets still resolve to the same document.
+    /// This never reads the original text for existing partitions. Progress
+    /// reports the build of any new partitions, then counts the source
+    /// partitions processed, including partitions dropped by a filter.
+    ///
+    /// ```no_run
+    /// # use lance_index::progress::NoopIndexBuildProgress;
+    /// # use lance_index::scalar::{fmindex::FMIndexScalarIndex, IndexStore};
+    /// # async fn example(index: &FMIndexScalarIndex, dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// FMIndexScalarIndex::merge_segments(&[index], None, dest, &[None], &NoopIndexBuildProgress).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn merge_segments(
+        indices: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        progress: &dyn IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        if indices.len() != filters.len() {
+            return Err(Error::invalid_input(format!(
+                "FMIndex merge requires one filter per index: indices={}, filters={}",
+                indices.len(),
+                filters.len(),
+            )));
+        }
+        // Train first: the stream writer allocates partition IDs starting at zero.
+        let mut files = match new_data {
+            Some(data) => write_partitioned_fmindex_stream(data, dest, progress).await?,
+            None => Vec::new(),
+        };
+        let stage = "merge_fmindex_partitions";
+        let total = indices
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        progress
+            .stage_start(stage, Some(total), "partitions")
+            .await?;
+        let mut completed = 0;
+        for (index, filter) in indices.iter().zip(filters) {
+            for partition in &index.partitions {
+                let reader = index.store.open_index_file(&partition.path).await?;
+                let row_addrs = index.row_addresses(reader.as_ref())?;
+                let row_addrs = if let Some(filter) = filter {
+                    let addresses = arrow_array::UInt64Array::from(row_addrs);
+                    let keep = filter.filter_row_ids(&addresses);
+                    addresses
+                        .values()
+                        .iter()
+                        .zip(keep.values().iter())
+                        .map(|(&addr, keep)| {
+                            if keep {
+                                addr
+                            } else {
+                                RowAddress::TOMBSTONE_ROW
+                            }
+                        })
+                        .collect()
+                } else {
+                    row_addrs
+                };
+                if row_addrs
+                    .iter()
+                    .any(|&address| address != RowAddress::TOMBSTONE_ROW)
+                {
+                    let dest_path = fmindex_partition_path(files.len() as u64);
+                    files.push(
+                        index
+                            .write_partition_addresses(
+                                &partition.path,
+                                &dest_path,
+                                reader,
+                                &row_addrs,
+                                dest,
+                            )
+                            .await?,
+                    );
+                }
+                completed += 1;
+                progress.stage_progress(stage, completed).await?;
+            }
+        }
+        if files.is_empty() {
+            files.push(write_empty_fmindex_partition(dest).await?);
+        }
+        progress.stage_complete(stage).await?;
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {})?,
+            index_version: FMINDEX_INDEX_VERSION,
+            files,
+        })
+    }
+
+    async fn remap_with(
+        &self,
+        translator: RowAddrTranslatorRef<'_>,
+        dest: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        let tombstone = RowAddress::TOMBSTONE_ROW;
+        let mut files = Vec::with_capacity(self.partitions.len());
+        for partition in &self.partitions {
+            let reader = self.store.open_index_file(&partition.path).await?;
+            let stored = self.row_addresses(reader.as_ref())?;
+            let mapping = translator
+                .resolve(
+                    stored
+                        .iter()
+                        .copied()
+                        .filter(|&address| address != tombstone),
+                )
+                .await?;
+            let addresses = stored
+                .iter()
+                .map(|&address| {
+                    if address == tombstone {
+                        tombstone
+                    } else {
+                        mapping
+                            .get(address)
+                            .unwrap_or(Some(address))
+                            .unwrap_or(tombstone)
+                    }
+                })
+                .collect::<Vec<_>>();
+            if addresses.iter().all(|&address| address == tombstone) {
+                continue;
+            }
+            files.push(
+                self.write_partition_addresses(
+                    &partition.path,
+                    &partition.path,
+                    reader,
+                    &addresses,
+                    dest,
+                )
+                .await?,
+            );
+        }
+        if files.is_empty() {
+            files.push(write_empty_fmindex_partition(dest).await?);
+        }
+        Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {})?,
+            index_version: FMINDEX_INDEX_VERSION,
+            files,
+        })
     }
 
     fn partition_parallelism(&self) -> usize {
@@ -1537,7 +1777,7 @@ impl FMIndexScalarIndex {
 
     async fn prewarm_partitions(&self) -> Result<()> {
         futures::stream::iter(self.partitions.iter().cloned())
-            .map(|partition| async move { partition.fm.prewarm().await })
+            .map(|partition| async move { self.query_partition(&partition).await?.prewarm().await })
             .buffer_unordered(self.partition_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
@@ -1561,13 +1801,12 @@ impl FMIndexScalarIndex {
             .map(|partition| {
                 let pattern = Arc::clone(&pattern);
                 async move {
-                    if partition.fm.fully_prewarmed.load(Ordering::Acquire) {
-                        spawn_cpu(move || {
-                            Result::<Vec<u64>>::Ok(partition.fm.search_row_addrs(pattern.as_ref()))
-                        })
-                        .await
+                    let query = self.query_partition(&partition).await?;
+                    if query.fully_prewarmed.load(Ordering::Acquire) {
+                        let query = Arc::clone(query);
+                        spawn_cpu(move || Ok(query.search_row_addrs(pattern.as_ref()))).await
                     } else {
-                        partition.fm.search_row_addrs_async(pattern.as_ref()).await
+                        query.search_row_addrs_async(pattern.as_ref()).await
                     }
                 }
             })
@@ -1604,8 +1843,8 @@ impl Index for FMIndexScalarIndex {
         Ok(serde_json::json!({
             "type": "Fm",
             "num_partitions": self.partitions.len(),
-            "total_bwt_len": self.partitions.iter().map(|p| p.fm.wavelet.len).sum::<usize>(),
-            "total_docs": self.partitions.iter().map(|p| p.fm.row_ids.len()).sum::<usize>(),
+            "total_bwt_len": self.partitions.iter().map(|p| p.bwt_len).sum::<usize>(),
+            "total_docs": self.partitions.iter().map(|p| p.num_docs).sum::<usize>(),
         }))
     }
     fn index_type(&self) -> IndexType {
@@ -1613,10 +1852,11 @@ impl Index for FMIndexScalarIndex {
     }
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
         let mut frags = RoaringBitmap::new();
-        for p in &self.partitions {
-            for &rid in &p.fm.row_ids {
-                if rid != RowAddress::TOMBSTONE_ROW {
-                    frags.insert(RowAddress::from(rid).fragment_id());
+        for partition in &self.partitions {
+            let reader = self.store.open_index_file(&partition.path).await?;
+            for address in self.row_addresses(reader.as_ref())? {
+                if address != RowAddress::TOMBSTONE_ROW {
+                    frags.insert(RowAddress::from(address).fragment_id());
                 }
             }
         }
@@ -1651,38 +1891,41 @@ impl ScalarIndex for FMIndexScalarIndex {
     }
 
     fn can_remap(&self) -> bool {
-        false
+        true
     }
 
-    async fn remap(&self, _: &RowAddrRemap, _: &dyn IndexStore) -> Result<CreatedIndex> {
-        Err(Error::not_supported("Fm does not support remap"))
+    async fn remap(&self, mapping: &RowAddrRemap, dest: &dyn IndexStore) -> Result<CreatedIndex> {
+        self.remap_with(mapping.into(), dest).await
     }
 
     async fn remap_streaming(
         &self,
-        _: &RowAddrTranslator,
-        _: &dyn IndexStore,
+        translator: &RowAddrTranslator,
+        dest: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
-        Err(Error::not_supported("Fm does not support remap"))
+        self.remap_with(translator.as_ref(), dest).await
     }
+
     async fn update(
         &self,
         new_data: SendableRecordBatchStream,
         dest: &dyn IndexStore,
-        _old_data_filter: Option<OldIndexDataFilter>,
+        old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
-        let files = write_partitioned_fmindex_stream(new_data, dest).await?;
-        Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {}).unwrap(),
-            index_version: FMINDEX_INDEX_VERSION,
-            files,
-        })
-    }
-    fn update_criteria(&self) -> UpdateCriteria {
-        UpdateCriteria::requires_old_data(
-            TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+        Self::merge_segments(
+            &[self],
+            Some(new_data),
+            dest,
+            &[old_data_filter],
+            &NoopIndexBuildProgress,
         )
+        .await
     }
+
+    fn update_criteria(&self) -> UpdateCriteria {
+        UpdateCriteria::only_new_data(TrainingCriteria::new(TrainingOrdering::None).with_row_addr())
+    }
+
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::Fm))
     }
@@ -1730,9 +1973,18 @@ impl FMIndexPartitionConfig {
 async fn write_partitioned_fmindex_stream(
     stream: SendableRecordBatchStream,
     store: &dyn IndexStore,
+    progress: &dyn IndexBuildProgress,
 ) -> Result<Vec<IndexFile>> {
-    write_partitioned_fmindex_stream_with_config(stream, store, FMIndexPartitionConfig::from_env())
-        .await
+    let stage = "build_fmindex_partitions";
+    progress.stage_start(stage, None, "rows").await?;
+    let files = write_partitioned_fmindex_stream_with_config(
+        stream,
+        store,
+        FMIndexPartitionConfig::from_env(),
+    )
+    .await?;
+    progress.stage_complete(stage).await?;
+    Ok(files)
 }
 
 async fn write_partitioned_fmindex_stream_with_config(
@@ -2281,19 +2533,16 @@ impl BasicTrainer for FMIndexPlugin {
             TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
         )))
     }
+
     async fn train_index(
         &self,
         data: SendableRecordBatchStream,
         store: &dyn IndexStore,
         _req: Box<dyn TrainingRequest>,
         _fids: Option<Vec<u32>>,
-        progress: Arc<dyn crate::progress::IndexBuildProgress>,
+        progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
-        progress
-            .stage_start("build_fmindex_partitions", None, "rows")
-            .await?;
-        let files = write_partitioned_fmindex_stream(data, store).await?;
-        progress.stage_complete("build_fmindex_partitions").await?;
+        let files = write_partitioned_fmindex_stream(data, store, progress.as_ref()).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {}).unwrap(),
             index_version: FMINDEX_INDEX_VERSION,
@@ -2305,7 +2554,7 @@ impl BasicTrainer for FMIndexPlugin {
 #[async_trait]
 impl ScalarIndexPlugin for FMIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
-        Ok(false)
+        Ok(true)
     }
 
     fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
@@ -2453,7 +2702,8 @@ mod tests {
         index
             .partitions
             .iter()
-            .flat_map(|partition| partition.fm.wavelet.nodes.iter())
+            .filter_map(|partition| partition.query.get())
+            .flat_map(|query| query.wavelet.nodes.iter())
             .map(|node| {
                 node.blocks
                     .iter()
@@ -2467,7 +2717,8 @@ mod tests {
         index
             .partitions
             .iter()
-            .flat_map(|partition| partition.fm.wavelet.nodes.iter())
+            .filter_map(|partition| partition.query.get())
+            .flat_map(|query| query.wavelet.nodes.iter())
             .map(|node| node.blocks.len())
             .sum()
     }
@@ -2591,23 +2842,153 @@ mod tests {
             .unwrap();
 
         // Load
-        let part =
-            FMIndexScalarIndex::load_partition(store.as_ref(), &fmindex_partition_path(0), 0)
-                .await
-                .unwrap();
+        let index = FMIndexScalarIndex::load(store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let part = index.query_partition(&index.partitions[0]).await.unwrap();
 
         // Verify search results match
-        let r = part.fm.search(b"hello");
+        let r = part.search(b"hello");
         assert!(r.contains(0));
         assert!(r.contains(1));
         assert!(!r.contains(2));
 
-        let r = part.fm.search(b"world");
+        let r = part.search(b"world");
         assert!(r.contains(0));
         assert!(!r.contains(1));
         assert!(r.contains(2));
 
-        assert!(part.fm.search(b"xyz").is_empty());
+        assert!(part.search(b"xyz").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_merge_preserves_live_partition_positions() {
+        #[derive(Debug, Default)]
+        struct MergeProgress(std::sync::Mutex<Vec<(&'static str, u64)>>);
+
+        #[async_trait]
+        impl IndexBuildProgress for MergeProgress {
+            async fn stage_start(&self, stage: &str, total: Option<u64>, unit: &str) -> Result<()> {
+                assert_eq!(stage, "merge_fmindex_partitions");
+                assert_eq!(unit, "partitions");
+                self.0.lock().unwrap().push(("start", total.unwrap()));
+                Ok(())
+            }
+
+            async fn stage_progress(&self, stage: &str, completed: u64) -> Result<()> {
+                assert_eq!(stage, "merge_fmindex_partitions");
+                self.0.lock().unwrap().push(("progress", completed));
+                Ok(())
+            }
+
+            async fn stage_complete(&self, stage: &str) -> Result<()> {
+                assert_eq!(stage, "merge_fmindex_partitions");
+                self.0.lock().unwrap().push(("complete", 0));
+                Ok(())
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(ObjectStore::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+        let first = store("first");
+        let second = store("second");
+        for (dest, texts) in [
+            (
+                &first,
+                vec![
+                    (0, b"alpha needle".as_slice()),
+                    (1, b"beta needle".as_slice()),
+                    (2, b"gamma needle".as_slice()),
+                ],
+            ),
+            (&second, vec![(3, b"delta needle".as_slice())]),
+        ] {
+            write_fmindex(
+                &FMIndex::build(&texts).unwrap(),
+                dest.as_ref(),
+                &fmindex_partition_path(0),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        write_fmindex(
+            &FMIndex::build(&[(4, b"retired needle")]).unwrap(),
+            first.as_ref(),
+            &fmindex_partition_path(1),
+            None,
+        )
+        .await
+        .unwrap();
+        let first = FMIndexScalarIndex::load(first, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let second = FMIndexScalarIndex::load(second, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let merged_store = store("merged");
+        let filter = OldIndexDataFilter::RowIds([0, 2].into_iter().collect());
+        let progress = MergeProgress::default();
+        let created = FMIndexScalarIndex::merge_segments(
+            &[&first, &second],
+            None,
+            merged_store.as_ref(),
+            &[Some(filter), None],
+            &progress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            progress.0.into_inner().unwrap(),
+            [
+                ("start", 3),
+                ("progress", 1),
+                ("progress", 2),
+                ("progress", 3),
+                ("complete", 0)
+            ]
+        );
+        assert_eq!(
+            created
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["part_0_fm.lance", "part_1_fm.lance"],
+            "the empty partition must be discarded and the live partitions renumbered"
+        );
+        assert!(
+            first
+                .partitions
+                .iter()
+                .chain(&second.partitions)
+                .all(|part| part.query.get().is_none())
+        );
+        let merged = FMIndexScalarIndex::load(merged_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        for (pattern, ids) in [("needle", vec![0, 2, 3]), ("beta", vec![])] {
+            let result = merged
+                .search(
+                    &TextQuery::StringContains(pattern.into()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                SearchResult::exact(ids.into_iter().collect::<lance_select::RowAddrTreeMap>()),
+                "pattern={pattern}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2752,6 +3133,91 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_fmindex_remap_writes_physical_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Path::from_filesystem_path(dir.path()).unwrap();
+        let object_store = Arc::new(ObjectStore::local());
+        let make_store = |subdir| {
+            LanceIndexStore::new(
+                Arc::clone(&object_store),
+                root.clone().join(subdir),
+                Arc::new(LanceCache::with_capacity(1024 * 1024)),
+            )
+        };
+        let source = make_store("source");
+        let dest = Arc::new(make_store("remapped"));
+        let docs: [(u64, &[u8]); 5] = [
+            (0, b"alpha"),
+            (1, b"beta"),
+            (2, b"gamma"),
+            (3, b"delta"),
+            (4, b"epsilon"),
+        ];
+        let mut file_sizes = HashMap::new();
+        for (id, docs) in [&docs[..3], &docs[3..4], &docs[4..]]
+            .into_iter()
+            .enumerate()
+        {
+            let file = write_fmindex(
+                &FMIndex::build(docs).unwrap(),
+                &source,
+                &fmindex_partition_path(id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+            file_sizes.insert(file.path, file.size_bytes);
+        }
+        // A cached footer lets us distinguish block reads from metadata reads.
+        let source = Arc::new(source.with_file_sizes(file_sizes));
+        for id in 0..3 {
+            source
+                .open_index_file(&fmindex_partition_path(id))
+                .await
+                .unwrap();
+        }
+        object_store.io_stats_incremental();
+        let fm = FMIndexScalarIndex::load(source, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        let alpha = u64::from(RowAddress::new_from_parts(10, 0));
+        let gamma = u64::from(RowAddress::new_from_parts(10, 1));
+        let mapping = RowAddrRemap::direct(HashMap::from([
+            (0, Some(alpha)),
+            (1, None),
+            (2, Some(gamma)),
+            (3, None),
+        ]));
+        let created = fm.remap(&mapping, dest.as_ref()).await.unwrap();
+        assert_eq!(created.files.len(), 2);
+        assert!(fm.partitions.iter().all(|part| part.query.get().is_none()));
+        let remapped = FMIndexScalarIndex::load(dest, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        for (pattern, address) in [
+            ("alpha", Some(alpha)),
+            ("beta", None),
+            ("gamma", Some(gamma)),
+            ("delta", None),
+            ("epsilon", Some(4)),
+        ] {
+            let SearchResult::Exact(rows) = remapped
+                .search(
+                    &TextQuery::StringContains(pattern.into()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected exact result for {pattern}");
+            };
+            let expected: lance_select::RowAddrTreeMap = address.into_iter().collect();
+            assert_eq!(rows.selected_rows(), &expected, "{pattern}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_public_prewarm_loads_lazy_blocks() {
         let docs: Vec<Vec<u8>> = (0..30)
@@ -2778,11 +3244,11 @@ mod tests {
         let index = FMIndexScalarIndex::load(store, None, &LanceCache::no_cache())
             .await
             .unwrap();
-        let total_blocks = total_wavelet_blocks(index.as_ref());
-        assert!(total_blocks > 0);
         assert_eq!(loaded_wavelet_blocks(index.as_ref()), 0);
 
         index.prewarm().await.unwrap();
+        let total_blocks = total_wavelet_blocks(index.as_ref());
+        assert!(total_blocks > 0);
         assert_eq!(loaded_wavelet_blocks(index.as_ref()), total_blocks);
 
         let r = index
@@ -2872,12 +3338,11 @@ mod tests {
         let index = FMIndexScalarIndex::load(store, None, &LanceCache::no_cache())
             .await
             .unwrap();
-        assert_eq!(loaded_wavelet_blocks(index.as_ref()), 0);
         assert!(
             index
                 .partitions
                 .iter()
-                .all(|partition| !partition.fm.fully_prewarmed.load(Ordering::Acquire))
+                .all(|partition| partition.query.get().is_none())
         );
 
         let r = index
@@ -2894,12 +3359,14 @@ mod tests {
             _ => panic!("expected candidate result"),
         }
 
-        assert!(
-            index
-                .partitions
-                .iter()
-                .all(|partition| !partition.fm.fully_prewarmed.load(Ordering::Acquire))
-        );
+        assert!(index.partitions.iter().all(|partition| {
+            !partition
+                .query
+                .get()
+                .unwrap()
+                .fully_prewarmed
+                .load(Ordering::Acquire)
+        }));
     }
 
     #[tokio::test(flavor = "multi_thread")]

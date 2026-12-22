@@ -67,7 +67,7 @@ impl SearchTrace {
     }
 }
 
-pub(super) fn current() -> Option<Arc<SearchTrace>> {
+pub(in crate::index::vector::ivf::v2) fn current() -> Option<Arc<SearchTrace>> {
     SEARCH_TRACE.try_with(Arc::clone).ok()
 }
 

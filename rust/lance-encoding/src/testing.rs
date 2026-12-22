@@ -20,11 +20,12 @@ use futures::{FutureExt, StreamExt, future::BoxFuture};
 use log::{debug, info, trace};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use lance_arrow::FieldExt;
 use lance_core::{Error, Result, datatypes::Field as LanceField, utils::bit::pad_bytes};
 use lance_datagen::{ArrayGenerator, RowCount, Seed, array, gen_batch};
 
 use crate::compression::PerValueGeneralCompression;
-use crate::compression::try_packed_struct_per_value;
+use crate::compression::{try_packed_struct_per_value, try_planar_packed_struct_per_value};
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
@@ -234,8 +235,11 @@ impl CompressionStrategy for TestCompressionStrategy {
             TestEncoding::Array | TestEncoding::StructuralU16 => {
                 reject_packed_struct_per_value(field, data)?
             }
-            TestEncoding::StructuralU32 | TestEncoding::StructuralSparse => {
+            TestEncoding::StructuralU32 => {
                 try_packed_struct_per_value(Arc::new(self.clone()), field, data)?
+            }
+            TestEncoding::StructuralSparse => {
+                try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
             }
         };
         if let Some(compressor) = packed {
@@ -425,9 +429,15 @@ pub fn test_encoding_strategy(encoding: TestEncoding) -> Box<dyn FieldEncodingSt
         TestEncoding::StructuralSparse => vec![PrimitivePageEncoding::planar(compression)],
         TestEncoding::Array => unreachable!(),
     };
+    let primitive = PrimitiveFieldEncoding::new(page_encodings);
+    let primitive = if encoding == TestEncoding::StructuralSparse {
+        primitive.with_decimal32_and_decimal64()
+    } else {
+        primitive
+    };
     Box::new(TestFieldEncodingStrategy {
         encoding,
-        primitive: PrimitiveFieldEncoding::new(page_encodings),
+        primitive,
     })
 }
 
@@ -486,7 +496,7 @@ fn column_indices_from_schema_helper(
     // In the old style, every field except FSL gets its own column.  In the new style only primitive
     // leaf fields get their own column.
     for field in fields {
-        if is_structural_encoding && field.metadata().contains_key("lance-encoding:packed") {
+        if is_structural_encoding && field.is_packed_struct() {
             column_indices.push(*column_counter);
             *column_counter += 1;
             continue;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::{num::NonZero, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
@@ -32,6 +32,42 @@ pub struct FileWriteSummary {
     pub num_rows: u64,
     /// The final size of the file in bytes.
     pub size_bytes: u64,
+}
+
+/// Result of a completed current-format Lance file write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileWriteResult {
+    summary: FileWriteSummary,
+    metadata_size_bytes: NonZero<u64>,
+}
+
+impl FileWriteResult {
+    /// Return the row count and total file size.
+    pub fn summary(&self) -> FileWriteSummary {
+        self.summary
+    }
+
+    /// Return the exact number of bytes from the file descriptor through EOF.
+    pub fn metadata_size_bytes(&self) -> NonZero<u64> {
+        self.metadata_size_bytes
+    }
+
+    pub(crate) fn try_new(summary: FileWriteSummary, metadata_start: u64) -> Result<Self> {
+        let metadata_size_bytes = summary
+            .size_bytes
+            .checked_sub(metadata_start)
+            .and_then(NonZero::new)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "invalid metadata suffix: metadata_start={metadata_start}, file_size={}",
+                    summary.size_bytes
+                ))
+            })?;
+        Ok(Self {
+            summary,
+            metadata_size_bytes,
+        })
+    }
 }
 
 /// Runtime options shared by all current-format writers.
@@ -81,18 +117,32 @@ pub enum FileWriter {
     V2_3(Box<versions::v2_3::Writer>),
 }
 
+fn encode_any_envelope<M: prost::Name>(msg: &M) -> Result<Vec<u8>> {
+    let type_url = M::type_url();
+    let value_len = msg.encoded_len();
+    let total_len = prost::encoding::string::encoded_len(1, &type_url)
+        + prost::encoding::key_len(2)
+        + prost::encoding::encoded_len_varint(value_len as u64)
+        + value_len;
+    let mut buf = Vec::with_capacity(total_len);
+    prost::encoding::string::encode(1, &type_url, &mut buf);
+    prost::encoding::encode_key(2, prost::encoding::WireType::LengthDelimited, &mut buf);
+    prost::encoding::encode_varint(value_len as u64, &mut buf);
+    msg.encode(&mut buf)?;
+    Ok(buf)
+}
+
 /// Serialize an execution description using its format's wire grammar.
 pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
-    let envelope = match encoding {
-        PageEncoding::Legacy(layout) => Any::from_msg(layout)?,
+    match encoding {
+        PageEncoding::Legacy(layout) => encode_any_envelope(layout),
         PageEncoding::Structural(layout) => {
             let layout =
                 lance_encoding::format::pb21::PageLayout::try_from(layout.as_ref().clone())?;
-            Any::from_msg(&layout)?
+            encode_any_envelope(&layout)
         }
-        PageEncoding::Planar(layout) => Any::from_msg(layout.as_ref())?,
-    };
-    Ok(envelope.encode_to_vec())
+        PageEncoding::Planar(layout) => encode_any_envelope(layout.as_ref()),
+    }
 }
 
 fn column_info_to_metadata(column: &ColumnInfo) -> Result<pbfile::ColumnMetadata> {
@@ -325,11 +375,16 @@ impl FileWriter {
 
     /// Finish the file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    /// Finish the file and return the exact metadata suffix size.
+    pub async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         match self {
-            Self::V2_0(writer) => writer.finish().await,
-            Self::V2_1(writer) => writer.finish().await,
-            Self::V2_2(writer) => writer.finish().await,
-            Self::V2_3(writer) => writer.finish().await,
+            Self::V2_0(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_1(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_2(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_3(writer) => writer.finish_with_metadata_size().await,
         }
     }
 

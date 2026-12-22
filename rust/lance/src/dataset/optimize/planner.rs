@@ -9,7 +9,10 @@ use crate::{Dataset, Result};
 
 use super::hooks::LanceCompactionHooks;
 use super::remapping::IndexRemapperOptions;
-use super::{CompactionGroup, CompactionOptions, CompactionTask, SourceBudgetSummary, TaskData};
+use super::{
+    CompactionGroup, CompactionOptions, CompactionTask, CompactionTaskWithOutputBase,
+    SourceBudgetSummary, TaskData,
+};
 
 /// A plan for compacting the files of a dataset.
 ///
@@ -88,6 +91,49 @@ pub struct CompactionPlanningResult {
     pub source_budget: SourceBudgetSummary,
 }
 
+/// A grouped compaction plan that records each rewrite's storage destination.
+///
+/// Build it with [DefaultCompactionPlanner::plan_groups_with_output_bases]. Use
+/// [super::execute_compaction_plan_with_output_bases] to execute and commit it
+/// locally, or [Self::compaction_tasks] to dispatch its work to compatible workers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct CompactionPlanWithOutputBases(pub(super) runtime::CompactionPlanWithOutputBases);
+
+impl CompactionPlanWithOutputBases {
+    /// Retrieve tasks carrying the original read version and their destinations.
+    pub fn compaction_tasks(&self) -> impl Iterator<Item = CompactionTaskWithOutputBase> + '_ {
+        self.0.compaction_tasks().map(CompactionTaskWithOutputBase)
+    }
+
+    /// The number of admitted tasks.
+    pub fn num_tasks(&self) -> usize {
+        self.0.num_tasks()
+    }
+
+    /// The dataset version used to plan the tasks and resolve their destinations.
+    pub fn read_version(&self) -> u64 {
+        self.0.read_version()
+    }
+
+    /// The compaction options used by the tasks and their commit.
+    pub fn options(&self) -> &CompactionOptions {
+        self.0.options()
+    }
+}
+
+/// A grouped plan with explicit destinations and its source-budget admission outcome.
+///
+/// See [DefaultCompactionPlanner::plan_groups_with_output_bases] for an example.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct CompactionPlanningResultWithOutputBases {
+    /// The tasks admitted under the configured source budget.
+    pub plan: CompactionPlanWithOutputBases,
+    /// Admitted work and the first task that could not fit.
+    pub source_budget: SourceBudgetSummary,
+}
+
 /// Trait for implementing custom compaction planning strategies.
 ///
 /// This trait allows users to define their own compaction strategies by implementing
@@ -125,6 +171,29 @@ impl DefaultCompactionPlanner {
     pub fn new(options: CompactionOptions) -> Result<Self> {
         Ok(Self {
             inner: runtime::DefaultCompactionPlanner::new(options)?,
+        })
+    }
+
+    /// Repack one eligible V2 file per fragment to reclaim dead columns.
+    /// Whole-fragment rewrites take precedence. Reclamation requires a scope
+    /// that allows repacks and a mode that allows re-encoding.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// use lance::dataset::optimize::{
+    ///     CompactionOptions, CompactionScope, DefaultCompactionPlanner, compact_files_with_planner,
+    /// };
+    /// # async fn reclaim(dataset: &mut Dataset) -> Result<()> {
+    /// let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+    ///     scope: CompactionScope::RepackColumns,
+    ///     ..Default::default()
+    /// })?;
+    /// compact_files_with_planner(dataset, None, &planner).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn new_with_reclaim_dead_columns(options: CompactionOptions) -> Result<Self> {
+        Ok(Self {
+            inner: runtime::DefaultCompactionPlanner::new_with_reclaim_dead_columns(options)?,
         })
     }
 
@@ -223,6 +292,38 @@ impl DefaultCompactionPlanner {
             .await?;
         Ok(CompactionPlanningResult {
             plan: result.plan.into(),
+            source_budget: result.source_budget,
+        })
+    }
+
+    /// Plan disjoint fragment groups with an optional registered output base ID per group.
+    ///
+    /// `None` uses the dataset's primary storage. An explicit destination uses V2
+    /// reencoding and requires a non-primary registered base. Forced binary copying
+    /// and tables with Blob v2 columns do not support explicit destinations.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::optimize::{CompactionGroup, CompactionOptions, DefaultCompactionPlanner};
+    /// # async fn plan(dataset: &Dataset, group: CompactionGroup, base_id: u32) -> Result<()> {
+    /// let planner = DefaultCompactionPlanner::new(CompactionOptions::default())?;
+    /// let result = planner.plan_groups_with_output_bases(dataset, vec![(group, Some(base_id))]).await?;
+    /// # let _ = result;
+    /// # Ok(()) }
+    /// ```
+    pub async fn plan_groups_with_output_bases(
+        &self,
+        dataset: &Dataset,
+        groups: Vec<(CompactionGroup, Option<u32>)>,
+    ) -> Result<CompactionPlanningResultWithOutputBases> {
+        let table = dataset.table_view().to_table();
+        let bindings = LanceCompactionHooks::new(dataset, None);
+        let result = self
+            .inner
+            .plan_groups_with_output_bases_and_hooks(&table, groups, &bindings.runtime())
+            .await?;
+        Ok(CompactionPlanningResultWithOutputBases {
+            plan: CompactionPlanWithOutputBases(result.plan),
             source_budget: result.source_budget,
         })
     }

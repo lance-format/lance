@@ -13,7 +13,7 @@ use std::{
 };
 
 use arrow::datatypes::{self, UInt8Type};
-use arrow_array::{ArrayRef, ArrowPrimitiveType, PrimitiveArray};
+use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_array::{
     FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
@@ -324,11 +324,15 @@ impl ProductQuantizationStorage {
 
         if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             let transposed_codes = pq_code.values();
+            let has_nulls = row_ids.null_count() > 0;
             let mut new_row_ids = Vec::with_capacity(row_ids.len());
             let mut new_codes = Vec::with_capacity(row_ids.len() * num_sub_vectors);
 
             let row_ids_values = row_ids.values();
             for (i, row_id) in row_ids_values.iter().enumerate() {
+                if has_nulls && row_ids.is_null(i) {
+                    continue;
+                }
                 if let Some(mapped_value) = frag_reuse_index_ref.remap_row_id(*row_id) {
                     new_row_ids.push(mapped_value);
                     new_codes.extend(get_pq_code(
@@ -683,11 +687,15 @@ impl QuantizerStorage for ProductQuantizationStorage {
     // because PQ Storage transposed the PQ codes
     fn remap(&self, mapping: &RowAddrRemap) -> Result<Self> {
         let transposed_codes = self.pq_code.values();
+        let has_nulls = self.row_ids.null_count() > 0;
         let mut new_row_ids = Vec::with_capacity(self.len());
         let mut new_codes = Vec::with_capacity(self.len() * self.metadata.num_sub_vectors);
 
         let row_ids = self.row_ids.values();
         for (i, row_id) in row_ids.iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             match mapping.get(*row_id) {
                 Some(Some(new_id)) => {
                     new_row_ids.push(new_id);

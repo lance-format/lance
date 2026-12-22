@@ -1696,7 +1696,7 @@ async fn test_wide_value_split_keeps_single_page(
     )]
     version: TestEncoding,
 ) {
-    let metadata = layout
+    let metadata: std::collections::HashMap<String, String> = layout
         .map(|layout| (STRUCTURAL_ENCODING_META_KEY.to_string(), layout.to_string()))
         .into_iter()
         .collect();

@@ -31,9 +31,10 @@ use crate::dataset::mem_wal::scanner::{
 
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{
-    FtsMemQuery, MemQuery, SearchOptions, VectorMemQuery, plan_filter,
+    FtsMemQuery, MemQuery, SearchOptions, VectorMemQuery, plan_filter, plan_scoped_filter,
 };
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// Vector search query parameters.
 #[derive(Debug, Clone)]
@@ -1163,6 +1164,14 @@ impl MemTableScanner {
     /// only if it is its key's newest visible version. It never pushes a limit (the LSM caps
     /// results above the cross-source merge).
     pub async fn create_dedup_plan(&self, pk_columns: &[String]) -> Result<Arc<dyn ExecutionPlan>> {
+        self.create_scoped_dedup_plan(pk_columns, None).await
+    }
+
+    pub(crate) async fn create_scoped_dedup_plan(
+        &self,
+        pk_columns: &[String],
+        scope: Option<&NestedBTree>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let pk_columns = &self.key_columns(pk_columns)?;
         validate_pk_types(&self.schema, pk_columns)?;
 
@@ -1184,13 +1193,19 @@ impl MemTableScanner {
         let projection_indices = self.compute_projection_indices()?;
 
         // optimize_expr() must run before create_physical_expr() for type coercion.
-        let (filter_predicate, filter_expr) = if let Some(ref filter) = self.filter {
+        let (filter_predicate, filter_expr, logical_filter) = if let Some(ref filter) = self.filter
+        {
             let planner = Planner::new(self.schema.clone());
             let optimized = planner.optimize_expr(filter.clone())?;
-            let predicate = planner.create_physical_expr(&optimized)?;
-            (Some(predicate), Some(optimized))
+            let refine = if let Some(scope) = scope {
+                scope.refine(optimized.clone())?
+            } else {
+                optimized.clone()
+            };
+            let predicate = planner.create_physical_expr(&refine)?;
+            (Some(predicate), Some(refine), Some(optimized))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let dedup_scan: Arc<dyn ExecutionPlan> = Arc::new(MemTableDedupScanExec::new(
@@ -1202,18 +1217,19 @@ impl MemTableScanner {
             self.with_row_id,
             self.with_row_address,
             filter_predicate.clone(),
-            filter_expr.clone(),
+            filter_expr,
         ));
 
         // The newest-version check needs the primary-key index.
         let (true, Some(filter), true) = (
             self.memtable_filter_indexes,
-            filter_expr.as_ref(),
+            logical_filter.as_ref(),
             self.indexes.has_pk_index(),
         ) else {
             return Ok(dedup_scan);
         };
-        let Some(indexed) = plan_filter(filter, self.indexes.filter_catalog())? else {
+        let Some(indexed) = plan_scoped_filter(filter, self.indexes.filter_catalog(), scope)?
+        else {
             return Ok(dedup_scan);
         };
         let index_exec = ScalarMemIndexExec::new(
