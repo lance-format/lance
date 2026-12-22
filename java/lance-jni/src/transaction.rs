@@ -1867,9 +1867,11 @@ fn remap_fragment_field_ids(
             return Err(Error::input_error(format!(
                 "Cannot tell whether the field IDs {:?} of the new data file '{}' are the \
                  dataset's field IDs or positions in the merged schema, and the two readings \
-                 put its values under different columns. Pass the Merge schema with its field \
-                 IDs, for example from LanceSchema.asArrowSchemaWithFieldIds(), so that no IDs \
-                 are remapped.",
+                 put its values under different columns. Write every new data file with the \
+                 dataset's field IDs, for example with the schema from \
+                 LanceSchema.asArrowSchemaWithFieldIds(), and then pass that schema to Merge. \
+                 Do not pass a schema with field IDs while any new data file still uses \
+                 positional IDs: its values would be read under the wrong columns.",
                 file.fields, file.path
             )));
         }
@@ -3134,6 +3136,12 @@ mod tests {
             Err(path) => {
                 let message = result.unwrap_err().to_string();
                 assert!(message.contains(path), "{message}");
+                // Passing a schema with field IDs is only safe once no file is positional.
+                assert!(
+                    message.contains("Write every new data file with the dataset's field IDs")
+                        && message.contains("still uses positional IDs"),
+                    "{message}"
+                );
                 return;
             }
         };
