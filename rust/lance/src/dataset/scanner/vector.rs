@@ -35,7 +35,7 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
-use lance_core::{ROW_ADDR, ROW_ID};
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
@@ -580,24 +580,26 @@ impl Scanner {
             Ok(knn_node)
         } else {
             if let Some(factor) = self.quantized_refine_factor {
-                // The chosen index, if still awaiting training, answers by flat
-                // search as long as it could refine once trained.
-                let awaiting_training = chosen_index_segments
+                // The chosen index answers by flat search when it is still awaiting
+                // training or covers none of the searched fragments, as long as it
+                // could refine the rows it does cover.
+                let refining_segments = chosen_index_segments
                     .iter()
                     .filter(|index| {
-                        is_definition_only_segment(index)
-                            && (q.metric_type.is_none()
-                                || q.metric_type
-                                    == crate::index::vector::details::metric_type_from_index_metadata(index))
+                        q.metric_type.is_none()
+                            || q.metric_type
+                                == crate::index::vector::details::metric_type_from_index_metadata(
+                                    index,
+                                )
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                if awaiting_training.is_empty() {
+                if refining_segments.is_empty() {
                     return Err(Error::not_supported(
                         "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ vector index",
                     ));
                 }
-                Self::validate_quantized_refine(&q, &vector_type, &awaiting_training, factor)?;
+                Self::validate_quantized_refine(&q, &vector_type, &refining_segments, factor)?;
             }
             if self.fast_search {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
@@ -1296,15 +1298,25 @@ impl Scanner {
             .plan
         } else {
             let mut columns = vec![q.column.clone()];
+            let mut options = ScanOptions {
+                with_row_id: true,
+                ..Default::default()
+            };
             if let Some(expr) = &filter_plan.full_expr {
-                columns.extend(Planner::column_names_in_expr(expr));
+                for column in Planner::column_names_in_expr(expr) {
+                    match column.as_str() {
+                        ROW_ID => {}
+                        ROW_ADDR => options.with_row_address = true,
+                        ROW_LAST_UPDATED_AT_VERSION => {
+                            options.with_row_last_updated_at_version = true;
+                        }
+                        ROW_CREATED_AT_VERSION => options.with_row_created_at_version = true,
+                        _ => columns.push(column),
+                    }
+                }
             }
             let scan = self.scan_fragments(
-                ScanOptions {
-                    with_row_id: true,
-                    ordered: false,
-                    ..Default::default()
-                },
+                options,
                 Arc::new(self.dataset.schema().project(&columns)?),
                 fragments,
                 None,

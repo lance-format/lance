@@ -60,6 +60,7 @@ use crate::{
 
 mod binary_slices;
 pub(crate) mod chunked_read;
+mod cursor_text;
 mod decode_dispatch;
 mod error_context;
 mod index_decode_budget;

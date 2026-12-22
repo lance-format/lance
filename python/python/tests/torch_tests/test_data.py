@@ -1489,6 +1489,18 @@ def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_loader_shards_only_saved_filter(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=5)
+    view = lance.dataset(uri, default_scan_options={"filter": "id >= 7"})
+    batches = LanceDataset(
+        view, batch_size=2, columns=["id"], shard_granularity=granularity
+    )
+    rows = [row for batch in batches for row in batch.tolist()]
+    assert rows == [7, 8, 9, 10, 11]
+
+
 @pytest.mark.parametrize("samples", [0, 3, 12])
 @pytest.mark.parametrize("scope", ["filter", "fragments", "slices", "empty"])
 def test_loader_samples_only_from_saved_scan(tmp_path, scope, samples):

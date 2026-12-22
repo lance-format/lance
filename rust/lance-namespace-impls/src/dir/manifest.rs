@@ -2606,12 +2606,13 @@ impl ManifestNamespace {
     /// writer instead of a percent-encoded single segment (`Path::join`) or an
     /// `EmptySegment` error for accepted inputs like `a//b`. `..` stays rejected to
     /// match `register_table`'s traversal contract rather than silently rewriting
-    /// such input. `Path::parse` preserves raw segment bytes, so escaped slashes and
-    /// non-ASCII names stay literal.
-    fn join_location(
-        base: &object_store::path::Path,
-        location: &str,
-    ) -> Result<object_store::path::Path> {
+    /// such input. The segments are encoded through the store's provider from the
+    /// URI the writer uses, so they name the writer's directory on every store: the
+    /// local and cloud providers keep escaped slashes and non-ASCII names literal,
+    /// while the in-memory provider percent-encodes them. They are joined to the
+    /// base path captured at build time, which a relative root does not follow
+    /// when the current directory changes.
+    fn join_location(&self, location: &str) -> Result<object_store::path::Path> {
         let mut canonical = String::new();
         for segment in location.split('/') {
             if segment.is_empty() || segment == "." {
@@ -2626,21 +2627,41 @@ impl ManifestNamespace {
                 }
                 .into());
             }
+            // The URL parser drops tabs and line breaks, so a segment made of them
+            // would resolve to its parent directory.
+            if segment.chars().any(char::is_control) {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Table location must not contain control characters, got {:?}",
+                        location
+                    ),
+                }
+                .into());
+            }
             if !canonical.is_empty() {
                 canonical.push('/');
             }
             canonical.push_str(segment);
         }
         if canonical.is_empty() {
-            return Ok(base.clone());
+            return Ok(self.base_path.clone());
         }
-        Ok(object_store::path::Path::parse(format!(
-            "{base}/{canonical}"
-        ))?)
+        let registry = self
+            .session
+            .as_ref()
+            .map(|session| session.store_registry())
+            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()));
+        match Self::provider_path_under_base(registry, &self.root, &self.base_path, &canonical) {
+            Ok(path) => Ok(path),
+            Err(_) => Ok(object_store::path::Path::parse(format!(
+                "{}/{canonical}",
+                self.base_path
+            ))?),
+        }
     }
 
     async fn location_has_actual_manifests(&self, location: &str) -> Result<bool> {
-        let path = Self::join_location(&self.base_path, location)?;
+        let path = self.join_location(location)?;
         Self::path_has_actual_manifests(&self.object_store, &path).await
     }
 
@@ -2652,7 +2673,7 @@ impl ManifestNamespace {
         object_id: &str,
         location: &str,
     ) -> Result<Path> {
-        let table_path = Self::join_location(&self.base_path, location)?;
+        let table_path = self.join_location(location)?;
         if table_path == self.base_path {
             return Err(NamespaceError::InvalidInput {
                 message: format!(
@@ -2687,7 +2708,7 @@ impl ManifestNamespace {
                     continue;
                 }
                 let other_location = Self::required_string_value(locations, row, "location")?;
-                let other_path = Self::join_location(&self.base_path, other_location)?;
+                let other_path = self.join_location(other_location)?;
                 if table_path.prefix_matches(&other_path) || other_path.prefix_matches(&table_path)
                 {
                     return Err(NamespaceError::InvalidInput {
@@ -3372,7 +3393,7 @@ impl LanceNamespace for ManifestNamespace {
         let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
         let registered_path;
         let (table_path, is_only_declared) = if should_check_declared {
-            registered_path = Self::join_location(&self.base_path, &info.location)?;
+            registered_path = self.join_location(&info.location)?;
             let materialized =
                 Self::path_has_actual_manifests(&self.object_store, &registered_path).await?;
             (&registered_path, Some(!materialized))
@@ -4128,7 +4149,7 @@ impl LanceNamespace for ManifestNamespace {
             // Child namespace table or dir listing disabled: use hash-based naming
             Self::generate_dir_name(&object_id)
         };
-        let table_path = Self::join_location(&self.base_path, &dir_name)?;
+        let table_path = self.join_location(&dir_name)?;
         let table_uri = Self::construct_full_uri(&self.root, &dir_name)?;
 
         // Validate location if provided
@@ -4252,6 +4273,9 @@ impl LanceNamespace for ManifestNamespace {
             }
             .into());
         }
+
+        // Rejects control characters, which would resolve to another directory.
+        self.join_location(&location)?;
 
         let (namespace, table_name) = Self::split_object_id(table_id);
         let object_id = Self::build_object_id(&namespace, &table_name);
@@ -4586,6 +4610,23 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A relative root resolves against the current directory each time it is
+    /// read. Pointing `root` at another relative path after the build stands in
+    /// for a change of directory: the location that drop validates and deletes
+    /// must stay under the base path captured when the namespace was built.
+    #[tokio::test]
+    async fn test_join_location_stays_under_build_time_base_path() {
+        let temp_dir = TempStdDir::default();
+        let mut namespace = create_manifest_namespace(temp_dir.to_str().unwrap(), false).await;
+        let base_path = namespace.base_path.clone();
+        namespace.root = "elsewhere/catalog".to_string();
+
+        assert_eq!(
+            namespace.join_location("ns/./t[1].lance").unwrap(),
+            Path::parse(format!("{base_path}/ns/t[1].lance")).unwrap()
+        );
     }
 
     #[tokio::test]

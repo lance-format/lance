@@ -4049,6 +4049,39 @@ def test_fts_on_list(tmp_path):
     assert results.num_rows == 6
 
 
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+def test_fts_index_config_document_granularity(tmp_path, index_type):
+    tags = [["alpha beta", "gamma alpha"], ["beta"], ["alpha"]]
+    ds = lance.write_dataset(pa.table({"id": [0, 1, 2], "tags": tags}), tmp_path)
+    config = IndexConfig(
+        index_type=index_type, parameters={"document_granularity": "list_element"}
+    )
+    expected = sorted(
+        (row, [pos])
+        for row, elements in enumerate(tags)
+        for pos, text in enumerate(elements)
+        if "alpha" in text.split()
+    )
+
+    def search():
+        return ds.to_table(full_text_query=MatchQuery("alpha", "tags"))
+
+    ds.create_scalar_index("tags", config, name="tags_idx")
+    hits = search()
+    assert "_doc_index" in hits.schema.names
+    assert (
+        sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == expected
+    )
+
+    # An explicit argument still takes precedence over the config.
+    ds.create_scalar_index(
+        "tags", config, name="tags_idx", document_granularity=DocumentGranularity.ROW
+    )
+    hits = search()
+    assert "_doc_index" not in hits.schema.names
+    assert sorted(hits["id"].to_pylist()) == [0, 2]
+
+
 @pytest.mark.parametrize(
     "list_type",
     [

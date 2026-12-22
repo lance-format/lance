@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import io
 import math
 import os
 import pickle
@@ -18,6 +19,7 @@ from lance.arrow import (
     BFloat16,
     BFloat16Array,
     BFloat16Type,
+    EncodedImageType,
     FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
@@ -647,6 +649,44 @@ def test_image_to_tensor_default_decoder_keeps_null_images(png_uris):
     assert tensor_image_array.is_null().to_pylist() == [False, True, False]
     pixel = [42, 42, 42, 255]
     assert tensor_image_array.to_pylist() == [pixel, None, pixel]
+
+
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+@pytest.mark.parametrize("custom_encoder", [False, True])
+@pytest.mark.parametrize("nulls", [[1], [0, 3], [0, 1, 2, 3]])
+def test_image_to_encoded_keeps_null_images(
+    tmp_path: Path, nulls, custom_encoder, storage_type
+):
+    Image = pytest.importorskip("PIL.Image")
+    pixels = np.arange(4 * 2 * 3 * 3, dtype=np.uint8).reshape(4, 2, 3, 3)
+    valid = [i not in nulls for i in range(4)]
+    storage = pa.array(
+        [img.reshape(-1).tolist() if ok else None for img, ok in zip(pixels, valid)],
+        pa.list_(pa.uint8(), 18),
+    )
+    image_type = FixedShapeImageTensorType(pa.uint8(), [2, 3, 3])
+    tensors = pa.ExtensionArray.from_storage(image_type, storage)
+    ds = lance.write_dataset(pa.table({"image": tensors}), tmp_path)
+    tensors = ds.to_table()["image"].combine_chunks()
+
+    def encode(images):
+        out = []
+        for image in images:
+            buf = io.BytesIO()
+            Image.fromarray(image).save(buf, format="PNG")
+            out.append(buf.getvalue())
+        return pa.array(out, type=storage_type)
+
+    for offset in range(3):
+        encoded = tensors[offset:].to_encoded(
+            encode if custom_encoder else None, storage_type=storage_type
+        )
+        assert encoded.type == EncodedImageType(storage_type)
+        assert encoded.is_valid().to_pylist() == valid[offset:]
+        for data, expected in zip(encoded.storage.to_pylist(), pixels[offset:]):
+            if data is not None:
+                decoded = np.asarray(Image.open(io.BytesIO(data)))
+                np.testing.assert_array_equal(decoded, expected)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

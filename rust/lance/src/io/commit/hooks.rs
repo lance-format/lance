@@ -153,15 +153,62 @@ impl CommitIndexHook for LanceCommitHook {
                 !lance_table::system_index::is_system_index(index)
                     && new_indices.iter().any(|new| new.uuid == index.uuid)
             }) {
-                if let Some(registered) = &registered {
-                    validate_srid_fri_staged_coverage(
+                if let Some(registered) = &registered
+                    && let Err(error) = validate_srid_fri_staged_coverage(
                         &dataset,
                         index,
                         registered,
                         published_v0,
                         &self.local_built_indices,
                     )
-                    .await?;
+                    .await
+                {
+                    // Concurrent rewrites can retire coverage that was valid
+                    // at the writer's snapshot. Only retry segments that
+                    // passed both coverage checks at that snapshot.
+                    if matches!(error, Error::InvalidInput { .. })
+                        && let Some(read_dataset) = self
+                            .read_dataset
+                            .as_deref()
+                            .filter(|read| rebased_from == Some(read.version_id()))
+                    {
+                        let read_registered = read_dataset
+                            .table_view()
+                            .to_table()
+                            .load_index_metadata()
+                            .await?;
+                        let read_published_v0 = read_registered.iter().find(|index| {
+                            index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0
+                        });
+                        validate_srid_fri_staged_coverage(
+                            read_dataset,
+                            index,
+                            &read_registered,
+                            read_published_v0,
+                            &self.local_built_indices,
+                        )
+                        .await?;
+                        if unverified_coverage_at_commit(
+                            read_dataset,
+                            index,
+                            Some(read_dataset),
+                            None,
+                            &self.local_built_indices,
+                        )
+                        .await?
+                        .is_empty()
+                        {
+                            return Err(Error::retryable_commit_conflict_source(
+                                table.version_id(),
+                                format!(
+                                    "This CreateIndex transaction was preempted by concurrent changes to index coverage after version {}. Please retry.",
+                                    read_dataset.version_id()
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                    return Err(error);
                 }
                 let unverified = unverified_coverage_at_commit(
                     &dataset,

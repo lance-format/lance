@@ -27,7 +27,7 @@ use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{ROW_ADDR, ROW_ID};
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{
     ExecutionSummaryCounts, LanceExecutionOptions, collect_execution_metrics, execute_plan,
 };
@@ -1471,6 +1471,154 @@ async fn test_batch_knn_indexed_merges_exact_tail_scores(
 
 fn one_dimensional_vectors(values: &[f32]) -> FixedSizeListArray {
     FixedSizeListArray::try_new_from_values(Float32Array::from(values.to_vec()), 1).unwrap()
+}
+
+#[rstest]
+#[case::row_addr(ROW_ADDR)]
+#[case::created(ROW_CREATED_AT_VERSION)]
+#[case::updated(ROW_LAST_UPDATED_AT_VERSION)]
+#[tokio::test]
+async fn test_knn_prefilter_tail_metadata(
+    #[case] metadata_column: &str,
+    #[values(false, true)] scalar_covers_tail: bool,
+) {
+    let reader = |ids: Vec<i32>, categories: Vec<i32>, values: &[f32]| {
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(ids)) as ArrayRef),
+            (
+                "category",
+                Arc::new(Int32Array::from(categories)) as ArrayRef,
+            ),
+            ("vec", Arc::new(one_dimensional_vectors(values)) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let mut dataset = Dataset::write(
+        reader(vec![700, 701], vec![1, 0], &[4.0, 12.0]),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &index_with_centroids(IndexType::IvfFlat, &[4.0]),
+            false,
+        )
+        .await
+        .unwrap();
+    let indexed = dataset.clone();
+    let tail = || reader(vec![30, 31, 32], vec![1, 1, 1], &[0.0, 1.0, 2.0]);
+    if scalar_covers_tail {
+        dataset.append(tail(), None).await.unwrap();
+    }
+    dataset
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    if !scalar_covers_tail {
+        dataset.append(tail(), None).await.unwrap();
+    }
+    // This fragment is uncovered by both indices and fails the metadata predicate.
+    dataset
+        .append(reader(vec![91], vec![1], &[0.5]), None)
+        .await
+        .unwrap();
+
+    let fragments = dataset.fragments();
+    let last_fragment_addr = u64::from(RowAddress::first_row(fragments[2].id as u32));
+    let mut identity = dataset.scan();
+    identity.filter("id = 32").unwrap();
+    identity.with_row_id().with_row_address();
+    let identity = identity.try_into_batch().await.unwrap();
+    assert_eq!(batch_row_ids(&identity), [4]);
+    assert_ne!(identity[ROW_ADDR].as_primitive::<UInt64Type>().value(0), 4);
+    let metadata_limit = if metadata_column == ROW_ADDR {
+        last_fragment_addr
+    } else {
+        dataset.version().version
+    };
+    let filter = format!("category = 1 AND {metadata_column} < {metadata_limit}");
+
+    let make_scan = |dataset: &Dataset, query: &dyn Array| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", query, 2).unwrap();
+        scan.prefilter(true)
+            .nprobes(1)
+            .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+                0, 1, 4, 5,
+            ])));
+        scan.filter(&filter).unwrap();
+        scan.project(&["id"]).unwrap();
+        scan
+    };
+    let query = Float32Array::from(vec![0.0]);
+    let indexed_result = make_scan(&indexed, &query).try_into_batch().await.unwrap();
+    assert_eq!(
+        indexed_result["id"].as_primitive::<Int32Type>().values(),
+        &[700]
+    );
+
+    let mut flat = make_scan(&dataset, &query);
+    flat.use_index(false);
+    let flat_result = flat.try_into_batch().await.unwrap();
+    assert_eq!(
+        flat_result["id"].as_primitive::<Int32Type>().values(),
+        &[32, 700]
+    );
+
+    let mixed = make_scan(&dataset, &query);
+    let plan = mixed.explain_plan(false).await.unwrap();
+    assert!(plan.contains("RowAddrMaskFilter"), "{plan}");
+    assert_eq!(plan.contains("LanceScan:"), !scalar_covers_tail, "{plan}");
+    assert!(plan.contains("ANNSubIndex"), "{plan}");
+    let mixed_result = mixed.try_into_batch().await.unwrap();
+    // Two closer tail rows pass the SQL predicate and are excluded by the logical mask.
+    assert_eq!(
+        mixed_result["id"].as_primitive::<Int32Type>().values(),
+        &[32, 700]
+    );
+    assert_eq!(mixed_result.schema().fields().len(), 2);
+    assert!(mixed_result.schema().field_with_name(DIST_COL).is_ok());
+
+    let mut selected = make_scan(&dataset, &query);
+    selected.with_fragments(vec![fragments[0].clone(), fragments[2].clone()]);
+    let selected_result = selected.try_into_batch().await.unwrap();
+    assert_eq!(
+        selected_result["id"].as_primitive::<Int32Type>().values(),
+        &[700]
+    );
+
+    let queries = one_dimensional_vectors(&[0.0, 5.0]);
+    let batch_result = make_scan(&dataset, &queries)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_result[QUERY_INDEX_COL]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[0, 0, 1, 1]
+    );
+    assert_eq!(
+        batch_result["id"].as_primitive::<Int32Type>().values(),
+        &[32, 700, 700, 32]
+    );
 }
 
 async fn mixed_ivf_dataset(
@@ -6516,6 +6664,53 @@ async fn test_quantized_refinement_scores_selective_prefilter_shortcut_rows() {
             .iter()
             .all(|distance| distance.is_finite())
     );
+}
+
+/// When the index covers none of the searched fragments, quantized refinement
+/// uses flat search like it does for the unindexed part of a mixed search.
+#[rstest]
+#[tokio::test]
+async fn test_quantized_refinement_searches_only_unindexed_fragments(
+    #[values(RefinementIndex::Rq(4), RefinementIndex::Sq, RefinementIndex::HnswSq)]
+    index: RefinementIndex,
+    #[values(false, true)] delete_indexed_rows: bool,
+    #[values(None, Some(2))] refine_factor: Option<u32>,
+) {
+    let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    index.build(&mut test_ds.dataset).await;
+    let indexed_fragments = test_ds.dataset.fragments().len();
+    test_ds.append_new_data().await.unwrap();
+    let appended = test_ds.dataset.fragments()[indexed_fragments..].to_vec();
+    if delete_indexed_rows {
+        test_ds.dataset.delete("i < 400").await.unwrap();
+        assert_eq!(test_ds.dataset.fragments().as_slice(), appended);
+    }
+
+    let query = Float32Array::from_iter_values((0..32).map(|value| value as f32));
+    let search = async |use_index: bool| {
+        let mut scan = test_ds.dataset.scan();
+        scan.nearest("vec", &query, 5)
+            .unwrap()
+            .use_index(use_index)
+            .with_row_id()
+            .project(&["i"])
+            .unwrap();
+        if use_index {
+            scan.quantized_refine(4);
+        }
+        if let Some(factor) = refine_factor {
+            scan.refine(factor);
+        }
+        if !delete_indexed_rows {
+            scan.with_fragments(appended.clone());
+        }
+        scan.try_into_batch().await.unwrap()
+    };
+    let expected = search(false).await;
+    assert_eq!(expected.num_rows(), 5);
+    assert_eq!(search(true).await, expected);
 }
 
 #[tokio::test]

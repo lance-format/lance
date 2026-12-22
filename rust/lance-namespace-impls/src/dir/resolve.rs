@@ -14,8 +14,9 @@ use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
 use lance_io::object_store::throttle::is_throttle_error;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
+use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{DescribeTableRequest, Identity};
+use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 use object_store::Error as ObjectStoreError;
 use object_store::path::Path;
 
@@ -39,7 +40,7 @@ impl DirectoryNamespace {
             .write_manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -53,6 +54,37 @@ impl DirectoryNamespace {
             })
             .await?;
         Ok(Some(manifest_ns.clone()))
+    }
+
+    /// The manifest namespace to run a schema change on table `id` through, or
+    /// `None` when reads find that table by directory listing.
+    ///
+    /// Reads resolve a root table to its listed directory, either always or, in
+    /// migration mode, when the manifest does not have it. The change must reach
+    /// that same directory: the manifest may not know the table, or may register
+    /// its name at another location.
+    pub(super) async fn manifest_ns_for_schema_change(
+        &self,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<Arc<manifest::ManifestNamespace>>> {
+        let is_listed_root = self.table_discovery_mode.has_directory_listing()
+            && id.as_ref().is_some_and(|id| id.len() == 1);
+        if is_listed_root && !self.table_discovery_mode.uses_manifest_for_root() {
+            return Ok(None);
+        }
+        let manifest_ns = self.manifest_ns_for_write().await?;
+        if is_listed_root && let Some(manifest_ns) = &manifest_ns {
+            let request = TableExistsRequest {
+                id: id.clone(),
+                ..Default::default()
+            };
+            match manifest_ns.table_exists(request).await {
+                Ok(()) => {}
+                Err(e) if Self::is_manifest_table_absent_error(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(manifest_ns)
     }
 
     /// Lazily open the `__manifest` dataset (read-only) into the read cell.
@@ -77,7 +109,7 @@ impl DirectoryNamespace {
             .manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::open_from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -308,13 +340,16 @@ impl DirectoryNamespace {
             .unwrap_or_else(|| "table id '<unknown>'".to_string())
     }
 
+    /// The URI to open the table `id` at, under the root resolved at build time.
     pub(super) async fn resolve_table_location(&self, id: &Option<Vec<String>>) -> Result<String> {
         let mut describe_req = DescribeTableRequest::new();
         describe_req.id = id.clone();
         describe_req.load_detailed_metadata = Some(false);
 
         // Use internal impl to avoid counting this as an external API call
-        let describe_resp = self.describe_table_impl(describe_req).await?;
+        let describe_resp = self
+            .describe_table_impl(describe_req, &self.resolved_root)
+            .await?;
 
         describe_resp.location.ok_or_else(|| {
             lance_core::Error::from(NamespaceError::TableNotFound {
@@ -771,8 +806,19 @@ impl DirectoryNamespace {
         Ok(dataset)
     }
 
+    /// The location returned to callers for a root table. A relative root is
+    /// absolute here, so the location names this table from any directory.
     pub(super) fn table_full_uri(&self, table_name: &str) -> String {
-        format!("{}/{}.lance", self.root, table_name)
+        Self::table_uri_under(&self.root, table_name)
+    }
+
+    /// The URI to open a root table at, under the root resolved at build time.
+    pub(super) fn table_open_uri(&self, table_name: &str) -> String {
+        Self::table_uri_under(&self.resolved_root, table_name)
+    }
+
+    pub(super) fn table_uri_under(root: &str, table_name: &str) -> String {
+        format!("{root}/{table_name}.lance")
     }
 
     /// Get the object store path for a table (relative to base_path)

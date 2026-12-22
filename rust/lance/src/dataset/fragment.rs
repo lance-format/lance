@@ -248,10 +248,10 @@ impl FileFragment {
             file_scheduler,
             None,
             Arc::<DecoderPlugins>::default(),
-            &dataset
-                .table_state
-                .metadata_cache
-                .file_metadata_cache(&filepath),
+            &dataset.table_state.metadata_cache.data_file_metadata_cache(
+                &dataset.table_state.object_store.store_prefix,
+                &filepath,
+            ),
             dataset
                 .table_state
                 .file_reader_options

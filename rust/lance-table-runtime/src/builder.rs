@@ -33,6 +33,26 @@ use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
 
+/// Heap-pinned future paired with its pre-allocated budget lease.
+///
+/// Rust drops struct fields in declaration order, freeing `inner` before
+/// releasing `_memory` on both completion and cancellation.
+struct AdmittedBoxFuture<'a, T> {
+    inner: futures::future::BoxFuture<'a, T>,
+    _memory: Box<dyn Send + Sync>,
+}
+
+impl<T> std::future::Future for AdmittedBoxFuture<'_, T> {
+    type Output = T;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.inner.as_mut().poll(cx)
+    }
+}
+
 /// Configure and open a [`Table`] snapshot.
 #[derive(Clone)]
 pub struct TableBuilder {
@@ -565,22 +585,58 @@ impl TableBuilder {
     /// The table binding retains its construction lease.
     #[doc(hidden)]
     pub async fn load_admitted_fts_snapshot(
-        mut self,
+        self,
         session: Arc<TableSession>,
         expected_etag: &str,
         budget: &dyn PayloadReadBudget,
     ) -> Result<Table> {
-        let Some(Ref::VersionNumber(version)) = self.version.take() else {
+        if self
+            .version
+            .as_ref()
+            .is_none_or(|version| !matches!(version, Ref::VersionNumber(_)))
+        {
             return Err(Error::invalid_input(
                 "admitted FTS requires an explicit snapshot version",
             ));
+        }
+        self.load_admitted_fts_query_snapshot(session, Some(expected_etag), budget)
+            .await
+    }
+
+    /// Resolve and open the first page's strong generation under admission.
+    /// Subordinate workers use the explicit version and ETag entry point.
+    #[doc(hidden)]
+    pub async fn load_admitted_fts_query_snapshot(
+        self,
+        session: Arc<TableSession>,
+        expected_etag: Option<&str>,
+        budget: &dyn PayloadReadBudget,
+    ) -> Result<Table> {
+        self.prepare_admitted_fts_query_snapshot(session, expected_etag, budget)?
+            .await
+    }
+
+    fn prepare_admitted_fts_query_snapshot<'a>(
+        mut self,
+        session: Arc<TableSession>,
+        expected_etag: Option<&'a str>,
+        budget: &'a dyn PayloadReadBudget,
+    ) -> Result<AdmittedBoxFuture<'a, Result<Table>>> {
+        let version = match self.version.take() {
+            Some(Ref::VersionNumber(version)) => Some(version),
+            None => None,
+            _ => {
+                return Err(Error::backpressure(
+                    "admitted FTS requires a main-branch snapshot",
+                ));
+            }
         };
         if self.manifest.is_some()
             || self.namespace_managed.is_some()
             || self.commit_handler.is_some()
             || self.table_uri.starts_with("s3+ddb:")
             || !self.base_store_params.is_empty()
-            || !lance_io::object_store::strong_etag(expected_etag)
+            || expected_etag.is_some_and(|etag| !lance_io::object_store::strong_etag(etag))
         {
             return Err(Error::backpressure(
                 "admitted FTS requires a committed snapshot and a strong manifest generation",
@@ -600,29 +656,85 @@ impl TableBuilder {
             });
         let workspace = storage_bytes
             .and_then(|bytes| bytes.checked_add(self.table_uri.len() as u64))
-            .and_then(|bytes| bytes.checked_add(expected_etag.len() as u64))
+            .and_then(|bytes| bytes.checked_add(expected_etag.map_or(0, str::len) as u64))
             .and_then(|bytes| bytes.checked_mul(16))
             .and_then(|bytes| bytes.checked_add(64 * 1024))
             .ok_or_else(|| {
                 Error::backpressure("admitted FTS store binding exceeds its size bound")
             })?;
         let store_memory = budget.reserve(workspace)?;
+        let load = self.load_admitted_fts_query_snapshot_impl(
+            version,
+            session,
+            expected_etag,
+            budget,
+            store_memory,
+        );
+        let future_bytes = u64::try_from(std::mem::size_of_val(&load))
+            .ok()
+            .and_then(|bytes| bytes.checked_add(64))
+            .ok_or_else(|| {
+                Error::backpressure("admitted FTS snapshot future exceeds its size bound")
+            })?;
+        let memory = budget.reserve(future_bytes)?;
+        Ok(AdmittedBoxFuture {
+            inner: Box::pin(load),
+            _memory: memory,
+        })
+    }
+
+    async fn load_admitted_fts_query_snapshot_impl(
+        mut self,
+        version: Option<u64>,
+        session: Arc<TableSession>,
+        expected_etag: Option<&str>,
+        budget: &dyn PayloadReadBudget,
+        store_memory: Box<dyn Send + Sync>,
+    ) -> Result<Table> {
         self.session = Some(session.clone());
         let namespace_options = self.apply_storage_options_override();
         let (object_store, base_path, commit_handler) =
             self.resolve_object_store(&namespace_options).await?;
-        let mut location = commit_handler
-            .resolve_version_location(&base_path, version, &object_store.inner)
-            .await?;
+        let mut location = if let Some(version) = version {
+            commit_handler
+                .resolve_version_location(&base_path, version, &object_store.inner)
+                .await?
+        } else {
+            if object_store.scheme() != "s3" || !object_store.list_is_lexically_ordered {
+                return Err(Error::backpressure(
+                    "admitted FTS latest snapshot discovery requires ordered S3 listing",
+                ));
+            }
+            // The ordered v2 probe reads at most two keys on the first page.
+            // The SDK's fallback listing retains one S3 page (1,000 keys)
+            // and its XML body while converting it to object metadata.
+            let listing = budget.reserve(4 << 20)?;
+            let location = commit_handler
+                .resolve_latest_location(&base_path, &object_store)
+                .await?;
+            drop(listing);
+            location
+        };
         if location.size.is_none() || location.e_tag.is_none() {
             let meta = object_store.inner.head(&location.path).await?;
             location.size = Some(meta.size);
             location.e_tag = meta.e_tag;
         }
-        if location.version != version || location.e_tag.as_deref() != Some(expected_etag) {
+        if version.is_some_and(|version| location.version != version)
+            || expected_etag.is_some_and(|etag| location.e_tag.as_deref() != Some(etag))
+        {
             return Err(Error::RefConflict {
                 message: "FTS snapshot manifest generation changed".into(),
             });
+        }
+        if location
+            .e_tag
+            .as_deref()
+            .is_none_or(|etag| !lance_io::object_store::strong_etag(etag))
+        {
+            return Err(Error::backpressure(
+                "FTS snapshot requires a strong manifest generation",
+            ));
         }
         let (mut manifest, manifest_memory) =
             crate::manifest::read_admitted_manifest(&object_store, &location, budget).await?;

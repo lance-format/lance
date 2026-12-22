@@ -163,13 +163,17 @@ use std::sync::{Arc, LazyLock};
 
 use arrow_schema::{DataType, Field};
 pub use builder::InvertedIndexBuilder;
+#[doc(hidden)]
+pub use combined::unique_terms as combined_fields_terms;
 pub use combined::{
     AdmittedCombinedFields, CombinedCorpusStats, CombinedFieldColumn, FlatFieldStats,
     build_combined_bm25_scorer, build_combined_bm25_scorer_from_totals,
     collect_flat_combined_field_stats, combined_fields_score_window_admitted,
-    combined_fields_search, combined_fields_search_with_stable_row_ids,
-    flat_combined_fields_search_stream, flat_combined_fields_search_with_scorer_stream,
-    prepare_combined_fields_admitted, validate_combined_tokenizers,
+    combined_fields_score_window_admitted_with_residual,
+    combined_fields_score_windows_admitted_with_residual, combined_fields_search,
+    combined_fields_search_with_stable_row_ids, flat_combined_fields_search_stream,
+    flat_combined_fields_search_with_scorer_stream, prepare_combined_fields_admitted,
+    prepare_combined_fields_admitted_with_residual, validate_combined_tokenizers,
 };
 pub use compound::{
     PreparedFtsGlobalStatistics, PreparedFtsQueryLeaf, compound_search,
@@ -416,10 +420,8 @@ impl PreparedBm25Query {
         self.admitted_budget.is_some()
     }
 
-    pub(in crate::scalar::inverted) fn matches_budget(
-        &self,
-        budget: &dyn lance_io::scheduler::PayloadReadBudget,
-    ) -> bool {
+    #[doc(hidden)]
+    pub fn matches_budget(&self, budget: &dyn lance_io::scheduler::PayloadReadBudget) -> bool {
         self.admitted_budget
             .as_ref()
             .is_some_and(|admitted| admitted.matches(budget))
@@ -668,12 +670,45 @@ async fn load_bm25_stats_for_terms(
     Ok((scorer, None))
 }
 
+/// Residual statistics for a single native Match or Phrase leaf.
+#[doc(hidden)]
+pub struct ResidualBm25Stats<'a> {
+    pub total_tokens: u64,
+    pub doc_count: usize,
+    /// Counts in first-seen unique query term order.
+    pub doc_freqs: &'a [usize],
+}
+
+/// Prepare an exact leaf with integer statistics from its residual fragments.
+#[doc(hidden)]
+pub async fn prepare_bm25_with_residual_admitted(
+    indices: &[Arc<InvertedIndex>],
+    tokens: Tokens,
+    residual: ResidualBm25Stats<'_>,
+    memory: &FtsSearchMemory,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+) -> Result<PreparedBm25Query> {
+    let first = indices.first().ok_or_else(|| {
+        lance_core::Error::invalid_input("admitted BM25 requires a bound document analyzer")
+    })?;
+    for index in indices {
+        if !first.params().same_tokenization(index.params()) {
+            return Err(lance_core::Error::invalid_input(
+                "admitted BM25 requires one analyzer for the entire column",
+            ));
+        }
+        index.validate_admitted_row_documents(memory)?;
+    }
+    prepare_exact_bm25_admitted(indices, tokens, memory, metrics, None, Some(residual)).await
+}
+
 async fn prepare_exact_bm25_admitted(
     indices: &[Arc<InvertedIndex>],
     query_tokens: Tokens,
     budget: &dyn lance_io::scheduler::PayloadReadBudget,
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
     base_scorer: Option<Arc<MemBM25Scorer>>,
+    residual: Option<ResidualBm25Stats<'_>>,
 ) -> Result<PreparedBm25Query> {
     let bound_overflow = || lance_core::Error::backpressure("FTS statistics workspace overflows");
     let identity =
@@ -731,9 +766,25 @@ async fn prepare_exact_bm25_admitted(
         .ok_or_else(bound_overflow)?;
     let admission = budget.reserve(bytes)?;
     let (terms, _) = unique_terms(&query_tokens);
-    let mut frequencies = vec![0; terms.len()];
-    let mut num_docs = 0_usize;
-    let mut total_tokens = 0_u64;
+    let (mut frequencies, mut num_docs, mut total_tokens) = if let Some(residual) = residual {
+        if residual.doc_freqs.len() != terms.len()
+            || residual
+                .doc_freqs
+                .iter()
+                .any(|&count| count > residual.doc_count)
+        {
+            return Err(lance_core::Error::invalid_input(
+                "residual BM25 statistics do not match the prepared vocabulary",
+            ));
+        }
+        (
+            residual.doc_freqs.to_vec(),
+            residual.doc_count,
+            residual.total_tokens,
+        )
+    } else {
+        (vec![0; terms.len()], 0, 0)
+    };
     for index in indices {
         let (tokens, docs) = index
             .accumulate_bm25_stats_with_budget(&terms, &mut frequencies, budget, metrics)
@@ -819,8 +870,15 @@ pub async fn prepare_bm25_query_with_operator(
                 "admitted FTS requires one analyzer for the entire indexed corpus",
             ));
         }
-        return prepare_exact_bm25_admitted(indices, query_tokens, shared, metrics, base_scorer)
-            .await;
+        return prepare_exact_bm25_admitted(
+            indices,
+            query_tokens,
+            shared,
+            metrics,
+            base_scorer,
+            None,
+        )
+        .await;
     }
     let (tokens, has_all_query_positions) =
         expand_query_tokens(indices, query_tokens, params, operator)?;

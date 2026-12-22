@@ -117,14 +117,50 @@ impl RegularU64Pages {
         }
         let mut offsets = vec![0_usize; page_ids.len()];
         let mut candidates = Vec::with_capacity(keys.len() - keys.null_count());
-        for (position, key) in keys.iter().enumerate() {
-            if let Some(key) = key
-                && key >= self.first
-                && key <= self.last
-            {
-                let page = ((key - self.first) / self.width) as usize;
-                offsets[page] = offsets[page].checked_add(1)?;
-                candidates.push((page, position as u32));
+        let first = self.first;
+        let last = self.last;
+        let width = self.width;
+        if keys.null_count() == 0 {
+            if width.is_power_of_two() {
+                let shift = width.trailing_zeros();
+                for (position, &key) in keys.values().iter().enumerate() {
+                    if key >= first && key <= last {
+                        let page = ((key - first) >> shift) as usize;
+                        offsets[page] = offsets[page].checked_add(1)?;
+                        candidates.push((page, position as u32));
+                    }
+                }
+            } else {
+                for (position, &key) in keys.values().iter().enumerate() {
+                    if key >= first && key <= last {
+                        let page = ((key - first) / width) as usize;
+                        offsets[page] = offsets[page].checked_add(1)?;
+                        candidates.push((page, position as u32));
+                    }
+                }
+            }
+        } else if width.is_power_of_two() {
+            let shift = width.trailing_zeros();
+            for (position, key) in keys.iter().enumerate() {
+                if let Some(key) = key
+                    && key >= first
+                    && key <= last
+                {
+                    let page = ((key - first) >> shift) as usize;
+                    offsets[page] = offsets[page].checked_add(1)?;
+                    candidates.push((page, position as u32));
+                }
+            }
+        } else {
+            for (position, key) in keys.iter().enumerate() {
+                if let Some(key) = key
+                    && key >= first
+                    && key <= last
+                {
+                    let page = ((key - first) / width) as usize;
+                    offsets[page] = offsets[page].checked_add(1)?;
+                    candidates.push((page, position as u32));
+                }
             }
         }
         let mut end = 0_usize;
@@ -281,5 +317,175 @@ impl U64Lookup {
             }
         };
         Some(addresses.value(position as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oracle_group_unsorted_keys(
+        pages_meta: &RegularU64Pages,
+        keys: &UInt64Array,
+        page_ids: &[u32],
+    ) -> Option<(UInt32Array, Vec<LookupPage>)> {
+        let page_ids = page_ids.get(pages_meta.start..)?;
+        if page_ids.len() > keys.len() - keys.null_count()
+            || !page_ids
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+        {
+            return None;
+        }
+        let mut offsets = vec![0_usize; page_ids.len()];
+        let mut candidates = Vec::with_capacity(keys.len() - keys.null_count());
+        for (position, key) in keys.iter().enumerate() {
+            if let Some(key) = key
+                && key >= pages_meta.first
+                && key <= pages_meta.last
+            {
+                let page = ((key - pages_meta.first) / pages_meta.width) as usize;
+                offsets[page] = offsets[page].checked_add(1)?;
+                candidates.push((page, position as u32));
+            }
+        }
+        let mut end = 0_usize;
+        for offset in &mut offsets {
+            end = end.checked_add(*offset)?;
+            *offset = end;
+        }
+        let mut order = vec![0_u32; candidates.len()];
+        for (page, position) in candidates.into_iter().rev() {
+            offsets[page] -= 1;
+            order[offsets[page]] = position;
+        }
+        let mut pages = Vec::with_capacity(page_ids.len());
+        for (page, &page_id) in page_ids.iter().enumerate() {
+            let start = offsets[page];
+            let end = offsets.get(page + 1).copied().unwrap_or(order.len());
+            if start != end {
+                pages.push(LookupPage {
+                    page_id,
+                    key_range: Some((start, end)),
+                });
+            }
+        }
+        Some((order.into(), pages))
+    }
+
+    fn assert_matches_oracle(pages_meta: &RegularU64Pages, keys: &UInt64Array, page_ids: &[u32]) {
+        let actual = pages_meta.group_unsorted_keys(keys, page_ids);
+        let expected = oracle_group_unsorted_keys(pages_meta, keys, page_ids);
+        match (actual, expected) {
+            (None, None) => {}
+            (Some((a_order, a_pages)), Some((e_order, e_pages))) => {
+                assert_eq!(a_order, e_order);
+                assert_eq!(a_pages.len(), e_pages.len());
+                for (a, e) in a_pages.iter().zip(e_pages.iter()) {
+                    assert_eq!(a.page_id, e.page_id);
+                    assert_eq!(a.key_range, e.key_range);
+                }
+            }
+            (a, e) => panic!("mismatch: actual={a:?}, expected={e:?}"),
+        }
+    }
+
+    #[test]
+    fn test_group_unsorted_keys_matches_oracle_edge_cases() {
+        let configs: &[(u64, u64, u64, &[u32])] = &[
+            (100, 100, 1, &[0]),
+            (100, 103, 1, &[0, 1, 2, 3]),
+            (100, 107, 2, &[10, 11, 12, 13]),
+            (1_000, 5_095, 1024, &[0, 1, 2, 3]),
+            (100, 111, 3, &[5, 6, 7, 8]),
+            (100, 127, 7, &[0, 1, 2, 3]),
+            (100, 4_099, 1000, &[0, 1, 2, 3]),
+            (0, u64::MAX - 1, u64::MAX, &[0]),
+            (u64::MAX - 10, u64::MAX, 3, &[0, 1, 2, 3]),
+        ];
+
+        for &(first, last, width, page_ids) in configs {
+            let meta = RegularU64Pages {
+                first,
+                last,
+                width,
+                start: 0,
+            };
+
+            let mut boundary_keys = vec![
+                first.saturating_sub(1),
+                first,
+                first.saturating_add(1),
+                last.saturating_sub(1),
+                last,
+                last.saturating_add(1),
+                0,
+                u64::MAX,
+            ];
+            if width > 1 && first.checked_add(width).is_some() {
+                boundary_keys.push(first + width - 1);
+                boundary_keys.push(first + width);
+            }
+            let non_null = UInt64Array::from(boundary_keys.clone());
+            assert_matches_oracle(&meta, &non_null, page_ids);
+
+            let with_nulls = UInt64Array::from(
+                boundary_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| if i % 3 == 0 { None } else { Some(k) })
+                    .collect::<Vec<_>>(),
+            );
+            assert_matches_oracle(&meta, &with_nulls, page_ids);
+
+            // Empty input
+            let empty = UInt64Array::from(Vec::<u64>::new());
+            assert_matches_oracle(&meta, &empty, page_ids);
+
+            // All out of range (when possible)
+            if first > 0 {
+                let below = UInt64Array::from(vec![first - 1; page_ids.len() + 1]);
+                assert_matches_oracle(&meta, &below, page_ids);
+            }
+            if last < u64::MAX {
+                let above = UInt64Array::from(vec![last + 1; page_ids.len() + 1]);
+                assert_matches_oracle(&meta, &above, page_ids);
+            }
+        }
+    }
+
+    #[test]
+    fn test_group_unsorted_keys_matches_oracle_fuzz() {
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for &width in &[1_u64, 2, 3, 7, 64, 1000, 1024] {
+            let num_pages = 16_usize;
+            let first = 10_000_u64;
+            let last = first + width * num_pages as u64 - 1;
+            let page_ids: Vec<u32> = (100..100 + num_pages as u32).collect();
+            let meta = RegularU64Pages {
+                first,
+                last,
+                width,
+                start: 0,
+            };
+
+            let span = (last - first + 1).saturating_add(width);
+            let base = first.saturating_sub(width / 2);
+            let non_null_vals: Vec<u64> = (0..128).map(|_| base + (next_u64() % span)).collect();
+            assert_matches_oracle(&meta, &UInt64Array::from(non_null_vals.clone()), &page_ids);
+
+            let null_vals: Vec<Option<u64>> = non_null_vals
+                .into_iter()
+                .map(|v| if next_u64() % 5 == 0 { None } else { Some(v) })
+                .collect();
+            assert_matches_oracle(&meta, &UInt64Array::from(null_vals), &page_ids);
+        }
     }
 }

@@ -1558,7 +1558,7 @@ pub(in crate::index) async fn decide_segment_commit(
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
             let mut bitmap = fragment_bitmap.clone();
             if let Some(reuse) = &recovered_v0 {
-                reuse.remap_fragment_bitmap(&mut bitmap)?;
+                reuse.remap_fragment_bitmap_for_index(&mut bitmap, index_name)?;
                 bitmap &= &dataset_fragments;
                 if !incoming_fragments.is_disjoint(&bitmap) {
                     let overlap = &incoming_fragments & &bitmap;
@@ -2298,6 +2298,7 @@ impl DatasetIndexExt for Dataset {
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
         indices.sort_by_key(|idx| idx.fields[0]);
+        let mut empty_minhash_index = None;
         for group in indices
             .as_slice()
             .chunk_by(|a, b| a.fields[0] == b.fields[0])
@@ -2317,11 +2318,8 @@ impl DatasetIndexExt for Dataset {
                     let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
                         bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
                     });
-                    let is_fts_index = if let Some(details) = &idx.index_details {
-                        IndexDetails(details.clone()).supports_fts()
-                    } else {
-                        false
-                    };
+                    let details = idx.index_details.clone().map(IndexDetails);
+                    let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);
                     // FTS indices must always be returned even if empty, because FTS queries
                     // require an index to exist. The query execution will handle the empty
                     // bitmap appropriately and fall back to scanning unindexed data.
@@ -2332,10 +2330,15 @@ impl DatasetIndexExt for Dataset {
                             .await?;
                         return Ok(Some(selected));
                     }
+                    // MinHash queries require an index too, but cannot name one, so an empty
+                    // index must not hide a later one that covers live rows.
+                    if details.is_some_and(|details| details.supports_minhash()) {
+                        empty_minhash_index.get_or_insert(idx);
+                    }
                 }
             }
         }
-        return Ok(None);
+        Ok(empty_minhash_index.cloned())
     }
 
     async fn index_statistics(&self, index_name: &str) -> Result<String> {

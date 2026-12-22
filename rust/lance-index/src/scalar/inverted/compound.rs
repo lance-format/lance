@@ -3,6 +3,7 @@
 
 mod folded_match;
 mod leaf_prepare;
+mod reqopt_bulk;
 mod should_maxscore;
 
 use std::cell::RefCell;
@@ -1992,12 +1993,17 @@ impl ComposableScorer for RowAddressMergeScorer<'_> {
 #[derive(Debug)]
 pub(super) struct CompetitiveScore {
     bits: AtomicU32,
+    // Carry the query's test observer across the CPU worker boundary.
+    #[cfg(test)]
+    reqopt_dispatch_observer: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for CompetitiveScore {
     fn default() -> Self {
         Self {
             bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            #[cfg(test)]
+            reqopt_dispatch_observer: reqopt_bulk::DISPATCH_OBSERVER.try_with(Arc::clone).ok(),
         }
     }
 }
@@ -2201,6 +2207,17 @@ impl<K: Copy + Ord> TopKCollector<K> {
         }
     }
 
+    #[inline]
+    fn reserve_for_cost(&mut self, cost: usize) {
+        let capacity_limit = match self.tie_handling {
+            TieHandling::ResolveByKey => self.limit,
+            TieHandling::RetainScoreFloor { max_buffered } => max_buffered,
+        };
+        let expected = cost.min(capacity_limit);
+        self.heap
+            .reserve(expected.saturating_sub(self.heap.capacity()));
+    }
+
     pub(super) fn collect_mapped(
         &mut self,
         scorer: &mut dyn ComposableScorer,
@@ -2217,13 +2234,7 @@ impl<K: Copy + Ord> TopKCollector<K> {
         if self.limit == 0 {
             return Ok(CollectionStatus::Complete);
         }
-        let capacity_limit = match self.tie_handling {
-            TieHandling::ResolveByKey => self.limit,
-            TieHandling::RetainScoreFloor { max_buffered } => max_buffered,
-        };
-        let expected = scorer.cost().min(capacity_limit);
-        self.heap
-            .reserve(expected.saturating_sub(self.heap.capacity()));
+        self.reserve_for_cost(scorer.cost());
 
         let mut last_min_score = self.competitive_score.get();
         scorer.set_min_competitive_score(last_min_score)?;
@@ -4645,6 +4656,7 @@ struct OverflowedCompoundPartition {
 }
 
 fn collect_partition_with_documents<D, K>(
+    bulk_plan: Option<(reqopt_bulk::Eligible, usize)>,
     documents: &D,
     leaves: Vec<LoadedLeaf>,
     plan: &CompoundScorerPlan,
@@ -4656,6 +4668,9 @@ where
     D: WandDocuments + Sync,
     K: Copy + Ord,
 {
+    if let Some(plan) = bulk_plan {
+        return reqopt_bulk::collect(documents, leaves, plan, metrics, collector, map_document);
+    }
     let mut leaf_scorers = leaves
         .into_iter()
         .map(|leaf| {
@@ -4697,6 +4712,7 @@ fn collect_single_partition(
     metrics: &dyn MetricsCollector,
     limit: usize,
     competitive_score: Arc<CompetitiveScore>,
+    bulk: Option<reqopt_bulk::Eligible>,
 ) -> Result<SinglePartitionOutcome> {
     let LoadedPartition {
         segment_ordinal,
@@ -4712,6 +4728,7 @@ fn collect_single_partition(
                 TopKCollector::with_competitive_score(limit, competitive_score);
             let documents = LegacyWandDocuments::new(docs.as_ref(), mask);
             let status = collect_partition_with_documents(
+                None,
                 &documents,
                 leaves,
                 plan,
@@ -4731,10 +4748,14 @@ fn collect_single_partition(
             projection,
         } => {
             let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
+            let bulk_plan = bulk
+                .filter(|_| visibility.is_all())
+                .and_then(|plan| plan.partition(&leaves));
             if let Some(projection) = projection {
                 let mut local_collector =
                     TopKCollector::with_competitive_score(limit, competitive_score);
                 let status = collect_partition_with_documents(
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4764,6 +4785,7 @@ fn collect_single_partition(
                 let mut local_collector =
                     TopKCollector::retaining_score_floor(limit, competitive_score, max_buffered);
                 let status = collect_partition_with_documents(
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4814,6 +4836,7 @@ fn collect_stable_partition(
     let rank = |stored| Ok(stable_row_id(stored)?.map(|id| (id, stored)));
     let status = match partition.documents {
         LoadedDocuments::Legacy(docs) => collect_partition_with_documents(
+            None,
             &LegacyWandDocuments::new(docs.as_ref(), mask),
             partition.leaves,
             plan,
@@ -4831,6 +4854,7 @@ fn collect_stable_partition(
                 Error::internal("compound FTS stable row ordering requires an address projection")
             })?;
             collect_partition_with_documents(
+                None,
                 &ModernWandDocuments::filtered(lengths.as_ref(), &visibility),
                 partition.leaves,
                 plan,
@@ -5229,6 +5253,12 @@ pub(super) async fn compound_search_with_scorer_plan(
         prepared_leaves,
     )
     .await?;
+    let bulk = if params.limit.is_some() && initial_score_floor.is_none() && stable_order.is_none()
+    {
+        reqopt_bulk::query_eligibility(query, &leaves)
+    } else {
+        None
+    };
     prefilter.wait_for_ready().await?;
     let mask = prefilter.mask();
     let competitive_score = Arc::new(CompetitiveScore::default());
@@ -5295,6 +5325,7 @@ pub(super) async fn compound_search_with_scorer_plan(
                             cpu_metrics.as_ref(),
                             cpu_limit,
                             shared_score.clone(),
+                            bulk,
                         )
                     }
                 };

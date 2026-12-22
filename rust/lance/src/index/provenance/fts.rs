@@ -428,7 +428,7 @@ async fn unverified_plain_fts_coverage(
                     if let Some(bitmap) = &built.fragment_bitmap {
                         proven = bitmap.clone();
                         if let Some(legacy) = &legacy {
-                            legacy.remap_fragment_bitmap(&mut proven)?;
+                            legacy.remap_fragment_bitmap_for_index(&mut proven, &index.name)?;
                         } else if tagged.is_some()
                             && let Some(claimed) = &index.fragment_bitmap
                         {
