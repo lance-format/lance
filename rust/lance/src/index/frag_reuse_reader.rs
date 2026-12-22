@@ -71,7 +71,7 @@ pub(super) async fn load_indices(
     let mut unverifiable = BTreeSet::new();
     let mut empty_segments = HashSet::new();
     for members in groups.into_values() {
-        let mut readable = Vec::with_capacity(members.len());
+        let mut classified = Vec::with_capacity(members.len());
         for (position, index) in members {
             let translatable = match coverage_membership(dataset, &mapping, index).await {
                 CoverageMembership::Member => true,
@@ -95,16 +95,16 @@ pub(super) async fn load_indices(
                     continue;
                 }
             };
-            readable.push((position, index, translatable));
+            classified.push((position, index, translatable));
         }
         // A destination needs all contributing sources; every retained
         // contributing segment must be queried.
-        let group: Vec<_> = readable
+        let group: Vec<_> = classified
             .iter()
             .map(|&(_, index, translatable)| summary(index, translatable))
             .collect();
         let plans = mapping.ledger().plan(&mapping.context(), &group);
-        for ((position, index, _), plan) in readable.into_iter().zip(plans) {
+        for ((position, index, _), plan) in classified.into_iter().zip(plans) {
             let coverage = match plan {
                 ReadPlan::Direct { coverage } => coverage,
                 ReadPlan::Translate(plan) => plan.coverage,
@@ -257,6 +257,11 @@ impl FragmentReuseIndex {
         }))
     }
 
+    /// The live fragments of the snapshot this history was opened for.
+    pub(super) fn live_fragments(&self) -> &RoaringBitmap {
+        &self.live_fragments
+    }
+
     pub(crate) fn ledger(&self) -> &FragReuseLedger {
         &self.ledger
     }
@@ -266,11 +271,6 @@ impl FragmentReuseIndex {
             entry_version: self.entry_version,
             live_fragments: &self.live_fragments,
         }
-    }
-
-    /// The live fragments of the snapshot this history was opened for.
-    pub(super) fn live_fragments(&self) -> &RoaringBitmap {
-        &self.live_fragments
     }
 
     /// Whether `index`'s stored addresses are current under this history;
