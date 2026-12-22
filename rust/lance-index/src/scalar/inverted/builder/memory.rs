@@ -90,7 +90,7 @@ pub(super) fn resolve_num_workers_for_limit(
 /// The worker count stays a per-stage input because it follows the caller's
 /// current compute-concurrency scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FtsBuildMemory {
+pub(super) struct FtsBuildMemoryInputs {
     /// Total budget across workers from `memory_limit_mb`, held in bytes so
     /// tests can force multi-partition builds without MiB-sized corpora.
     pub(super) explicit_limit_bytes: Option<u64>,
@@ -101,8 +101,8 @@ pub(super) struct FtsBuildMemory {
     pub(super) cgroup_limit: Option<u64>,
 }
 
-impl FtsBuildMemory {
-    pub(super) fn from_env(params: &InvertedIndexParams) -> Self {
+impl FtsBuildMemoryInputs {
+    pub(super) fn capture(params: &InvertedIndexParams) -> Self {
         Self {
             // Oversized limits are rejected by `validate_memory_limit` before a
             // build reads this.
@@ -405,8 +405,8 @@ mod tests {
         env_partition_size_mib: Option<u64>,
         env_write_queue_size: Option<usize>,
         cgroup_limit: Option<u64>,
-    ) -> FtsBuildMemory {
-        FtsBuildMemory {
+    ) -> FtsBuildMemoryInputs {
+        FtsBuildMemoryInputs {
             explicit_limit_bytes,
             env_partition_size_mib,
             default_partition_size_mib: 2048,
@@ -457,7 +457,7 @@ mod tests {
     fn test_build_memory_explicit_limit_is_byte_granular() {
         let params = InvertedIndexParams::default().memory_limit_mb(3);
         assert_eq!(
-            FtsBuildMemory::from_env(&params).explicit_limit_bytes,
+            FtsBuildMemoryInputs::capture(&params).explicit_limit_bytes,
             Some(3 << 20)
         );
 

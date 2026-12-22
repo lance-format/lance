@@ -153,7 +153,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
     // Now test the real build pipeline: explicit memory_limit_mb is a hard
     // single-doc cap, while constrained policy separates soft flush target from
     // hard single-doc rejection (`single_doc_memory_limit_bytes == None`).
-    let inputs = |explicit_limit_bytes| memory::FtsBuildMemory {
+    let inputs = |explicit_limit_bytes| memory::FtsBuildMemoryInputs {
         explicit_limit_bytes,
         env_partition_size_mib: None,
         default_partition_size_mib: 2048,

@@ -40,7 +40,7 @@ use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
 pub(super) use memory::constrained_posting_read_chunk_target_bytes;
 use memory::{
-    FtsBuildMemory, FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store,
+    FtsBuildMemoryInputs, FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store,
     resolve_num_workers_with_cgroup, validate_memory_limit,
 };
 use object_store::path::Path;
@@ -234,7 +234,7 @@ pub struct InvertedIndexBuilder {
     src_store: Option<Arc<dyn IndexStore>>,
     progress: Arc<dyn IndexBuildProgress>,
     deleted_fragments: RoaringBitmap,
-    memory: FtsBuildMemory,
+    memory: FtsBuildMemoryInputs,
     /// The column documents' identities are written under, derived from the
     /// `index_version` the build will be committed at (see
     /// [`Self::at_index_version`]). Defaults to the row-address domain every
@@ -282,7 +282,7 @@ impl InvertedIndexBuilder {
         deleted_fragments: RoaringBitmap,
     ) -> Self {
         let format_version = params.resolved_format_version();
-        let memory = FtsBuildMemory::from_env(&params);
+        let memory = FtsBuildMemoryInputs::capture(&params);
         Self {
             params,
             partitions,
@@ -5283,7 +5283,7 @@ mod tests {
     fn test_resolve_worker_memory_limit_uses_default_when_unset() {
         let params = InvertedIndexParams::default();
         assert_eq!(
-            FtsBuildMemory::from_env(&params)
+            FtsBuildMemoryInputs::capture(&params)
                 .policy(8)
                 .worker_memory_limit_bytes,
             *LANCE_FTS_PARTITION_SIZE << 20
@@ -5316,7 +5316,7 @@ mod tests {
     fn test_resolve_worker_memory_limit_splits_total_memory_limit() {
         let params = InvertedIndexParams::default().memory_limit_mb(4096);
         assert_eq!(
-            FtsBuildMemory::from_env(&params)
+            FtsBuildMemoryInputs::capture(&params)
                 .policy(16)
                 .worker_memory_limit_bytes,
             256 << 20
@@ -7157,8 +7157,8 @@ mod tests {
     #[test]
     fn test_finalize_budget_bytes_ignores_worker_count() {
         let limit = 1u64 << 30;
-        let few = FtsBuildMemory::from_env(&InvertedIndexParams::default().num_workers(2));
-        let many = FtsBuildMemory::from_env(&InvertedIndexParams::default().num_workers(64));
+        let few = FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().num_workers(2));
+        let many = FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().num_workers(64));
         assert_eq!(
             few.finalize_budget_bytes(limit),
             many.finalize_budget_bytes(limit)
@@ -7167,7 +7167,8 @@ mod tests {
             few.finalize_budget_bytes(limit),
             limit * (MERGE_WORKING_SET_NUM / MERGE_WORKING_SET_DEN + 1)
         );
-        let explicit = FtsBuildMemory::from_env(&InvertedIndexParams::default().memory_limit_mb(3));
+        let explicit =
+            FtsBuildMemoryInputs::capture(&InvertedIndexParams::default().memory_limit_mb(3));
         assert_eq!(explicit.finalize_budget_bytes(limit), 3 << 20);
     }
 
