@@ -36,7 +36,7 @@ use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
 };
 use crate::index::vector::details::vector_index_details_default;
-use crate::index::vector::remap_vector_index;
+use crate::index::vector::remap_vector_index_with_opened;
 use crate::{Dataset, Error, Result};
 
 /// Rewrite a training scan's `_rowaddr` column through `mapping`, dropping the
@@ -211,180 +211,201 @@ pub(crate) async fn remap_index(
 
     let new_id = Uuid::new_v4();
 
-    let generic = match dataset
-        .open_generic_index(&field_path, index_id, &NoOpMetricsCollector)
-        .await
-    {
-        Ok(g) => g,
-        Err(e @ Error::NotSupported { .. }) => {
-            log::warn!(
-                "Cannot open index '{}' on '{}': {}, so it is not remapped. Rebuild the index.",
-                index_id,
-                field_path,
-                e
-            );
-            return Ok(RemapResult::Drop);
-        }
-        Err(e) => return Err(e),
-    };
-
-    let created_index = match generic.index_type() {
-        it if it.is_scalar() => {
-            let new_store = LanceIndexStore::from_dataset_for_new(dataset, &new_id)?;
-
-            let scalar_index = dataset
-                .open_scalar_index(&field_path, index_id, &NoOpMetricsCollector)
-                .await?;
-            // Keep the deprecated instance-level check for external indexes
-            // written before ScalarIndexPlugin::can_remap existed. The plugin
-            // capability below covers built-ins and new implementations.
-            #[allow(deprecated)]
-            if !scalar_index.can_remap() {
+    let created_index = if dataset.is_vector_index_segment(matched).await? {
+        // Open once without admitting IVF state, partitions, or file metadata
+        // into foreground query caches (and without promoting disk-tier cache
+        // entries), so remapping many segments stays bounded in memory.
+        let old_index = match dataset
+            .open_vector_index_without_cache_admission(&field_path, matched, &NoOpMetricsCollector)
+            .await
+        {
+            Ok(index) => index,
+            Err(e @ Error::NotSupported { .. }) => {
+                log::warn!(
+                    "Cannot open index '{}' on '{}': {}, so it is not remapped. Rebuild the index.",
+                    index_id,
+                    field_path,
+                    e
+                );
                 return Ok(RemapResult::Drop);
             }
-            let details = fetch_index_details(dataset, &field_path, matched).await?;
-            if !IndexDetails(details.clone())
-                .get_plugin()?
-                .can_remap(details.as_ref())?
-            {
+            Err(e) => return Err(e),
+        };
+        let index_version = u32::try_from(matched.index_version).map_err(|_| {
+            Error::index(format!(
+                "Invalid vector index version {} on index {}",
+                matched.index_version, matched.name
+            ))
+        })?;
+        let files = remap_vector_index_with_opened(
+            Arc::new(dataset.clone()),
+            &field_path,
+            index_id,
+            &new_id,
+            matched,
+            old_index,
+            row_id_map,
+            owned_fragments,
+        )
+        .await?;
+
+        (
+            // A remap keeps the IVF model, quantizer and sub-index; only row
+            // addresses change, so the details carry over.
+            matched
+                .index_details
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(vector_index_details_default),
+            index_version,
+            files,
+        )
+    } else {
+        let generic = match dataset
+            .open_generic_index(&field_path, index_id, &NoOpMetricsCollector)
+            .await
+        {
+            Ok(g) => g,
+            Err(e @ Error::NotSupported { .. }) => {
+                log::warn!(
+                    "Cannot open index '{}' on '{}': {}, so it is not remapped. Rebuild the index.",
+                    index_id,
+                    field_path,
+                    e
+                );
                 return Ok(RemapResult::Drop);
             }
+            Err(e) => return Err(e),
+        };
 
-            let created = match scalar_index.index_type() {
-                IndexType::Inverted => {
-                    let inverted_index = scalar_index
-                        .as_any()
-                        .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
-                        .ok_or(Error::index("expected inverted index".to_string()))?;
-                    if inverted_index.is_legacy() && !matched.covering_fields.is_empty() {
-                        // Legacy documents have no physical carried-column contract.
-                        return Ok(RemapResult::Drop);
-                    }
-                    if inverted_index.is_legacy() {
-                        log::warn!(
-                            "reindex because of legacy format, index_type: {}, index_id: {}, field: {}",
-                            scalar_index.index_type(),
-                            index_id,
-                            field_path
-                        );
-                        // An FTS segment trains from row addresses whatever
-                        // domain it is committed in, so the scan has to carry
-                        // them -- without this the rebuilt segment would have
-                        // no identity column at all. The version follows the
-                        // dataset the same way `build_scalar_index` picks it:
-                        // row-address domain under stable row ids, and
-                        // otherwise the pre-migration version, where a row id
-                        // and a row address are the same value.
-                        let index_version = if dataset.manifest.uses_stable_row_ids() {
-                            INVERTED_ROW_ADDR_DOMAIN_VERSION
-                        } else {
-                            InvertedIndexPlugin::legacy_index_version(inverted_index.params())
-                        };
-                        let training_data = load_training_data(
-                            dataset,
-                            &field_path,
-                            &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
-                            None,
-                            true, // Legacy reindexing should always train
-                            None,
-                            TrainingScanOptions::default(),
-                        )
-                        .await?;
-                        // The scan above reads the dataset this rewrite is
-                        // about to replace, so its addresses have to be moved
-                        // into the committed snapshot's space before they are
-                        // indexed (see `remap_training_stream`).
-                        let mapping = match row_id_map {
-                            RowAddrTranslator::Sync(mapping) => mapping.clone(),
-                            RowAddrTranslator::Batch(remapper) => Arc::new(
-                                materialize_remap(
-                                    remapper.as_ref(),
-                                    scalar_index.stored_fragments().as_ref(),
-                                )
-                                .await?,
-                            ),
-                            other => {
-                                return Err(Error::index(format!(
-                                    "rebuilding a legacy full-text index during a rewrite does \
-                                     not support the {other:?} translator; rebuild the index"
-                                )));
-                            }
-                        };
-                        let training_data = remap_training_stream(training_data, mapping);
-                        InvertedIndexPlugin::train_inverted_index_at_version(
-                            training_data,
-                            &new_store,
-                            inverted_index.params().clone(),
-                            Arc::new(NoopIndexBuildProgress),
-                            index_version,
-                        )
-                        .await?
-                    } else {
-                        let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
-                        inverted_index
-                            .remap_with_columns(
-                                row_id_map.as_ref().as_ref(),
+        match generic.index_type() {
+            it if it.is_scalar() => {
+                let new_store = LanceIndexStore::from_dataset_for_new(dataset, &new_id)?;
+
+                let scalar_index = dataset
+                    .open_scalar_index(&field_path, index_id, &NoOpMetricsCollector)
+                    .await?;
+                // Keep the deprecated instance-level check for external indexes
+                // written before ScalarIndexPlugin::can_remap existed. The plugin
+                // capability below covers built-ins and new implementations.
+                #[allow(deprecated)]
+                if !scalar_index.can_remap() {
+                    return Ok(RemapResult::Drop);
+                }
+                let details = fetch_index_details(dataset, &field_path, matched).await?;
+                if !IndexDetails(details.clone())
+                    .get_plugin()?
+                    .can_remap(details.as_ref())?
+                {
+                    return Ok(RemapResult::Drop);
+                }
+
+                let created = match scalar_index.index_type() {
+                    IndexType::Inverted => {
+                        let inverted_index = scalar_index
+                            .as_any()
+                            .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
+                            .ok_or(Error::index("expected inverted index".to_string()))?;
+                        if inverted_index.is_legacy() && !matched.covering_fields.is_empty() {
+                            // Legacy documents have no physical carried-column contract.
+                            return Ok(RemapResult::Drop);
+                        }
+                        if inverted_index.is_legacy() {
+                            log::warn!(
+                                "reindex because of legacy format, index_type: {}, index_id: {}, field: {}",
+                                scalar_index.index_type(),
+                                index_id,
+                                field_path
+                            );
+                            // An FTS segment trains from row addresses whatever
+                            // domain it is committed in, so the scan has to carry
+                            // them -- without this the rebuilt segment would have
+                            // no identity column at all. The version follows the
+                            // dataset the same way `build_scalar_index` picks it:
+                            // row-address domain under stable row ids, and
+                            // otherwise the pre-migration version, where a row id
+                            // and a row address are the same value.
+                            let index_version = if dataset.manifest.uses_stable_row_ids() {
+                                INVERTED_ROW_ADDR_DOMAIN_VERSION
+                            } else {
+                                InvertedIndexPlugin::legacy_index_version(inverted_index.params())
+                            };
+                            let training_data = load_training_data(
+                                dataset,
+                                &field_path,
+                                &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+                                None,
+                                true, // Legacy reindexing should always train
+                                None,
+                                TrainingScanOptions::default(),
+                            )
+                            .await?;
+                            // The scan above reads the dataset this rewrite is
+                            // about to replace, so its addresses have to be moved
+                            // into the committed snapshot's space before they are
+                            // indexed (see `remap_training_stream`).
+                            let mapping = match row_id_map {
+                                RowAddrTranslator::Sync(mapping) => mapping.clone(),
+                                RowAddrTranslator::Batch(remapper) => Arc::new(
+                                    materialize_remap(
+                                        remapper.as_ref(),
+                                        scalar_index.stored_fragments().as_ref(),
+                                    )
+                                    .await?,
+                                ),
+                                other => {
+                                    return Err(Error::index(format!(
+                                        "rebuilding a legacy full-text index during a rewrite does \
+                                         not support the {other:?} translator; rebuild the index"
+                                    )));
+                                }
+                            };
+                            let training_data = remap_training_stream(training_data, mapping);
+                            InvertedIndexPlugin::train_inverted_index_at_version(
+                                training_data,
                                 &new_store,
-                                &matched.covering_fields,
+                                inverted_index.params().clone(),
+                                Arc::new(NoopIndexBuildProgress),
+                                index_version,
                             )
                             .await?
+                        } else {
+                            let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                            inverted_index
+                                .remap_with_columns(
+                                    row_id_map.as_ref().as_ref(),
+                                    &new_store,
+                                    &matched.covering_fields,
+                                )
+                                .await?
+                        }
                     }
-                }
-                // BitmapIndex::remap_index_map (also used by LabelList) reads
-                // postings via `load_bitmap` / `null_map`, which already apply
-                // the remapper installed at open (including local_fragment_aliases).
-                // Wrapping `row_id_map` again would apply aliases twice.
-                IndexType::Bitmap | IndexType::LabelList => {
-                    scalar_index.remap_streaming(row_id_map, &new_store).await?
-                }
-                _ => {
-                    let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
-                    scalar_index
-                        .remap_streaming(row_id_map.as_ref(), &new_store)
-                        .await?
-                }
-            };
-            (
-                created.index_details,
-                created.index_version,
-                new_store.enrich_table_index_files(created.files),
-            )
-        }
-        it if it.is_vector() => {
-            let index_version = u32::try_from(matched.index_version).map_err(|_| {
-                Error::index(format!(
-                    "Invalid vector index version {} on index {}",
-                    matched.index_version, matched.name
-                ))
-            })?;
-            let files = remap_vector_index(
-                Arc::new(dataset.clone()),
-                &field_path,
-                index_id,
-                &new_id,
-                matched,
-                row_id_map,
-                owned_fragments,
-            )
-            .await?;
-
-            (
-                // A remap keeps the IVF model, quantizer and sub-index; only row
-                // addresses change, so the details carry over.
-                matched
-                    .index_details
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(vector_index_details_default),
-                index_version,
-                files,
-            )
-        }
-        _ => {
-            return Err(Error::index(format!(
-                "Index type {} is not supported",
-                generic.index_type()
-            )));
+                    // BitmapIndex::remap_index_map (also used by LabelList) reads
+                    // postings via `load_bitmap` / `null_map`, which already apply
+                    // the remapper installed at open (including local_fragment_aliases).
+                    // Wrapping `row_id_map` again would apply aliases twice.
+                    IndexType::Bitmap | IndexType::LabelList => {
+                        scalar_index.remap_streaming(row_id_map, &new_store).await?
+                    }
+                    _ => {
+                        let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                        scalar_index
+                            .remap_streaming(row_id_map.as_ref(), &new_store)
+                            .await?
+                    }
+                };
+                (
+                    created.index_details,
+                    created.index_version,
+                    new_store.enrich_table_index_files(created.files),
+                )
+            }
+            _ => {
+                return Err(Error::index(format!(
+                    "Index type {} is not supported",
+                    generic.index_type()
+                )));
+            }
         }
     };
 

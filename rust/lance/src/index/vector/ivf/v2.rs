@@ -63,7 +63,7 @@ use lance_index::vector::bq::planes::EntryColumns;
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
-use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
+use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata, FlatQuantizer};
 use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::IvfModel;
@@ -71,7 +71,7 @@ use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::quantizer::{
     QuantizationType, Quantizer, QuantizerMetadata, QuantizerStorage,
 };
-use lance_index::vector::sq::ScalarQuantizer;
+use lance_index::vector::sq::{ScalarQuantizer, storage::ScalarQuantizationMetadata};
 use lance_index::vector::storage::{
     DistCalculator, DistanceCalculatorOptions, IndexFileKey, OriginLatencyClass, QueryResidual,
     QueryScratch, QueryScratchCapacity, QueryScratchPool, RABIT_PARTITION_PLANES,
@@ -1287,6 +1287,11 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
         context: IvfOpenContext,
     ) -> BoxFuture<'a, Result<Arc<dyn VectorIndex>>>;
 
+    /// Read-only snapshot of the compaction merge model for RAM-resident state
+    /// entries, returning `None` when the index type is ineligible for
+    /// post-remap merging (HNSW, FlatBin, PQ, RQ).
+    fn compaction_model_snapshot(&self) -> Option<super::CompactionModelSnapshot>;
+
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
     fn has_quantizer(&self) -> bool;
@@ -1551,6 +1556,32 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
         w.write_raw(extra)?;
         w.write_raw(&aux_ivf_bytes)?;
         Ok(())
+    }
+
+    fn compaction_model_snapshot(&self) -> Option<super::CompactionModelSnapshot> {
+        if !matches!(self.sub_index_type, SubIndexType::Flat) {
+            return None;
+        }
+        let quantizer = match self.quantization_type {
+            QuantizationType::Flat => {
+                let meta = (&self.metadata as &dyn Any).downcast_ref::<FlatMetadata>()?;
+                super::CompactionQuantizer::Flat { dim: meta.dim }
+            }
+            QuantizationType::Scalar => {
+                let meta =
+                    (&self.metadata as &dyn Any).downcast_ref::<ScalarQuantizationMetadata>()?;
+                super::CompactionQuantizer::Scalar(meta.clone())
+            }
+            QuantizationType::FlatBin | QuantizationType::Product | QuantizationType::Rabit => {
+                return None;
+            }
+        };
+        Some(super::CompactionModelSnapshot {
+            distance_type: self.distance_type,
+            ivf_dimension: self.ivf.dimension(),
+            centroids: self.ivf.centroids_array().cloned(),
+            quantizer,
+        })
     }
 
     fn reconstruct<'a>(

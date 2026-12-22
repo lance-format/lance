@@ -140,6 +140,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod builder;
+pub(crate) mod compaction_model;
 pub(crate) mod compatibility;
 mod coreset_algo;
 pub mod io;
@@ -149,6 +150,7 @@ mod shape;
 mod streaming_hamming;
 pub mod v2;
 
+pub(crate) use compaction_model::{CompactionModelSnapshot, CompactionQuantizer};
 pub use compatibility::VectorQueryContract;
 pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
@@ -614,6 +616,7 @@ pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>)
 
 /// Partition a logical vector index into groups that remain acceptable to the
 /// distributed merger after compaction remaps their row addresses.
+#[cfg(test)]
 pub(crate) fn compaction_vector_segment_merge_groups(
     logical_index: &LogicalIvfView<'_>,
 ) -> Vec<Vec<Uuid>> {
