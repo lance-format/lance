@@ -4841,7 +4841,6 @@ dependencies = [
  "metrics-util",
  "moka",
  "num_cpus",
- "object_store 0.14.3",
  "percent-encoding",
  "pin-project",
  "proptest",
