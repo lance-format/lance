@@ -961,7 +961,7 @@ mod tests {
         BooleanQuery, BoostQuery, FtsQuery, FtsSearchParams, FtsStableRowIdResolver, MatchQuery,
         Occur, Operator, PhraseQuery, collect_query_tokens,
     };
-    use crate::scalar::inverted::scorer::Scorer;
+    use crate::scalar::inverted::scorer::{Scorer, idf};
     use crate::scalar::inverted::tokenizer::InvertedIndexParams;
     use crate::scalar::inverted::wand::reqopt::{MULTI_REVERSED_BATCH, REVERSED_BATCH};
     use crate::scalar::lance_format::LanceIndexStore;
@@ -1066,7 +1066,7 @@ mod tests {
             ])),
             FtsQuery::Boolean(BooleanQuery::new([
                 (Occur::Must, required()),
-                (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+                (Occur::Should, match_leaf("alpha beta", Operator::And, 1.0)),
             ])),
             make_query(required(), [alpha(), match_leaf("beta", Operator::Or, 2.0)]),
             make_query(
@@ -1149,7 +1149,13 @@ mod tests {
         } else {
             RowAddrMask::all_rows()
         };
-        assert_reqopt_bulk_partition_parity(&index, &query, mask, expected_bulk, None, 10).await;
+        assert_reqopt_bulk_partition_parity(&index, &query, mask.clone(), expected_bulk, None, 10)
+            .await;
+        let grouped = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        assert_reqopt_bulk_partition_parity(&index, &grouped, mask, expected_bulk, None, 10).await;
     }
 
     #[rstest]
@@ -1194,6 +1200,35 @@ mod tests {
                 .num_workers(1),
         )
         .await;
+        for (terms, expected) in [
+            ("alpha beta", true),
+            ("gamma alpha beta", true),
+            // A removed stop word leaves a gap in the analyzed positions.
+            ("alpha the beta", true),
+            ("gamma the alpha the beta", true),
+            ("alpha missingterm beta", false),
+            ("alpha missingterm", false),
+            ("alpha beta missingterm", false),
+            ("alpha ALPHA", false),
+            ("alpha required", false),
+            ("alpha beta gamma padding", false),
+        ] {
+            let query = FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+                (Occur::Should, match_leaf(terms, Operator::Or, 1.0)),
+            ]));
+            for limit in [1, 10, 100] {
+                assert_reqopt_bulk_partition_parity(
+                    &index,
+                    &query,
+                    RowAddrMask::all_rows(),
+                    expected,
+                    expected.then_some(block_size),
+                    limit,
+                )
+                .await;
+            }
+        }
         // The driver is shared even when it occurs in both subtotals.
         // Put repeats at different positions to catch reordered additions.
         for (must, terms) in [
@@ -1382,6 +1417,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reqopt_grouped_should_rounds_the_optional_subtotal_first() {
+        // All documents have the average length and each matched term occurs
+        // once, so every contribution is exactly its IDF.
+        let mut docs = ["padding alpha beta"; 5];
+        docs[0] = "required alpha beta";
+        let (_dir, index) = build_segment(
+            &docs,
+            &[0, 1, 2, 3, 4],
+            InvertedIndexParams::default()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        let required = idf(1, 5);
+        let optional = idf(5, 5);
+        let expected = required + (optional + optional);
+        assert_ne!(
+            expected.to_bits(),
+            ((required + optional) + optional).to_bits()
+        );
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let (rows, scores) = reqopt_bulk::DISPATCH_OBSERVER
+            .scope(
+                dispatched.clone(),
+                compound_search(
+                    &[index],
+                    &query,
+                    &FtsSearchParams::new().with_limit(Some(1)),
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(dispatched.load(Ordering::Relaxed));
+        assert_eq!(rows, [0]);
+        assert_eq!(scores[0].to_bits(), expected.to_bits());
+    }
+
+    #[tokio::test]
+    async fn reqopt_grouped_should_preserves_ties_across_mixed_partitions() {
+        let n = 384;
+        let docs = vec!["required alpha beta"; n];
+        let missing = vec!["required alpha padding"; n];
+        let ids = (0..3 * n as u64).rev().collect::<Vec<_>>();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_a, a) = build_multi_partition_segment(
+            &[(&docs, &ids[..n]), (&missing, &ids[n..2 * n])],
+            config.clone(),
+        )
+        .await;
+        let (_b, b) = build_segment(&docs, &ids[2 * n..], config).await;
+        let indices = [a, b];
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(7));
+        let metrics = Arc::new(NoOpMetricsCollector);
+        let (_, leaves) =
+            prepare_compound_query(&indices, &query, &params, metrics.as_ref(), None, None)
+                .await
+                .unwrap();
+        let eligible = reqopt_bulk::query_eligibility(&query, &leaves).unwrap();
+        let mut accepted = 0;
+        for (s, index) in indices.iter().enumerate() {
+            for (p, part) in index.partitions.iter().enumerate() {
+                let loaded = load_compound_partition(
+                    s,
+                    p,
+                    part.clone(),
+                    &leaves,
+                    Arc::new(RowAddrMask::all_rows()),
+                    metrics.clone(),
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                accepted += usize::from(eligible.partition(&loaded.leaves).is_some());
+            }
+        }
+        assert_eq!(accepted, 2);
+        for limit in [Some(7), Some(800), None] {
+            let params = FtsSearchParams::new().with_limit(limit);
+            let actual = compound_search(
+                &indices,
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                metrics.clone(),
+            )
+            .await
+            .unwrap();
+            let reference = compound_search_with_scorer_plan(
+                &indices,
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                metrics.clone(),
+                None,
+                Some(0.0),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual.0.len(), limit.unwrap_or(3 * n));
+            assert_eq!(to_bit_pairs(actual), to_bit_pairs(reference));
+        }
+    }
+
+    #[tokio::test]
     async fn reqopt_bulk_preserves_floor_ties_and_reloads_deferred_overflow() {
         let limit = 3;
         let ties = limit + SCORE_FLOOR_RESOLUTION_BATCH_SIZE + 1;
@@ -1562,11 +1716,11 @@ mod tests {
                     .1
                     > 2 * block_size
             );
-            for leaf in &partition.leaves {
-                let [posting] = leaf.postings.as_slice() else {
-                    panic!("each leaf requires one physical posting list");
-                };
-                assert_eq!(posting.impact_block_size_for_test(), Some(block_size));
+            for (leaf, prepared) in partition.leaves.iter().zip(&leaves) {
+                assert_eq!(leaf.postings.len(), prepared.query.tokens().len());
+                for posting in &leaf.postings {
+                    assert_eq!(posting.impact_block_size_for_test(), Some(block_size));
+                }
             }
 
             // Keep the impact kernel on this thread for kernel-local assertions.

@@ -44,6 +44,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
+mod counts;
+pub use counts::DeltaChangeCounts;
+
 /// Rows per batch of [`DatasetDelta::get_deleted_row_ids`], taken from the
 /// scanner so it matches the sibling readers.
 fn deleted_row_id_batch_rows() -> usize {

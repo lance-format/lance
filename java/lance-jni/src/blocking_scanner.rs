@@ -390,6 +390,23 @@ fn parse_physical_row_addresses(
     })
 }
 
+pub(crate) fn read_column_orderings(
+    env: &mut JNIEnv,
+    orderings: &JObject,
+) -> Result<Vec<ColumnOrdering>> {
+    let list = env.get_list(orderings)?;
+    let mut keys = Vec::with_capacity(list.size(env)? as usize);
+    let mut iter = list.iter(env)?;
+    while let Some(key) = iter.next(env)? {
+        keys.push(ColumnOrdering {
+            column_name: env.get_string_from_method(&key, "getColumnName")?,
+            nulls_first: env.get_boolean_from_method(&key, "isNullFirst")?,
+            ascending: env.get_boolean_from_method(&key, "isAscending")?,
+        });
+    }
+    Ok(keys)
+}
+
 pub(crate) fn get_ordered_index_mode(env: &mut JNIEnv, name: &JString) -> Result<OrderedIndexMode> {
     let name: String = env.get_string(name)?.into();
     Ok(name.parse()?)
@@ -681,21 +698,7 @@ pub(crate) fn build_scanner_with_options<'a>(
     })?;
 
     env.get_optional(&options.column_orderings, |env, java_obj| {
-        let list = env.get_list(&java_obj)?;
-        let mut iter = list.iter(env)?;
-        let mut results = Vec::with_capacity(list.size(env)? as usize);
-        while let Some(elem) = iter.next(env)? {
-            let column_name = env.get_string_from_method(&elem, "getColumnName")?;
-            let nulls_first = env.get_boolean_from_method(&elem, "isNullFirst")?;
-            let ascending = env.get_boolean_from_method(&elem, "isAscending")?;
-            let col_order = ColumnOrdering {
-                ascending,
-                nulls_first,
-                column_name,
-            };
-            results.push(col_order)
-        }
-        scanner.order_by(Some(results))?;
+        scanner.order_by(Some(read_column_orderings(env, &java_obj)?))?;
         Ok(())
     })?;
 
