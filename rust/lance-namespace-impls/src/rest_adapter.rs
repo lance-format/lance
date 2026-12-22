@@ -3175,6 +3175,103 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_drop_table_preserves_id_boundaries() {
+            let fixture = RestServerFixture::new().await;
+            let client = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+            client
+                .create_namespace(CreateNamespaceRequest {
+                    id: Some(vec!["a".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let nested = vec!["a".into(), "b".into()];
+            let literal = vec!["a$b".into()];
+            for id in [&nested, &literal] {
+                client
+                    .create_table(
+                        CreateTableRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        },
+                        create_test_arrow_data(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let result = fixture
+                .namespace
+                .drop_table(DropTableRequest {
+                    id: Some(literal.clone()),
+                    ..Default::default()
+                })
+                .await;
+            for id in [literal, nested] {
+                let exists = client
+                    .table_exists(TableExistsRequest {
+                        id: Some(id.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                assert!(
+                    exists.is_ok(),
+                    "drop_table returned {result:?}, table {id:?}: {exists:?}"
+                );
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+            let message = error.to_string();
+            assert!(message.contains("a$b"), "got: {message}");
+            assert!(message.contains('$'), "got: {message}");
+            assert!(
+                !fixture
+                    .backend
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(op, _, _)| *op == "drop_table"),
+                "drop_table must not reach the backend"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_root_namespace_with_default_and_custom_delimiter() {
+            let fixture = RestServerFixture::new().await;
+            let custom = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+
+            for client in [&fixture.namespace, &custom] {
+                let namespaces = client
+                    .list_namespaces(ListNamespacesRequest {
+                        id: Some(vec![]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(namespaces.namespaces.is_empty());
+
+                let tables = client
+                    .list_tables(ListTablesRequest {
+                        id: Some(vec![]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(tables.tables.is_empty());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_ids_with_spaces_round_trip() {
             let fixture = RestServerFixture::new().await;
 
