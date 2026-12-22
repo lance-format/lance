@@ -198,6 +198,7 @@ pub async fn execute_delete_plan(
                         ExpiredManifest {
                             version: manifest.version,
                             size_bytes: Some(record.size),
+                            cache_location: None,
                         },
                     );
                 }
