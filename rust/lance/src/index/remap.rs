@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
+use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::local_fragment_aliases::prepend_fragment_aliases;
@@ -182,7 +183,17 @@ pub(crate) async fn remap_index(
         )));
     }
 
-    if let Some(fragments) = matched.fragment_bitmap.as_ref()
+    // `matched` omits full-text coverage that could not be verified for queries.
+    // The rewrite moves the claim as listed, so its rows decide whether any
+    // postings still need new addresses.
+    let listed = dataset.load_indices().await?;
+    let claimed_fragments = listed
+        .iter()
+        .find(|index| index.uuid == *index_id)
+        .unwrap_or(matched)
+        .fragment_bitmap
+        .as_ref();
+    if let Some(fragments) = claimed_fragments
         && remap_deletes_all_indexed_rows(dataset, fragments, row_id_map).await?
     {
         // If remap deleted all rows, we can just return the same index ID.

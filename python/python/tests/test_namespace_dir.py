@@ -34,6 +34,7 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    AlterTransactionRequest,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
@@ -61,6 +62,7 @@ from lance_namespace import (
     DescribeTableResponse,
     DescribeTableVersionRequest,
     DescribeTableVersionResponse,
+    DescribeTransactionRequest,
     DropNamespaceRequest,
     DropNamespaceResponse,
     DropTableRequest,
@@ -677,6 +679,35 @@ class TestTableBranchOperations:
             ListTableBranchesRequest(id=table_id)
         )
         assert listed.branches["child"].parent_branch == "dev"
+
+
+def test_alter_transaction_applies_actions(tmp_path):
+    ns = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    location = ns.create_table(
+        CreateTableRequest(id=["table"]), table_to_ipc_bytes(create_test_data())
+    ).location
+    txn_id = ["table", lance.dataset(location).read_transaction(1).uuid]
+
+    def alter(*actions):
+        request = AlterTransactionRequest.from_dict({"id": txn_id, "actions": actions})
+        response = ns.alter_transaction(request)
+        described = ns.describe_transaction(DescribeTransactionRequest(id=txn_id))
+        assert response.status == described.status
+        assert response.properties == described.properties
+        return described
+
+    altered = alter(
+        {"setStatusAction": {"status": "Canceled"}},
+        {"setPropertyAction": {"key": "owner", "value": "etl"}},
+        {"setPropertyAction": {"key": "reason", "value": "duplicate"}},
+    )
+    assert altered.status.upper() == "CANCELED"
+    assert altered.properties["owner"] == "etl"
+    assert altered.properties["reason"] == "duplicate"
+
+    altered = alter({"unsetPropertyAction": {"key": "owner"}})
+    assert "owner" not in altered.properties
+    assert altered.properties["reason"] == "duplicate"
 
 
 class _ForeignCodeError(Exception):

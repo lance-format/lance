@@ -7,6 +7,7 @@
 pub(crate) mod bitmap;
 pub(crate) mod bloomfilter;
 pub(crate) mod btree;
+mod cursor_text;
 pub(crate) mod fmindex;
 pub(crate) mod inverted;
 pub(crate) mod json;
@@ -21,6 +22,8 @@ pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
 use super::frag_reuse::ResolvedRemapping;
+#[doc(hidden)]
+pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
     load_segment_details, load_segment_params, load_segments, load_segments_with_index_name,
 };
@@ -126,11 +129,13 @@ impl TrainingRequest {
             ))?;
 
         let mut fields = Vec::with_capacity(3);
-        fields.push(arrow_schema::Field::new(
-            VALUE_COLUMN_NAME,
-            column_field.data_type(),
-            true,
-        ));
+        // Keep the field metadata, as a scan does: it marks JSON columns, which
+        // full-text indices must recognize to pick their tokenizer.
+        fields.push(
+            arrow_schema::Field::from(column_field)
+                .with_name(VALUE_COLUMN_NAME)
+                .with_nullable(true),
+        );
         if criteria.needs_row_ids {
             fields.push(arrow_schema::Field::new(
                 ROW_ID,
@@ -1462,6 +1467,12 @@ pub struct AdmittedFtsSnapshot<'a> {
 #[doc(hidden)]
 pub struct AdmittedFtsColumn {
     segments: Vec<IndexMetadata>,
+    field_id: i32,
+    canonical_path: String,
+    snapshot_uri: String,
+    snapshot_etag: Option<String>,
+    snapshot_version: u64,
+    memory: std::sync::Weak<FtsSearchMemory>,
     _memory: datafusion::execution::memory_pool::MemoryReservation,
 }
 
@@ -1469,9 +1480,80 @@ impl AdmittedFtsColumn {
     pub fn segments(&self) -> &[IndexMetadata] {
         &self.segments
     }
+
+    pub fn field_id(&self) -> i32 {
+        self.field_id
+    }
+
+    pub fn canonical_path(&self) -> &str {
+        &self.canonical_path
+    }
+
+    pub(super) fn belongs_to(&self, snapshot: &AdmittedFtsSnapshot<'_>) -> bool {
+        self.snapshot_version == snapshot.dataset.version().version
+            && self.snapshot_uri == snapshot.dataset.uri()
+            && self.snapshot_etag.as_deref()
+                == snapshot.dataset.manifest_location().e_tag.as_deref()
+            && self.memory.ptr_eq(&Arc::downgrade(&snapshot.memory))
+            && !self.segments.is_empty()
+    }
 }
 
 impl<'a> AdmittedFtsSnapshot<'a> {
+    /// Check whether default reads would require a MemWAL merge without
+    /// opening its index or materializing unrelated index metadata.
+    #[doc(hidden)]
+    pub fn has_mem_wal(&self) -> Result<bool> {
+        self.indices
+            .contains_name(lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME)
+    }
+
+    /// Visit indexed scalar text columns without opening or decoding index
+    /// entries. The caller admits any collection it builds from these names.
+    #[doc(hidden)]
+    pub fn visit_indexed_text_columns(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        for field in &self.dataset.schema().fields {
+            if !field.children.is_empty()
+                || !matches!(field.logical_type.as_str(), "string" | "large_string")
+            {
+                continue;
+            }
+            let mut indexed = false;
+            self.indices
+                .visit_fts_entries(field.id, is_inverted_details_type, |_, _| {
+                    indexed = true;
+                    Ok(())
+                })?;
+            if indexed {
+                if field
+                    .name
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_')
+                {
+                    visit(&field.name)?;
+                } else {
+                    let scratch = self.memory.reservation();
+                    let bytes = field
+                        .name
+                        .len()
+                        .checked_mul(2)
+                        .and_then(|bytes| bytes.checked_add(128))
+                        .ok_or_else(|| {
+                            Error::backpressure("FTS column path exceeds its size bound")
+                        })?;
+                    reserve_bytes(Some(&scratch), bytes)?;
+                    let formatted =
+                        lance_core::datatypes::format_field_path(&[field.name.as_str()]);
+                    visit(&formatted)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the manifest generation and admit its raw index section before
     /// selecting or opening native FTS segment files.
     pub async fn open(dataset: &'a Dataset, memory: Arc<FtsSearchMemory>) -> Result<Self> {
@@ -1513,9 +1595,70 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     /// Resolve one unambiguous, fully covered native index directly from the
     /// admitted listing. Preserve its committed segment order for scoring.
     pub fn select_column(&self, column: &str) -> Result<AdmittedFtsColumn> {
+        self.select_column_sources(column, true)
+    }
+
+    /// Resolve disjoint native sources for a column with residual fragments.
+    /// At least one native segment supplies the document analyzer.
+    #[doc(hidden)]
+    pub fn select_column_with_residual(&self, column: &str) -> Result<AdmittedFtsColumn> {
+        self.select_column_sources(column, false)
+    }
+
+    /// Return the ascending live fragment IDs outside `column`'s committed
+    /// disjoint native segments, admitted under the snapshot's search memory.
+    #[doc(hidden)]
+    pub fn residual_fragment_ids(
+        &self,
+        column: &AdmittedFtsColumn,
+    ) -> Result<lance_index::scalar::inverted::FtsSearchResults<u32>> {
+        if !column.belongs_to(self) {
+            return Err(Error::invalid_input(
+                "admitted FTS column does not belong to this snapshot",
+            ));
+        }
+        self.validate_disjoint_coverage(&column.segments)?;
+        let mut residuals = lance_index::scalar::inverted::FtsSearchResults::with_capacity(
+            0,
+            Some(self.memory.as_ref()),
+        )?;
+        for frag_id in self.dataset.fragment_bitmap().iter() {
+            let covered = column.segments.iter().any(|segment| {
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.contains(frag_id))
+            });
+            if !covered {
+                residuals.push(frag_id)?;
+            }
+        }
+        Ok(residuals)
+    }
+
+    fn select_column_sources(&self, column: &str, complete: bool) -> Result<AdmittedFtsColumn> {
+        if self.has_mem_wal()? {
+            return Err(Error::backpressure(
+                "admitted FTS does not support active MemWAL overlays",
+            ));
+        }
+        let memory = self.memory.reservation();
+        let etag_len = self
+            .dataset
+            .manifest_location()
+            .e_tag
+            .as_ref()
+            .map_or(0, String::len);
+        let path_bytes = column
+            .len()
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(self.dataset.uri().len()))
+            .and_then(|bytes| bytes.checked_add(etag_len))
+            .and_then(|bytes| bytes.checked_add(384))
+            .ok_or_else(|| Error::backpressure("FTS column path exceeds its size bound"))?;
+        reserve_bytes(Some(&memory), path_bytes)?;
         let field =
             inverted::resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
-        let memory = self.memory.reservation();
         let mut segments = Vec::<IndexMetadata>::new();
         self.indices.visit_fts_entries(
             field.final_field_id,
@@ -1548,9 +1691,36 @@ impl<'a> AdmittedFtsSnapshot<'a> {
                 "admitted FTS requires a native index for each query column",
             ));
         }
-        self.validate_complete_coverage(&segments)?;
+        if complete {
+            self.validate_complete_coverage(&segments)?;
+        } else {
+            let covered = self.validate_disjoint_coverage(&segments)?;
+            if covered < self.dataset.fragment_bitmap().len() {
+                let top_scalar = self
+                    .dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .find(|candidate| candidate.id == field.final_field_id)
+                    .is_some_and(|candidate| {
+                        candidate.children.is_empty()
+                            && matches!(candidate.logical_type.as_str(), "string" | "large_string")
+                    });
+                if !top_scalar {
+                    return Err(Error::backpressure(
+                        "FTS cursor requires a committed scalar V2.2 residual text source",
+                    ));
+                }
+            }
+        }
         Ok(AdmittedFtsColumn {
             segments,
+            field_id: field.final_field_id,
+            canonical_path: field.canonical_path,
+            snapshot_uri: self.dataset.uri().to_owned(),
+            snapshot_etag: self.dataset.manifest_location().e_tag.clone(),
+            snapshot_version: self.dataset.version().version,
+            memory: Arc::downgrade(&self.memory),
             _memory: memory,
         })
     }
@@ -1559,6 +1729,15 @@ impl<'a> AdmittedFtsSnapshot<'a> {
     /// column before starting corpus statistics. With disjoint subsets, the
     /// total cardinality proves coverage without allocating a bitmap union.
     pub fn validate_complete_coverage(&self, segments: &[IndexMetadata]) -> Result<()> {
+        if self.validate_disjoint_coverage(segments)? != self.dataset.fragment_bitmap().len() {
+            return Err(Error::backpressure(
+                "admitted FTS requires indexed coverage for every pinned fragment",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_disjoint_coverage(&self, segments: &[IndexMetadata]) -> Result<u64> {
         let live = self.dataset.fragment_bitmap();
         let mut covered = 0_u64;
         for (ordinal, segment) in segments.iter().enumerate() {
@@ -1580,12 +1759,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             }
             covered += bitmap.len();
         }
-        if covered != live.len() {
-            return Err(Error::backpressure(
-                "admitted FTS requires indexed coverage for every pinned fragment",
-            ));
-        }
-        Ok(())
+        Ok(covered)
     }
 
     /// Admit just the selected committed segment and keep its file roster
@@ -1616,7 +1790,15 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
         let roster_memory = self.memory.reservation();
         let bytes = usize::try_from(bytes)
-            .map_err(|_| Error::backpressure("FTS manifest index workspace exceeds usize"))?;
+            .ok()
+            .and_then(|bytes| {
+                column
+                    .len()
+                    .checked_mul(4)
+                    .and_then(|path| path.checked_add(256))
+                    .and_then(|path| bytes.checked_add(path))
+            })
+            .ok_or_else(|| Error::backpressure("FTS manifest index workspace exceeds usize"))?;
         reserve_bytes(Some(&roster_memory), bytes)?;
         let field =
             inverted::resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
@@ -4477,6 +4659,8 @@ mod tests {
 
         const LIMIT_256M: u64 = 256 * 1024 * 1024;
         const KEY_12M: usize = 12 * 1024 * 1024;
+        const LIMIT_40M: u64 = 40 * 1024 * 1024;
+        const KEY_1400K: usize = 1400 * 1024;
 
         async fn scan_addrs_expr(
             ds: &Dataset,
@@ -4580,15 +4764,16 @@ mod tests {
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
 
-        // 2. Multi-fragment 8 distinct 12 MiB keys under 256 MiB constrained bounds
-        // (51.2 MiB sort pool): forces spill + intermediate merge across fragments!
+        // 2. Multi-fragment: a 40 MiB cgroup takes the constrained scan bounds (1 MiB
+        // batches, 4 MiB I/O buffer, one fragment at a time) with an 8 MiB sort pool,
+        // which can seat only a few of these 1.4 MiB keys per merge pass.
         let mut keys_8 = Vec::with_capacity(8);
         let mut batches_8 = Vec::with_capacity(8);
         for i in (0..8usize).rev() {
             let mut k = format!("k{i:02}_");
             k.extend(std::iter::repeat_n(
                 (b'a' + i as u8) as char,
-                KEY_12M - k.len(),
+                KEY_1400K - k.len(),
             ));
             let b = RecordBatch::try_new(
                 schema.clone(),
@@ -4600,7 +4785,7 @@ mod tests {
         }
         let mut ds8 = Dataset::write(
             RecordBatchIterator::new(batches_8, schema.clone()),
-            "memory://bitmap_12m_8x_spill_merge",
+            "memory://bitmap_8x_spill_merge",
             Some(WriteParams {
                 max_rows_per_file: 2,
                 ..Default::default()
@@ -4611,7 +4796,7 @@ mod tests {
         assert_eq!(ds8.get_fragments().len(), 4);
 
         super::TEST_TRAINING_MEMORY_LIMIT
-            .scope(LIMIT_256M, async {
+            .scope(LIMIT_40M, async {
                 ds8.create_index(
                     &["col"],
                     IndexType::Bitmap,
@@ -4628,7 +4813,7 @@ mod tests {
             let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
             let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
             assert_eq!(idx.len(), 1);
-            assert_eq!(idx, raw, "8x12MiB exact _rowaddr mismatch");
+            assert_eq!(idx, raw, "8x1.4MiB exact _rowaddr mismatch");
         }
     }
 }

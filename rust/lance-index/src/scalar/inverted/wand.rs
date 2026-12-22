@@ -36,6 +36,7 @@ mod intersection;
 mod maxscore;
 mod phrase;
 mod posting;
+pub(super) mod reqopt;
 
 pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,

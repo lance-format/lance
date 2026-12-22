@@ -784,6 +784,65 @@ impl ScalarIndex for BloomFilterIndex {
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(&params))
     }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        if self.num_zones() == 0 {
+            return Ok(true);
+        }
+        let (bounds, null_rows) = if let Some(lazy) = &self.lazy {
+            let meta = lazy.load_zone_meta().await?;
+            if meta.bounds.iter().enumerate().any(|(i, bound)| {
+                bound.length > 0 && meta.has_null_bits[i / 8] & (1 << (i % 8)) == 0
+            }) {
+                return Ok(false);
+            }
+            let null_rows = lazy.load_null_rows(None).await?;
+            (meta.bounds.clone(), null_rows)
+        } else {
+            (
+                self.zones.iter().map(|zone| zone.bound.clone()).collect(),
+                self.null_rows.clone().map(Arc::new),
+            )
+        };
+        let Some(null_rows) = null_rows else {
+            return Ok(false);
+        };
+        let all_null = bounds.iter().all(|bound| {
+            if bound.length == 0 {
+                return true;
+            }
+            let Ok(fragment_id) = u32::try_from(bound.fragment_id) else {
+                return false;
+            };
+            match null_rows.get(&fragment_id) {
+                Some(lance_select::RowAddrSelection::Full) => true,
+                Some(lance_select::RowAddrSelection::Partial(rows)) => {
+                    let Some(end) = bound.start.checked_add(bound.length as u64) else {
+                        return false;
+                    };
+                    let (Ok(start), Ok(last)) =
+                        (u32::try_from(bound.start), u32::try_from(end - 1))
+                    else {
+                        return false;
+                    };
+                    rows.range_cardinality(start..=last) == bound.length as u64
+                }
+                None => false,
+            }
+        });
+        if all_null {
+            return Ok(true);
+        }
+        // Bounds include gaps from deletions made before training. An empty
+        // filter proves no non-null keys were inserted, regardless of the span.
+        if let Some(lazy) = &self.lazy {
+            return lazy.has_no_values().await;
+        }
+        Ok(self
+            .zones
+            .iter()
+            .all(|zone| zone.bloom_filter.to_bytes().iter().all(|&byte| byte == 0)))
+    }
 }
 
 fn remap_zone(

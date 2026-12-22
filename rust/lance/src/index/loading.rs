@@ -1590,6 +1590,8 @@ impl Dataset {
             metrics,
             true,
             None,
+            false,
+            None,
         )
         .await
     }
@@ -1613,6 +1615,8 @@ impl Dataset {
             metrics,
             true,
             shared_schedulers,
+            false,
+            None,
         )
         .await
     }
@@ -1630,9 +1634,40 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
         self.open_vector_index_from_metadata_with_plan_inner(
-            column, index_meta, staged, purpose, metrics, false, None,
+            column, index_meta, staged, purpose, metrics, false, None, false, None,
         )
         .await
+    }
+
+    /// Compatibility-only full-open fallback used by Tier 2 of
+    /// `commit_existing_index_segments` and the `validate_committed_vector_segments`
+    /// commit hook when lightweight header probing cannot prove equivalence.
+    ///
+    /// Suppresses all `index_cache` / `metadata_cache` admissions and
+    /// unconditionally disables resident-column loads (even if
+    /// `LANCE_RQ_RESIDENT_COLUMNS=on` is set in the environment), while running
+    /// fallible quantizer validation before type erasure and reusing any
+    /// per-decision [`frag_reuse::CompatibilityFriSession`].
+    pub(crate) async fn open_vector_index_from_metadata_for_compatibility(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        fri_session: Option<&frag_reuse::CompatibilityFriSession>,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.index_cache
+            .without_admission(self.open_vector_index_from_metadata_with_plan_inner(
+                column,
+                index_meta,
+                staged,
+                frag_reuse::OpenPurpose::Maintenance,
+                &NoOpMetricsCollector,
+                false,
+                None,
+                true,
+                fri_session,
+            ))
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1645,6 +1680,8 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         reuse_live: bool,
         shared_schedulers: Option<&VectorOpenSchedulers>,
+        compatibility_mode: bool,
+        fri_session: Option<&frag_reuse::CompatibilityFriSession>,
     ) -> Result<Arc<dyn VectorIndex>> {
         if !index_meta.local_fragment_aliases.is_empty() {
             return Err(Error::not_supported(format!(
@@ -1709,6 +1746,8 @@ impl Dataset {
             can_reuse_live,
             live_key,
             shared_schedulers,
+            compatibility_mode,
+            fri_session,
         ))
         .await
     }
@@ -1724,6 +1763,8 @@ impl Dataset {
         can_reuse_live: bool,
         live_key: OpenedVectorIndexKey,
         shared_schedulers: Option<&VectorOpenSchedulers>,
+        compatibility_mode: bool,
+        fri_session: Option<&frag_reuse::CompatibilityFriSession>,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
@@ -1758,14 +1799,27 @@ impl Dataset {
             file_owner: index_meta.base_id.is_none().then_some(owner),
             resident_columns_handle,
             io_stats: metrics.io_stats(),
+            disable_resident_columns: compatibility_mode,
+            validate_quantizer_at_open: compatibility_mode,
+        };
+        let no_meta_cache = lance_core::cache::LanceCache::no_cache();
+        let file_metadata_cache = if compatibility_mode {
+            &no_meta_cache
+        } else {
+            self.table_state.metadata_cache.as_ref()
         };
         // Snapshot listings and remapping metadata can be read when warming a
         // segment, but charging each new snapshot would accumulate entries that
         // cannot be reclaimed with the retired segment.
         let resolved = self
             .index_cache
-            .without_admission_during_prewarm(frag_reuse::open_row_id_remapping_with_plan(
-                self, index_meta, staged, purpose, metrics,
+            .without_admission_during_prewarm(frag_reuse::open_row_id_remapping_with_session(
+                self,
+                index_meta,
+                staged,
+                purpose,
+                metrics,
+                fri_session,
             ))
             .await?;
         // Portable file state is independent of this mapping. Legacy live
@@ -1831,7 +1885,7 @@ impl Dataset {
                 .state
                 .reconstruct(
                     object_store,
-                    self.table_state.metadata_cache.as_ref(),
+                    file_metadata_cache,
                     partition_cache,
                     remapping,
                     open_context,
@@ -1956,7 +2010,7 @@ impl Dataset {
             let cached_size = known_size
                 .map(CachedFileSize::new)
                 .unwrap_or_else(CachedFileSize::unknown);
-            let metadata_cache = self.table_state.metadata_cache.as_ref();
+            let metadata_cache = file_metadata_cache;
             async move {
                 let mut file_scheduler = scheduler.open_file(&aux_file, &cached_size).await?;
                 if let Some(bytes) = read_size {
@@ -1985,7 +2039,7 @@ impl Dataset {
                 file_scheduler,
                 None,
                 Default::default(),
-                self.table_state.metadata_cache.as_ref(),
+                file_metadata_cache,
                 FileReaderOptions::default(),
             )
             .await
@@ -2130,14 +2184,16 @@ impl Dataset {
 
                         (0, 2) => {
                             info!(target: TRACE_IO_EVENTS, index_uuid=%uuid, r#type=IO_TYPE_OPEN_VECTOR, prepare_us=i64::try_from(prepare_start.elapsed().as_micros()).unwrap_or(i64::MAX), version="0.2", index_type="IVF_PQ");
+                            let v1_meta_cache = if compatibility_mode {
+                                lance_core::cache::LanceCache::no_cache()
+                            } else {
+                                self.table_state
+                                    .metadata_cache
+                                    .file_metadata_cache(&index_file)
+                            };
                             let reader = V1FileReader::try_new_self_described_from_reader(
                                 lazy_reader,
-                                Some(
-                                    &self
-                                        .table_state
-                                        .metadata_cache
-                                        .file_metadata_cache(&index_file),
-                                ),
+                                Some(&v1_meta_cache),
                             )
                             .await?;
                             let idx = vector::open_vector_index_v2(
@@ -2194,7 +2250,7 @@ impl Dataset {
                                         index_dir,
                                         uuid.to_owned(),
                                         remapping,
-                                        self.table_state.metadata_cache.as_ref(),
+                                        file_metadata_cache,
                                         index_cache,
                                         scheduler.clone(),
                                         index_reader,
@@ -2211,7 +2267,7 @@ impl Dataset {
                                         index_dir,
                                         uuid.to_owned(),
                                         remapping,
-                                        self.table_state.metadata_cache.as_ref(),
+                                        file_metadata_cache,
                                         index_cache,
                                         scheduler.clone(),
                                         index_reader,
@@ -2234,7 +2290,7 @@ impl Dataset {
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
-                                    self.table_state.metadata_cache.as_ref(),
+                                    file_metadata_cache,
                                     index_cache,
                                     scheduler.clone(),
                                     index_reader,
@@ -2251,7 +2307,7 @@ impl Dataset {
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
-                                self.table_state.metadata_cache.as_ref(),
+                                file_metadata_cache,
                                 index_cache,
                                 scheduler.clone(),
                                 index_reader,
@@ -2268,7 +2324,7 @@ impl Dataset {
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
-                                self.table_state.metadata_cache.as_ref(),
+                                file_metadata_cache,
                                 index_cache,
                                 scheduler.clone(),
                                 index_reader,
@@ -2286,7 +2342,7 @@ impl Dataset {
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
-                                    self.table_state.metadata_cache.as_ref(),
+                                    file_metadata_cache,
                                     index_cache,
                                     scheduler.clone(),
                                     index_reader,
@@ -2302,7 +2358,7 @@ impl Dataset {
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
-                                    self.table_state.metadata_cache.as_ref(),
+                                    file_metadata_cache,
                                     index_cache,
                                     scheduler.clone(),
                                     index_reader,
@@ -2320,7 +2376,7 @@ impl Dataset {
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
-                                self.table_state.metadata_cache.as_ref(),
+                                file_metadata_cache,
                                 index_cache,
                                 scheduler.clone(),
                                 index_reader,
@@ -2337,7 +2393,7 @@ impl Dataset {
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
-                                self.table_state.metadata_cache.as_ref(),
+                                file_metadata_cache,
                                 index_cache,
                                 scheduler.clone(),
                                 index_reader,
@@ -2354,7 +2410,7 @@ impl Dataset {
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
-                                self.table_state.metadata_cache.as_ref(),
+                                file_metadata_cache,
                                 index_cache,
                                 scheduler.clone(),
                                 index_reader,
@@ -2501,26 +2557,6 @@ impl Dataset {
                 env: OpenedVectorIndexEnvKey::current(),
             },
         );
-    }
-
-    /// The index metadata in the schema of a vector index file of the
-    /// current format, `(0, 3)` or `(2, _)`: the type the file opens as and
-    /// its distance type, both read before any centroid or quantizer.
-    pub(crate) async fn read_vector_index_metadata(
-        &self,
-        object_store: &Arc<lance_io::object_store::ObjectStore>,
-        index_file: &object_store::path::Path,
-        file_sizes: &HashMap<String, u64>,
-    ) -> Result<lance_index::IndexMetadata> {
-        let reader = self
-            .open_vector_index_metadata_reader(object_store, index_file, file_sizes)
-            .await?;
-        let index_metadata = reader
-            .schema()
-            .metadata
-            .get(INDEX_METADATA_SCHEMA_KEY)
-            .ok_or(Error::index("Index Metadata not found".to_owned()))?;
-        Ok(serde_json::from_str(index_metadata)?)
     }
 
     pub(super) async fn open_vector_index_metadata_reader(
@@ -2962,7 +2998,7 @@ impl DatasetIndexInternalExt for Dataset {
 ///
 /// This function handles the case where the caller passes an index name instead of a column name.
 /// It returns the full field path and the field reference.
-fn resolve_index_column(
+pub(crate) fn resolve_index_column(
     schema: &LanceSchema,
     index_meta: &IndexMetadata,
     column_arg: &str,

@@ -1753,6 +1753,34 @@ public class DatasetTest {
   }
 
   @Test
+  @SuppressWarnings("deprecation")
+  void testUpdateConfigMethodKeepsOtherKeys(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testUpdateConfigMethodKeepsOtherKeys").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      try (Dataset created = testDataset.createEmptyDataset()) {
+        Map<String, String> expected = new HashMap<>(created.getConfig());
+
+        created.updateConfig(Map.of("lance.auto_cleanup.interval", "20", "key1", "value1"));
+        expected.put("lance.auto_cleanup.interval", "20");
+        expected.put("key1", "value1");
+        assertEquals(expected, created.getConfig());
+
+        created.updateConfig(Map.of("key1", "value2", "key2", "value3"));
+        expected.put("key1", "value2");
+        expected.put("key2", "value3");
+        assertEquals(expected, created.getConfig());
+      }
+      try (Dataset reopened = Dataset.open(datasetPath, allocator)) {
+        assertEquals("20", reopened.getConfig().get("lance.auto_cleanup.interval"));
+        assertEquals("value2", reopened.getConfig().get("key1"));
+        assertEquals("value3", reopened.getConfig().get("key2"));
+      }
+    }
+  }
+
+  @Test
   void testDeleteConfigKeys(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1808,6 +1836,51 @@ public class DatasetTest {
       dataset = testDataset.createEmptyDataset();
       assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema());
     }
+  }
+
+  @Test
+  void testLanceSchemaWithFixedSizeListItems(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testLanceSchemaWithFixedSizeListItems").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                fixedSizeList(
+                    "structs",
+                    new Field(
+                        "item",
+                        FieldType.nullable(ArrowType.Struct.INSTANCE),
+                        Arrays.asList(
+                            Field.nullable("x", new ArrowType.Int(32, true)),
+                            Field.nullable("y", ArrowType.Utf8.INSTANCE)))),
+                fixedSizeList(
+                    "timestamps",
+                    Field.nullable(
+                        "item",
+                        new ArrowType.Timestamp(
+                            org.apache.arrow.vector.types.TimeUnit.MICROSECOND, "UTC"))),
+                fixedSizeList(
+                    "naive_timestamps",
+                    Field.nullable(
+                        "item",
+                        new ArrowType.Timestamp(
+                            org.apache.arrow.vector.types.TimeUnit.MICROSECOND, null))),
+                fixedSizeList(
+                    "binaries", Field.nullable("item", new ArrowType.FixedSizeBinary(4)))),
+            null);
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset created =
+            Dataset.write().allocator(allocator).uri(datasetPath).schema(schema).execute()) {
+      assertEquals(schema, created.getSchema());
+      assertEquals(schema, created.getLanceSchema().asArrowSchema());
+      try (Transaction transaction = created.readTransaction().orElseThrow()) {
+        assertEquals(schema, ((Overwrite) transaction.operation()).schema());
+      }
+    }
+  }
+
+  private static Field fixedSizeList(String name, Field item) {
+    return new Field(
+        name, FieldType.nullable(new ArrowType.FixedSizeList(2)), Collections.singletonList(item));
   }
 
   private static void writeDictionaryDataset(BufferAllocator allocator, String path)

@@ -35,6 +35,9 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -45,6 +48,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -353,6 +357,10 @@ class LanceScannerFragmentSliceTest {
       SplitOptions fourRows = SplitOptions.builder().maxRows(4).build();
       assertEquals(Optional.empty(), noCaps.getMaxRows());
       assertEquals(Optional.empty(), noCaps.getMaxBytes());
+      assertEquals(Optional.empty(), noCaps.getIndexedMaxFragments());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxFragments());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxRows());
+      assertEquals(Optional.empty(), noCaps.getUnindexedMaxBytes());
       assertEquals(Optional.of(4L), fourRows.getMaxRows());
 
       try (LanceScanner scanner = dataset.newScan(new ScanOptions.Builder().build())) {
@@ -421,6 +429,81 @@ class LanceScannerFragmentSliceTest {
       }
       assertEquals(Arrays.asList(2, 3, 4, 5, 7, 8, 9, 10, 11), unsplit);
       assertEquals(unsplit, fromSplits);
+    }
+  }
+
+  @Test
+  void testIndexLimitsAcrossPlanners(@TempDir Path tempDir) throws Exception {
+    SplitOptions.Builder builder =
+        SplitOptions.builder()
+            .maxRows(Long.MAX_VALUE)
+            .maxBytes(Long.MAX_VALUE)
+            .indexedMaxFragments(Long.MAX_VALUE)
+            .unindexedMaxFragments(Long.MAX_VALUE)
+            .unindexedMaxRows(Long.MAX_VALUE)
+            .unindexedMaxBytes(Long.MAX_VALUE);
+    SplitOptions caps = builder.build();
+    builder
+        .indexedMaxFragments(3)
+        .unindexedMaxFragments(1)
+        .unindexedMaxRows(2)
+        .unindexedMaxBytes(4);
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getIndexedMaxFragments());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxFragments());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxRows());
+    assertEquals(Optional.of(Long.MAX_VALUE), caps.getUnindexedMaxBytes());
+
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(false), 5, 3);
+        LanceScanner rows = dataset.newScan(new ScanOptions.Builder().build());
+        LanceScanner aggregate = dataset.newScan(TestUtils.aggregateScan("count").build());
+        AggregateSplitPlan plan = aggregate.planAggregateSplits(caps)) {
+      List<List<FragmentSlice>> splits = rows.planSplits(caps);
+      assertEquals(1, splits.size());
+      assertEquals(2, splits.get(0).size());
+      assertEquals(splits, plan.getSplits());
+      rows.close();
+      aggregate.close();
+      assertThrows(IllegalArgumentException.class, () -> rows.planSplits(caps));
+      assertThrows(IllegalArgumentException.class, () -> aggregate.planAggregateSplits(caps));
+    }
+  }
+
+  private static Stream<Arguments> invalidIndexLimits() {
+    return Stream.of(
+        Arguments.of(SplitOptions.builder().indexedMaxFragments(-1), "indexedMaxFragments=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxFragments(-1), "unindexedMaxFragments=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxRows(-1), "unindexedMaxRows=-1"),
+        Arguments.of(SplitOptions.builder().unindexedMaxBytes(-1), "unindexedMaxBytes=-1"),
+        Arguments.of(SplitOptions.builder().indexedMaxFragments(0), "indexed_max_fragments=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxFragments(0), "unindexed_max_fragments=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxRows(0), "unindexed_max_rows=0"),
+        Arguments.of(SplitOptions.builder().unindexedMaxBytes(0), "unindexed_max_bytes=0"),
+        Arguments.of(
+            SplitOptions.builder().maxRows(8).unindexedMaxRows(9),
+            "unindexed_max_rows=9 exceeding max_rows=8"),
+        Arguments.of(
+            SplitOptions.builder().maxBytes(8).unindexedMaxBytes(9),
+            "unindexed_max_bytes=9 exceeding max_bytes=8"));
+  }
+
+  @ParameterizedTest(name = "{1}")
+  @MethodSource("invalidIndexLimits")
+  void rejectInvalidIndexLimitsOnEmptyDataset(
+      SplitOptions.Builder builder, String message, @TempDir Path tempDir) throws Exception {
+    SplitOptions caps = builder.build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.toString()).createEmptyDataset();
+        LanceScanner rows = dataset.newScan(new ScanOptions.Builder().build());
+        LanceScanner aggregate = dataset.newScan(TestUtils.aggregateScan("count").build())) {
+      String readError =
+          assertThrows(IllegalArgumentException.class, () -> rows.planSplits(caps)).getMessage();
+      String aggregateError =
+          assertThrows(IllegalArgumentException.class, () -> aggregate.planAggregateSplits(caps))
+              .getMessage();
+      assertTrue(readError.contains(message), readError);
+      assertTrue(aggregateError.contains(message), aggregateError);
     }
   }
 

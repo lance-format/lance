@@ -60,6 +60,7 @@ use crate::{
 
 mod binary_slices;
 pub(crate) mod chunked_read;
+mod cursor_text;
 mod decode_dispatch;
 mod error_context;
 mod index_decode_budget;
@@ -1394,11 +1395,44 @@ impl FileReader {
             )
             .await?
         } else {
-            Self::optimistic_tail_read(
+            let footer_start = file_len - FOOTER_LEN as u64;
+            let expected_bytes = u64::from(footer.num_global_buffers)
+                .checked_mul(16)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer count {} overflows the table size",
+                            footer.num_global_buffers
+                        ),
+                    )
+                })?;
+            let gbo_end = footer
+                .global_buff_offsets_start
+                .checked_add(expected_bytes)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer offset table end overflows: {} + {}",
+                            footer.global_buff_offsets_start, expected_bytes
+                        ),
+                    )
+                })?;
+            if gbo_end > footer_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    format!(
+                        "Global buffer offset table {}..{} extends beyond footer start {}",
+                        footer.global_buff_offsets_start, gbo_end, footer_start
+                    ),
+                ));
+            }
+            Self::read_range_from_tail_or_scheduler(
                 tail_bytes,
-                footer.global_buff_offsets_start,
+                file_len - tail_bytes.len() as u64,
                 scheduler,
-                file_len,
+                footer.global_buff_offsets_start..gbo_end,
             )
             .await?
         };
@@ -1526,26 +1560,8 @@ impl FileReader {
             .await?;
             (num_rows, schema, columns, schema_reservation)
         } else {
-            let all_metadata_bytes =
-                Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len).await?;
-            let schema_size = gbo_table[0].size;
-            let schema_size = usize::try_from(schema_size).map_err(|_| {
-                Error::corrupt_file_named(
-                    "footer",
-                    format!("Schema buffer size {schema_size} is too large"),
-                )
-            })?;
-            if schema_size > all_metadata_bytes.len() {
-                return Err(Error::corrupt_file_named(
-                    "footer",
-                    format!(
-                        "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
-                    ),
-                ));
-            }
-            let schema_bytes = all_metadata_bytes.slice(0..schema_size);
-            let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
-
+            const MAX_OPTIMISTIC_METADATA_TAIL_BYTES: u64 = 1024 * 1024;
+            let schema_range = gbo_table[0].checked_range(0, file_len)?;
             if footer.column_meta_start < schema_start {
                 return Err(Error::corrupt_file_named(
                     "footer",
@@ -1555,31 +1571,82 @@ impl FileReader {
                     ),
                 ));
             }
-            let column_metadata_start = usize::try_from(footer.column_meta_start - schema_start)
-                .map_err(|_| {
-                    Error::corrupt_file_named("footer", "Column metadata start is too large")
-                })?;
-            let column_metadata_end =
-                usize::try_from(footer.global_buff_offsets_start - schema_start).map_err(|_| {
-                    Error::corrupt_file_named("footer", "Column metadata end is too large")
-                })?;
-            if column_metadata_start > column_metadata_end
-                || column_metadata_end > all_metadata_bytes.len()
-            {
+            if footer.column_meta_start > footer.global_buff_offsets_start {
                 return Err(Error::corrupt_file_named(
                     "footer",
                     format!(
-                        "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
-                        all_metadata_bytes.len()
+                        "Column metadata start {} exceeds global buffer offset table start {}",
+                        footer.column_meta_start, footer.global_buff_offsets_start
                     ),
                 ));
             }
-            (
-                num_rows,
-                schema,
-                all_metadata_bytes.slice(column_metadata_start..column_metadata_end),
-                None,
-            )
+            let can_optimistically_read_tail = schema_range.end == footer.column_meta_start
+                && (num_footer_bytes <= tail_bytes.len() as u64
+                    || num_footer_bytes <= MAX_OPTIMISTIC_METADATA_TAIL_BYTES);
+            if can_optimistically_read_tail {
+                let all_metadata_bytes =
+                    Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len)
+                        .await?;
+                let schema_size = usize::try_from(gbo_table[0].size).map_err(|_| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!("Schema buffer size {} is too large", gbo_table[0].size),
+                    )
+                })?;
+                if schema_size > all_metadata_bytes.len() {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
+                        ),
+                    ));
+                }
+                let schema_bytes = all_metadata_bytes.slice(0..schema_size);
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+
+                let column_metadata_start =
+                    usize::try_from(footer.column_meta_start - schema_start).map_err(|_| {
+                        Error::corrupt_file_named("footer", "Column metadata start is too large")
+                    })?;
+                let column_metadata_end =
+                    usize::try_from(footer.global_buff_offsets_start - schema_start).map_err(
+                        |_| Error::corrupt_file_named("footer", "Column metadata end is too large"),
+                    )?;
+                if column_metadata_start > column_metadata_end
+                    || column_metadata_end > all_metadata_bytes.len()
+                {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
+                            all_metadata_bytes.len()
+                        ),
+                    ));
+                }
+                (
+                    num_rows,
+                    schema,
+                    all_metadata_bytes.slice(column_metadata_start..column_metadata_end),
+                    None,
+                )
+            } else {
+                let schema_bytes = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    schema_range,
+                )
+                .await?;
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+                let columns = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    footer.column_meta_start..footer.global_buff_offsets_start,
+                )
+                .await?;
+                (num_rows, schema, columns, None)
+            }
         };
         let column_reservation = if scheduler.has_payload_read_budget() {
             let bytes = Self::index_metadata_workspace(&column_metadata_bytes, &footer)?;

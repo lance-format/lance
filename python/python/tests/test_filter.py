@@ -539,6 +539,102 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     assert ds.to_table()["id"].to_pylist() == [12]
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("u8") == 5, id="uint8"),
+        pytest.param(pc.field("u8") < 300, id="uint8_out_of_range"),
+        pytest.param(pc.field("u8") != -1, id="uint8_negative"),
+        pytest.param(~(pc.field("u16") >= 5), id="uint16_not"),
+        pytest.param(pc.field("u32") > 5, id="uint32"),
+        pytest.param(pc.field("u64") <= 5, id="uint64"),
+        pytest.param(pc.field("i8") < 300, id="int8_out_of_range"),
+        pytest.param(pc.field("f32") > 0.7, id="float32_gt"),
+        pytest.param(pc.field("f32") >= 0.1, id="float32_ge"),
+        pytest.param(pc.field("f32") == 0.7, id="float32_eq"),
+        pytest.param(pc.field("fsb") == b"0005", id="fixed_size_binary"),
+        pytest.param(pc.field("fsb") < b"00055", id="fixed_size_binary_longer"),
+        pytest.param(pc.field("s", "i8") > 200, id="struct_int8"),
+        pytest.param(
+            (pc.field("u8") > 3) & (pc.field("fsb") != b"0007"), id="two_columns"
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
+    """PyArrow casts the column in these comparisons, which its Substrait
+    serializer rejects. The PyArrow dataset filter is the expected result."""
+    values = [None, *range(10)]
+    floats = [None, *(v / 10 for v in range(10))]
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "u8": pa.array(values, pa.uint8()),
+            "u16": pa.array(values, pa.uint16()),
+            "u32": pa.array(values, pa.uint32()),
+            "u64": pa.array(values, pa.uint64()),
+            "i8": pa.array(values, pa.int8()),
+            "f32": pa.array(floats, pa.float32()),
+            "fsb": pa.array(
+                [None if v is None else b"%04d" % v for v in values], pa.binary(4)
+            ),
+            "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=6)
+    if indexed:
+        for column in ["u8", "u16", "u32", "u64", "i8", "f32", "fsb"]:
+            ds.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # Rows 0 and 1 match in float32 arithmetic, but only row 1 in float64.
+        pytest.param(
+            (pc.field("f") + pa.scalar(0.1, pa.float32())) > 0.70000004, id="float32"
+        ),
+        pytest.param(
+            (pc.field("u") == 5) & (pc.field("f") * pc.field("f") > 0.5), id="nested"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_widened_arithmetic(tmp_path: Path, expr):
+    """Binding the columns as wider types would change the arithmetic, so the
+    expression is rejected instead of selecting or deleting other rows."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "f": pa.array([0.6, 0.7, None], pa.float32()),
+            "u": pa.array([5, 5, 5], pa.uint8()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.delete(~expr)
+    assert ds.count_rows() == 3
+
+
+def test_duckdb_fixed_size_binary_filter(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table(
+        {"id": [1, 2, 3], "key": pa.array([b"aa", b"bb", None], pa.binary(2))}
+    )
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    assert duckdb.sql("SELECT id FROM ds WHERE key = 'bb'::BLOB").fetchall() == [(2,)]
+
+
 @pytest.mark.skip(
     reason="requires a release build; see "
     "https://github.com/lance-format/lance/pull/4190"

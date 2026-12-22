@@ -5570,6 +5570,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-mock",
  "url",
  "uuid",
  "wiremock",
