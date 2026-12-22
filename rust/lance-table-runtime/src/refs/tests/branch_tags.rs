@@ -22,6 +22,43 @@ async fn publish_branch(table: &crate::Table, name: &str) {
 }
 
 #[tokio::test]
+async fn delete_rechecks_tags_after_inspection() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let blockers = branches.deletion_blockers("dev").await.unwrap();
+    assert!(blockers.branches.is_empty() && blockers.tags.is_empty());
+
+    let peer = table.checkout_branch("dev").await.unwrap();
+    peer.tags().create("release", ("dev", 1)).await.unwrap();
+    let err = branches.delete("dev", false).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("release"));
+    assert_eq!(
+        table
+            .checkout_version("release")
+            .await
+            .unwrap()
+            .version_id(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn inspection_checks_tags_even_when_a_child_blocks_deletion() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    branches.create("child", 1, Some("dev")).await.unwrap();
+    let path = tag_path(table.refs.base(), "broken");
+    table.refs.object_store.put(&path, &[0xff]).await.unwrap();
+
+    let err = branches.deletion_blockers("dev").await.unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path));
+    let err = branches.delete("dev", false).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("child"));
+}
+
+#[tokio::test]
 async fn nested_main_name_cannot_remove_tags_or_main() {
     let table = branch_table().await;
     publish_branch(&table, "main/experiment").await;
