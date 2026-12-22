@@ -2156,6 +2156,110 @@ async fn test_concurrent_drop_index_and_compact_files(
     assert_eq!(dataset.count_rows(None).await.unwrap(), 40);
 }
 
+/// A branch or shallow clone cannot verify the coverage it inherits for a
+/// fragment holding rows updated before the index was built, so queries scan
+/// that fragment instead. Compaction must still move the index's postings: once
+/// it drops the updated rows, the output fragment counts as covered again.
+#[rstest]
+#[case::branch(false)]
+#[case::shallow_clone(true)]
+#[tokio::test]
+async fn test_full_text_search_after_compacting_inherited_index(#[case] shallow_clone: bool) {
+    async fn matching_ids(dataset: &Dataset) -> Vec<i32> {
+        let mut scanner = dataset.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new("needle".to_string()))
+            .unwrap();
+        scanner.project(&["id"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    let test_dir = TempStrDir::default();
+    let source_uri = format!("{}/source", test_dir.as_str());
+    let clone_uri = format!("{}/clone", test_dir.as_str());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..10)),
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                (0..10).map(|id| if id % 2 == 0 { "needle" } else { "hay" }),
+            )),
+            Arc::new(Int32Array::from_iter_values(0..10)),
+        ],
+    )
+    .unwrap();
+    let source = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &source_uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // One fragment holds both original and updated rows when it is indexed.
+    let updated = UpdateBuilder::new(Arc::new(source))
+        .update_where("id >= 8")
+        .unwrap()
+        .set("value", "-1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut source = updated.new_dataset.as_ref().clone();
+    compact_files(&mut source, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(source.get_fragments().len(), 1);
+    source
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let version = source.manifest.version;
+    let mut derived = if shallow_clone {
+        source
+            .shallow_clone(&clone_uri, version, None)
+            .await
+            .unwrap()
+    } else {
+        source.create_branch("dev", version, None).await.unwrap()
+    };
+    derived.delete("id >= 8").await.unwrap();
+    assert_eq!(matching_ids(&derived).await, vec![0, 2, 4, 6]);
+    compact_files(&mut derived, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+
+    // Read through a new handle, so only what compaction committed counts.
+    let reopened = if shallow_clone {
+        Dataset::open(&clone_uri).await.unwrap()
+    } else {
+        let source = Dataset::open(&source_uri).await.unwrap();
+        source.checkout_branch("dev").await.unwrap()
+    };
+    assert_eq!(reopened.count_deleted_rows().await.unwrap(), 0);
+    assert_eq!(matching_ids(&reopened).await, vec![0, 2, 4, 6]);
+}
+
 #[rstest]
 #[case::eager_addr_ids(false, false)]
 #[case::eager_stable_ids(false, true)]
