@@ -477,6 +477,114 @@ impl ObjectStoreProvider for AwsStoreProvider {
             commit_handler_type: None,
         })
     }
+
+    async fn new_backend(
+        &self,
+        mut base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
+        let mut storage_options =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
+        storage_options.with_env_s3();
+
+        let use_opendal = storage_options
+            .0
+            .get("use_opendal")
+            .map(|v| str_is_truthy(v))
+            .unwrap_or(false);
+
+        let explicit_profile = explicit_s3_profile(&storage_options);
+        let SelectedS3Profile {
+            config,
+            credentials,
+        } = select_s3_profile(explicit_profile).await;
+        let resolved_s3_options = ResolvedS3StorageOptions::new(
+            storage_options.as_s3_options(),
+            config.as_ref(),
+            credentials,
+        )?;
+
+        let is_s3_express = check_s3_express(&base_path, &storage_options);
+        let use_constant_size_upload_parts =
+            resolved_s3_options.requires_constant_size_upload_parts();
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
+        let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
+        let update_conditions = resolved_s3_options.conditional_updates;
+
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
+            let store = self
+                .build_opendal_s3_store(
+                    &base_path,
+                    &storage_options,
+                    params.aws_credentials.as_ref(),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, Some(dir))
+        } else {
+            let (inner, store, directory_store) = self
+                .build_amazon_s3_store(
+                    &mut base_path,
+                    params,
+                    &storage_options,
+                    resolved_s3_options,
+                    is_s3_express,
+                    throttle_state.as_ref(),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                inner,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            let dir = directory_store.map(crate::storage::backend::object_store::from_object_store);
+            (backend, dir)
+        };
+
+        let directory_backend = directory_backend.map(|dir| {
+            crate::object_store::throttle::with_backend_throttling(
+                throttle_state.clone(),
+                !use_opendal,
+                dir,
+            )
+        });
+        let backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config =
+            super::BackendConfig::new(backend, String::from(base_path.scheme()));
+        backend_config.directory_backend = directory_backend;
+        backend_config.store_prefix =
+            Some(self.calculate_object_store_prefix(&base_path, params.storage_options())?);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.use_constant_size_upload_parts = use_constant_size_upload_parts;
+        backend_config.list_is_lexically_ordered = !is_s3_express;
+        backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
+        backend_config.native_s3_lister_backend = !use_opendal && !is_s3_express;
+        backend_config.mutation_backend = update_conditions.then_some(if use_opendal {
+            MutationBackend::OpenDalS3
+        } else {
+            MutationBackend::ETag
+        });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Aws);
+        Ok(backend_config)
+    }
 }
 
 /// Storage option naming an AWS shared profile for one store.
