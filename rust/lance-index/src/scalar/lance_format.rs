@@ -404,17 +404,18 @@ impl LanceIndexStore {
     /// admission by the caller.
     #[doc(hidden)]
     pub fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Self {
-        if self.scheduler.uses_lite_scheduler() {
+        let scheduler = self.scheduler();
+        if scheduler.uses_lite_scheduler() {
             // Only the standard queue admits payload reads, so a store whose
             // backend prefers the lite queue reads budgeted payloads through
             // a standard one with the same read-ahead budget.
-            self.scheduler = ScanScheduler::new(
+            self.scheduler = Arc::new(OnceLock::from(ScanScheduler::new(
                 self.object_store.clone(),
                 SchedulerConfig {
                     use_lite_scheduler: Some(false),
-                    ..SchedulerConfig::new(self.scheduler.io_buffer_size())
+                    ..SchedulerConfig::new(scheduler.io_buffer_size())
                 },
-            );
+            )));
         }
         self.payload_read_budget = Some(budget);
         self.metadata_cache = Arc::new(LanceCache::no_cache());
