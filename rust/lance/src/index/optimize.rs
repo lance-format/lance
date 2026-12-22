@@ -2719,7 +2719,13 @@ mod tests {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 1000, 500).await;
         if hnsw_rq {
-            let (ivf, hnsw) = (IvfBuildParams::new(2), HnswBuildParams::default());
+            // The test checks which segments the plan builds, not search
+            // quality, so a sparse graph is enough.
+            let hnsw = HnswBuildParams::default()
+                .max_level(2)
+                .num_edges(8)
+                .ef_construction(16);
+            let ivf = IvfBuildParams::new(2);
             let rq = RQBuildParams::default();
             let params = VectorIndexParams::with_ivf_hnsw_rq_params(MetricType::L2, ivf, hnsw, rq);
             let name = Some(VECTOR_INDEX.to_string());
@@ -3789,12 +3795,19 @@ mod tests {
     #[tokio::test]
     async fn test_srid_fri_merge_after_local_zonemap_optimize(#[case] index_type: IndexType) {
         let dir = TempStrDir::default();
-        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
+        // A zone holds more rows than a written fragment and fewer than the
+        // fragment compaction makes of two.
+        let zone_rows = SRID_FRAGMENT_ROWS + 3;
         let params = match index_type {
             IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
-                .with_params(&serde_json::json!({"rows_per_zone": 80, "store_null_bitmap": true})),
+                .with_params(
+                    &serde_json::json!({"rows_per_zone": zone_rows, "store_null_bitmap": true}),
+                ),
             IndexType::BloomFilter => ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter)
-                .with_params(&serde_json::json!({"number_of_items": 80, "probability": 0.01})),
+                .with_params(
+                    &serde_json::json!({"number_of_items": zone_rows, "probability": 0.01}),
+                ),
             other => unreachable!("unexpected index type {other:?}"),
         };
         dataset
@@ -3822,7 +3835,7 @@ mod tests {
         let compacted = dataset.fragment_bitmap().as_ref().clone();
         assert_eq!(compacted.len(), 1);
         assert!(compacted.is_disjoint(original.fragment_bitmap.as_ref().unwrap()));
-        append(&mut dataset, 50, 50).await;
+        append(&mut dataset, SRID_FRAGMENT_ROWS, SRID_FRAGMENT_ROWS).await;
         dataset
             .optimize_indices(&OptimizeOptions::merge(1))
             .await
@@ -3873,23 +3886,38 @@ mod tests {
             ))
             .await
             .unwrap();
-        let nulls: Vec<_> = (0..150).filter(|&id| value_is_null(id)).collect();
+        let num_rows = 3 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
-        for v in 0..150 {
+        for v in 0..num_rows {
             let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
             assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
         }
     }
 
-    async fn write_srid_dataset(uri: &str, num_rows: usize) -> Dataset {
-        let rows = batch(0, num_rows);
+    /// Rows in each fragment [`write_srid_dataset`] writes: enough for a
+    /// fragment to have rows between its first and last.
+    const SRID_FRAGMENT_ROWS: usize = 5;
+
+    /// The value a rewrite gives a row: no row of a [`write_srid_dataset`]
+    /// table holds it otherwise.
+    const REWRITTEN_VALUE: i32 = 555;
+
+    /// The id, and original value, of the row at `offset` in `fragment` of a
+    /// [`write_srid_dataset`] table.
+    fn srid_id(fragment: u64, offset: u64) -> i32 {
+        (fragment as usize * SRID_FRAGMENT_ROWS) as i32 + offset as i32
+    }
+
+    async fn write_srid_dataset(uri: &str, num_fragments: usize) -> Dataset {
+        let rows = batch(0, num_fragments * SRID_FRAGMENT_ROWS);
         let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
         Dataset::write(
             reader,
             uri,
             Some(WriteParams {
                 enable_stable_row_ids: true,
-                ..params(50)
+                ..params(SRID_FRAGMENT_ROWS)
             }),
         )
         .await
@@ -3943,7 +3971,10 @@ mod tests {
         #[case] with_receipt: bool,
     ) {
         let dir = TempStrDir::default();
-        let mut base = write_srid_dataset(dir.as_str(), 100).await;
+        let mut base = write_srid_dataset(dir.as_str(), 2).await;
+        let rewritten_id = srid_id(1, 3);
+        let original = format!("value = {rewritten_id}");
+        let updated = format!("value = {REWRITTEN_VALUE}");
         base.create_index(
             &["id"],
             IndexType::BTree,
@@ -3955,7 +3986,14 @@ mod tests {
         .unwrap();
         let first = staged_value_index(&mut base, index_type, vec![0]).await;
         let mut current = if rewrite {
-            rewrite_values(base.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+            rewrite_values(
+                base.clone(),
+                dir.as_str(),
+                1,
+                &[3],
+                &[Some(REWRITTEN_VALUE)],
+            )
+            .await
         } else {
             base.clone()
         };
@@ -4009,8 +4047,8 @@ mod tests {
             .await;
         if restore {
             if let Ok(published) = &result {
-                assert_srid_index_ids(published, index_type, "value = 53", &[53]).await;
-                assert_srid_index_ids(published, index_type, "value = 555", &[]).await;
+                assert_srid_index_ids(published, index_type, &original, &[rewritten_id]).await;
+                assert_srid_index_ids(published, index_type, &updated, &[]).await;
             }
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
@@ -4023,8 +4061,8 @@ mod tests {
             let latest = Dataset::open(dir.as_str()).await.unwrap();
             assert_eq!(latest.version_id(), current.version_id());
             assert!(segments(&latest, SCALAR_INDEX).await.is_empty());
-            assert_eq!(ids_where(&current, "value = 53").await, vec![53]);
-            assert!(ids_where(&current, "value = 555").await.is_empty());
+            assert_eq!(ids_where(&current, &original).await, vec![rewritten_id]);
+            assert!(ids_where(&current, &updated).await.is_empty());
             return;
         }
         let published = result.unwrap();
@@ -4045,20 +4083,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remerged.fragment_bitmap.as_ref(), Some(live));
-        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
+        let num_rows = 2 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
         if index_type == IndexType::BTree {
-            let (original, updated): (&[i32], &[i32]) =
-                if rewrite { (&[], &[53]) } else { (&[53], &[]) };
-            assert_srid_index_ids(&published, index_type, "value = 53", original).await;
-            assert_srid_index_ids(&published, index_type, "value = 555", updated).await;
+            let ids = [rewritten_id];
+            let (original_ids, updated_ids): (&[i32], &[i32]) =
+                if rewrite { (&[], &ids) } else { (&ids, &[]) };
+            assert_srid_index_ids(&published, index_type, &original, original_ids).await;
+            assert_srid_index_ids(&published, index_type, &updated, updated_ids).await;
         }
     }
 
     #[tokio::test]
     async fn test_srid_btree_merge_keeps_coverage_for_caller_uuid_without_fri() {
         let dir = TempStrDir::default();
-        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
         let index_type = IndexType::BTree;
         let uuid = Uuid::new_v4();
         let source = CreateIndexBuilder::new(
@@ -4106,11 +4146,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(coverage(&segments(&published, SCALAR_INDEX).await), *live);
-        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
-        let non_nulls: Vec<_> = (0..100).filter(|&id| !value_is_null(id)).collect();
+        let num_rows = 2 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
+        let non_nulls: Vec<_> = (0..num_rows).filter(|&id| !value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
         assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
-        for v in 0..100 {
+        for v in 0..num_rows {
             let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
             assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
         }
@@ -4181,26 +4222,31 @@ mod tests {
             ids
         }
 
+        /// Indexed and unindexed scans agree with the values written. Besides
+        /// the null tests, the filters are those whose answer depends on where
+        /// a row lives: the first and last row of each written fragment, which
+        /// bound every index segment, the fragments the detached lineage
+        /// deletes or rewrites, and the two this test compacts; the row the
+        /// detached lineage rewrites; a null row; and the rewritten value,
+        /// which no row of the attached lineage holds.
         async fn assert_full_scan_parity(dataset: &Dataset) {
-            let nulls: Vec<_> = (0..200).filter(|&id| value_is_null(id)).collect();
-            let non_nulls: Vec<_> = (0..200).filter(|&id| !value_is_null(id)).collect();
-            for (filter, expected) in [
-                ("value IS NULL", nulls.as_slice()),
-                ("value IS NOT NULL", non_nulls.as_slice()),
-                ("value = 53", &[53][..]),
-                ("value = 555", &[][..]),
-            ] {
-                let flat = scan_ids(dataset, filter, false).await;
-                let indexed = scan_ids(dataset, filter, true).await;
-                assert_eq!(flat, expected, "flat scan mismatch for {filter}");
-                assert_eq!(
-                    indexed, flat,
-                    "indexed vs flat scan mismatch for {filter}: indexed={indexed:?}, flat={flat:?}"
-                );
-            }
-            for v in 0..200 {
-                let filter = format!("value = {v}");
-                let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
+            let num_rows = 4 * SRID_FRAGMENT_ROWS as i32;
+            let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
+            let non_nulls: Vec<_> = (0..num_rows).filter(|&id| !value_is_null(id)).collect();
+            let last = SRID_FRAGMENT_ROWS as u64 - 1;
+            let rows = (0..4)
+                .flat_map(|fragment| [srid_id(fragment, 0), srid_id(fragment, last)])
+                .chain([srid_id(1, 3), nulls[0]]);
+            let mut filters = vec![
+                ("value IS NULL".to_string(), nulls.clone()),
+                ("value IS NOT NULL".to_string(), non_nulls),
+                (format!("value = {REWRITTEN_VALUE}"), vec![]),
+            ];
+            filters.extend(rows.map(|id| {
+                let expected = if value_is_null(id) { vec![] } else { vec![id] };
+                (format!("value = {id}"), expected)
+            }));
+            for (filter, expected) in filters {
                 let flat = scan_ids(dataset, &filter, false).await;
                 let indexed = scan_ids(dataset, &filter, true).await;
                 assert_eq!(flat, expected, "flat scan mismatch for {filter}");
@@ -4212,7 +4258,7 @@ mod tests {
         }
 
         let dir = TempStrDir::default();
-        let mut attached = write_srid_dataset(dir.as_str(), 200).await;
+        let mut attached = write_srid_dataset(dir.as_str(), 4).await;
         let btree_params = srid_test_index_params(IndexType::BTree);
         attached
             .create_index(
@@ -4237,7 +4283,7 @@ mod tests {
                     Operation::Delete {
                         updated_fragments: vec![],
                         deleted_fragment_ids: vec![0],
-                        predicate: "id < 50".to_string(),
+                        predicate: format!("id < {SRID_FRAGMENT_ROWS}"),
                     },
                     None,
                 ))
@@ -4246,7 +4292,8 @@ mod tests {
         } else {
             attached.clone()
         };
-        let rewrite = rewrite_values_operation(&base_for_detached, 1, &[3], &[Some(555)]).await;
+        let rewrite =
+            rewrite_values_operation(&base_for_detached, 1, &[3], &[Some(REWRITTEN_VALUE)]).await;
         let mut detached = CommitBuilder::new(Arc::new(base_for_detached.clone()))
             .with_detached(true)
             .execute(Transaction::new(
@@ -4431,8 +4478,11 @@ mod tests {
             coverage(&segments(&v0_published, SCALAR_INDEX).await),
             compacted
         );
-        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 53", &[53]).await;
-        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
+        let rewritten_id = srid_id(1, 3);
+        let original = format!("value = {rewritten_id}");
+        assert_srid_index_ids(&v0_published, IndexType::BTree, &original, &[rewritten_id]).await;
+        let updated = format!("value = {REWRITTEN_VALUE}");
+        assert_srid_index_ids(&v0_published, IndexType::BTree, &updated, &[]).await;
         assert_full_scan_parity(&v0_published).await;
     }
 
@@ -4452,7 +4502,7 @@ mod tests {
         use lance_index::scalar::{SargableQuery, SearchResult};
 
         let dir = TempStrDir::default();
-        let mut restored = write_srid_dataset(dir.as_str(), 200).await;
+        let mut restored = write_srid_dataset(dir.as_str(), 4).await;
         let index_type = IndexType::BTree;
         restored
             .create_index(
@@ -4466,14 +4516,22 @@ mod tests {
             .unwrap();
         let first = staged_value_index(&mut restored, index_type, vec![0]).await;
         let mut updated = if detached {
-            let rewrite = rewrite_values_operation(&restored, 1, &[3], &[Some(555)]).await;
+            let rewrite =
+                rewrite_values_operation(&restored, 1, &[3], &[Some(REWRITTEN_VALUE)]).await;
             CommitBuilder::new(Arc::new(restored.clone()))
                 .with_detached(true)
                 .execute(Transaction::new(restored.version_id(), rewrite, None))
                 .await
                 .unwrap()
         } else {
-            rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+            rewrite_values(
+                restored.clone(),
+                dir.as_str(),
+                1,
+                &[3],
+                &[Some(REWRITTEN_VALUE)],
+            )
+            .await
         };
         let second = staged_value_index(&mut updated, index_type, vec![1]).await;
         let stale = updated
@@ -4502,7 +4560,7 @@ mod tests {
         .unwrap();
         let SearchResult::Exact(matches) = index
             .search(
-                &SargableQuery::Equals(ScalarValue::Int32(Some(555))),
+                &SargableQuery::Equals(ScalarValue::Int32(Some(REWRITTEN_VALUE))),
                 &NoOpMetricsCollector,
             )
             .await
@@ -4573,9 +4631,15 @@ mod tests {
             coverage(&segments(&published, SCALAR_INDEX).await),
             expected
         );
-        assert_srid_index_ids(&published, index_type, "value = 53", &[53]).await;
-        assert_srid_index_ids(&published, index_type, "value = 555", &[]).await;
-        assert_srid_index_ids(&published, index_type, "value = 103", &[103]).await;
+        let rewritten_id = srid_id(1, 3);
+        let moved_id = srid_id(2, 3);
+        for (filter, expected) in [
+            (format!("value = {rewritten_id}"), vec![rewritten_id]),
+            (format!("value = {REWRITTEN_VALUE}"), vec![]),
+            (format!("value = {moved_id}"), vec![moved_id]),
+        ] {
+            assert_srid_index_ids(&published, index_type, &filter, &expected).await;
+        }
     }
 
     async fn assert_srid_index_ids(
