@@ -2564,8 +2564,10 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 }
 
 /// A metadata-only rename keeps the ids and the order of a packed struct's
-/// children. After swapping the names of `s.a` and `s.b`, a full read decodes
-/// the children by position, so `b` holds what was written as `a`.
+/// children. After swapping the names of `s.a` and `s.b`, `b` holds what was
+/// written as `a` whether the read takes both children in order, only `b`, or
+/// both in reverse order. With reassigned ids and unchanged names, the ids say
+/// nothing about the file, so a reversed read matches the children by name.
 #[rstest]
 #[tokio::test]
 async fn test_project_packed_struct_after_swapping_child_names(
@@ -2577,6 +2579,7 @@ async fn test_project_packed_struct_after_swapping_child_names(
     )]
     version: ConcreteFileVersion,
     #[values(false, true)] is_blocking: bool,
+    #[values("swapped", "swapped_only_b", "swapped_reversed", "new_ids_reversed")] case: &str,
 ) {
     let children = vec![
         Field::new("a", DataType::Int32, false),
@@ -2617,11 +2620,24 @@ async fn test_project_packed_struct_after_swapping_child_names(
     )
     .await
     .unwrap();
-    let mut projection =
-        versions::reader_projection_from_column_names(version, reader.schema(), &["s"]).unwrap();
-    let fields = &mut Arc::make_mut(&mut projection.schema).fields[0].children;
-    fields[0].name = "b".into();
-    fields[1].name = "a".into();
+    let projection = if case == "new_ids_reversed" {
+        let mut schema = reader.schema().as_ref().clone();
+        schema.try_reassign_field_ids(Some(100)).unwrap();
+        versions::reader_projection_from_column_names(version, &schema, &["s.b", "s.a"]).unwrap()
+    } else {
+        let mut projection =
+            versions::reader_projection_from_column_names(version, reader.schema(), &["s"])
+                .unwrap();
+        let fields = &mut Arc::make_mut(&mut projection.schema).fields[0].children;
+        fields[0].name = "b".into();
+        fields[1].name = "a".into();
+        match case {
+            "swapped_only_b" => fields.truncate(1),
+            "swapped_reversed" => fields.reverse(),
+            _ => {}
+        }
+        projection
+    };
     let batches = if is_blocking {
         tokio::task::spawn_blocking(move || {
             reader
@@ -2662,6 +2678,30 @@ async fn test_project_packed_struct_after_swapping_child_names(
             .values()
             .to_vec()
     };
-    assert_eq!(values("b"), [100, 101]);
-    assert_eq!(values("a"), [200, 201]);
+    let names = actual
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    match case {
+        "swapped" => {
+            assert_eq!(names, ["b", "a"]);
+            assert_eq!(values("b"), [100, 101]);
+            assert_eq!(values("a"), [200, 201]);
+        }
+        "swapped_only_b" => {
+            assert_eq!(names, ["b"]);
+            assert_eq!(values("b"), [100, 101]);
+        }
+        "swapped_reversed" => {
+            assert_eq!(names, ["a", "b"]);
+            assert_eq!(values("b"), [100, 101]);
+            assert_eq!(values("a"), [200, 201]);
+        }
+        _ => {
+            assert_eq!(names, ["b", "a"]);
+            assert_eq!(values("b"), [200, 201]);
+            assert_eq!(values("a"), [100, 101]);
+        }
+    }
 }

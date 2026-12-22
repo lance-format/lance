@@ -333,39 +333,56 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
+/// Whether the children of `projected` and `stored` can be matched by field
+/// id: both sides carry ids and every projected child's id is one of the
+/// stored children's. A metadata-only rename keeps the ids, so after swapping
+/// the names of `s.a` and `s.b` the ids still say which child is which. When
+/// the projection comes from a schema with other ids (for example one whose ids
+/// were reassigned), the ids say nothing about the file and the names do.
+fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
+    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
+    has_ids(projected)
+        && has_ids(stored)
+        && projected
+            .children
+            .iter()
+            .all(|child| stored.children.iter().any(|source| source.id == child.id))
+}
+
+/// The stored child that `child` (a child of `projected`) reads.
+fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a Field> {
+    if by_id {
+        stored.children.iter().find(|source| source.id == child.id)
+    } else {
+        stored.child(&child.name)
+    }
+}
+
 /// Whether decoding `stored` by position would not give `projected`: it leaves
 /// out children that `stored` has, or asks for them in another order, at any
-/// depth. Children are matched by field id when both sides carry ids: a
-/// metadata-only rename keeps the ids and the order of the children, so after
-/// swapping the names of `s.a` and `s.b` they still decode by position. Without
-/// ids, children that are all stored under their names are matched by name,
-/// and any others by position.
+/// depth. Children are matched as in [`children_match_by_id`]; without ids,
+/// children that are all stored under their names are matched by name, and any
+/// others by position.
 fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
     if projected.children.len() != stored.children.len() {
         return true;
     }
-    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
-    let reordered = if has_ids(projected) && has_ids(stored) {
-        projected
+    let by_id = children_match_by_id(projected, stored);
+    let reordered = projected
+        .children
+        .iter()
+        .zip(&stored.children)
+        .any(|(projected, stored)| {
+            if by_id {
+                projected.id != stored.id
+            } else {
+                projected.name != stored.name
+            }
+        })
+        && projected
             .children
             .iter()
-            .zip(&stored.children)
-            .any(|(projected, stored)| projected.id != stored.id)
-            && projected
-                .children
-                .iter()
-                .all(|child| stored.children.iter().any(|source| source.id == child.id))
-    } else {
-        projected
-            .children
-            .iter()
-            .zip(&stored.children)
-            .any(|(projected, stored)| projected.name != stored.name)
-            && projected
-                .children
-                .iter()
-                .all(|child| stored.child(&child.name).is_some())
-    };
+            .all(|child| stored_child(child, stored, by_id).is_some());
     reordered
         || projected
             .children
@@ -374,13 +391,54 @@ fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
             .any(|(projected, stored)| needs_stored_children(projected, stored))
 }
 
-/// Whether every projected child exists under the same path in `stored`.
-fn selects_stored_children(projected: &Field, stored: &Field) -> bool {
-    projected.children.iter().all(|child| {
-        stored.child(&child.name).is_some_and(|source| {
-            source.logical_type == child.logical_type && selects_stored_children(child, source)
-        })
-    })
+/// The children to decode for `projected` when it must read all of `stored`'s
+/// children: the stored children in their stored order, each under the name of
+/// the projected child that reads it, so the requested children are then
+/// selected by name from the decoded struct. Stored children that nothing
+/// projects get a name no projected child has. Returns `None` when a projected
+/// child is not stored with the same type.
+fn stored_children_for(projected: &Field, stored: &Field) -> Option<Vec<Field>> {
+    let by_id = children_match_by_id(projected, stored);
+    let mut sources = Vec::with_capacity(projected.children.len());
+    for child in &projected.children {
+        let source = stored_child(child, stored, by_id)?;
+        if source.logical_type != child.logical_type
+            || sources
+                .iter()
+                .any(|(_, s): &(&Field, &Field)| std::ptr::eq(*s, source))
+        {
+            return None;
+        }
+        sources.push((child, source));
+    }
+    let mut unread = 0;
+    stored
+        .children
+        .iter()
+        .map(
+            |source| match sources.iter().find(|(_, s)| std::ptr::eq(*s, source)) {
+                Some((child, _)) => {
+                    let mut decoded = source.clone();
+                    decoded.name.clone_from(&child.name);
+                    if !source.children.is_empty() {
+                        decoded.children = stored_children_for(child, source)?;
+                    }
+                    Some(decoded)
+                }
+                None => {
+                    let mut decoded = source.clone();
+                    loop {
+                        decoded.name = format!("__lance_unprojected_{unread}");
+                        unread += 1;
+                        if projected.child(&decoded.name).is_none() {
+                            break;
+                        }
+                    }
+                    Some(decoded)
+                }
+            },
+        )
+        .collect()
 }
 
 pub fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
@@ -576,13 +634,12 @@ impl ReaderProjection {
                     .filter(|f| f.is_packed_struct() && !f.is_blob());
                     match stored {
                         Some(stored) if needs_stored_children(field, stored) => {
-                            if !selects_stored_children(field, stored) {
-                                return Err(Error::invalid_input(format!(
+                            field.children = stored_children_for(field, stored).ok_or_else(|| {
+                                Error::invalid_input(format!(
                                     "Projected children of packed struct '{}' do not match the children stored in physical column {index}",
                                     field.name
-                                )));
-                            }
-                            field.children.clone_from(&stored.children);
+                                ))
+                            })?;
                             expanded = true;
                         }
                         Some(_) => {}
