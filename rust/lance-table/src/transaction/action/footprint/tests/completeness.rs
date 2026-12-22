@@ -7,7 +7,13 @@
 //! that differs between the two manifests must be covered by its footprint.
 //! A write it leaves out goes unnoticed by a concurrent writer of the same
 //! part: a lost update. The facts of what it [`Did`] that the two manifests
-//! show are checked the same way.
+//! show are checked the same way, and each exclusive write among them must
+//! also be a [`Forbid`]. Other forbids are preconditions, which no diff shows;
+//! the pair tests check them.
+//!
+//! A part restated with the value it was read at does not differ here, so
+//! leaving it undeclared goes unseen, though landing it would revert a
+//! concurrent write. The pair tests cover the legacy operations that do so.
 //!
 //! A changed part is covered when:
 //!
@@ -33,11 +39,12 @@ use crate::format::overlay::DataOverlayFile;
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{RowDatasetVersionMeta, RowDatasetVersionSequence};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use crate::system_index::mem_wal::{CompactedSsTable, new_mem_wal_index_meta};
 use crate::transaction::action::test_support::frag_reuse::ordered;
 use crate::transaction::action::{
     AddClustering, AppendFragReuseTransition, ReserveRowIds, TrimFragReuse,
 };
-use crate::transaction::{DataOverlayGroup, DataReplacementGroup};
+use crate::transaction::{DataOverlayGroup, DataReplacementGroup, RewrittenIndex};
 use lance_core::utils::address::RowAddress;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -120,6 +127,13 @@ const SPENT_SEGMENT: Exception = Exception {
              segment landing later is rejected as it applies, not lost",
 };
 
+const REMAPPED_SEGMENT: Exception = Exception {
+    name: "remapped_segment_stands_in",
+    reason: "a segment a legacy Rewrite remapped declares an edit of the one it replaces, which \
+             every writer of that segment sees; it brings no other committed fragment under the \
+             index, and a writer that replaces the index by name reaches it too",
+};
+
 const NEWER_OVERLAYS_KEPT: Exception = Exception {
     name: "newer_overlays_kept",
     reason: "a legacy DataReplacement tombstones only overlays committed by its read version, \
@@ -152,6 +166,7 @@ const EXCEPTIONS: &[&Exception] = &[
     &NEW_ROW_SCHEMA,
     &COVERAGE_WITHDRAWN,
     &SPENT_SEGMENT,
+    &REMAPPED_SEGMENT,
     &NEWER_OVERLAYS_KEPT,
 ];
 
@@ -164,7 +179,11 @@ struct KnownGap {
 }
 
 const KNOWN_GAPS: &[KnownGap] = &[KnownGap {
-    cases: &["Rewrite", "Rewrite_with_deletions"],
+    cases: &[
+        "Rewrite",
+        "Rewrite_remapping_an_index",
+        "Rewrite_with_deletions",
+    ],
     violation: "Did.supplied_row_ids",
     reason: "suspected bug: on a table with stable row ids, a legacy Rewrite's new fragments \
              carry the row ids of the rows they keep, but its footprint does not record them, \
@@ -176,7 +195,7 @@ const KNOWN_GAPS: &[KnownGap] = &[KnownGap {
 #[derive(Debug, Clone, PartialEq)]
 enum Violation {
     Undeclared(Part),
-    MissingDid { fact: &'static str, detail: String },
+    MissingFact { fact: &'static str, detail: String },
 }
 
 impl Violation {
@@ -188,7 +207,7 @@ impl Violation {
                 let end = part.find([' ', '(', '{']).unwrap_or(part.len());
                 format!("Undeclared({})", &part[..end])
             }
-            Self::MissingDid { fact, .. } => fact.to_string(),
+            Self::MissingFact { fact, .. } => fact.to_string(),
         }
     }
 }
@@ -197,6 +216,8 @@ impl Violation {
 enum Fixture {
     Plain,
     StableRowIds,
+    /// `Plain` with a MemWAL attached, for what only applies with one.
+    MemWal,
 }
 
 const X: i32 = S + 1;
@@ -262,7 +283,11 @@ fn fixture(fixture: Fixture) -> (Manifest, Vec<IndexMetadata>) {
         local_fragment_aliases: Default::default(),
         minor_version: 0,
     };
-    (manifest, vec![index])
+    let mut indices = vec![index];
+    if fixture == Fixture::MemWal {
+        indices.push(new_mem_wal_index_meta(manifest.version, Default::default()).unwrap());
+    }
+    (manifest, indices)
 }
 
 /// A transaction under test, named for the catalog entries it is built of.
@@ -486,6 +511,7 @@ fn surviving_rows(fragment: u64) -> Vec<u8> {
 const BOTH: &[Fixture] = &[Fixture::Plain, Fixture::StableRowIds];
 const PLAIN: &[Fixture] = &[Fixture::Plain];
 const STABLE: &[Fixture] = &[Fixture::StableRowIds];
+const MEM_WAL: &[Fixture] = &[Fixture::MemWal];
 
 macro_rules! units {
     ($($name:literal $fixtures:ident => $actions:expr,)*) => {
@@ -498,6 +524,7 @@ macro_rules! units {
 }
 
 const UNITS: &[Unit] = units![
+    "mem_wal_progress" MEM_WAL => |_| vec![compacted_sstables()],
     "append" BOTH => |token| appended(token, None, true),
     // Rows that claim to have moved from nowhere: data_change is the
     // writer's claim, unenforced.
@@ -745,9 +772,30 @@ fn index_segment(uuid: Uuid, name: &str, fragments: &[u32]) -> IndexMetadata {
     index
 }
 
-/// Every named operation, by name.
+/// The named operations, by name. Left out: `Restore`, `Clone` and `Unknown`,
+/// which `build_manifest` does not build, and `UpdateMemWalState`, whose
+/// footprint is opaque.
 fn named_operations(fixture: Fixture) -> Vec<(&'static str, Operation)> {
     use UpdateMode::{RewriteColumns, RewriteRows};
+    if fixture == Fixture::MemWal {
+        let mut operation = update(
+            Some(RewriteRows),
+            vec![],
+            vec![],
+            vec![fresh_fragment()],
+            vec![],
+        );
+        if let Operation::Update {
+            compacted_sstables,
+            mem_wal_dir_id,
+            ..
+        } = &mut operation
+        {
+            *compacted_sstables = vec![CompactedSsTable::new(Uuid::nil(), 1)];
+            *mem_wal_dir_id = Some(String::new());
+        }
+        return vec![("Update_compacting_mem_wal", operation)];
+    }
     let rewrite_group = |id: u64| RewriteGroup {
         old_fragments: vec![read_fragment(fixture, id)],
         new_fragments: vec![moved_rows(fixture, id)],
@@ -938,6 +986,21 @@ fn named_operations(fixture: Fixture) -> Vec<(&'static str, Operation)> {
             Operation::Rewrite {
                 groups: vec![rewrite_group(0)],
                 rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+        ),
+        (
+            "Rewrite_remapping_an_index",
+            Operation::Rewrite {
+                groups: vec![rewrite_group(0)],
+                rewritten_indices: vec![RewrittenIndex {
+                    old_id: SEGMENT,
+                    new_id: Uuid::from_u128(8),
+                    new_index_details: Default::default(),
+                    new_index_version: 1,
+                    new_index_files: None,
+                    new_minor_version: None,
+                }],
                 frag_reuse_index: None,
             },
         ),
@@ -1610,6 +1673,43 @@ impl Diff<'_> {
         })
     }
 
+    /// Checks that each exclusive write is recorded as a [`Forbid`] too, so
+    /// that it collides with a concurrent one in either order.
+    fn check_exclusive_writes(&self, violations: &mut Vec<Violation>) {
+        let did = &self.footprint.did;
+        let forbids = |wanted: Forbid| {
+            self.footprint
+                .forbids
+                .iter()
+                .any(|(forbid, _)| *forbid == wanted)
+        };
+        let mut missing = |fact: &'static str, detail: String| {
+            violations.push(Violation::MissingFact { fact, detail });
+        };
+        for write in &did.index_writes {
+            if !forbids(Forbid::IndexWrite(write.clone())) {
+                missing("Forbid.IndexWrite", write.name.clone());
+            }
+        }
+        for segment in &did.edited_segments {
+            if !forbids(Forbid::SegmentEdit(*segment)) {
+                missing("Forbid.SegmentEdit", segment.to_string());
+            }
+        }
+        let mut claimed = RoaringTreemap::new();
+        for (forbid, _) in &self.footprint.forbids {
+            if let Forbid::RowIds(row_ids) = forbid {
+                claimed |= row_ids;
+            }
+        }
+        if !did.supplied_row_ids.is_subset(&claimed) {
+            missing(
+                "Forbid.RowIds",
+                format!("{:?}", &did.supplied_row_ids - &claimed),
+            );
+        }
+    }
+
     /// Checks the facts of [`Did`] a manifest diff shows.
     ///
     /// Not checked, because a diff cannot show them: `relocated_rows_from` (a
@@ -1617,13 +1717,14 @@ impl Diff<'_> {
     /// them), `inserted_keys` (key values live in data files), `reset_table`,
     /// and `opaque`, which skips the check.
     fn check_did(&self, violations: &mut Vec<Violation>, exceptions: &mut Vec<&'static str>) {
+        self.check_exclusive_writes(violations);
         let did = &self.footprint.did;
         if did.reset_table {
             exceptions.push(RESET.name);
             return;
         }
         let mut missing = |fact: &'static str, detail: String| {
-            violations.push(Violation::MissingDid { fact, detail });
+            violations.push(Violation::MissingFact { fact, detail });
         };
         let read_ids: HashSet<u64> = self
             .read
@@ -1786,6 +1887,29 @@ impl Diff<'_> {
         self.check_index_facts(&mut missing, exceptions);
     }
 
+    /// The segment a legacy rewrite replaced with `segment`, if it declares
+    /// that.
+    fn remapped_from(&self, segment: Uuid) -> Option<&IndexMetadata> {
+        let Operation::Rewrite {
+            rewritten_indices, ..
+        } = self.operation
+        else {
+            return None;
+        };
+        let remap = rewritten_indices
+            .iter()
+            .find(|remap| remap.new_id == segment)?;
+        self.footprint
+            .did
+            .edited_segments
+            .contains(&remap.old_id)
+            .then(|| {
+                self.read_indices
+                    .iter()
+                    .find(|was| was.uuid == remap.old_id)
+            })?
+    }
+
     fn check_index_facts(
         &self,
         missing: &mut impl FnMut(&'static str, String),
@@ -1803,7 +1927,12 @@ impl Diff<'_> {
             exceptions.push(FRAG_REUSE_HISTORY.name);
         }
         for now in self.latest_indices.iter().filter(logical) {
-            let was = self.read_indices.iter().find(|was| was.uuid == now.uuid);
+            let replaced = self.remapped_from(now.uuid);
+            if replaced.is_some() {
+                exceptions.push(REMAPPED_SEGMENT.name);
+            }
+            let was =
+                replaced.or_else(|| self.read_indices.iter().find(|was| was.uuid == now.uuid));
             if was.is_none() && !any_write(&now.name, &|_| true) {
                 missing(
                     "Did.index_writes",
@@ -1898,7 +2027,7 @@ fn assert_declared(case: &Case) -> Result<(), String> {
 /// Every unit and named operation alone, so a failure names its culprit.
 #[rstest]
 fn test_each_footprint_declares_what_apply_does(
-    #[values(Fixture::Plain, Fixture::StableRowIds)] fixture: Fixture,
+    #[values(Fixture::Plain, Fixture::StableRowIds, Fixture::MemWal)] fixture: Fixture,
 ) {
     let failures: Vec<String> = single_cases(fixture)
         .iter()
@@ -1911,7 +2040,7 @@ fn test_each_footprint_declares_what_apply_does(
 /// checks them rather than discarding them.
 #[rstest]
 fn test_each_single_case_applies(
-    #[values(Fixture::Plain, Fixture::StableRowIds)] fixture: Fixture,
+    #[values(Fixture::Plain, Fixture::StableRowIds, Fixture::MemWal)] fixture: Fixture,
 ) {
     let discarded: Vec<_> = single_cases(fixture)
         .into_iter()
