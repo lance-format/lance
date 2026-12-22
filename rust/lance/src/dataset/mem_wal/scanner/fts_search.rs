@@ -4177,7 +4177,7 @@ mod tests {
         .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         if maintained {
             indexes
                 .add_fts_with_params("text_fts".to_string(), 1, "text".to_string(), params)

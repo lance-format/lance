@@ -253,11 +253,8 @@ async fn test_covered_vector_column_is_not_selected_for_ann() {
     );
 }
 
-/// A filtered `describe_indices` must still find a covered index by its keyed
-/// column. The matcher compares the caller's resolved field slice against the one
-/// column named by `for_column`, so a caller that passes all of `index.fields` --
-/// carried columns included -- pushes that slice past length one and gets a silent
-/// "no match" for every covered index.
+/// `for_column` matches a single field. Passing all of `index.fields`, including
+/// carried columns, would hide a covered index even when filtering by its key.
 #[tokio::test]
 async fn test_describe_indices_filters_a_covered_index_by_its_keyed_field() {
     use lance_index::IndexCriteria;
