@@ -52,7 +52,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
             has_registered_match = true;
             if let Some(stored_bitmap) = &stored.fragment_bitmap {
                 let mut projected = stored_bitmap.clone();
-                reuse.remap_fragment_bitmap(&mut projected)?;
+                reuse.remap_fragment_bitmap_for_index(&mut projected, &segment.name)?;
                 known |= stored_bitmap;
                 known |= projected;
             }
@@ -444,7 +444,7 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             continue;
         }
         let mut destinations = sources.clone();
-        reuse.remap_fragment_bitmap(&mut destinations)?;
+        reuse.remap_fragment_bitmap_for_index(&mut destinations, &segment.name)?;
         if destinations.is_empty()
             || !destinations.is_subset(&fresh)
             || !destinations.is_disjoint(coverage)
@@ -736,9 +736,9 @@ async fn recover_zoned_v0_sources(
         return Ok(None);
     };
     let mut remapped_restored = restored.clone();
-    reuse.remap_fragment_bitmap(&mut remapped_restored)?;
+    reuse.remap_fragment_bitmap_for_index(&mut remapped_restored, &source.name)?;
     let mut remapped_stored = stored_bitmap.clone();
-    reuse.remap_fragment_bitmap(&mut remapped_stored)?;
+    reuse.remap_fragment_bitmap_for_index(&mut remapped_stored, &registered_entry.name)?;
     if !remapped_restored.is_subset(&remapped_stored) {
         return Ok(None);
     }

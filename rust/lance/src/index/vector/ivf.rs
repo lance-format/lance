@@ -140,8 +140,10 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod builder;
-mod compatibility;
+pub(crate) mod compaction_model;
+pub(crate) mod compatibility;
 mod coreset_algo;
+pub(crate) mod descriptor;
 pub mod io;
 mod partition_serde;
 pub(crate) mod search_memory;
@@ -149,8 +151,9 @@ mod shape;
 mod streaming_hamming;
 pub mod v2;
 
+pub(crate) use compaction_model::{CompactionModelSnapshot, CompactionQuantizer};
 pub use compatibility::VectorQueryContract;
-pub(crate) use compatibility::validate_committed_vector_segments;
+pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects
@@ -385,13 +388,13 @@ impl std::fmt::Debug for IVFIndex {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SegmentRebalanceCandidate {
-    segment_id: Uuid,
-    score: usize,
-    created_at_ms: i64,
+pub(super) struct SegmentRebalanceCandidate {
+    pub(super) segment_id: Uuid,
+    pub(super) score: usize,
+    pub(super) created_at_ms: i64,
 }
 
-fn candidate_is_better(
+pub(super) fn candidate_is_better(
     candidate: SegmentRebalanceCandidate,
     current_best: Option<SegmentRebalanceCandidate>,
 ) -> bool {
@@ -521,7 +524,7 @@ enum VectorModelMismatch {
     QuantizerMetadata,
 }
 
-fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
+pub(super) fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
     let ivf_dimension = index.ivf_model().dimension();
     if ivf_dimension != 0 {
         return ivf_dimension;
@@ -544,44 +547,10 @@ pub(crate) fn validate_vector_query_compatibility(
         return Ok(());
     };
 
-    let first_metric = first.metric_type();
-    let first_dimension = vector_index_dimension(first.as_ref());
-    let first_index_type = first.sub_index_type();
-    let first_quantizer = first.quantizer();
-    let first_quantizer_type = first_quantizer.quantization_type();
-
+    let reference = compatibility::VectorQueryCompatibility::from_index(first.as_ref());
     for (idx, index) in indices.iter().enumerate().skip(1) {
-        if index.metric_type() != first_metric {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has metric {:?}, expected {:?}",
-                index.metric_type(),
-                first_metric
-            )));
-        }
-        let dimension = vector_index_dimension(index.as_ref());
-        if dimension != first_dimension {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has dimension {dimension}, expected {first_dimension}"
-            )));
-        }
-        let index_type = index.sub_index_type();
-        if std::mem::discriminant(&index_type.0) != std::mem::discriminant(&first_index_type.0)
-            || index_type.1 != first_index_type.1
-        {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has type {:?}, expected {:?}",
-                index_type, first_index_type
-            )));
-        }
-
-        let quantizer = index.quantizer();
-        if quantizer.quantization_type() != first_quantizer_type {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has quantizer {:?}, expected {:?}",
-                quantizer.quantization_type(),
-                first_quantizer_type
-            )));
-        }
+        let actual = compatibility::VectorQueryCompatibility::from_index(index.as_ref());
+        reference.validate_segment(idx, &actual, operation)?;
     }
 
     Ok(())
@@ -648,6 +617,7 @@ pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>)
 
 /// Partition a logical vector index into groups that remain acceptable to the
 /// distributed merger after compaction remaps their row addresses.
+#[cfg(test)]
 pub(crate) fn compaction_vector_segment_merge_groups(
     logical_index: &LogicalIvfView<'_>,
 ) -> Vec<Vec<Uuid>> {
@@ -723,7 +693,7 @@ fn validate_shared_vector_model(indices: &[Arc<dyn VectorIndex>], operation: &st
     }
 }
 
-fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
+pub(super) fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
     match (left, right) {
         (Quantizer::Flat(left), Quantizer::Flat(right)) => {
             left.metadata(None).dim == right.metadata(None).dim

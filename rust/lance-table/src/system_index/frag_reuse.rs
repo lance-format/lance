@@ -364,7 +364,7 @@ impl FragReuseIndex {
     }
 
     pub fn remap_fragment_bitmap(&self, fragment_bitmap: &mut RoaringBitmap) -> Result<()> {
-        remap_fragment_bitmap(&self.details, fragment_bitmap)
+        remap_fragment_bitmap(&self.details, fragment_bitmap, None)
     }
 }
 
@@ -499,7 +499,28 @@ impl CompactFragReuseIndex {
     }
 
     pub fn remap_fragment_bitmap(&self, fragment_bitmap: &mut RoaringBitmap) -> Result<()> {
-        remap_fragment_bitmap(&self.details, fragment_bitmap)
+        remap_fragment_bitmap(&self.details, fragment_bitmap, None)
+    }
+
+    /// Project user-index coverage through the rewrite history, identifying the
+    /// affected index in any warning about a partially indexed rewrite group.
+    ///
+    /// ```
+    /// # use lance_table::system_index::frag_reuse::CompactFragReuseIndex;
+    /// # use lance_core::Result;
+    /// # use roaring::RoaringBitmap;
+    /// # fn project(history: &CompactFragReuseIndex) -> Result<()> {
+    /// let mut coverage = RoaringBitmap::from_iter([0, 1]);
+    /// history.remap_fragment_bitmap_for_index(&mut coverage, "my_index")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn remap_fragment_bitmap_for_index(
+        &self,
+        fragment_bitmap: &mut RoaringBitmap,
+        index_name: &str,
+    ) -> Result<()> {
+        remap_fragment_bitmap(&self.details, fragment_bitmap, Some(index_name))
     }
 }
 
@@ -579,6 +600,7 @@ fn remap_row_ids_array(
 fn remap_fragment_bitmap(
     details: &FragReuseIndexDetails,
     fragment_bitmap: &mut RoaringBitmap,
+    index_name: Option<&str>,
 ) -> Result<()> {
     for version in details.versions.iter() {
         for group in version.groups.iter() {
@@ -601,6 +623,7 @@ fn remap_fragment_bitmap(
                     // flat scan until the next optimize_indices. The fix
                     // is persisted on the next write via build_manifest.
                     tracing::warn!(
+                        index_name,
                         "Healing straddling fragment-reuse rewrite group in index bitmap: \
                              group {:?} was only partially indexed ({} of {} old fragments). \
                              Affected rows will use flat scan until the next optimize_indices.",

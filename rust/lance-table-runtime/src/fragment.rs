@@ -469,6 +469,8 @@ impl FileFragment {
     /// The projection may include the `_rowid` and `_rowaddr` system columns
     /// (for example from [`Schema::project_preserve_system_columns`]). They
     /// are returned in the order they appear in the projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn take(&self, indices: &[u32], projection: &Schema) -> Result<RecordBatch> {
         // System columns are produced by the reader rather than read from data files.
         let mut with_row_id = false;
@@ -483,7 +485,12 @@ impl FileFragment {
                         "System column {name} is not supported by fragment take"
                     )));
                 }
-                _ => data_fields.push(field.clone()),
+                _ => {
+                    // Files store Blob v2 columns as descriptors.
+                    let mut field = field.clone();
+                    field.unload_blobs_recursive();
+                    data_fields.push(field);
+                }
             }
         }
         let data_projection = Schema {

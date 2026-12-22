@@ -391,7 +391,7 @@ impl Fact {
             || f.path.len() > MAX_STRING_BYTES
             || serde_json::from_slice::<Bounded>(&f.member).is_err()
             || f.flags == 0
-            || f.flags > 15
+            || f.flags > crate::dataset::cleanup::external_merge::ALL_FLAGS.into()
             || Path::parse(&f.path).is_err()
         {
             return Err(invalid());

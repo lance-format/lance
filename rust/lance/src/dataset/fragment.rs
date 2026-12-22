@@ -248,10 +248,10 @@ impl FileFragment {
             file_scheduler,
             None,
             Arc::<DecoderPlugins>::default(),
-            &dataset
-                .table_state
-                .metadata_cache
-                .file_metadata_cache(&filepath),
+            &dataset.table_state.metadata_cache.data_file_metadata_cache(
+                &dataset.table_state.object_store.store_prefix,
+                &filepath,
+            ),
             dataset
                 .table_state
                 .file_reader_options
@@ -570,6 +570,8 @@ impl FileFragment {
     /// The projection may include the `_rowid` and `_rowaddr` system columns
     /// (for example from [`Schema::project_preserve_system_columns`]). They
     /// are returned in the order they appear in the projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn take(&self, indices: &[u32], projection: &Schema) -> Result<RecordBatch> {
         self.core.take(indices, projection).await
     }

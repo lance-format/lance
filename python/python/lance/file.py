@@ -24,6 +24,7 @@ from .lance import (
 from .lance import (
     LanceFileWriter as _LanceFileWriter,
 )
+from .types import _rebase_nested_structs
 
 if TYPE_CHECKING:
     from .blob import DedicatedBlobWriter, ManagedBlobWriter, PackedBlobWriter
@@ -650,10 +651,10 @@ class LanceFileWriter:
                 # a writer that has none yet, or the file cannot be created.
                 batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
             for record_batch in batches:
-                self._writer.write_batch(record_batch)
+                self._writer.write_batch(_rebase_nested_structs(record_batch))
                 self._schema_known = True
         else:
-            self._writer.write_batch(batch)
+            self._writer.write_batch(_rebase_nested_structs(batch))
             self._schema_known = True
 
     def close(self) -> Optional[int]:

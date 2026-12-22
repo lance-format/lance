@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use lance::dataset::delta::DeltaScanOptions;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyDict};
 
 use crate::error::PythonErrorExt;
 use crate::reader::LanceReader;
@@ -52,6 +52,18 @@ impl DatasetDelta {
             .block_on(None, self.inner.list_transactions())?
             .infer_error()?;
         Ok(txs.into_iter().map(PyLance).collect())
+    }
+
+    /// Count row changes without reading user columns.
+    fn change_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let counts = rt()
+            .block_on(None, self.inner.change_counts())?
+            .infer_error()?;
+        let result = PyDict::new(py);
+        result.set_item("inserted", counts.inserted)?;
+        result.set_item("updated", counts.updated)?;
+        result.set_item("deleted", counts.deleted)?;
+        Ok(result)
     }
 
     /// Get inserted rows between begin_version (exclusive) and end_version (inclusive) as a stream reader.

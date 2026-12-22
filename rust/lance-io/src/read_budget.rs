@@ -86,9 +86,9 @@ const SMALL_READ_SHARE: u64 = 8;
 /// limit, so many readers can read ahead at once and the overdraft is small.
 const DEFAULT_UNITS_PER_LIMIT: u64 = 16;
 
-/// Units are at least this large, since each costs an estimate and a task.
-/// Under a smaller limit, every unit is admitted through the overdraft.
-const MIN_UNIT_BYTES: u64 = 1024 * 1024;
+/// Units are at least this large by default, since each costs an estimate and
+/// a task. Under a smaller limit, every unit is admitted through the overdraft.
+pub const DEFAULT_MIN_UNIT_BYTES: u64 = 1024 * 1024;
 
 /// A read that waits this long logs what holds the budget, once.
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -97,6 +97,7 @@ const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 pub struct ReadMemoryBudget {
     limit: u64,
     units_per_limit: u64,
+    min_unit_bytes: u64,
     state: Mutex<BudgetState>,
     notify: Notify,
     /// Wakes execution owners when a query acquires the overdraft.
@@ -300,6 +301,7 @@ impl ReadMemoryBudget {
         Self {
             limit,
             units_per_limit: DEFAULT_UNITS_PER_LIMIT,
+            min_unit_bytes: DEFAULT_MIN_UNIT_BYTES,
             state: Mutex::default(),
             notify: Notify::new(),
             overdraft_acquired: Notify::new(),
@@ -359,8 +361,9 @@ impl ReadMemoryBudget {
     }
 
     /// Splits reads into units of about `1 / units_per_limit` of the limit
-    /// (default 16, at least 1 MiB each). Fewer units suit rows that are large
-    /// next to the limit; more let more readers read ahead at once.
+    /// (default 16, each at least [`Self::with_min_unit_bytes`]). Fewer units
+    /// suit rows that are large next to the limit; more let more readers read
+    /// ahead at once.
     ///
     /// Returns an error if `units_per_limit` is 0.
     pub fn with_units_per_limit(self, units_per_limit: u64) -> lance_core::Result<Self> {
@@ -371,6 +374,32 @@ impl ReadMemoryBudget {
         }
         Ok(Self {
             units_per_limit,
+            ..self
+        })
+    }
+
+    /// Keeps units at least `min_unit_bytes` (default
+    /// [`DEFAULT_MIN_UNIT_BYTES`]). Smaller units cost more estimates and
+    /// tasks per byte read; they let a small limit split reads that would
+    /// otherwise each overdraw it whole.
+    ///
+    /// ```
+    /// # use lance_io::read_budget::ReadMemoryBudget;
+    /// // Sixteen 64 KiB units rather than one unit of the whole limit.
+    /// let budget = ReadMemoryBudget::new(1024 * 1024)
+    ///     .with_min_unit_bytes(64 * 1024)
+    ///     .unwrap();
+    /// ```
+    ///
+    /// Returns an error if `min_unit_bytes` is 0.
+    pub fn with_min_unit_bytes(self, min_unit_bytes: u64) -> lance_core::Result<Self> {
+        if min_unit_bytes == 0 {
+            return Err(lance_core::Error::invalid_input(
+                "min_unit_bytes must be at least 1, got 0",
+            ));
+        }
+        Ok(Self {
+            min_unit_bytes,
             ..self
         })
     }
@@ -390,7 +419,7 @@ impl ReadMemoryBudget {
     /// The size reads are split into, counting what they load and decode.
     #[doc(hidden)]
     pub fn unit_bytes(&self) -> u64 {
-        (self.limit / self.units_per_limit).max(MIN_UNIT_BYTES)
+        (self.limit / self.units_per_limit).max(self.min_unit_bytes)
     }
 
     /// Bytes currently reserved by readers.
@@ -1028,6 +1057,16 @@ mod tests {
             .with_units_per_limit(0)
             .unwrap_err();
         assert!(error.to_string().contains("units_per_limit"), "{error}");
+        let budget = ReadMemoryBudget::new(1)
+            .with_min_unit_bytes(64 << 10)
+            .unwrap();
+        assert_eq!(budget.unit_bytes(), 64 << 10);
+        let budget = ReadMemoryBudget::new(64 << 20)
+            .with_min_unit_bytes(64 << 10)
+            .unwrap();
+        assert_eq!(budget.unit_bytes(), 4 << 20);
+        let error = ReadMemoryBudget::new(1).with_min_unit_bytes(0).unwrap_err();
+        assert!(error.to_string().contains("min_unit_bytes"), "{error}");
     }
 
     /// The budget reports the most it held and how long reads waited.

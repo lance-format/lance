@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -560,6 +560,17 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.set_item("updated_at", tag.updated_at)?;
     dict.set_item("manifest_size", tag.manifest_size)?;
     dict.set_item("metadata", tag.metadata)?;
+    dict.into_py_any(py)
+}
+
+fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("parent_branch", branch.parent_branch)?;
+    dict.set_item("branch_identifier", branch.identifier.version_mapping)?;
+    dict.set_item("parent_version", branch.parent_version)?;
+    dict.set_item("create_at", branch.create_at)?;
+    dict.set_item("manifest_size", branch.manifest_size)?;
+    dict.set_item("metadata", branch.metadata)?;
     dict.into_py_any(py)
 }
 
@@ -1312,6 +1323,28 @@ impl Dataset {
             statistics,
             expected_snapshot_identity,
             max_import_bytes,
+        )
+    }
+
+    #[pyo3(signature = (filter, *, index_name, expected_snapshot_identity, scope_fragments, assigned_segments))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_assigned_scalar_filter(
+        &self,
+        py: Python<'_>,
+        filter: String,
+        index_name: String,
+        expected_snapshot_identity: &str,
+        scope_fragments: &Bound<'_, PyAny>,
+        assigned_segments: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::indices::scalar::PyScalarIndexEvaluation> {
+        crate::indices::scalar::PyScalarIndexEvaluation::evaluate(
+            py,
+            self.ds.clone(),
+            filter,
+            index_name,
+            expected_snapshot_identity,
+            scope_fragments,
+            assigned_segments,
         )
     }
 
@@ -3028,6 +3061,18 @@ impl Dataset {
         Ok(())
     }
 
+    fn get_branch(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyAny>> {
+        let contents = rt()
+            .block_on(None, self.ds.branches().get(branch))?
+            .map_err(|err| match err {
+                Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
+                    PyValueError::new_err(err.to_string())
+                }
+                _ => PyIOError::new_err(err.to_string()),
+            })?;
+        branch_to_py(py, contents)
+    }
+
     /// List branches as a Python dictionary mapping name -> metadata
     fn branches(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = self_.py();
@@ -3035,15 +3080,8 @@ impl Dataset {
             .block_on(None, self_.ds.branches().list())?
             .infer_error()?;
         let pybranches = PyDict::new(py);
-        for (name, meta) in branches.iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            pybranches.set_item(name, dict.into_py_any(py)?)?;
+        for (name, meta) in branches {
+            pybranches.set_item(name, branch_to_py(py, meta)?)?;
         }
         Ok(pybranches.into())
     }
@@ -3086,18 +3124,10 @@ impl Dataset {
                 self.ds.branches().list_ordered(ordering).await
             })?
             .infer_error()?;
-        let mut out: Vec<(String, Py<PyAny>)> = Vec::new();
-        for (name, meta) in ordered.into_iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            out.push((name, dict.into_py_any(py)?));
-        }
-        Ok(out)
+        ordered
+            .into_iter()
+            .map(|(name, meta)| Ok((name, branch_to_py(py, meta)?)))
+            .collect()
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -3595,6 +3625,38 @@ impl Dataset {
     ) -> PyResult<Bound<'py, PyAny>> {
         let batch = rt()
             .block_on(None, self.ds.statistics().zone_statistics(&index_name))?
+            .infer_error()?;
+        batch.to_pyarrow(py)
+    }
+
+    /// Exact ZoneMap null row positions, or ``None`` when no null bitmap is persisted.
+    #[pyo3(signature = (index_name))]
+    fn zone_null_rows<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let rows = rt()
+            .block_on(None, self.ds.statistics().zone_null_rows(&index_name))?
+            .infer_error()?;
+        rows.map(|array| array.to_data().to_pyarrow(py)).transpose()
+    }
+
+    /// Per-fragment value counts for a BITMAP index, as one Arrow record batch.
+    #[pyo3(signature = (index_name, fragment_ids=None))]
+    fn bitmap_value_counts<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+        fragment_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let batch = rt()
+            .block_on(
+                None,
+                self.ds
+                    .statistics()
+                    .bitmap_value_counts(&index_name, fragment_ids.as_deref()),
+            )?
             .infer_error()?;
         batch.to_pyarrow(py)
     }

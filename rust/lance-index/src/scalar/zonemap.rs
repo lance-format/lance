@@ -28,6 +28,7 @@ use crate::scalar::{
 };
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
@@ -461,6 +462,38 @@ impl ZoneMapIndex {
         self.soa.to_record_batch(self.rows_per_zone)
     }
 
+    /// Fragment IDs recorded in this segment, before fragment-reuse remapping.
+    ///
+    /// Unlike [`Index::calculate_included_frags`], this includes retired source
+    /// fragments whose zones are still stored in the file. Maintenance that
+    /// replaces zones by their stored IDs must compare against this coverage.
+    ///
+    /// ```
+    /// # use lance_index::scalar::zonemap::ZoneMapIndex;
+    /// # use roaring::RoaringBitmap;
+    /// # fn example(index: &ZoneMapIndex) -> lance_core::Result<()> {
+    /// let refreshed_sources = RoaringBitmap::from_iter([0, 1]);
+    /// let needs_rebuild = !index.stored_fragment_ids()?.is_disjoint(&refreshed_sources);
+    /// # let _ = needs_rebuild;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stored_fragment_ids(&self) -> Result<RoaringBitmap> {
+        let mut fragments = RoaringBitmap::new();
+        for &fragment_id in self.soa.fragment_ids() {
+            let fragment = u32::try_from(fragment_id).map_err(|_| {
+                Error::index(format!("zone fragment id {fragment_id} exceeds u32::MAX"))
+            })?;
+            if fragment == RowAddress::TOMBSTONE_FRAG {
+                return Err(Error::index(format!(
+                    "zone fragment id {fragment} is reserved"
+                )));
+            }
+            fragments.insert(fragment);
+        }
+        Ok(fragments)
+    }
+
     /// The file version this segment was loaded from.
     pub fn version(&self) -> ZoneMapIndexVersion {
         self.version
@@ -481,6 +514,37 @@ impl ZoneMapIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Option<Arc<RowAddrTreeMap>>> {
         self.null_rows.load(metrics).await
+    }
+
+    /// Persisted exact null positions for this segment.
+    ///
+    /// `None` means the segment has no null bitmap: a legacy file, or an index
+    /// built with `store_null_bitmap = false`. The returned map is the stored
+    /// address-domain bitmap and is not remapped through fragment reuse.
+    pub async fn persisted_null_rows(&self) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        if !self.has_null_bitmap() {
+            return Ok(None);
+        }
+        self.load_null_rows(None).await
+    }
+
+    /// Persisted null positions translated into the current dataset address domain.
+    ///
+    /// Applies the same fragment-alias and fragment-reuse remapping as query
+    /// search. `None` has the same meaning as [`Self::persisted_null_rows`].
+    pub async fn remapped_null_rows(&self) -> Result<Option<RowAddrTreeMap>> {
+        let Some(stored) = self.persisted_null_rows().await? else {
+            return Ok(None);
+        };
+        if let Some(remapper) = &self.fri {
+            Ok(Some(remapper.remap_row_addrs_tree_map(stored.as_ref())))
+        } else if let Some(remapper) = &self.batch_remapper {
+            Ok(Some(
+                remap_row_addrs_tree_map_async(remapper.as_ref(), stored.as_ref()).await?,
+            ))
+        } else {
+            Ok(Some(stored.as_ref().clone()))
+        }
     }
 
     /// Number of zones in this index.

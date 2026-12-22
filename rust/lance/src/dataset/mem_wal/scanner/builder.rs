@@ -1090,27 +1090,7 @@ impl LsmScanner {
             })
             .collect::<Result<_>>()?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
-        }
-        Ok(contained)
+        super::exec::probe_blocked_keys(&keys, &memberships).await
     }
 
     fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {

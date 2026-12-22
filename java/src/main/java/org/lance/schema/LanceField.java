@@ -149,7 +149,7 @@ public class LanceField {
     List<Field> arrowChildren =
         children.stream().map(LanceField::asArrowField).collect(Collectors.toList());
 
-    if (type instanceof ArrowType.FixedSizeList) {
+    if (type instanceof ArrowType.FixedSizeList && children.isEmpty()) {
       arrowChildren.addAll(childrenForFixedSizeList());
     }
 
@@ -161,7 +161,7 @@ public class LanceField {
     List<Field> arrowChildren =
         children.stream().map(LanceField::asArrowFieldWithFieldIds).collect(Collectors.toList());
 
-    if (type instanceof ArrowType.FixedSizeList) {
+    if (type instanceof ArrowType.FixedSizeList && children.isEmpty()) {
       arrowChildren.addAll(childrenForFixedSizeList());
     }
 
@@ -296,7 +296,45 @@ public class LanceField {
         if (logicalType.startsWith("decimal:")) {
           return decimalTypeFromLogicalType(logicalType);
         }
+        if (logicalType.startsWith("timestamp:")) {
+          return timestampTypeFromLogicalType(logicalType);
+        }
+        if (logicalType.startsWith("fixed_size_binary:")) {
+          return fixedSizeBinaryTypeFromLogicalType(logicalType);
+        }
         throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+  }
+
+  /** Parses {@code timestamp:<unit>:<timezone>}, where {@code -} means no timezone. */
+  private static ArrowType timestampTypeFromLogicalType(String logicalType) {
+    // An offset such as "+05:30" contains a colon, so the timezone is the rest of the string.
+    String[] parts = logicalType.split(":", 3);
+    if (parts.length != 3) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+    String timezone = "-".equals(parts[2]) ? null : parts[2];
+    switch (parts[1]) {
+      case "s":
+        return new ArrowType.Timestamp(TimeUnit.SECOND, timezone);
+      case "ms":
+        return new ArrowType.Timestamp(TimeUnit.MILLISECOND, timezone);
+      case "us":
+        return new ArrowType.Timestamp(TimeUnit.MICROSECOND, timezone);
+      case "ns":
+        return new ArrowType.Timestamp(TimeUnit.NANOSECOND, timezone);
+      default:
+        throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+  }
+
+  /** Parses {@code fixed_size_binary:<byte width>}. */
+  private static ArrowType fixedSizeBinaryTypeFromLogicalType(String logicalType) {
+    try {
+      return new ArrowType.FixedSizeBinary(
+          Integer.parseInt(logicalType.substring("fixed_size_binary:".length())));
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType, e);
     }
   }
 

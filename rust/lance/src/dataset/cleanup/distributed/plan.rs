@@ -207,16 +207,12 @@ impl CleanupOperation<'_> {
         // Inspect MemWAL before capturing the manifest snapshot so any
         // subsequent compaction is reflected in `manifests` or rejected by the
         // finalizer's protection check.
-        let root_mem_wal = if root.fast_path {
-            mem_wal::MemWalBlobsGuard::default()
-        } else {
-            mem_wal::MemWalBlobsGuard::inspect(
-                self.dataset,
-                root.discovery_start,
-                root.unverified_min_age,
-            )
-            .await
-        };
+        let root_mem_wal = mem_wal::MemWalBlobsGuard::inspect(
+            self.dataset,
+            root.discovery_start,
+            root.unverified_min_age,
+        )
+        .await;
         // Build all work from the exact enumeration covered by the digest.
         let mut manifests = HashMap::new();
         let branches = self.dataset.branches().list().await?;
@@ -350,7 +346,6 @@ impl DistributedCleanupPlan {
         };
         let guard = match mem_wal_guard {
             Some(guard) => guard,
-            None if task.fast_path => mem_wal::MemWalBlobsGuard::default(),
             None => {
                 mem_wal::MemWalBlobsGuard::inspect(
                     dataset,
@@ -376,31 +371,25 @@ impl DistributedCleanupPlan {
         let lineage = CleanupInspection::default();
         lineage.payloads.lock().await.config = task.payload_merge;
         let lineage = std::sync::Mutex::new(lineage);
+        let branch_io = dataset.table_state.object_store.io_parallelism().max(1);
+        let is_branch_referenced = |version: u64| -> Result<bool> {
+            Ok(lineage
+                .lock()
+                .map_err(|e| Error::internal(e.to_string()))?
+                .branch_referenced_versions
+                .contains(&version))
+        };
         for (name, version) in branches {
             let root = dataset.branch_location().find_branch(Some(&name))?.path;
+            let mut to_inspect: Vec<&ManifestLocation> = Vec::new();
             for location in locations(&root)? {
                 if task.ignored_manifests.contains(&location.path) {
                     continue;
                 }
                 let inspect = sources.contains(&version)
                     || task.tags.is_tagged(Some(&name), location.version);
-                // Resolve only the dependencies needed to classify the source.
-                // Each lineage worker contributes the actual file references.
-                if inspect
-                    && !lineage
-                        .lock()
-                        .map_err(|e| Error::internal(e.to_string()))?
-                        .branch_referenced_versions
-                        .contains(&version)
-                {
-                    task.process_branch_referenced_manifests(
-                        &root,
-                        location.clone(),
-                        version,
-                        true,
-                        &lineage,
-                    )
-                    .await?;
+                if inspect {
+                    to_inspect.push(location);
                 }
                 self.work.push((
                     id,
@@ -411,6 +400,50 @@ impl DistributedCleanupPlan {
                         inspect,
                     },
                 ));
+            }
+            // Resolve only the dependencies needed to classify the source.
+            // Each lineage worker contributes the actual file references.
+            // Check the first manifest before fanning out: newly forked
+            // branches usually still reference the parent version there.
+            if let Some((&first, rest)) = to_inspect.split_first() {
+                let mut branch_referenced = is_branch_referenced(version)?;
+                if !branch_referenced {
+                    branch_referenced = task
+                        .process_branch_referenced_manifests(
+                            &root,
+                            first.clone(),
+                            version,
+                            true,
+                            &lineage,
+                        )
+                        .await?;
+                }
+                for wave in rest.chunks(branch_io) {
+                    if branch_referenced {
+                        break;
+                    }
+                    let mut pending = stream::iter(wave.iter().copied().map(|location| {
+                        let root = &root;
+                        let lineage = &lineage;
+                        async move {
+                            task.process_branch_referenced_manifests(
+                                root,
+                                location.clone(),
+                                version,
+                                true,
+                                lineage,
+                            )
+                            .await
+                        }
+                    }))
+                    .buffered(branch_io);
+                    while let Some(referenced) = pending.try_next().await? {
+                        if referenced {
+                            branch_referenced = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if task.fast_path {
@@ -429,35 +462,53 @@ impl DistributedCleanupPlan {
         let mut expired = HashSet::new();
         // Only thinning and child cascades require cross-manifest decisions.
         // In the common case the coordinator never opens a listed manifest.
-        for location in locations(&dataset.table_state.base)? {
-            if task.ignored_manifests.contains(&location.path) {
-                continue;
-            }
-            if (expiry.needs_thinning()
-                || task.track_removed_manifests && !task.include_referenced_branches)
-                && location.version < task.read_version
-            {
-                let (_, result) = read_listed_manifest(
-                    &dataset.table_state.object_store,
-                    location.clone(),
-                    &dataset.table_state.base,
-                    false,
-                    None,
-                )
-                .await;
-                match result {
-                    Ok((manifest, _, _)) => {
-                        let verdict = expiry.classify(manifest.version, manifest.timestamp());
-                        if let Verdict::Thinned(candidate) = verdict {
-                            survivors.offer(candidate, location.version);
-                        }
-                        if !verdict.is_retained() {
-                            expired.insert(location.path.clone());
-                        }
-                    }
-                    Err(e) => return Err(e),
+        let non_ignored: Vec<&ManifestLocation> = locations(&dataset.table_state.base)?
+            .iter()
+            .filter(|location| !task.ignored_manifests.contains(&location.path))
+            .collect();
+        let needs_classify = expiry.needs_thinning()
+            || (task.track_removed_manifests && !task.include_referenced_branches);
+        if needs_classify {
+            let cap = dataset.table_state.object_store.io_parallelism().max(1);
+            let store = &dataset.table_state.object_store;
+            let base = &dataset.table_state.base;
+            let budget = task.manifest_budget.as_ref();
+            let mut classified = stream::iter(
+                non_ignored
+                    .iter()
+                    .copied()
+                    .filter(|location| location.version < task.read_version)
+                    .map(|location| async move {
+                        let (_, result) = read_listed_manifest(
+                            store,
+                            location.clone(),
+                            base,
+                            false,
+                            Some(budget),
+                        )
+                        .await;
+                        let (manifest, _, permit) = result?;
+                        let version = manifest.version;
+                        let timestamp = manifest.timestamp();
+                        // Drop `manifest` and `permit` immediately so `ManifestBudget`
+                        // is released before yielding into `.buffered(cap)`.
+                        drop(manifest);
+                        drop(permit);
+                        Ok::<_, Error>((location, version, timestamp))
+                    }),
+            )
+            .buffered(cap);
+            while let Some((location, version, timestamp)) = classified.try_next().await? {
+                let verdict = expiry.classify(version, timestamp);
+                if let Verdict::Thinned(candidate) = verdict {
+                    survivors.offer(candidate, location.version);
+                }
+                if !verdict.is_retained() {
+                    expired.insert(location.path.clone());
                 }
             }
+        }
+        for location in non_ignored {
             self.work.push((
                 id,
                 Scan::Manifest {

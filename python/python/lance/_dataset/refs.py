@@ -275,6 +275,41 @@ class Branches:
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
 
+    def get(self, branch: str) -> Branch:
+        """
+        Get metadata for a named branch without listing all branches.
+
+        Parameters
+        ----------
+        branch : str
+            Name of the branch.
+
+        Returns
+        -------
+        Branch
+            Branch metadata with the same fields as the values returned by
+            :meth:`list`. The ``parent_version`` field identifies the version
+            of the parent branch from which this branch was created.
+
+        Raises
+        ------
+        ValueError
+            If the branch does not exist, its name is invalid, or it is
+            ``"main"``, which has no branch metadata file.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1, 2]}), uri)
+        ...     dev = ds.create_branch("dev", metadata={"owner": "analytics"})
+        ...     ds.branches.get("dev")["metadata"]["owner"]
+        'analytics'
+        """
+        return self._ds.get_branch(branch)
+
     def list(self) -> dict[str, Branch]:
         """
         List all dataset branches.
