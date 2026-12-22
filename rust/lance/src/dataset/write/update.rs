@@ -1910,8 +1910,45 @@ mod tests {
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
+    use lance_table::transaction::staged::RowChangePlan;
     use rstest::rstest;
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn test_assigned_and_read_columns_resolve_for_planning() {
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            int("id"),
+            int("price"),
+            Field::new(
+                "s",
+                DataType::Struct(vec![int("x.y"), int("z")].into()),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::new_empty(schema);
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let builder = UpdateBuilder::new(Arc::new(dataset))
+            .set("s.`x.y`", "price + 1")
+            .unwrap()
+            .set("id", "s.z")
+            .unwrap();
+
+        let (mut assigned, read) = builder.assigned_and_read_columns().unwrap();
+        assigned.sort();
+        assert_eq!(assigned, ["id", "s.`x.y`"]);
+        assert_eq!(read, HashSet::from(["price".into(), "s".into()]));
+        RowChangePlan::update(
+            builder.dataset().schema(),
+            [],
+            assigned.iter().map(String::as_str),
+            read.iter().map(String::as_str),
+        )
+        .unwrap();
+    }
 
     /// Returns a dataset with 3 fragments, each with 10 rows.
     ///
