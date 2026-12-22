@@ -2704,14 +2704,17 @@ fn test_is_ngram(#[case] type_url: &str, #[case] target_url: Option<&str>, #[cas
 
 /// New coverage retries over a compaction that recorded no move, whether it
 /// compacted the covered fragment or a fragment a recorded move put its rows
-/// in; the repair can follow only recorded moves.
+/// in; the repair can follow only recorded moves. A fragment a later recorded
+/// move retired is not taken for one compacted with no record.
 #[rstest::rstest]
-#[case::unrecorded_move(None, 0, true)]
-#[case::unrecorded_move_after_a_recorded_one(Some(7), 7, true)]
-#[case::unrelated_compaction(Some(7), 1, false)]
+#[case::unrecorded_move(&[], 0, true)]
+#[case::unrecorded_move_after_a_recorded_one(&[(0, 7)], 7, true)]
+#[case::unrelated_compaction(&[(0, 7)], 1, false)]
+#[case::second_recorded_move(&[(0, 5), (5, 7)], 5, false)]
+#[case::unrecorded_move_after_two_recorded_ones(&[(0, 5), (5, 7)], 7, true)]
 #[tokio::test]
 async fn test_new_coverage_retries_over_an_unrecorded_move(
-    #[case] recorded_move: Option<u32>,
+    #[case] recorded_moves: &[(u32, u32)],
     #[case] compacted: u64,
     #[case] expected: bool,
 ) {
@@ -2739,11 +2742,20 @@ async fn test_new_coverage_retries_over_an_unrecorded_move(
     let mut rebase = TransactionRebase::try_new(&dataset, ours, None)
         .await
         .unwrap();
-    if let Some(destination) = recorded_move {
+    if !recorded_moves.is_empty() {
         rebase.untagged_reuse = Some(Box::new(UntaggedReuse {
-            groups: HashSet::from([Arc::from([0u64])]),
-            sources: HashMap::from([(destination, Arc::from([0u64]))]),
-            outputs: HashMap::from([(0, vec![destination])]),
+            groups: recorded_moves
+                .iter()
+                .map(|(source, _)| Arc::from([u64::from(*source)]))
+                .collect(),
+            sources: recorded_moves
+                .iter()
+                .map(|(source, destination)| (*destination, Arc::from([u64::from(*source)])))
+                .collect(),
+            outputs: recorded_moves
+                .iter()
+                .map(|(source, destination)| (*source, vec![*destination]))
+                .collect(),
             manifest: dataset.manifest.clone(),
         }));
     }
