@@ -639,8 +639,20 @@ fn filter_struct_garbage(struct_arr: &StructArray, is_garbage: &[bool]) -> Array
     Arc::new(StructArray::new(
         struct_arr.fields().clone(),
         new_columns,
-        struct_arr.nulls().cloned(),
+        mask_garbage(struct_arr.nulls(), is_garbage),
     ))
+}
+
+/// Marks garbage slots as null in addition to `nulls`.
+///
+/// The lists below a garbage slot become null, so the slot has to be null as well:
+/// Arrow rejects a null in a non-nullable child whose parent is valid.
+fn mask_garbage(nulls: Option<&NullBuffer>, is_garbage: &[bool]) -> Option<NullBuffer> {
+    if !is_garbage.contains(&true) {
+        return nulls.cloned();
+    }
+    let not_garbage = NullBuffer::from_iter(is_garbage.iter().map(|garbage| !garbage));
+    NullBuffer::union(nulls, Some(&not_garbage))
 }
 
 fn expand_garbage_mask(is_garbage: &[bool], dimension: usize) -> Vec<bool> {
@@ -804,7 +816,7 @@ fn filter_nested_fsl_garbage(
         child_field,
         dimension as i32,
         new_values,
-        fsl_arr.nulls().cloned(),
+        mask_garbage(fsl_arr.nulls(), is_garbage),
     ))
 }
 

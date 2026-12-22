@@ -3371,6 +3371,94 @@ mod tests {
         assert_eq!(batches[0].column(0), expected.column(2));
     }
 
+    /// The slots of a null fixed-size list can hold valid structs. The writer clears
+    /// the lists and maps in those slots, which must also work when they are required.
+    #[rstest]
+    #[case::list(false, false)]
+    #[case::map(true, false)]
+    #[case::nested_fixed_size_list(false, true)]
+    #[tokio::test]
+    async fn test_required_list_under_null_fixed_size_list(
+        #[case] map: bool,
+        #[case] nested: bool,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        fn structs(child: ArrayRef) -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), false)].into(),
+                vec![child],
+                None,
+            ))
+        }
+        fn pairs(items: ArrayRef, validity: Option<NullBuffer>) -> ArrayRef {
+            let field = ArrowField::new("item", items.data_type().clone(), true);
+            Arc::new(FixedSizeListArray::new(Arc::new(field), 2, items, validity))
+        }
+
+        let num_rows = 3;
+        let num_lists = if nested { num_rows * 4 } else { num_rows * 2 };
+        let offsets = OffsetBuffer::from_lengths(vec![2; num_lists]);
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..num_lists as i32 * 2));
+        let required: ArrayRef = if map {
+            let entries = StructArray::new(
+                vec![
+                    ArrowField::new("keys", DataType::Int32, false),
+                    ArrowField::new("values", DataType::Int32, true),
+                ]
+                .into(),
+                vec![values.clone(), values],
+                None,
+            );
+            let entries_field = ArrowField::new("entries", entries.data_type().clone(), false);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(entries_field),
+                offsets,
+                entries,
+                None,
+                false,
+            ))
+        } else {
+            let item_field = Arc::new(ArrowField::new("item", DataType::Int32, true));
+            Arc::new(ListArray::new(item_field, offsets, values, None))
+        };
+        let mut items = structs(required);
+        if nested {
+            items = structs(pairs(items, None));
+        }
+
+        let validity = Some(NullBuffer::from(vec![true, false, true]));
+        let column: ArrayRef = if null_parent_struct {
+            let lists = pairs(items, None);
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![lists],
+                validity,
+            ))
+        } else {
+            pairs(items, validity)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     fn struct_array(fields: ArrowFields, nulls: Option<NullBuffer>) -> StructArray {
         StructArray::new(
             fields,
