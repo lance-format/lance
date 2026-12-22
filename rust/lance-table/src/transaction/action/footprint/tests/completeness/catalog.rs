@@ -98,7 +98,7 @@ pub(super) fn fixture(fixture: Fixture) -> (Manifest, Vec<IndexMetadata>) {
 }
 
 /// A transaction under test, named for the catalog entries it is built of.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Case {
     pub(super) names: Vec<&'static str>,
     pub(super) fixture: Fixture,
@@ -507,9 +507,7 @@ fn with_c_rewritten(fixture: Fixture, id: u64) -> Fragment {
 
 /// A new fragment of three rows over `a` and `c`, its id assigned at commit.
 fn fresh_fragment() -> Fragment {
-    let mut fragment = read_fragment(Fixture::Plain, 0);
-    fragment.id = 0;
-    fragment
+    read_fragment(Fixture::Plain, 0)
 }
 
 /// A new fragment holding the live rows of `id`, with their row ids on a

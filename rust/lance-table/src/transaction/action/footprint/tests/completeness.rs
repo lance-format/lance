@@ -43,7 +43,6 @@ use catalog::{Case, Fixture, arbitrary_case, fixture, single_cases};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
-use std::collections::HashSet;
 
 /// Why a part a transaction changes goes undeclared, by design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,8 +132,14 @@ const EXCEPTIONS: &[Exception] = &[
 struct KnownGap {
     /// The catalog entries whose presence in a case excuses the violation.
     cases: &'static [&'static str],
-    violation: &'static str,
+    fact: &'static str,
     reason: &'static str,
+}
+
+impl KnownGap {
+    fn explains(&self, violation: &Violation) -> bool {
+        matches!(violation, Violation::MissingFact { fact, .. } if *fact == self.fact)
+    }
 }
 
 const KNOWN_GAPS: &[KnownGap] = &[KnownGap {
@@ -143,36 +148,21 @@ const KNOWN_GAPS: &[KnownGap] = &[KnownGap {
         "Rewrite_remapping_an_index",
         "Rewrite_with_deletions",
     ],
-    violation: "Did.supplied_row_ids",
-    reason: "suspected bug: on a table with stable row ids, a legacy Rewrite's new fragments \
+    fact: "Did.supplied_row_ids",
+    reason: "on a table with stable row ids, a legacy Rewrite's new fragments \
              carry the row ids of the rows they keep, but its footprint does not record them, \
              so a pending writer's Forbid::RowIds over the same ids misses it; the action-set \
              compaction records them. Repro: Rewrite of fragment 0 into one fragment carrying \
              row ids 0..3, read at the stable fixture",
 }];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Violation {
     Undeclared(Part),
     MissingFact { fact: &'static str, detail: String },
 }
 
-impl Violation {
-    /// The kind of violation, as a [`KnownGap`] names it.
-    fn kind(&self) -> String {
-        match self {
-            Self::Undeclared(part) => {
-                let part = format!("{part:?}");
-                let end = part.find([' ', '(', '{']).unwrap_or(part.len());
-                format!("Undeclared({})", &part[..end])
-            }
-            Self::MissingFact { fact, .. } => fact.to_string(),
-        }
-    }
-}
-
 /// What checking a case found.
-#[derive(Debug, PartialEq)]
 enum Finding {
     /// Apply rejected the transaction, for this reason.
     Discarded(String),
@@ -227,8 +217,7 @@ fn check(case: &Case) -> Finding {
     } = report;
     violations.retain(|violation| {
         !KNOWN_GAPS.iter().any(|gap| {
-            gap.cases.iter().any(|name| case.names.contains(name))
-                && gap.violation == violation.kind()
+            gap.cases.iter().any(|name| case.names.contains(name)) && gap.explains(violation)
         })
     });
     exceptions.sort_unstable();
@@ -492,25 +481,17 @@ impl Diff<'_> {
             // Keys of both manifests are in the universe, so any change to a
             // map is a change to one of its entries, but for a field's map,
             // which goes when the field does.
-            Part::Map(ConfigMap::Field(id)) => {
-                changed(Part::FieldExists(*id))
-                    || keys(window::map_of(self.read, &ConfigMap::Field(*id)))
-                        .chain(keys(window::map_of(self.latest, &ConfigMap::Field(*id))))
+            Part::Map(map) => {
+                matches!(map, ConfigMap::Field(id) if changed(Part::FieldExists(*id)))
+                    || keys(window::map_of(self.read, map))
+                        .chain(keys(window::map_of(self.latest, map)))
                         .any(|key| {
                             changed(Part::MapEntry {
-                                map: ConfigMap::Field(*id),
+                                map: map.clone(),
                                 key: key.clone(),
                             })
                         })
             }
-            Part::Map(map) => keys(window::map_of(self.read, map))
-                .chain(keys(window::map_of(self.latest, map)))
-                .any(|key| {
-                    changed(Part::MapEntry {
-                        map: map.clone(),
-                        key: key.clone(),
-                    })
-                }),
             // A fragment's files and row count: explained when the row count,
             // clustering, and metadata stay and some field's backing changed,
             // a minted field's included.
@@ -1186,7 +1167,6 @@ fn test_every_exception_is_needed() {
 #[test]
 fn test_every_known_gap_is_live() {
     for gap in KNOWN_GAPS {
-        assert!(gap.reason.starts_with("suspected bug:"), "{}", gap.reason);
         let live = [Fixture::Plain, Fixture::StableRowIds]
             .into_iter()
             .flat_map(single_cases)
@@ -1195,12 +1175,12 @@ fn test_every_known_gap_is_live() {
                 let mut unexcused = case;
                 unexcused.names = vec![];
                 matches!(check(&unexcused), Finding::Stated { violations, .. }
-                    if violations.iter().any(|violation| violation.kind() == gap.violation))
+                    if violations.iter().any(|violation| gap.explains(violation)))
             });
         assert!(
             live,
             "{:?} no longer miss {}: {}",
-            gap.cases, gap.violation, gap.reason
+            gap.cases, gap.fact, gap.reason
         );
     }
 }
