@@ -639,47 +639,55 @@ impl RowStreamRead {
         let output_schema = read.output_schema.clone();
         let read_batches = read.collect_all(decode_parallelism).await?;
         drop(read);
-        let mut pieces = self
+        let attached = self
             .concat_read_batches(&output_schema, batch, read_batches)?
-            .into_iter();
-        let Some((batch, read_data)) = pieces.next() else {
-            return Ok(Vec::new());
-        };
-        let attached = self.attach_columns(batch, read_data)?;
+            .into_iter()
+            .map(|(batch, read_data)| self.attach_columns(batch, read_data))
+            .collect::<DataFusionResult<Vec<_>>>()?;
         let batch_size_bytes = self
             .source
             .read_options
             .file_reader_options
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
-            let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
-                    output_schema,
-                    batch,
-                    &self.materialization_context,
-                    admission,
-                )
-                .await?,
-                MaterializedBlobBatch::with_reservation,
+        let results = if let Some(output_schema) = &self.source.materialization_output_schema {
+            // All pieces are one logical output, so they are admitted together.
+            // Waiting for a second admission while an earlier piece holds its
+            // reservation could stall the scan.
+            let mut batches = Vec::with_capacity(attached.len());
+            let mut reservations = Vec::new();
+            for piece in attached {
+                let (batch, piece_reservations) = piece.into_parts();
+                batches.push(batch);
+                reservations.push(piece_reservations);
+            }
+            crate::dataset::blob::materialize_blob_v2_binary_batches_with_admission(
+                &self.dataset,
+                output_schema,
+                batches,
+                &self.materialization_context,
+                admission,
             )
+            .await?
+            .into_iter()
+            .zip(reservations)
+            .map(|(materialized, piece_reservations)| {
+                piece_reservations
+                    .into_iter()
+                    .fold(materialized, MaterializedBlobBatch::with_reservation)
+            })
+            .collect()
         } else {
             drop(admission);
             attached
         };
-        let mut output = if let Some(budget) = batch_size_bytes {
-            result.split_by_bytes((budget * 2) as usize)?
-        } else {
-            vec![result]
-        };
-        for (batch, read_data) in pieces {
-            let attached = self.attach_columns(batch, read_data)?;
-            output.extend(
-                self.finalize_attached_batch(attached, batch_size_bytes)
-                    .await?,
-            );
+        let mut output = Vec::with_capacity(results.len());
+        for result in results {
+            if let Some(budget) = batch_size_bytes {
+                output.extend(result.split_by_bytes((budget * 2) as usize)?);
+            } else {
+                output.push(result);
+            }
         }
         Ok(output)
     }
