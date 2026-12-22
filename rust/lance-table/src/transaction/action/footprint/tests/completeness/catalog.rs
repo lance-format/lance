@@ -27,12 +27,13 @@ pub(super) enum Fixture {
     MemWal,
 }
 
+/// `s.x`, the only child of the struct `s`. Neither has data in any fragment.
 const X: i32 = S + 1;
 const FRAGMENTS: u64 = 3;
 const ROWS: u64 = 3;
-/// Row ids reserved before the read version and not yet used, for an append
-/// to supply.
-const RESERVED_ROW_IDS: u64 = FRAGMENTS * ROWS;
+/// The first of `ROWS` row ids reserved before the read version and not yet
+/// used, for an append to supply.
+const FIRST_RESERVED_ROW_ID: u64 = FRAGMENTS * ROWS;
 
 /// Three fragments of three rows over `a` and `c`: fragment 1 carries an
 /// overlay over `c`, fragment 2 a deletion. A config, table and schema
@@ -64,7 +65,7 @@ pub(super) fn fixture(fixture: Fixture) -> (Manifest, Vec<IndexMetadata>) {
     manifest.update_max_fragment_id();
     if fixture == Fixture::StableRowIds {
         manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.next_row_id = RESERVED_ROW_IDS + ROWS;
+        manifest.next_row_id = FIRST_RESERVED_ROW_ID + ROWS;
     }
     manifest.config = HashMap::from([("k".to_string(), "v".to_string())]);
     manifest.table_metadata = HashMap::from([("t".to_string(), "v".to_string())]);
@@ -105,14 +106,15 @@ pub(super) struct Case {
     pub(super) operation: Operation,
 }
 
-/// Where a unit's actions mint, and which table they apply to.
+/// What a unit's actions are built from: the local id for whatever they mint,
+/// unique within the action set, and the table they apply to.
 #[derive(Clone, Copy)]
-struct Token {
+struct UnitContext {
     local: u32,
     fixture: Fixture,
 }
 
-impl Token {
+impl UnitContext {
     fn stable(self) -> bool {
         self.fixture == Fixture::StableRowIds
     }
@@ -131,7 +133,7 @@ impl Token {
 struct Unit {
     name: &'static str,
     fixtures: &'static [Fixture],
-    actions: fn(Token) -> Vec<Action>,
+    actions: fn(UnitContext) -> Vec<Action>,
 }
 
 impl Unit {
@@ -140,7 +142,12 @@ impl Unit {
     }
 }
 
-fn new_rows(token: Token, rows: u64, row_ids: Option<Vec<u64>>, data_change: bool) -> Action {
+fn new_rows(
+    context: UnitContext,
+    rows: u64,
+    row_ids: Option<Vec<u64>>,
+    data_change: bool,
+) -> Action {
     let versions = || {
         RowDatasetVersionMeta::from_sequence(&RowDatasetVersionSequence::from_uniform_row_count(
             rows, 1,
@@ -149,7 +156,7 @@ fn new_rows(token: Token, rows: u64, row_ids: Option<Vec<u64>>, data_change: boo
     };
     let moved = row_ids.is_some() && !data_change;
     Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
-        id: Ref::Local(token.local),
+        id: Ref::Local(context.local),
         physical_rows: rows,
         row_id_meta: row_ids
             .map(|row_ids| RowIdMeta::Inline(write_row_ids(&row_ids.as_slice().into()).into())),
@@ -177,19 +184,19 @@ fn file_into(fragment: Ref, name: String, fields: &[FieldRef], data_change: bool
     )
 }
 
-fn appended(token: Token, row_ids: Option<Vec<u64>>, data_change: bool) -> Vec<Action> {
+fn appended(context: UnitContext, row_ids: Option<Vec<u64>>, data_change: bool) -> Vec<Action> {
     vec![
-        new_rows(token, ROWS, row_ids, data_change),
+        new_rows(context, ROWS, row_ids, data_change),
         file_into(
-            Ref::Local(token.local),
-            format!("new-{}", token.local),
+            Ref::Local(context.local),
+            format!("new-{}", context.local),
             &[FieldRef::Committed(A), FieldRef::Committed(C)],
             data_change,
         ),
     ]
 }
 
-fn rewritten(token: Token, fragment: u64, field: i32, data_change: bool) -> Vec<Action> {
+fn rewritten(context: UnitContext, fragment: u64, field: i32, data_change: bool) -> Vec<Action> {
     let actions = vec![
         Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(fragment),
@@ -198,13 +205,13 @@ fn rewritten(token: Token, fragment: u64, field: i32, data_change: bool) -> Vec<
         )),
         file_into(
             Ref::Committed(fragment),
-            format!("{field}-rewritten-{fragment}-{}", token.local),
+            format!("{field}-rewritten-{fragment}-{}", context.local),
             &[FieldRef::Committed(field)],
             data_change,
         ),
     ];
     if data_change {
-        token.refreshing(&[fragment as u32], actions)
+        context.refreshing(&[fragment as u32], actions)
     } else {
         actions
     }
@@ -222,18 +229,18 @@ fn live_rows(fragment: u64) -> u64 {
     if fragment == 2 { ROWS - 1 } else { ROWS }
 }
 
-/// `fragment`'s live rows moved into a fragment minted under `token`,
+/// `fragment`'s live rows moved into a fragment minted as `context.local`,
 /// carrying their row ids and versions on a table with stable row ids.
-fn compacted(token: Token, fragment: u64) -> Vec<Action> {
+fn compacted(context: UnitContext, fragment: u64) -> Vec<Action> {
     let start = fragment * ROWS;
-    let row_ids = token
+    let row_ids = context
         .stable()
         .then(|| (start..start + live_rows(fragment)).collect());
     let mut actions = removed(fragment, false);
-    actions.push(new_rows(token, live_rows(fragment), row_ids, false));
+    actions.push(new_rows(context, live_rows(fragment), row_ids, false));
     actions.push(file_into(
-        Ref::Local(token.local),
-        format!("compacted-{}", token.local),
+        Ref::Local(context.local),
+        format!("compacted-{}", context.local),
         &[FieldRef::Committed(A), FieldRef::Committed(C)],
         false,
     ));
@@ -268,9 +275,9 @@ fn dropped(fields: &[i32]) -> Vec<Action> {
 }
 
 /// A new top-level field `e`, backed in every fragment when `backed`.
-fn added(token: Token, nullable: bool, backed: bool) -> Vec<Action> {
+fn added(context: UnitContext, nullable: bool, backed: bool) -> Vec<Action> {
     let mut actions = vec![Action::AddField(AddField::new(
-        token.local,
+        context.local,
         added_field("e", nullable),
     ))];
     if !backed {
@@ -279,12 +286,12 @@ fn added(token: Token, nullable: bool, backed: bool) -> Vec<Action> {
     for fragment in 0..FRAGMENTS {
         actions.push(file_into(
             Ref::Committed(fragment),
-            format!("e-{}-{fragment}", token.local),
-            &[FieldRef::Local(token.local)],
+            format!("e-{}-{fragment}", context.local),
+            &[FieldRef::Local(context.local)],
             true,
         ));
     }
-    token.refreshing(&[0, 1, 2], actions)
+    context.refreshing(&[0, 1, 2], actions)
 }
 
 fn config_of(update: ConfigUpdate) -> Vec<Action> {
@@ -332,19 +339,19 @@ macro_rules! units {
 
 const UNITS: &[Unit] = units![
     "mem_wal_progress" MEM_WAL => |_| vec![compacted_sstables()],
-    "append" BOTH => |token| appended(token, None, true),
+    "append" BOTH => |context| appended(context, None, true),
     // Rows that claim to have moved from nowhere: data_change is the
     // writer's claim, unenforced.
-    "append_moved_rows" PLAIN => |token| appended(token, None, false),
-    "append_reserved_row_ids" STABLE => |token| {
-        appended(token, Some((RESERVED_ROW_IDS..RESERVED_ROW_IDS + ROWS).collect()), true)
+    "append_moved_rows" PLAIN => |context| appended(context, None, false),
+    "append_reserved_row_ids" STABLE => |context| {
+        appended(context, Some((FIRST_RESERVED_ROW_ID..FIRST_RESERVED_ROW_ID + ROWS).collect()), true)
     },
-    "rewrite_c_0" BOTH => |token| rewritten(token, 0, C, true),
-    "rewrite_c_1" BOTH => |token| rewritten(token, 1, C, true),
-    "rewrite_a_2" BOTH => |token| rewritten(token, 2, A, true),
-    "reencode_c_1" BOTH => |token| rewritten(token, 1, C, false),
-    "reencode_a_0" BOTH => |token| rewritten(token, 0, A, false),
-    "tombstone_c_0" BOTH => |token| token.refreshing(
+    "rewrite_c_0" BOTH => |context| rewritten(context, 0, C, true),
+    "rewrite_c_1" BOTH => |context| rewritten(context, 1, C, true),
+    "rewrite_a_2" BOTH => |context| rewritten(context, 2, A, true),
+    "reencode_c_1" BOTH => |context| rewritten(context, 1, C, false),
+    "reencode_a_0" BOTH => |context| rewritten(context, 0, A, false),
+    "tombstone_c_0" BOTH => |context| context.refreshing(
         &[0],
         vec![Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(0),
@@ -352,11 +359,11 @@ const UNITS: &[Unit] = units![
             true,
         ))],
     ),
-    "write_s_1" BOTH => |token| token.refreshing(
+    "write_s_1" BOTH => |context| context.refreshing(
         &[1],
         vec![file_into(
             Ref::Committed(1),
-            format!("s-1-{}", token.local),
+            format!("s-1-{}", context.local),
             &[FieldRef::Committed(S)],
             true,
         )],
@@ -364,15 +371,15 @@ const UNITS: &[Unit] = units![
     "remove_0" BOTH => |_| removed(0, true),
     "remove_1" BOTH => |_| removed(1, true),
     "remove_2_moved" BOTH => |_| removed(2, false),
-    "compact_0" BOTH => |token| compacted(token, 0),
-    "compact_1" BOTH => |token| compacted(token, 1),
-    "compact_2" BOTH => |token| compacted(token, 2),
-    "compact_0_recorded" PLAIN => |token| {
-        let mut actions = compacted(token, 0);
+    "compact_0" BOTH => |context| compacted(context, 0),
+    "compact_1" BOTH => |context| compacted(context, 1),
+    "compact_2" BOTH => |context| compacted(context, 2),
+    "compact_0_recorded" PLAIN => |context| {
+        let mut actions = compacted(context, 0);
         actions.push(Action::AppendFragReuseTransition(
             AppendFragReuseTransition::try_new_unchecked(
                 vec![Ref::Committed(0)],
-                vec![Ref::Local(token.local)],
+                vec![Ref::Local(context.local)],
                 ordered(surviving_rows(0)),
             )
             .unwrap(),
@@ -393,33 +400,34 @@ const UNITS: &[Unit] = units![
     "rename_s" BOTH => |_| altered(S, |alter| alter.with_name("t")),
     "drop_c" BOTH => |_| dropped(&[C]),
     "drop_s" BOTH => |_| dropped(&[X, S]),
-    "add_nullable_field" BOTH => |token| added(token, true, false),
-    "add_backed_field" BOTH => |token| added(token, true, true),
-    "add_required_field" BOTH => |token| added(token, false, true),
-    "add_child_under_s" BOTH => |token| vec![Action::AddField(
-        AddField::new(token.local, added_field("y", true)).with_parent(FieldRef::Committed(S)),
+    "add_nullable_field" BOTH => |context| added(context, true, false),
+    "add_backed_field" BOTH => |context| added(context, true, true),
+    "add_required_field" BOTH => |context| added(context, false, true),
+    "add_child_under_s" BOTH => |context| vec![Action::AddField(
+        AddField::new(context.local, added_field("y", true)).with_parent(FieldRef::Committed(S)),
     )],
-    "add_backed_child_under_s" BOTH => |token| token.refreshing(&[0], vec![
+    "add_backed_child_under_s" BOTH => |context| context.refreshing(&[0], vec![
         Action::AddField(
-            AddField::new(token.local, added_field("y", true)).with_parent(FieldRef::Committed(S)),
+            AddField::new(context.local, added_field("y", true)).with_parent(FieldRef::Committed(S)),
         ),
         file_into(
             Ref::Committed(0),
-            format!("y-0-{}", token.local),
-            &[FieldRef::Local(token.local)],
+            format!("y-0-{}", context.local),
+            &[FieldRef::Local(context.local)],
             true,
         ),
     ]),
-    "add_clustering" BOTH => |token| vec![Action::AddClustering(
-        AddClustering::try_new(token.local, vec![FieldRef::Committed(C)], "provider".into(), 1)
+    "add_clustering" BOTH => |context| vec![Action::AddClustering(
+        AddClustering::try_new(context.local, vec![FieldRef::Committed(C)], "provider".into(), 1)
             .unwrap(),
     )],
-    "cast_c" BOTH => |token| vec![
+    "cast_c" BOTH => |context| vec![
         Action::DropField(DropField::new(FieldRef::Committed(C))),
-        Action::AddField(AddField::new(token.local, added_field("c", true))),
+        Action::AddField(AddField::new(context.local, added_field("c", true))),
     ],
     "add_segment" BOTH => |_| segment("idx", &[2]),
-    // `idx`'s first segment covers fragments 0 and 1 only.
+    // Leaves `idx`'s first segment, over fragments 0 and 1, with no live
+    // coverage while the index has another segment.
     "add_segment_and_remove_the_rest" BOTH => |_| {
         [segment("idx", &[2]), removed(0, true), removed(1, true)].concat()
     },
@@ -445,12 +453,12 @@ const UNITS: &[Unit] = units![
         FieldRef::Committed(C),
         upsert("comment", Some("w"), false),
     )),
-    "add_base" BOTH => |token| vec![Action::AddBase(AddBase::new(
-        token.local,
+    "add_base" BOTH => |context| vec![Action::AddBase(AddBase::new(
+        context.local,
         BasePath::new(
             0,
-            format!("s3://bucket/minted-{}", token.local),
-            Some(format!("minted-{}", token.local)),
+            format!("s3://bucket/minted-{}", context.local),
+            Some(format!("minted-{}", context.local)),
             false,
         ),
     ))],
@@ -472,7 +480,7 @@ fn action_set(fixture: Fixture, units: &[&Unit]) -> Case {
         .iter()
         .enumerate()
         .flat_map(|(local, unit)| {
-            (unit.actions)(Token {
+            (unit.actions)(UnitContext {
                 local: local as u32,
                 fixture,
             })

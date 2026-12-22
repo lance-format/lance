@@ -1,36 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Footprints declare what apply does.
+//! Checks that a footprint declares everything apply changes.
 //!
-//! A transaction is applied to a small manifest it read, and every [`Part`]
-//! that differs between the two manifests must be covered by its footprint.
-//! A write it leaves out goes unnoticed by a concurrent writer of the same
-//! part: a lost update. The facts of what it [`Did`] that the two manifests
-//! show are checked the same way, and each exclusive write among them must
-//! also be a [`Forbid`]. Other forbids are preconditions, which no diff shows;
-//! the pair tests check them.
+//! Each case applies one transaction to a small table and compares the
+//! manifests before and after:
 //!
-//! A part restated with the value it was read at does not differ here, so
-//! leaving it undeclared goes unseen, though landing it would revert a
-//! concurrent write. The pair tests cover the legacy operations that do so.
+//! - Every [`Part`] that differs must be covered by the footprint. A
+//!   transaction that leaves one out can land over a concurrent write of that
+//!   part and revert it.
+//! - [`Did`] must record every fact the comparison can show, such as a field
+//!   removed. The [`Forbid`]s of a transaction landing later miss one left out.
+//! - Each exclusive write in [`Did`] (a supplied row id, an index write, a
+//!   segment edit) must also be a [`Forbid`].
 //!
-//! A changed part is covered when:
+//! The comparison cannot show the other forbids, which are preconditions, or a
+//! part restated with the value it was read at, which can still revert a
+//! concurrent write. Those are left to the pair tests.
 //!
-//! - the footprint declares it, or a part whose comparison includes it: a
-//!   piece of a fragment includes whether the fragment exists, a field's
-//!   definition whether it exists, a map one of its entries, the schema every
-//!   schema part, the fragment list every fragment part;
-//! - it is an aggregate (the schema, the fragment list, a map, a fragment's
+//! # When a case fails
+//!
+//! - Usually the footprint is wrong: declare the part, or record the fact.
+//! - If no concurrent write can be lost without the declaration, add an
+//!   [`Exception`] whose doc says why, list it in [`EXCEPTIONS`], return it
+//!   where the violation is reported (`Diff::exception` for most parts), and
+//!   add a case that needs it.
+//! - If it is a bug to fix later, add a [`KnownGap`].
+//!
+//! # When a changed part is covered
+//!
+//! - The footprint declares it, or declares a part that includes it. Any piece
+//!   of a fragment includes the fragment's existence, a field's definition
+//!   includes the field's existence, and a map includes its entries. The schema
+//!   includes every schema part, and the fragment list every fragment part.
+//! - It is an aggregate (the schema, the fragment list, a map, a fragment's
 //!   data files or overlays, the data an index was built from, a field's type
-//!   identity) and the change is explained by finer parts that changed, which
-//!   are checked on their own, or by what the transaction minted, which no
-//!   concurrent writer can name;
-//! - it is a field's cells, which are its backing ([`Part::FieldData`]) plus
-//!   the overlays over it: each component that changed is covered;
-//! - a named [`Exception`] says why the design leaves it undeclared.
-//!
-//! Anything else is a violation, unless it is a [`KnownGap`].
+//!   identity), and either finer parts that changed explain it, which are
+//!   checked on their own, or something the transaction minted does, which no
+//!   concurrent writer can name.
+//! - It is a field's cells, and each half that changed is covered: the backing
+//!   ([`Part::FieldData`]) and the overlays over it.
+//! - An [`Exception`] applies.
 
 mod catalog;
 
@@ -44,7 +54,7 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 
-/// Why a part a transaction changes goes undeclared, by design.
+/// Why a change goes undeclared, or a fact unrecorded, by design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Exception {
     /// A table reset preempts everything that read before it
@@ -111,6 +121,8 @@ enum Exception {
     FragReuseHistory,
 }
 
+/// Every [`Exception`], for `test_every_exception_is_needed`. The compiler does
+/// not check this list, so add new variants here.
 const EXCEPTIONS: &[Exception] = &[
     Exception::FragReuseHistory,
     Exception::MovedRowsTrusted,
@@ -128,11 +140,13 @@ const EXCEPTIONS: &[Exception] = &[
     Exception::NewerOverlaysKept,
 ];
 
-/// A declaration a case is known to miss, which is not deliberate.
+/// A suspected bug: a fact some cases fail to record by mistake, not by design.
 struct KnownGap {
     /// The catalog entries whose presence in a case excuses the violation.
     cases: &'static [&'static str],
+    /// As [`Violation::MissingFact`] names it.
     fact: &'static str,
+    /// What is lost, and how to reproduce it.
     reason: &'static str,
 }
 
@@ -408,8 +422,8 @@ impl Diff<'_> {
         }
     }
 
-    /// `Ok(None)` when `part`, which changed, is covered without an
-    /// exception, `Ok(Some(..))` when an exception covers it.
+    /// How `part`, which changed, is covered: `Ok(None)` by the footprint,
+    /// `Ok(Some(..))` by an exception, `Err` not at all.
     fn covered(&self, part: &Part) -> Result<Option<Exception>, ()> {
         if self.declared(part) {
             return Ok(None);
@@ -611,7 +625,7 @@ impl Diff<'_> {
         if now.overlays.starts_with(&was.overlays) {
             return Some(Exception::OverlaysCommute);
         }
-        // Tombstoned in an overlay the transaction read: see
+        // The operations that tombstone only overlays they read or declared; see
         // [`Exception::NewerOverlaysKept`].
         let keeps_newer_overlays = match self.operation {
             Operation::DataReplacement { .. } => true,
@@ -1105,7 +1119,8 @@ impl Diff<'_> {
 fn assert_declared(case: &Case) -> Result<(), String> {
     match check(case) {
         Finding::Stated { violations, .. } if !violations.is_empty() => Err(format!(
-            "{:?} on {:?} leaves undeclared {violations:?}",
+            "{:?} on {:?}: apply changes what the footprint does not declare: {violations:?}\n\
+             See \"When a case fails\" in footprint/tests/completeness.rs",
             case.names, case.fixture
         )),
         _ => Ok(()),
@@ -1124,8 +1139,8 @@ fn test_each_footprint_declares_what_apply_does(
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// Every unit and named operation alone applies, so the property below
-/// checks them rather than discarding them.
+/// Every unit and named operation alone applies: the other tests pass a case
+/// that does not, without checking it.
 #[rstest]
 fn test_each_single_case_applies(
     #[values(Fixture::Plain, Fixture::StableRowIds, Fixture::MemWal)] fixture: Fixture,
@@ -1160,7 +1175,10 @@ fn test_every_exception_is_needed() {
         .iter()
         .filter(|exception| !used.contains(exception))
         .collect();
-    assert!(unused.is_empty(), "no case needs {unused:?}");
+    assert!(
+        unused.is_empty(),
+        "no case needs {unused:?}: remove it, or add a case that does"
+    );
 }
 
 /// Each known gap is still a gap, so a fix removes its entry.
@@ -1179,7 +1197,7 @@ fn test_every_known_gap_is_live() {
             });
         assert!(
             live,
-            "{:?} no longer miss {}: {}",
+            "{:?} no longer miss {}, so remove this entry from KNOWN_GAPS: {}",
             gap.cases, gap.fact, gap.reason
         );
     }
