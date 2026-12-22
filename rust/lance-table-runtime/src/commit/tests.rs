@@ -41,7 +41,7 @@ use lance_table::system_index::frag_reuse::{
 };
 use lance_table::transaction::action::{
     Action, AddClustering, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField,
-    FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
+    FieldRef, Ref, RemoveFragment, ReserveFragmentIds, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
@@ -2256,10 +2256,9 @@ async fn standalone_window_conflict_names_the_step_and_the_commit() {
         read.version_id(),
         Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
             "delete rows where a = 1",
-            vec![Action::SetDeletionFile(
-                SetDeletionFile::try_new_unchecked(Ref::Committed(0), deletion_file(2), None, true)
-                    .unwrap(),
-            )],
+            vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
+                0,
+            )))],
         )])),
     );
 

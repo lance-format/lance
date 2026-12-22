@@ -185,12 +185,15 @@ impl<'a> TransactionRebase<'a> {
         self.coverage_repair.history = Some(history);
     }
 
-    /// This transaction's footprint, as read from `since`. Without affected
-    /// rows its deletions cannot merge with concurrent ones, so they count as
-    /// replaced and the window check reports the conflict.
+    /// This transaction's footprint, as read from `since`. A named operation
+    /// without affected rows cannot merge its deletions with concurrent ones,
+    /// so they count as replaced and the window check reports the conflict. An
+    /// action set's are the ones its deletion file adds to `since`'s.
     fn pending_footprint(&self, since: &Manifest) -> Footprint {
         let pending = Footprint::of(&self.transaction, since);
-        if self.affected_rows.is_none() {
+        if self.affected_rows.is_none()
+            && !matches!(self.transaction.operation, Operation::CompositeOperation(_))
+        {
             pending.without_merged_deletions()
         } else {
             pending

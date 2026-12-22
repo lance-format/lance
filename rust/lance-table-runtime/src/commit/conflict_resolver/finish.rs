@@ -431,10 +431,14 @@ impl<'a> TransactionRebase<'a> {
     /// deleted plus the rows it says it deletes, conflicts.
     async fn settle_rows(&mut self, dataset: &Table, rows: RowsToSettle) -> Result<()> {
         let fragment_id = rows.fragment_id;
-        let affected = self
-            .affected_rows
-            .zip(u32::try_from(fragment_id).ok())
-            .and_then(|(rows, id)| rows.get_fragment_bitmap(id));
+        // Rows passed for other fragments only say this set deletes none here.
+        let none = RoaringBitmap::new();
+        let affected = self.affected_rows.map(|affected| {
+            u32::try_from(fragment_id)
+                .ok()
+                .and_then(|id| affected.get_fragment_bitmap(id))
+                .unwrap_or(&none)
+        });
         let merged = match rows.merge(affected) {
             Ok(Some(merged)) => merged,
             Ok(None) => return Ok(()),
@@ -1111,9 +1115,9 @@ struct RowsToSettle {
 
 impl RowsToSettle {
     /// The fragment's deletions once `affected`, the rows the set says it
-    /// deletes there, merge with every deletion made since it read. `None`
-    /// when the set gives the fragment no deletion file; an `Err` says why it
-    /// conflicts.
+    /// deletes there, merge with every deletion made since it read. A set
+    /// that does not say deletes the rows its file adds. `None` when the set
+    /// gives the fragment no deletion file; an `Err` says why it conflicts.
     fn merge(
         &self,
         affected: Option<&RoaringBitmap>,
@@ -1131,9 +1135,8 @@ impl RowsToSettle {
         let Some(written) = &self.written else {
             return Ok(None);
         };
-        let Some(affected) = affected else {
-            return Err("the rows this transaction deletes there are not known".into());
-        };
+        let added = written - &self.initial_deletions;
+        let affected = affected.unwrap_or(&added);
         if !self.initial_deletions.is_subset(&self.current_deletions) {
             return Err("a concurrent transaction removed deletions this one read".into());
         }
@@ -1150,7 +1153,15 @@ impl RowsToSettle {
                 "a concurrent transaction also deleted the rows at offsets {sample:?}"
             ));
         }
-        Ok(Some(&self.current_deletions | affected))
+        let merged = &self.current_deletions | affected;
+        if let Some((last, physical_rows)) = merged.max().zip(self.physical_rows)
+            && last as usize >= physical_rows
+        {
+            return Err(format!(
+                "deletion offset {last} exceeds the {physical_rows} physical rows it has"
+            ));
+        }
+        Ok(Some(merged))
     }
 }
 
@@ -1243,7 +1254,9 @@ mod tests {
     #[rstest::rstest]
     #[case::adds_concurrent_deletions(rows(&[0, 2], &[0], Some(&[0, 1])), Some(vec![1]), Ok(Some(vec![0, 1, 2])))]
     #[case::sets_no_deletion_file(rows(&[0, 2], &[0], None), None, Ok(None))]
-    #[case::rows_unknown(rows(&[2], &[], Some(&[1])), None, Err("not known"))]
+    #[case::rows_derived(rows(&[0, 2], &[0], Some(&[0, 1])), None, Ok(Some(vec![0, 1, 2])))]
+    #[case::derived_rows_undelete(rows(&[0, 2], &[0], Some(&[1])), None, Err("does not add exactly"))]
+    #[case::offset_out_of_range(rows(&[3], &[], Some(&[0, 1, 2, 100])), None, Err("offset 100 exceeds the 5 physical rows"))]
     #[case::deletion_dropped(rows(&[2], &[0], Some(&[0, 1])), Some(vec![1]), Err("removed deletions"))]
     #[case::file_not_exact(rows(&[2], &[], Some(&[0, 1])), Some(vec![1]), Err("does not add exactly"))]
     #[case::both_deleted(rows(&[1], &[], Some(&[1])), Some(vec![1]), Err("also deleted the rows at offsets [1]"))]
