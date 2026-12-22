@@ -156,11 +156,11 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
     let mut backoff = SlotBackoff::default();
 
     while backoff.attempt() <= config.max_retries {
-        let mut executor_clone = executor.clone();
-        executor_clone.update_dataset(dataset_ref.clone());
+        let mut attempt_executor = executor.clone();
+        attempt_executor.update_dataset(dataset_ref.clone());
 
         let execute_stage = stages.start("execute");
-        let execute_fut = executor_clone.execute_impl();
+        let execute_fut = attempt_executor.execute_impl();
         let execute_fut =
             maybe_timeout(backoff.attempt(), start, config.retry_timeout, execute_fut);
         let data = execute_fut.await??;
@@ -176,7 +176,7 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
         }
 
         let commit_stage = stages.start("commit");
-        match executor.commit(dataset_ref.clone(), data).await {
+        match attempt_executor.commit(dataset_ref.clone(), data).await {
             Ok(result) => {
                 commit_stage.complete();
                 return Ok(result);
@@ -233,6 +233,64 @@ mod tests {
     #[case::nan(Some("NaN"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     fn test_parse_commit_retry_timeout(#[case] raw: Option<&str>, #[case] expected: Duration) {
         assert_eq!(parse_commit_retry_timeout(raw), expected);
+    }
+
+    #[derive(Clone)]
+    struct Snapshot(u64);
+
+    impl RetrySnapshot for Snapshot {
+        async fn checkout_latest(&mut self) -> Result<()> {
+            self.0 = 2;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct WriteAt {
+        snapshot: Arc<Snapshot>,
+    }
+
+    impl RetryExecutor<Snapshot> for WriteAt {
+        type Data = u64;
+        type Result = (u64, u64, u64);
+
+        async fn execute_impl(&self) -> Result<u64> {
+            Ok(self.snapshot.0)
+        }
+
+        async fn commit(&self, dataset: Arc<Snapshot>, prepared_at: u64) -> Result<Self::Result> {
+            if dataset.0 == 1 {
+                return Err(Error::retryable_commit_conflict_source(
+                    2,
+                    "another writer committed".into(),
+                ));
+            }
+            Ok((prepared_at, self.snapshot.0, dataset.0))
+        }
+
+        fn update_dataset(&mut self, dataset: Arc<Snapshot>) {
+            self.snapshot = dataset;
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::current(2)]
+    #[case::after_refresh(1)]
+    #[tokio::test]
+    async fn commit_uses_the_executor_that_prepared_the_attempt(#[case] read_version: u64) {
+        let original = Arc::new(Snapshot(read_version));
+        let write = WriteAt {
+            snapshot: original.clone(),
+        };
+        let config = RetryConfig {
+            max_retries: 1,
+            ..Default::default()
+        };
+        let versions = execute_with_retry(write, original.clone(), config)
+            .await
+            .unwrap();
+        assert_eq!(versions, (2, 2, 2));
+        assert_eq!(original.0, read_version);
     }
 
     #[rstest::rstest]
