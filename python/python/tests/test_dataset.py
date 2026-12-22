@@ -11446,6 +11446,23 @@ def test_dictionaries(tmp_path: Path):
     ]
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1"])
+def test_categorical_nulls_to_pandas(tmp_path: Path, data_storage_version: str):
+    values = ["a", "b", None, "a", "c", None]
+    df = pd.DataFrame({"c": pd.Categorical(values, categories=["a", "b", "c"])})
+    ds = lance.write_dataset(
+        df, tmp_path, data_storage_version=data_storage_version, max_rows_per_file=4
+    )
+
+    table = ds.to_table()
+    for chunk in table.column("c").chunks:
+        assert chunk.dictionary.null_count == 0
+    tm.assert_frame_equal(ds.to_pandas(), df)
+    taken = ds.take([1, 2, 4]).to_pandas()["c"]
+    assert taken.isna().tolist() == [False, True, False]
+    assert taken.astype(object).tolist()[::2] == ["b", "c"]
+
+
 @pytest.mark.slow
 def test_io_buffer_size(tmp_path: Path):
     # These cases regress deadlock issues that happen when the
