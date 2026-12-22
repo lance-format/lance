@@ -147,7 +147,7 @@ pub struct ShardWriterConfig {
     /// Interval for periodic stats logging.
     ///
     /// Stats (write throughput, backpressure events, memtable size) are logged
-    /// at this interval. Set to None to disable periodic stats logging.
+    /// at this interval. `None` or a zero interval disables periodic stats logging.
     ///
     /// Default: 60 seconds
     pub stats_log_interval: Option<Duration>,
