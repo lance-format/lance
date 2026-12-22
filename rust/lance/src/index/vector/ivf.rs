@@ -2694,9 +2694,12 @@ pub async fn write_ivf_pq_file_from_existing_index(
 }
 
 /// Merge one caller-defined group of source segments into a single segment.
+/// `coverage_withdrawn` says the caller withdrew unproven fragments from an
+/// input's coverage, whose rows the merge must then drop.
 pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
+    coverage_withdrawn: bool,
 ) -> Result<TableIndexMetadata> {
     // A lone distributed RQ shard still stores row-major codes. Pack it into a
     // new segment the commit can record, as a merge of several shards would.
@@ -2704,10 +2707,23 @@ pub(crate) async fn merge_segments(
         [segment] => is_row_major_rq_shard(dataset, segment).await?,
         _ => false,
     };
-    // The remapper drops rows by fragment, which only works when row ids are
-    // addresses; with stable row ids the merger's row-id filter does it instead.
-    if merge_lone_segment && !dataset.manifest.uses_stable_row_ids() {
-        return pack_row_major_rq_shard(dataset, segments.into_iter().next().unwrap()).await;
+    // The remapper reads the shard through the query opener, which translates
+    // addresses through fragment reuse, and writes row addresses; the merger
+    // keeps the shard's own identities. So pack with the remapper only on a
+    // table with neither fragment reuse nor stable row ids.
+    if merge_lone_segment
+        && !dataset.manifest.uses_stable_row_ids()
+        && dataset
+            .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+            .await?
+            .is_none()
+    {
+        let segment = segments.into_iter().next().unwrap();
+        let keep_fragments = segment
+            .fragment_bitmap
+            .clone()
+            .filter(|_| coverage_withdrawn);
+        return pack_row_major_rq_shard(dataset, segment, keep_fragments).await;
     }
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
@@ -2908,22 +2924,17 @@ async fn is_row_major_rq_shard(dataset: &Dataset, segment: &TableIndexMetadata) 
 }
 
 /// Packs a lone row-major RQ shard with the remapper that rewrites committed
-/// segments, so it gets their layout. Rows outside the shard's coverage, such
-/// as those of fragments withdrawn before the merge, are dropped.
+/// segments, so it gets their layout. Rows of fragments outside `keep_fragments`
+/// are dropped.
 async fn pack_row_major_rq_shard(
     dataset: &Dataset,
     segment: TableIndexMetadata,
+    keep_fragments: Option<RoaringBitmap>,
 ) -> Result<TableIndexMetadata> {
     let field_id = *segment
         .fields
         .first()
         .ok_or_else(|| Error::index(format!("Segment '{}' is missing field ids", segment.uuid)))?;
-    let coverage = segment.fragment_bitmap.clone().ok_or_else(|| {
-        Error::index(format!(
-            "Segment '{}' is missing fragment coverage",
-            segment.uuid
-        ))
-    })?;
     let column = dataset.schema().field_path(field_id)?;
     let index = dataset
         .open_vector_index_from_metadata(&column, &segment, &NoOpMetricsCollector)
@@ -2937,7 +2948,7 @@ async fn pack_row_major_rq_shard(
     )?
     .remap_with(
         RowAddrTranslator::sync(RowAddrRemap::empty()),
-        Some(&coverage),
+        keep_fragments.as_ref(),
     )
     .await?;
     Ok(TableIndexMetadata {

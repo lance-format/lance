@@ -3426,6 +3426,24 @@ async fn staged_rq_shards(
     groups: &[Vec<u32>],
     num_bits: u8,
 ) -> (Dataset, Vec<IndexMetadata>) {
+    staged_rq_shards_with(uri, groups, num_bits, RqTable::Plain).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RqTable {
+    Plain,
+    StableRowIds,
+    /// A deferred compaction first rewrites every fragment into fragment 5,
+    /// leaving a fragment reuse index behind; an append then adds fragment 6.
+    FragmentReuse,
+}
+
+async fn staged_rq_shards_with(
+    uri: &str,
+    groups: &[Vec<u32>],
+    num_bits: u8,
+    table: RqTable,
+) -> (Dataset, Vec<IndexMetadata>) {
     use lance_arrow::FixedSizeListArrayExt;
     use lance_index::vector::bq::builder::RabitQuantizer;
     use lance_index::vector::bq::{RQBuildParams, RQRotationType};
@@ -3434,7 +3452,37 @@ async fn staged_rq_shards(
 
     use crate::index::vector::VectorIndexParams;
 
-    let mut dataset = write_fragmented_vector_dataset(uri, RQ_TEST_DIM).await;
+    let mut dataset =
+        write_fragmented_vector_dataset_with(uri, RQ_TEST_DIM, table == RqTable::StableRowIds)
+            .await;
+    if table == RqTable::FragmentReuse {
+        // An index, so the deferred compaction writes a reuse record.
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // A shard over a subset of the fragments is built distributed.
+        append_vector_rows(dataset, 1).await;
+        dataset = Dataset::open(uri).await.unwrap();
+        assert_eq!(all_fragment_ids(&dataset), [5, 6]);
+    }
     let centroids = (0..RQ_TEST_DIM)
         .map(|value| value as f32)
         .chain((0..RQ_TEST_DIM).map(|value| value as f32 + 3000.0))
@@ -3713,4 +3761,213 @@ async fn test_a_merged_rq_build_commits_the_same_coverage() {
     let ids = nearest_ids(moved).await;
     assert_eq!(ids[0], 100000, "{ids:?}");
     assert!(!ids.contains(&0), "{ids:?}");
+}
+
+/// A lone RQ shard merged on its build snapshot gets the layout the remapper
+/// writes for committed segments: centroids and empty partitions in the root,
+/// codes in the auxiliary file with their own pages per partition, and
+/// partition byte statistics that read.
+#[tokio::test]
+async fn test_a_lone_rq_shard_merge_has_the_remapped_layout() {
+    use crate::index::IndexScanStatisticsOptions;
+    use crate::index::loading::DatasetIndexInternalExt;
+    use crate::index::vector::ivf::v2::IVFIndex;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::VectorIndex;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+
+    let test_dir = TempStrDir::default();
+    let (mut dataset, staged) = staged_rq_shards(&test_dir, &[vec![0, 1, 2]], 1).await;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged.clone()])
+        .await
+        .unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+
+    let index = latest
+        .open_vector_index_from_metadata("vector", &merged, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let index = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap();
+    assert!(index.ivf_model().centroids.is_some());
+    assert!(index.ivf_model().lengths.iter().all(|length| *length == 0));
+    let storage = index.storage();
+    assert!(storage.ivf().centroids.is_none());
+    let filled_partitions = storage.ivf().lengths.iter().filter(|l| **l > 0).count();
+    assert!(filled_partitions > 1);
+    let code_pages = storage.reader().metadata().column_infos[0].page_infos.len();
+    assert!(
+        code_pages >= filled_partitions,
+        "{code_pages} pages for {filled_partitions} partitions"
+    );
+
+    let stats = latest
+        .index_scan_statistics(
+            "vector_idx",
+            IndexScanStatisticsOptions::default()
+                .with_segment_stats(true)
+                .with_partition_bytes(true),
+        )
+        .await
+        .unwrap();
+    assert!(
+        stats.segments[0]
+            .ivf
+            .as_ref()
+            .unwrap()
+            .partition_bytes
+            .is_some()
+    );
+}
+
+/// Rows moved or deleted between the build and a later merge are withdrawn
+/// before the merge records its coverage, and are not served stale.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_a_lone_rq_shard_merged_after_changes_commits_the_same_coverage(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    use arrow_array::cast::AsArray;
+
+    let test_dir = TempStrDir::default();
+    let table = if stable_row_ids {
+        RqTable::StableRowIds
+    } else {
+        RqTable::Plain
+    };
+    let (built, staged) = staged_rq_shards_with(&test_dir, &[vec![0, 1, 2]], 1, table).await;
+    let moved = built
+        .scan()
+        .filter("id = 0")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()["vector"]
+        .as_fixed_size_list()
+        .value(0);
+    let mut writer = UpdateBuilder::new(Arc::new(Dataset::open(&test_dir).await.unwrap()))
+        .update_where("id = 0")
+        .unwrap()
+        .set("id", "100000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    // Fragment 2 holds ids 160..240.
+    Arc::make_mut(&mut writer)
+        .delete("id >= 160 AND id < 240")
+        .await
+        .unwrap();
+
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    assert!(read.manifest.version > built.manifest.version);
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    let (record, _) = read_staged_coverage_record(&read, &merged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot_version, read.manifest.version);
+    assert_eq!(
+        record.fragments.iter().copied().collect::<RoaringBitmap>(),
+        RoaringBitmap::from_iter([0, 1])
+    );
+    read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    let covered = latest.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(
+        &covered & latest.fragment_bitmap().as_ref(),
+        RoaringBitmap::from_iter([0, 1])
+    );
+    let batch = latest
+        .scan()
+        .nearest("vector", moved.as_ref(), 3)
+        .unwrap()
+        .nprobes(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids[0], 100000, "{ids:?}");
+    assert!(!ids.contains(&0), "{ids:?}");
+    assert_eq!(indexed_nearest_id(&latest, 5).await, 5);
+}
+
+/// The id nearest to row `id`'s vector found by the index alone.
+async fn indexed_nearest_id(dataset: &Dataset, id: i32) -> i32 {
+    use arrow_array::cast::AsArray;
+
+    let query = dataset
+        .scan()
+        .filter(&format!("id = {id}"))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()["vector"]
+        .as_fixed_size_list()
+        .value(0);
+    let batch = dataset
+        .scan()
+        .nearest("vector", query.as_ref(), 1)
+        .unwrap()
+        .nprobes(2)
+        .fast_search()
+        .try_into_batch()
+        .await
+        .unwrap();
+    batch["id"].as_primitive::<Int32Type>().value(0)
+}
+
+/// A lone shard on a table the remapper does not pack (stable row ids or a
+/// fragment reuse index) is packed by the merger instead: it merges into a
+/// new packed segment, commits with a record, and the index finds its rows.
+#[rstest::rstest]
+#[case::stable_row_ids(RqTable::StableRowIds)]
+#[case::fragment_reuse(RqTable::FragmentReuse)]
+#[tokio::test]
+async fn test_a_lone_rq_shard_merges_on_any_table(#[case] table: RqTable) {
+    let test_dir = TempStrDir::default();
+    let fragments = if table == RqTable::FragmentReuse {
+        vec![5]
+    } else {
+        vec![0, 1, 2]
+    };
+    let (mut dataset, staged) =
+        staged_rq_shards_with(&test_dir, std::slice::from_ref(&fragments), 1, table).await;
+    assert!(stores_row_major_rq_codes(&dataset, &staged[0]).await);
+    let shard = staged[0].uuid;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_ne!(merged.uuid, shard);
+    assert!(!stores_row_major_rq_codes(&dataset, &merged).await);
+    assert!(
+        read_staged_coverage_record(&dataset, &merged)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    let covered = latest.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, fragments.into_iter().collect::<RoaringBitmap>());
+    assert_eq!(indexed_nearest_id(&latest, 5).await, 5);
 }
