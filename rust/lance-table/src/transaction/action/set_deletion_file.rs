@@ -167,7 +167,7 @@ impl SetDeletionFile {
     /// see [`Overlap::Deletions`](super::Overlap::Deletions).
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         if let Some(fragment) = self.fragment.committed() {
-            footprint.add_deletions(fragment);
+            footprint.add_deletions(fragment, self.committed_file());
         }
     }
 }

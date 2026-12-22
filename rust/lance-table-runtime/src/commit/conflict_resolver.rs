@@ -15,6 +15,7 @@ use crate::io::deletion::read_table_deletion_file;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::format::DeletionFile;
 use lance_table::format::IndexMetadata;
 use lance_table::format::Manifest;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
@@ -119,6 +120,9 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// Deletion files committed since this transaction read that a later
+    /// commit replaced, on the fragments whose deletions it merges.
+    superseded_deletions: Vec<(u64, DeletionFile)>,
     /// A concurrent non-delete operation modified a fragment this delete also
     /// modifies. Overlapping rows then still conflict: that operation may have
     /// moved or changed the rows the delete predicate selected on, even when the

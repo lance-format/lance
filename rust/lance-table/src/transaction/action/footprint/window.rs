@@ -86,7 +86,7 @@ impl<'a> Window<'a> {
             }
             let mut modified = HashSet::with_capacity(total);
             for footprint in &self.committed {
-                modified.extend(footprint.did.modified_deletions.iter().copied());
+                modified.extend(footprint.did.modified_deletions.keys().copied());
             }
             modified
         })
@@ -112,8 +112,22 @@ impl<'a> Window<'a> {
         };
         let since = self.fragment(self.since, *id)?;
         let latest = self.fragment(self.latest, *id)?;
-        (since.deletion_file != latest.deletion_file && adds_deletions(since, latest))
-            .then_some(Overlap::Deletions { fragment: *id })
+        if since.deletion_file == latest.deletion_file || !adds_deletions(since, latest) {
+            return None;
+        }
+        let mut superseded: Vec<DeletionFile> = Vec::new();
+        for footprint in &self.committed {
+            let Some(file) = footprint.did.modified_deletions.get(id) else {
+                continue;
+            };
+            if *file != latest.deletion_file {
+                superseded.push(file.clone()?);
+            }
+        }
+        Some(Overlap::Deletions {
+            fragment: *id,
+            superseded,
+        })
     }
 
     /// Whether `part` differs between the `since` and the latest manifest.
@@ -369,7 +383,7 @@ impl Footprint {
                 }
             }
         }
-        overlaps.sort_unstable();
+        overlaps.sort_unstable_by_key(|Overlap::Deletions { fragment, .. }| *fragment);
 
         // The cause is given only for the steps it explains; the other
         // conflicting steps are counted.

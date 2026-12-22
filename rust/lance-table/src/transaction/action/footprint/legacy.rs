@@ -231,7 +231,9 @@ impl Footprint {
 
     fn record_deletion_change(&mut self, before: Option<&Fragment>, fragment: &Fragment) {
         if before.is_none_or(|before| before.deletion_file != fragment.deletion_file) {
-            self.did.modified_deletions.insert(fragment.id);
+            self.did
+                .modified_deletions
+                .insert(fragment.id, fragment.deletion_file.clone());
         }
     }
 

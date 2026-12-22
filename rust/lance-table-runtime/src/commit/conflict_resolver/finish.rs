@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
+use crate::io::deletion::{deletion_mask_shrank, inline_deletions_max_bytes, revives_rows};
 use lance_table::transaction::action::SettledDeletions;
 
 impl<'a> TransactionRebase<'a> {
@@ -86,6 +86,7 @@ impl<'a> TransactionRebase<'a> {
 
     async fn finish_delete_update(mut self, dataset: &Table) -> Result<(Transaction, Option<u64>)> {
         self.check_row_history(dataset).await?;
+        self.check_superseded_deletions(dataset).await?;
         if let Operation::Delete {
             updated_fragments, ..
         } = &mut self.transaction.operation
@@ -352,6 +353,7 @@ impl<'a> TransactionRebase<'a> {
     /// `finish_data_overlay` settle them for a named operation.
     async fn finish_action_set(mut self, dataset: &Table) -> Result<Transaction> {
         self.repair_index_coverage();
+        self.check_superseded_deletions(dataset).await?;
         let mut flagged: Vec<u64> = self
             .initial_fragments
             .iter()
@@ -367,6 +369,33 @@ impl<'a> TransactionRebase<'a> {
             self.settle_rows(dataset, rows).await?;
         }
         Ok(self.transaction)
+    }
+
+    /// Conflict if a deletion committed since this transaction read was undone
+    /// again. The latest deletions then no longer show every row that was
+    /// deleted or moved in between, so comparing this transaction's rows with
+    /// them would miss a conflict.
+    async fn check_superseded_deletions(&self, dataset: &Table) -> Result<()> {
+        futures::stream::iter(self.superseded_deletions.iter().map(Ok))
+            .try_for_each_concurrent(
+                dataset.state.object_store.io_parallelism(),
+                |(fragment_id, superseded)| async move {
+                    let latest = dataset
+                        .manifest
+                        .fragment_by_id(*fragment_id)
+                        .and_then(|fragment| fragment.deletion_file.as_ref());
+                    let read = |file| read_table_deletion_file(dataset, *fragment_id, file);
+                    if deletion_mask_shrank(Some(superseded), latest, read, read).await? {
+                        return Err(self.preempted_on(
+                            dataset,
+                            *fragment_id,
+                            "a concurrent transaction removed deletions made since it read".into(),
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .await
     }
 
     fn preempted_on(&self, dataset: &Table, fragment_id: u64, reason: String) -> Error {

@@ -552,7 +552,10 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 }
 
 fn deletions_merge(fragment: u64) -> Outcome {
-    Outcome::Rebases(vec![Overlap::Deletions { fragment }])
+    Outcome::Rebases(vec![Overlap::Deletions {
+        fragment,
+        superseded: vec![],
+    }])
 }
 
 /// Each pair in both orders: `ours` landing after `theirs`, then `theirs`
@@ -2885,7 +2888,7 @@ fn test_aba_deletion_cycle_conflicts() {
     };
     assert_eq!(
         v2_conflict.cause,
-        ConflictCause::Changed(Part::Deletions(0))
+        ConflictCause::Changed(Part::MergedDeletions(0))
     );
 
     let Verdict::Conflict(v1_aba_conflict) =
@@ -2895,7 +2898,7 @@ fn test_aba_deletion_cycle_conflicts() {
     };
     assert_eq!(
         v1_aba_conflict.cause,
-        ConflictCause::Changed(Part::Deletions(0))
+        ConflictCause::Changed(Part::MergedDeletions(0))
     );
 
     let update_frag0 = |_: &Manifest| legacy_update(vec![restated_with_deletions()], vec![]);
@@ -2906,7 +2909,7 @@ fn test_aba_deletion_cycle_conflicts() {
     };
     assert_eq!(
         update_aba_conflict.cause,
-        ConflictCause::Changed(Part::Deletions(0))
+        ConflictCause::Changed(Part::MergedDeletions(0))
     );
 
     let v1_pending = Operation::Update {
@@ -2928,7 +2931,7 @@ fn test_aba_deletion_cycle_conflicts() {
     };
     assert_eq!(
         v1_conflict.cause,
-        ConflictCause::Changed(Part::Deletions(0))
+        ConflictCause::Changed(Part::MergedDeletions(0))
     );
 
     // Column-only rewrites still commute with deletion changes on the same fragment.
@@ -2981,13 +2984,41 @@ fn test_merge_aba_deletion_cycle_conflicts() {
     ) else {
         panic!("expected conflict on Merge ABA deletion cycle");
     };
-    assert_eq!(conflict.cause, ConflictCause::Changed(Part::Deletions(0)));
+    assert_eq!(
+        conflict.cause,
+        ConflictCause::Changed(Part::MergedDeletions(0))
+    );
 
     // A Merge that leaves deletion_file unchanged still commutes with SetDeletionFile.
     assert!(matches!(
         verdict_over(&read, &delete_rows(0), &[|at| merge_frag0(at, None)]),
         Verdict::Compatible(_)
     ));
+}
+
+/// A deletion file replaced within the window is handed to the caller, which
+/// can tell whether the replacement dropped any of its deletions.
+#[test]
+fn test_merged_deletions_name_the_files_superseded_in_the_window() {
+    let read = table();
+    let first = deletion_file(1);
+    let Verdict::Compatible(rebase) = verdict_over(
+        &read,
+        &delete_rows(0),
+        &[
+            |at| v1_delete_frag0(at, Some(deletion_file(1))),
+            |at| v1_delete_frag0(at, Some(deletion_file(2))),
+        ],
+    ) else {
+        panic!("deletions that only grow can merge");
+    };
+    assert_eq!(
+        rebase.overlaps,
+        vec![Overlap::Deletions {
+            fragment: 0,
+            superseded: vec![first],
+        }]
+    );
 }
 
 mod completeness;

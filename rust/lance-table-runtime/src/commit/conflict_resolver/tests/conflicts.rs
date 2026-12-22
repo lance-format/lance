@@ -476,6 +476,7 @@ fn test_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -726,6 +727,7 @@ fn test_data_overlay_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -796,6 +798,7 @@ fn test_rewrite_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -949,6 +952,7 @@ fn test_update_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1180,6 +1184,7 @@ fn test_delete_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1408,6 +1413,7 @@ fn test_delete_only_update_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1488,6 +1494,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1514,6 +1521,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1608,6 +1616,7 @@ fn test_non_null_claim_barrier() {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: Default::default(),
                 };
@@ -1670,6 +1679,7 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1969,6 +1979,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2074,6 +2085,7 @@ impl CoveringConflictSite {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2262,6 +2274,7 @@ fn test_update_config_conflicts_with_restore(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2755,6 +2768,7 @@ async fn test_conflicts_data_replacement() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };

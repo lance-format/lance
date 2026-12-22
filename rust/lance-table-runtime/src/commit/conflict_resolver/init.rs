@@ -104,6 +104,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 })
@@ -154,6 +155,7 @@ impl<'a> TransactionRebase<'a> {
                         read_schema: None,
                         reuse: Default::default(),
                         staged_replay: false,
+                        superseded_deletions: Vec::new(),
                         delete_row_overlap_requires_retry: false,
                         coverage_repair: CoverageRepair::default(),
                     });
@@ -178,6 +180,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 };
@@ -224,6 +227,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse,
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 })
@@ -250,6 +254,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 })
@@ -276,6 +281,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 })
@@ -301,6 +307,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: CoverageRepair::default(),
                 })

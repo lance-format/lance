@@ -69,6 +69,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -101,6 +102,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -160,6 +162,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -230,6 +233,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -303,6 +307,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -358,6 +363,7 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -415,6 +421,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -503,6 +510,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -606,6 +614,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -698,6 +707,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -771,6 +781,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1059,6 +1070,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2072,6 +2084,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2123,6 +2136,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2175,6 +2189,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2227,6 +2242,7 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2289,6 +2305,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2326,6 +2343,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2384,6 +2402,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -2521,6 +2540,7 @@ fn test_create_index_removal_vs_rewrite(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };

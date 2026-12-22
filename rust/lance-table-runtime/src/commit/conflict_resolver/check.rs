@@ -284,6 +284,13 @@ impl<'a> TransactionRebase<'a> {
         }
         for overlap in overlaps {
             self.flag_rows_to_check(overlap, since);
+            // An action set may have moved the rows it deleted, so a delete of
+            // the same rows has to look at them again.
+            let Overlap::Deletions { fragment, .. } = overlap;
+            self.delete_row_overlap_requires_retry |= committed.iter().any(|(_, transaction)| {
+                matches!(&transaction.operation, Operation::CompositeOperation(composite_operation)
+                    if composite_operation.deletion_file_on(*fragment).is_some())
+            });
         }
         // `finish` settles flagged fragments row by row: `finish_action_set`
         // for an action set, `finish_delete_update` for a Delete or Update.
@@ -312,7 +319,13 @@ impl<'a> TransactionRebase<'a> {
     /// Flag a fragment whose deletions `overlap` merges for `finish` to check
     /// row by row, as the legacy checks flag one through `initial_fragments`.
     fn flag_rows_to_check(&mut self, overlap: &Overlap, since: &Manifest) {
-        let Overlap::Deletions { fragment } = *overlap;
+        let Overlap::Deletions {
+            fragment,
+            superseded,
+        } = overlap;
+        let fragment = *fragment;
+        self.superseded_deletions
+            .extend(superseded.iter().map(|file| (fragment, file.clone())));
         if let Some((_, flagged)) = self.initial_fragments.get_mut(&fragment) {
             *flagged = true;
             return;
