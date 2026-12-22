@@ -631,7 +631,8 @@ async fn test_combined_scorer_stale_overlay_reads_honor_the_cap() {
     assert_eq!(stats, serial_stats);
     // Each column has 2 segments of 2 partitions of 8 rows, and row 0 of each
     // of the 4 partitions is stale.
-    assert_eq!(stats.0, 2 * 2 * 8 - 2 * 2);
+    let (doc_count, _, _) = stats;
+    assert_eq!(doc_count, 2 * 2 * 8 - 2 * 2);
 }
 
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
