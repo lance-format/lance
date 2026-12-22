@@ -1841,7 +1841,6 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::scanner::minhash::UncoveredRowIdentity;
 
     use std::collections::BTreeSet;
 
@@ -1859,7 +1858,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
@@ -2967,7 +2966,7 @@ mod tests {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
-                UncoveredRowIdentity::RowAddr,
+                MaskDomain::RowAddress,
             )
             .await
             .unwrap();

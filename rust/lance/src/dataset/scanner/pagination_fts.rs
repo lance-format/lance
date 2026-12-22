@@ -51,11 +51,11 @@ use crate::io::exec::fts::search_after::{
 };
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
+use lance_select::MaskDomain;
 
 use super::Scanner;
 use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
-use super::minhash::UncoveredRowIdentity;
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
 use crate::index::visibility::IndexVisibility;
@@ -417,11 +417,7 @@ impl Scanner {
             .fragments_covered_by_fts_query(&resolved_fts.query)
             .await?;
         let prefilter_source = base_scanner
-            .prefilter_source(
-                filter_plan,
-                covered_fragments,
-                UncoveredRowIdentity::RowAddr,
-            )
+            .prefilter_source(filter_plan, covered_fragments, MaskDomain::RowAddress)
             .await?;
 
         // Fully indexed (or `fast_search` ignoring unindexed fragments): run the
@@ -515,7 +511,7 @@ impl Scanner {
                 .prefilter_source(
                     filter_plan,
                     unindexed_fragments.iter().map(|f| f.id as u32).collect(),
-                    UncoveredRowIdentity::RowAddr,
+                    MaskDomain::RowAddress,
                 )
                 .await?;
             base_scanner

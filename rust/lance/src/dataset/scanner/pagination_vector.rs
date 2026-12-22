@@ -69,7 +69,6 @@ use crate::io::exec::{
 
 use super::Scanner;
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
-use super::minhash::UncoveredRowIdentity;
 use super::pagination::{
     CursorState, MAX_VECTOR_EXHAUSTED_BITSET_BYTES, PageRequest, PageTokenV1, PaginationError,
     VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA, VECTOR_FRONTIER_POLICY_VERSION,
@@ -1761,7 +1760,7 @@ impl Scanner {
                 .prefilter_source(
                     &filter_plan.expr_filter_plan,
                     all_indexed_frags,
-                    UncoveredRowIdentity::RowId,
+                    MaskDomain::RowId,
                 )
                 .await?;
             // Every accepted segment is in the row-id domain.

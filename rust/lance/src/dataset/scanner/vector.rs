@@ -44,7 +44,7 @@ use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
 use lance_index::vector::{DIST_COL, Query};
 use lance_linalg::distance::MetricType;
-use lance_select::RowAddrMask;
+use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -73,7 +73,6 @@ use crate::io::exec::{
 use crate::session::index_caches::QuantizedRefinementOptions;
 use crate::{Error, Result};
 
-use super::minhash::UncoveredRowIdentity;
 use super::source::ScanOptions;
 use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
 
@@ -1756,12 +1755,12 @@ impl Scanner {
         }
         // The search consults the prefilter against the identifiers its
         // segments store.
-        let identity = if vector_segments_are_address_domain(indices.iter())? {
-            UncoveredRowIdentity::RowAddr
+        let domain = if vector_segments_are_address_domain(indices.iter())? {
+            MaskDomain::RowAddress
         } else {
-            UncoveredRowIdentity::RowId
+            MaskDomain::RowId
         };
-        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), identity)
+        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), domain)
             .await
     }
 
@@ -1965,13 +1964,15 @@ impl Scanner {
     /// for the search.  A prefilter is calculated by doing a filtered read of a row identity
     /// column.
     ///
-    /// `identity` is the column the consuming index identifies its rows by. A source that
-    /// has to scan projects that column, so the mask reaches the index without a translation.
+    /// `domain` is the domain the consuming index identifies its rows in. A source that has
+    /// to scan projects the matching identity column, so the mask reaches the index without
+    /// a translation. Where `_rowid` and `_rowaddr` hold the same values (no stable row ids,
+    /// or legacy storage) the scan projects `_rowid` and its mask is tagged `RowId`.
     pub(super) async fn prefilter_source(
         &self,
         filter_plan: &ExprFilterPlan,
         required_frags: RoaringBitmap,
-        identity: UncoveredRowIdentity,
+        domain: MaskDomain,
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
@@ -2017,8 +2018,8 @@ impl Scanner {
         // same values, so `_rowaddr` saves nothing, and `_rowid` is the column
         // executors that predate address-domain prefilters can load.
         let scan_row_addrs = !is_legacy && self.dataset.manifest.uses_stable_row_ids();
-        let identity_projection = match identity {
-            UncoveredRowIdentity::RowAddr if scan_row_addrs => {
+        let identity_projection = match domain {
+            MaskDomain::RowAddress if scan_row_addrs => {
                 self.dataset.empty_projection().with_row_addr()
             }
             _ => self.dataset.empty_projection().with_row_id(),
@@ -2229,7 +2230,7 @@ mod tests {
             .prefilter_source(
                 &filter,
                 fragments.iter().map(|f| f.id as u32).collect(),
-                UncoveredRowIdentity::RowId,
+                MaskDomain::RowId,
             )
             .await
             .unwrap();

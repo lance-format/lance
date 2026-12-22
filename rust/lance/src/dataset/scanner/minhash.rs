@@ -23,6 +23,7 @@ use lance_core::datatypes::OnMissing;
 use lance_index::IndexCriteria;
 use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
+use lance_select::MaskDomain;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -159,7 +160,7 @@ impl Scanner {
                 .prefilter_source(
                     filter_plan,
                     self.get_indexed_frags(&segments),
-                    UncoveredRowIdentity::RowId,
+                    MaskDomain::RowId,
                 )
                 .await?;
             let segments = self.prune_minhash_segments(segments).await;
