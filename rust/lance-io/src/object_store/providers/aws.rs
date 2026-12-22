@@ -39,6 +39,7 @@ use object_store::{
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
+use crate::object_store::storage_options::find_option;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -1007,7 +1008,16 @@ impl StorageOptions {
     /// assert_eq!(options.as_s3_options()[&AmazonS3ConfigKey::Region], "eu-west-1");
     /// ```
     pub fn as_s3_options(&self) -> HashMap<AmazonS3ConfigKey, String> {
-        self.as_cloud_options()
+        let mut options: HashMap<AmazonS3ConfigKey, String> = self.as_cloud_options();
+        // `object_store` does not know `aws_security_token`, but the dynamic
+        // credential reader accepts it as the session token, and a base-scoped
+        // `aws_security_token` replaces a shared `aws_session_token`.
+        if !options.contains_key(&AmazonS3ConfigKey::Token)
+            && let Some(token) = find_option(&self.0, &["aws_security_token"])
+        {
+            options.insert(AmazonS3ConfigKey::Token, token.clone());
+        }
+        options
     }
 
     /// Parse the `aws_provider_scheme` storage option, if set.
@@ -1062,6 +1072,57 @@ mod tests {
 
     use super::*;
     use crate::object_store::test_utils::RecordingConnector;
+
+    /// A base-scoped `aws_security_token` replaces the shared
+    /// `aws_session_token`, so the static S3 store must send it as the
+    /// session token.
+    #[rstest::rstest]
+    #[case::security_token("aws_security_token")]
+    #[case::session_token("aws_session_token")]
+    #[tokio::test]
+    async fn test_scoped_security_token_is_sent_by_static_s3_store(#[case] scoped_key: &str) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("payload"))
+            .mount(&server)
+            .await;
+        let parent = StorageOptionsAccessor::with_static_options(HashMap::from([
+            ("aws_endpoint".into(), server.uri()),
+            ("aws_region".into(), "us-east-1".into()),
+            ("aws_allow_http".into(), "true".into()),
+            ("aws_access_key_id".into(), "ASIA_SYNTHETIC".into()),
+            ("aws_secret_access_key".into(), "synthetic-secret".into()),
+            ("aws_session_token".into(), "synthetic-shared-token".into()),
+            (
+                format!("base_1.{scoped_key}"),
+                "synthetic-scoped-token".into(),
+            ),
+        ]));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(parent).scoped_to_base(Some(1))),
+            ..Default::default()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://bucket/payload.bin",
+            &params,
+        )
+        .await
+        .unwrap();
+
+        store.read_one_all(&path).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-amz-security-token")
+                    .map(|value| value.to_str().unwrap()),
+                Some("synthetic-scoped-token")
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case::stale(412, "PreconditionFailed", true)]
