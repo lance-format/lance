@@ -3796,8 +3796,8 @@ mod tests {
     async fn test_srid_fri_merge_after_local_zonemap_optimize(#[case] index_type: IndexType) {
         let dir = TempStrDir::default();
         let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
-        // A zone holds more rows than a written fragment and fewer than the
-        // fragment compaction makes of two.
+        // A zone is larger than a written fragment but smaller than the
+        // compacted pair.
         let zone_rows = SRID_FRAGMENT_ROWS + 3;
         let params = match index_type {
             IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
@@ -3899,10 +3899,6 @@ mod tests {
     /// fragment to have rows between its first and last.
     const SRID_FRAGMENT_ROWS: usize = 5;
 
-    /// The value a rewrite gives a row: no row of a [`write_srid_dataset`]
-    /// table holds it otherwise.
-    const REWRITTEN_VALUE: i32 = 555;
-
     /// The id, and original value, of the row at `offset` in `fragment` of a
     /// [`write_srid_dataset`] table.
     fn srid_id(fragment: u64, offset: u64) -> i32 {
@@ -3974,7 +3970,6 @@ mod tests {
         let mut base = write_srid_dataset(dir.as_str(), 2).await;
         let rewritten_id = srid_id(1, 3);
         let original = format!("value = {rewritten_id}");
-        let updated = format!("value = {REWRITTEN_VALUE}");
         base.create_index(
             &["id"],
             IndexType::BTree,
@@ -3986,14 +3981,7 @@ mod tests {
         .unwrap();
         let first = staged_value_index(&mut base, index_type, vec![0]).await;
         let mut current = if rewrite {
-            rewrite_values(
-                base.clone(),
-                dir.as_str(),
-                1,
-                &[3],
-                &[Some(REWRITTEN_VALUE)],
-            )
-            .await
+            rewrite_values(base.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
         } else {
             base.clone()
         };
@@ -4048,7 +4036,7 @@ mod tests {
         if restore {
             if let Ok(published) = &result {
                 assert_srid_index_ids(published, index_type, &original, &[rewritten_id]).await;
-                assert_srid_index_ids(published, index_type, &updated, &[]).await;
+                assert_srid_index_ids(published, index_type, "value = 555", &[]).await;
             }
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
@@ -4062,7 +4050,7 @@ mod tests {
             assert_eq!(latest.version_id(), current.version_id());
             assert!(segments(&latest, SCALAR_INDEX).await.is_empty());
             assert_eq!(ids_where(&current, &original).await, vec![rewritten_id]);
-            assert!(ids_where(&current, &updated).await.is_empty());
+            assert!(ids_where(&current, "value = 555").await.is_empty());
             return;
         }
         let published = result.unwrap();
@@ -4091,7 +4079,7 @@ mod tests {
             let (original_ids, updated_ids): (&[i32], &[i32]) =
                 if rewrite { (&[], &ids) } else { (&ids, &[]) };
             assert_srid_index_ids(&published, index_type, &original, original_ids).await;
-            assert_srid_index_ids(&published, index_type, &updated, updated_ids).await;
+            assert_srid_index_ids(&published, index_type, "value = 555", updated_ids).await;
         }
     }
 
@@ -4222,13 +4210,10 @@ mod tests {
             ids
         }
 
-        /// Indexed and unindexed scans agree with the values written. Besides
-        /// the null tests, the filters are those whose answer depends on where
-        /// a row lives: the first and last row of each written fragment, which
-        /// bound every index segment, the fragments the detached lineage
-        /// deletes or rewrites, and the two this test compacts; the row the
-        /// detached lineage rewrites; a null row; and the rewritten value,
-        /// which no row of the attached lineage holds.
+        /// Indexed and unindexed scans agree with the values written. Equality
+        /// filters cover only rows whose answer depends on which fragment, and
+        /// so which index segment, holds them: each fragment's first and last
+        /// row, the rewritten row, and a null row.
         async fn assert_full_scan_parity(dataset: &Dataset) {
             let num_rows = 4 * SRID_FRAGMENT_ROWS as i32;
             let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
@@ -4240,7 +4225,7 @@ mod tests {
             let mut filters = vec![
                 ("value IS NULL".to_string(), nulls.clone()),
                 ("value IS NOT NULL".to_string(), non_nulls),
-                (format!("value = {REWRITTEN_VALUE}"), vec![]),
+                ("value = 555".to_string(), vec![]),
             ];
             filters.extend(rows.map(|id| {
                 let expected = if value_is_null(id) { vec![] } else { vec![id] };
@@ -4292,8 +4277,7 @@ mod tests {
         } else {
             attached.clone()
         };
-        let rewrite =
-            rewrite_values_operation(&base_for_detached, 1, &[3], &[Some(REWRITTEN_VALUE)]).await;
+        let rewrite = rewrite_values_operation(&base_for_detached, 1, &[3], &[Some(555)]).await;
         let mut detached = CommitBuilder::new(Arc::new(base_for_detached.clone()))
             .with_detached(true)
             .execute(Transaction::new(
@@ -4481,8 +4465,7 @@ mod tests {
         let rewritten_id = srid_id(1, 3);
         let original = format!("value = {rewritten_id}");
         assert_srid_index_ids(&v0_published, IndexType::BTree, &original, &[rewritten_id]).await;
-        let updated = format!("value = {REWRITTEN_VALUE}");
-        assert_srid_index_ids(&v0_published, IndexType::BTree, &updated, &[]).await;
+        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
         assert_full_scan_parity(&v0_published).await;
     }
 
@@ -4516,22 +4499,14 @@ mod tests {
             .unwrap();
         let first = staged_value_index(&mut restored, index_type, vec![0]).await;
         let mut updated = if detached {
-            let rewrite =
-                rewrite_values_operation(&restored, 1, &[3], &[Some(REWRITTEN_VALUE)]).await;
+            let rewrite = rewrite_values_operation(&restored, 1, &[3], &[Some(555)]).await;
             CommitBuilder::new(Arc::new(restored.clone()))
                 .with_detached(true)
                 .execute(Transaction::new(restored.version_id(), rewrite, None))
                 .await
                 .unwrap()
         } else {
-            rewrite_values(
-                restored.clone(),
-                dir.as_str(),
-                1,
-                &[3],
-                &[Some(REWRITTEN_VALUE)],
-            )
-            .await
+            rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
         };
         let second = staged_value_index(&mut updated, index_type, vec![1]).await;
         let stale = updated
@@ -4560,7 +4535,7 @@ mod tests {
         .unwrap();
         let SearchResult::Exact(matches) = index
             .search(
-                &SargableQuery::Equals(ScalarValue::Int32(Some(REWRITTEN_VALUE))),
+                &SargableQuery::Equals(ScalarValue::Int32(Some(555))),
                 &NoOpMetricsCollector,
             )
             .await
@@ -4635,7 +4610,7 @@ mod tests {
         let moved_id = srid_id(2, 3);
         for (filter, expected) in [
             (format!("value = {rewritten_id}"), vec![rewritten_id]),
-            (format!("value = {REWRITTEN_VALUE}"), vec![]),
+            ("value = 555".to_string(), vec![]),
             (format!("value = {moved_id}"), vec![moved_id]),
         ] {
             assert_srid_index_ids(&published, index_type, &filter, &expected).await;

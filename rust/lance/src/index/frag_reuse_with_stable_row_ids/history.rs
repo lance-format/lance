@@ -383,11 +383,9 @@ pub mod tests {
     /// in the same commit changes none of this. A republished history that
     /// records the same moves is the same history.
     ///
-    /// Which change is refused, and how, is decided without IO and tested for
-    /// every change in `lance_table_runtime::frag_reuse::history`. These cases
-    /// cover the commit path: each storage, detached or not, with and without a
-    /// dropped index, for the publication that succeeds and for one refusal of
-    /// each kind.
+    /// The refusal decisions are unit tested for every change in
+    /// `lance_table_runtime::frag_reuse::history`; these cases cover the commit
+    /// path.
     #[rstest]
     #[case::republished_inline(Change::Republished, Storage::Inline, false, false)]
     #[case::republished_inline_drops_an_index(Change::Republished, Storage::Inline, false, true)]

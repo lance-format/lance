@@ -6158,10 +6158,9 @@ mod tests {
         }
     }
 
-    /// Which appended values rebuild a fallback target is decided, for every
-    /// kind of null training and new value, by `test_json_needs_type_rebuild`
-    /// in lance-index. These cases run the optimize path end to end, each
-    /// target across incremental and retraining optimization, with and without
+    /// `test_json_needs_type_rebuild` in lance-index covers which appended
+    /// values rebuild a fallback target. These cases run the optimize path end
+    /// to end: each target, incremental and retraining, with and without
     /// stable row ids.
     #[rstest]
     #[case::empty(&[], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), false, false)]
@@ -6516,7 +6515,7 @@ mod tests {
     }
 
     /// Each kind of null runs once per target here; `test_json_needs_type_rebuild`
-    /// in lance-index decides the rebuild for every kind against every value type.
+    /// in lance-index covers every kind against every value type.
     #[rstest]
     #[case::int64_missing(
         r#"{"x":8}"#,
