@@ -1446,6 +1446,7 @@ impl Scanner {
             .prefilter_source(
                 filter_plan,
                 self.fragments_covered_by_fts_query(raw_query).await?,
+                MaskDomain::RowAddress,
             )
             .await?;
         // Choose corpus-aware scoring only for a resolved root Match or Phrase. Recursive
@@ -2276,6 +2277,7 @@ impl Scanner {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                MaskDomain::RowAddress,
             )
             .await?;
         let (indexed_plan, shared_scorer) = match segments {
@@ -2387,6 +2389,7 @@ impl Scanner {
                             .prefilter_source(
                                 filter_plan,
                                 all_unindexed.iter().map(|f| f.id as u32).collect(),
+                                MaskDomain::RowAddress,
                             )
                             .await?;
                         (all_unindexed, FlatMatchFilter::AtEmission(candidate_filter))
@@ -2439,6 +2442,7 @@ impl Scanner {
                                 .prefilter_source(
                                     filter_plan,
                                     all_frags.iter().map(|f| f.id as u32).collect(),
+                                    MaskDomain::RowAddress,
                                 )
                                 .await?;
                             (all_frags, FlatMatchFilter::AtEmission(candidate_filter))
@@ -2513,6 +2517,7 @@ impl Scanner {
                                     .iter()
                                     .map(|f| f.id as u32)
                                     .collect(),
+                                MaskDomain::RowAddress,
                             )
                             .await?;
                         FlatMatchFilter::AtEmission(candidate_filter)
@@ -2551,6 +2556,7 @@ impl Scanner {
                         .prefilter_source(
                             filter_plan,
                             all_frags.iter().map(|f| f.id as u32).collect(),
+                            MaskDomain::RowAddress,
                         )
                         .await?;
                     (all_frags, FlatMatchFilter::AtEmission(candidate_filter))
@@ -3057,7 +3063,11 @@ impl Scanner {
         // (`build_prefilter_restricted_to_fragments`), never widened. Reusing it would
         // drop every match an unindexed fragment holds.
         let emit_prefilter = self
-            .prefilter_source(filter_plan, scanned_fragments.clone())
+            .prefilter_source(
+                filter_plan,
+                scanned_fragments.clone(),
+                MaskDomain::RowAddress,
+            )
             .await?;
         // Only a plan with both children needs the two to agree on a corpus, and a
         // whole-corpus scan leaves no fragment for an indexed child.

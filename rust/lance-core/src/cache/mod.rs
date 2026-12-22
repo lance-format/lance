@@ -1196,6 +1196,45 @@ impl LanceCache {
     {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
+        let entry = self.read_entry(cache_key).await;
+        self.lookup_result(entry, by_type, K::stable_type_id(), true)
+    }
+
+    /// Return a cached value without recording a miss for an absent key.
+    ///
+    /// Check here before reserving resources for a load. This reads the entry
+    /// even when the backend provides no residency hints. On absence, a later
+    /// [`Self::get_or_insert_with_key`] records the outcome of its own lookup.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::Result;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # use lance_core::deepsize::DeepSizeOf;
+    /// # async fn get<K>(cache: &LanceCache, key: K, value: K::ValueType) -> Result<Arc<K::ValueType>>
+    /// # where
+    /// #     K: CacheKey,
+    /// #     K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    /// # {
+    /// if let Some(entry) = cache.get_if_present_with_key(&key).await {
+    ///     return Ok(entry);
+    /// }
+    /// // Reserve memory for the load here.
+    /// cache.get_or_insert_with_key(key, || async { Ok(value) }).await
+    /// # }
+    /// ```
+    pub async fn get_if_present_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let entry = self.read_entry(cache_key).await?;
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+    }
+
+    async fn read_entry<K: CacheKey>(&self, cache_key: &K) -> Option<CacheEntry> {
         let key = self.sized_key(cache_key);
         let codec = cache_key.codec_for_key();
         let context = CacheOperationContext::new(K::stable_type_id(), self.origin);
@@ -1209,7 +1248,7 @@ impl LanceCache {
             }
         };
         self.record_prewarm_hit(key, entry.is_some());
-        self.lookup_result(entry, by_type, K::stable_type_id(), true)
+        entry
     }
 
     fn lookup_result<T: Send + Sync + 'static>(
@@ -1637,6 +1676,43 @@ impl LanceCache {
                 None
             }
         }
+    }
+
+    /// Remove a single entry from the cache by its exact logical key.
+    ///
+    /// The physical key is rebuilt exactly as it was for the original
+    /// [`insert_with_key`](Self::insert_with_key) or read call, so this never
+    /// matches by prefix and never touches unrelated entries. Use it when a
+    /// specific logical entry is known to have become stale — for example,
+    /// dataset cleanup invalidating the manifest entry of a version whose
+    /// files it just deleted.
+    ///
+    /// Removal is only as supported as the backend allows: a backend leaving
+    /// [`CacheBackend::invalidate`]
+    /// defaulted keeps its entries until capacity-based eviction retires them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # struct ManifestKey(u64);
+    /// # impl CacheKey for ManifestKey {
+    /// #     type ValueType = Vec<i32>;
+    /// #     fn key(&self) -> Cow<'_, str> { format!("manifest/{}", self.0).into() }
+    /// #     fn type_name() -> &'static str { "Manifest" }
+    /// # }
+    /// # async fn example() {
+    /// let cache = LanceCache::with_capacity(1024);
+    /// cache.insert_with_key(&ManifestKey(5), Arc::new(vec![1])).await;
+    /// cache.invalidate_with_key(&ManifestKey(5)).await;
+    /// assert!(cache.get_with_key(&ManifestKey(5)).await.is_none());
+    /// # }
+    /// ```
+    pub async fn invalidate_with_key<K: CacheKey>(&self, cache_key: &K) {
+        let key = self.sized_key(cache_key);
+        self.state.backend.invalidate(&key).await;
     }
 
     fn sized_key<K: CacheKey>(&self, cache_key: &K) -> InternalCacheKey {
@@ -2440,6 +2516,10 @@ mod tests {
             Ok((entry, false))
         }
 
+        async fn invalidate(&self, key: &InternalCacheKey) {
+            self.entries.lock().await.remove(key);
+        }
+
         async fn clear(&self) {
             self.entries.lock().await.clear();
         }
@@ -2488,6 +2568,8 @@ mod tests {
         ) -> Result<(CacheEntry, bool)> {
             Ok((Arc::new(String::from("wrong type")), true))
         }
+
+        async fn invalidate(&self, _key: &InternalCacheKey) {}
 
         async fn clear(&self) {}
 
@@ -2672,6 +2754,23 @@ mod tests {
             .insert_with_key(&TestKey::new(1), Arc::new(vec![10]))
             .await;
         assert!(cache.get_with_key(&TestKeyV2::new(1)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_if_present_finds_unreported_entries_and_counts_only_hits() {
+        // HashMapBackend keeps the default residency methods.
+        let cache = LanceCache::with_backend(Arc::new(HashMapBackend::default()));
+        let key = TestKey::new(1);
+        assert!(cache.get_if_present_with_key(&key).await.is_none());
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (0, 0));
+
+        cache.insert_with_key(&key, Arc::new(vec![1])).await;
+        assert_eq!(cache.peek_tier_with_key(&key).await, CacheTier::Absent);
+        let entry = cache.get_if_present_with_key(&key).await.unwrap();
+        assert_eq!(*entry, [1]);
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (1, 0));
     }
 
     #[tokio::test]

@@ -82,6 +82,8 @@ mod branch_lineage;
 
 mod branch_source;
 
+mod cache_reclamation;
+
 mod concurrency;
 
 mod deletion;

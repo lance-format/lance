@@ -1608,20 +1608,23 @@ pub(crate) async fn normalize_staged_coverage(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
-    normalize_staged_coverage_with_built(dataset, segments, &[]).await
+    normalize_staged_coverage_with_built(dataset, segments, &[]).await?;
+    Ok(())
 }
 
 pub(crate) async fn normalize_staged_coverage_with_built(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
     local_built_indices: &[IndexMetadata],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut withdrawn = false;
     for segment in segments {
         let unverified =
             unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
+        withdrawn |= !unverified.is_empty();
         withdraw_unverified_coverage(segment, &unverified);
     }
-    Ok(())
+    Ok(withdrawn)
 }
 
 /// Re-register a legacy listing as source coverage when the same physical

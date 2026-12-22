@@ -12,13 +12,13 @@
 
 use std::collections::HashMap;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::buffer::ScalarBuffer;
 use arrow::datatypes::i256;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, UInt64Array, new_null_array, types};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion_common::ScalarValue;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -633,21 +633,33 @@ impl ZoneMapSoa {
         let min_out = normalize_column_for_batch(&self.min_col, &self.data_type, self.num_zones)?;
         let max_out = normalize_column_for_batch(&self.max_col, &self.data_type, self.num_zones)?;
 
-        let mut metadata = HashMap::new();
+        static FIXED_ZONE_FIELDS: OnceLock<[FieldRef; 6]> = OnceLock::new();
+        let fixed = FIXED_ZONE_FIELDS.get_or_init(|| {
+            [
+                Arc::new(Field::new("null_count", DataType::UInt32, false)),
+                Arc::new(Field::new("nan_count", DataType::UInt32, false)),
+                Arc::new(Field::new("negative_nan_count", DataType::UInt32, true)),
+                Arc::new(Field::new("fragment_id", DataType::UInt64, false)),
+                Arc::new(Field::new("zone_start", DataType::UInt64, false)),
+                Arc::new(Field::new("zone_length", DataType::UInt64, false)),
+            ]
+        });
+
+        let mut metadata = HashMap::with_capacity(1);
         metadata.insert("rows_per_zone".to_string(), rows_per_zone.to_string());
-        let schema = Arc::new(
-            Schema::new(vec![
-                Field::new("min", min_out.data_type().clone(), true),
-                Field::new("max", max_out.data_type().clone(), true),
-                Field::new("null_count", DataType::UInt32, false),
-                Field::new("nan_count", DataType::UInt32, false),
-                Field::new("negative_nan_count", DataType::UInt32, true),
-                Field::new("fragment_id", DataType::UInt64, false),
-                Field::new("zone_start", DataType::UInt64, false),
-                Field::new("zone_length", DataType::UInt64, false),
-            ])
-            .with_metadata(metadata),
-        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Arc::new(Field::new("min", min_out.data_type().clone(), true)),
+                Arc::new(Field::new("max", max_out.data_type().clone(), true)),
+                Arc::clone(&fixed[0]),
+                Arc::clone(&fixed[1]),
+                Arc::clone(&fixed[2]),
+                Arc::clone(&fixed[3]),
+                Arc::clone(&fixed[4]),
+                Arc::clone(&fixed[5]),
+            ],
+            metadata,
+        ));
 
         RecordBatch::try_new(
             schema,
@@ -743,20 +755,29 @@ impl ZoneMapSoa {
         let mut max: Option<ScalarValue> = None;
 
         for seg in segments {
-            if seg.data_type.is_nested() {
+            if seg.data_type.is_nested()
+                || seg.has_any_nan
+                || matches!(
+                    seg.bounds,
+                    ZoneBoundsSoa::F64 {
+                        has_any_nan_bound: true,
+                        ..
+                    } | ZoneBoundsSoa::F32 {
+                        has_any_nan_bound: true,
+                        ..
+                    } | ZoneBoundsSoa::F16 {
+                        has_any_nan_bound: true,
+                        ..
+                    }
+                )
+                || seg.missing_bounds_comparable.iter().any(|&w| w != 0)
+            {
                 return None;
             }
             for i in 0..seg.num_zones {
-                if !seg.has_both(i) && seg.zone_has_comparable_values(i) {
-                    return None;
-                }
-                if seg.nan_counts[i] > 0 || array_value_is_nan(seg.max_col.as_ref(), i) {
-                    return None;
-                }
-                if seg.min_col.is_valid(i) && !array_value_is_nan(seg.min_col.as_ref(), i) {
+                if seg.min_col.is_valid(i) {
                     let z_min = ScalarValue::try_from_array(seg.min_col.as_ref(), i).ok()?;
                     if !z_min.is_null()
-                        && !ZoneMapIndex::scalar_is_nan(&z_min)
                         && min
                             .as_ref()
                             .is_none_or(|cur| z_min.partial_cmp(cur).is_some_and(|o| o.is_lt()))
@@ -764,10 +785,9 @@ impl ZoneMapSoa {
                         min = Some(z_min);
                     }
                 }
-                if seg.max_col.is_valid(i) && !array_value_is_nan(seg.max_col.as_ref(), i) {
+                if seg.max_col.is_valid(i) {
                     let z_max = ScalarValue::try_from_array(seg.max_col.as_ref(), i).ok()?;
                     if !z_max.is_null()
-                        && !ZoneMapIndex::scalar_is_nan(&z_max)
                         && max
                             .as_ref()
                             .is_none_or(|cur| z_max.partial_cmp(cur).is_some_and(|o| o.is_gt()))

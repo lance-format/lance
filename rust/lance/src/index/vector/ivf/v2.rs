@@ -58,8 +58,8 @@ use lance_index::prefilter::NoFilter;
 use lance_index::vector::VectorIndexCacheEntry;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
-use lance_index::vector::bq::partition_codes::PartitionCodesKey;
-use lance_index::vector::bq::planes::EntryColumns;
+use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
+use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
@@ -108,7 +108,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use super::search_memory::{
-    PartitionReservation, partition_memory, search_memory, with_partition_holder,
+    PartitionInputs, PartitionReservation, partition_memory, search_memory, with_partition_holder,
     with_partition_memory,
 };
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
@@ -1305,6 +1305,10 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
         &self,
     ) -> Option<lance_index::vector::bq::storage::RabitQuantizationMetadata>;
 
+    fn query_summary(&self) -> Result<super::VectorQuerySummary>;
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo>;
+
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
     fn has_quantizer(&self) -> bool;
@@ -1586,6 +1590,64 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
             .cloned()
     }
 
+    fn query_summary(&self) -> Result<super::VectorQuerySummary> {
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else if let Some(quantizer) = &self.quantizer {
+            super::quantizer_dimension(quantizer)
+        } else {
+            let quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+            super::quantizer_dimension(&quantizer)
+        };
+        Ok(super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: self.quantization_type,
+        })
+    }
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo> {
+        let owned_quantizer;
+        let quantizer = match &self.quantizer {
+            Some(quantizer) => quantizer,
+            None => {
+                owned_quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+                &owned_quantizer
+            }
+        };
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else {
+            super::quantizer_dimension(quantizer)
+        };
+        let query = super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: quantizer.quantization_type(),
+        };
+        let type_id = match self.sub_index_type {
+            SubIndexType::Flat => std::any::TypeId::of::<IVFIndex<FlatIndex, Q>>(),
+            SubIndexType::Hnsw => std::any::TypeId::of::<IVFIndex<HNSW, Q>>(),
+        };
+        let model = super::VectorSegmentModelRef::from_parts(
+            type_id,
+            index_version,
+            false,
+            query,
+            self.ivf.centroids_array(),
+            quantizer,
+        );
+        Ok(super::VectorSegmentPlanningInfo {
+            model,
+            num_partitions: self.ivf.num_partitions(),
+            partition_lengths: self.aux_ivf.lengths.clone(),
+        })
+    }
+
     #[cfg(test)]
     fn has_quantizer(&self) -> bool {
         self.quantizer.is_some()
@@ -1747,9 +1809,8 @@ async fn open_reader_cached(
     }
 }
 
-/// Keeps `reservation` with the partition search that loaded it, so its
-/// query holds it until the partition is scored; outside a partition search
-/// it is released at once.
+/// Keep the read charge through scoring when the active search has no task
+/// charge. Outside a partition search the read charge ends with the load.
 fn hold_for_scoring(reservation: Option<Reservation>) {
     if let (Some(reservation), Some(partition)) = (reservation, partition_memory()) {
         partition.hold_read(reservation);
@@ -3185,7 +3246,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// `LANCE_RQ_ENTRY_COLUMNS`. [`EntryColumns::Codes`] only for an index
     /// whose small columns are resident: its sign and ex plane entries,
     /// or a native flat index's partition entries, which
-    /// are then [`PartitionCodes`](lance_index::vector::bq::partition_codes::PartitionCodes).
+    /// are then [`PartitionCodes`].
     /// A native index with a graph caches whole partitions.
     pub fn entry_columns(&self) -> EntryColumns {
         if self.uses_rabit_plane_cache() || self.caches_partition_codes() {
@@ -3543,6 +3604,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             bytes += estimate.total_bytes();
         }
         Ok(bytes)
+    }
+
+    /// Use the readers' row estimates when no per-partition payload is
+    /// available, for example when a page spans partitions.
+    async fn whole_partition_load_bytes(&self, partition_id: usize) -> Result<u64> {
+        if let Some(bytes) = self
+            .payload_bytes()?
+            .and_then(|bytes| bytes.get(partition_id).copied())
+        {
+            return Ok(bytes);
+        }
+        self.estimate_partition_load(partition_id).await
     }
 
     async fn load_partition_entry(
@@ -4975,13 +5048,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 return Ok(Some(0));
             }
         }
-        if let Some(bytes) = self
-            .payload_bytes()?
-            .and_then(|bytes| bytes.get(partition_id).copied())
-        {
-            return Ok(Some(bytes));
-        }
-        self.estimate_partition_load(partition_id).await.map(Some)
+        self.whole_partition_load_bytes(partition_id)
+            .await
+            .map(Some)
     }
 
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
@@ -5026,8 +5095,7 @@ pub(crate) trait SharedQuantizedPartition: Send + Sync {
     async fn search(&self, query: &Query) -> Result<RecordBatch>;
 }
 
-/// A shared partition with the holder that keeps the read reservations of
-/// what it loaded until every query sharing it is scored.
+/// Keep the partition's task or read reservations alive across all scorers.
 struct HeldQuantizedPartition<'a> {
     partition: Box<dyn SharedQuantizedPartition + 'a>,
     holder: Arc<PartitionReservation>,
@@ -5042,21 +5110,25 @@ impl SharedQuantizedPartition for HeldQuantizedPartition<'_> {
     }
 }
 
+/// Use the same holder for loading and scoring so uncached data keeps its
+/// read charge when the task pool reserved no bytes.
 pub(crate) async fn load_shared_quantized_partition<'a>(
     index: &'a dyn VectorIndex,
     partition_id: usize,
     pre_filter: Arc<dyn PreFilter>,
     metrics: &'a dyn MetricsCollector,
     candidate_limit: Option<usize>,
+    reservation: Option<Arc<PartitionReservation>>,
 ) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
-    let (partition, holder) = with_partition_holder(load_unheld_quantized_partition(
-        index,
-        partition_id,
-        pre_filter,
-        metrics,
-        candidate_limit,
-    ))
-    .await;
+    let load =
+        load_unheld_quantized_partition(index, partition_id, pre_filter, metrics, candidate_limit);
+    let (partition, holder) = match reservation {
+        Some(holder) => (
+            with_partition_memory(Some(holder.clone()), load).await,
+            holder,
+        ),
+        None => with_partition_holder(load).await,
+    };
     Ok(Box::new(HeldQuantizedPartition {
         partition: partition?,
         holder,
@@ -5087,6 +5159,31 @@ async fn load_unheld_quantized_partition<'a>(
         "shared quantized refinement requires flat IVF_RQ or IVF_SQ, got {}",
         index.index_type()
     )))
+}
+
+/// Pin all inputs for [`load_shared_quantized_partition`] or estimate the
+/// load in bytes. Returns `None` for unsupported index types.
+pub(crate) async fn quantized_partition_inputs(
+    index: &dyn VectorIndex,
+    partition: usize,
+    is_reranking: bool,
+) -> Result<Option<PartitionInputs>> {
+    if let Some(index) = index.as_any().downcast_ref::<RabitIndex>() {
+        index
+            .quantized_batch_inputs(partition, is_reranking)
+            .await
+            .map(Some)
+    } else if let Some(index) = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+    {
+        index
+            .quantized_batch_inputs(partition, false)
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Predict whether the shared quantized loader must fetch partition data.
@@ -5197,7 +5294,113 @@ impl<Q: Quantization + 'static> SharedQuantizedPartition for QuantizedBatchParti
     }
 }
 
+/// The cache entries a quantized batch search builds one partition from.
+enum ResidentPartition<Q: Quantization + 'static> {
+    Entry(Arc<PartitionEntry<FlatIndex, Q>>),
+    Codes(Arc<PartitionCodes>),
+    /// In [`RABIT_PARTITION_PLANES`] order.
+    Planes(Vec<Arc<PlaneBatch>>),
+}
+
+impl<Q: Quantization + 'static> From<ResidentPartition<Q>> for PartitionInputs {
+    fn from(resident: ResidentPartition<Q>) -> Self {
+        Self::Resident(Arc::new(resident))
+    }
+}
+
+/// Skip the counted lookup on a known miss. Only an acquired entry can
+/// back a zero-byte admission.
+async fn resident_entry<K>(cache: &WeakLanceCache, key: &K) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if !is_resident(cache, key).await {
+        return None;
+    }
+    cache.get_resident_with_key(key).await
+}
+
 impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
+    /// Match the cache keys used by [`Self::load_quantized_batch_partition`].
+    /// RaBitQ reranking bypasses the plane cache and uses codes or a whole entry.
+    async fn quantized_batch_inputs(
+        &self,
+        partition_id: usize,
+        is_reranking: bool,
+    ) -> Result<PartitionInputs> {
+        self.validate_partition_id(partition_id)?;
+        if !is_reranking && self.uses_rabit_plane_cache() {
+            let mut planes = Vec::with_capacity(RABIT_PARTITION_PLANES.len());
+            for plane in RABIT_PARTITION_PLANES {
+                let key = self.storage.plane_key(partition_id, plane);
+                planes.extend(resident_entry(&self.raw_cache, &key).await);
+            }
+            if planes.len() == RABIT_PARTITION_PLANES.len() {
+                return Ok(ResidentPartition::<Q>::Planes(planes).into());
+            }
+            // A partial hit pins neither plane for the load. Charge both in
+            // case the cached plane is evicted before loading.
+            let mut bytes = 0;
+            for plane in RABIT_PARTITION_PLANES {
+                bytes += self.storage.estimate_plane(partition_id, plane).await?;
+            }
+            return Ok(PartitionInputs::Load(bytes));
+        }
+        if self.caches_partition_codes() {
+            let key = PartitionCodesKey {
+                partition: partition_id,
+            };
+            if let Some(codes) = resident_entry(&self.raw_cache, &key).await {
+                return Ok(ResidentPartition::<Q>::Codes(codes).into());
+            }
+            let bytes = self.storage.estimate_partition_codes(partition_id).await?;
+            return Ok(PartitionInputs::Load(bytes));
+        }
+        let key = IVFPartitionKey::<FlatIndex, Q>::new(partition_id);
+        if let Some(entry) = resident_entry(&self.index_cache, &key).await {
+            return Ok(ResidentPartition::Entry(entry).into());
+        }
+        let bytes = self.whole_partition_load_bytes(partition_id).await?;
+        Ok(PartitionInputs::Load(bytes))
+    }
+
+    async fn load_resident_partition(
+        &self,
+        partition_id: usize,
+        resident: &ResidentPartition<Q>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<PartitionEntry<FlatIndex, Q>>> {
+        let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+        let io_stats = metrics.io_stats();
+        let storage = match resident {
+            ResidentPartition::Entry(entry) => {
+                metrics.record_index_cache_hit();
+                return Ok(entry.clone());
+            }
+            ResidentPartition::Codes(codes) => {
+                metrics.record_index_cache_hit();
+                self.storage
+                    .partition_from_codes(
+                        partition_id,
+                        codes,
+                        self.resident_attach(),
+                        io_stats.as_ref(),
+                    )
+                    .await?
+            }
+            ResidentPartition::Planes(planes) => {
+                self.storage
+                    .rabit_partition_from_planes(partition_id, planes, io_stats.as_ref())
+                    .await?
+            }
+        };
+        let index = self.load_sub_index(partition_id, io_stats).await?;
+        let mut entry = PartitionEntry::new(index, storage);
+        entry.cache_whole_partition = false;
+        Ok(Arc::new(entry))
+    }
+
     async fn load_quantized_batch_partition<'a>(
         &'a self,
         partition_id: usize,
@@ -5205,7 +5408,12 @@ impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
         metrics: &'a dyn MetricsCollector,
         candidate_limit: Option<usize>,
     ) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
-        let entry = if candidate_limit.is_some() {
+        let resident =
+            partition_memory().and_then(|holder| holder.resident::<ResidentPartition<Q>>());
+        let entry = if let Some(resident) = resident {
+            self.load_resident_partition(partition_id, &resident, metrics)
+                .await?
+        } else if candidate_limit.is_some() {
             self.load_partition(partition_id, true, metrics).await?
         } else {
             self.load_query_partition(partition_id, metrics).await?

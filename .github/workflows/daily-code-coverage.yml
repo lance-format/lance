@@ -32,15 +32,15 @@ jobs:
         with:
           key: daily-code-coverage
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # cargo-llvm-cov
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # nextest
         with:
           tool: nextest
       - name: Start DynamoDB and S3
