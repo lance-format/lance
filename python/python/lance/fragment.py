@@ -266,7 +266,7 @@ class DataFile:
     Attributes
     ----------
     path : str
-        The path to the data file.
+        The path relative to the data directory selected by ``base_id``.
     fields : List[int]
         The field ids of the columns in this file.
     column_indices : List[int]
@@ -353,7 +353,10 @@ class DataFile:
         dataset : LanceDataset
             The dataset this file will belong to.
         path : str
-            The path to the data file, relative to the dataset's data directory.
+            The path relative to the data directory selected by ``base_id``.
+            OpenDAL-backed stores treat ``/`` as a directory separator.
+            Native stores percent-encode it within the object name for
+            compatibility with existing datasets.
         base_id : int, optional
             The base path ID if the file is outside the dataset directory.
 
@@ -1091,9 +1094,14 @@ class LanceFragment(pa.dataset.Fragment):
             ``auto`` mode. Must be specified together with ``max_hash_rows``. The
             default is 1 GiB.
         external_memory_pool_bytes: int, optional
-            The DataFusion memory-pool size for the spillable sort-merge path. This does
-            not bound total process memory. If unset, the operation uses the
-            ``LANCE_MEM_POOL_SIZE`` environment variable or defaults to 256 MiB.
+            The memory-pool budget (in bytes) used for the spillable sort-merge
+            DataFusion pool and for LHS fragment-decode budgeting across both
+            ``hash`` and ``sort_merge`` strategies. This does not bound total
+            process memory or the in-memory RHS hash table. If an indivisible
+            legacy V1 row group or V2.0 single row/retained page exceeds this
+            budget, the update raises ``NotImplementedError`` before decoding it.
+            If unset, the operation uses ``LANCE_MEM_POOL_SIZE`` or a
+            container-aware default (up to 256 MiB).
         max_temp_directory_bytes: int, optional
             The maximum temporary spill-directory usage for the sort-merge path.
         skip_null: bool, default False
@@ -1175,7 +1183,7 @@ class LanceFragment(pa.dataset.Fragment):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, fields_modified, matched_offsets = self._fragment.update_columns(
             reader,
             left_on,
@@ -1296,7 +1304,7 @@ class LanceFragment(pa.dataset.Fragment):
         >>> dataset.to_table()["value"].to_pylist()
         [20, 40, 60]
         """
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, fields_modified, matched_offsets = (
             self._fragment.update_columns_from_stream(
                 reader, batch_size=batch_size, with_offsets=with_offsets
@@ -1763,9 +1771,11 @@ def write_fragments(
         References to base paths where data should be written. Can be
         specified in all modes.
 
-        Each string is resolved by trying to match:
-        1. Base name (e.g., "primary", "archive") from registered bases
-        2. Base path URI (e.g., "s3://bucket1/data")
+        A string equal to the dataset URI targets the dataset's primary
+        storage. Every other string must match exactly one registered base,
+        either by its name (e.g., "hot", "archive") or by its path URI (e.g.,
+        "s3://bucket1/data"). A string that matches more than one base is
+        rejected.
 
         **CREATE mode**: References must match bases in `initial_bases`
         **APPEND/OVERWRITE modes**: References must match bases in the

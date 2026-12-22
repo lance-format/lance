@@ -4,7 +4,7 @@
 //! Reset the table to an empty state.
 
 use super::Footprint;
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb_actions;
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
@@ -14,9 +14,7 @@ use lance_core::deepsize::DeepSizeOf;
 ///
 /// This is how a full `Overwrite` / `CREATE OR REPLACE` decomposes. It drops the
 /// entire schema, the schema metadata, all fragments and all indices, and
-/// preserves the table config, the table metadata and the base paths -- change
-/// those with a [`ConfigUpdate`](super::ConfigUpdate) or an
-/// [`AddBase`](super::AddBase) in the same operation.
+/// preserves table config, table metadata, base paths, and clustering definitions.
 ///
 /// It discards objects but never rewinds the id counters. A field or fragment
 /// added after the reset gets a fresh id, so a stale file naming an old id can
@@ -34,9 +32,8 @@ use lance_core::deepsize::DeepSizeOf;
 pub struct ResetTable;
 
 impl ResetTable {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
-        state.reset();
-        Ok(())
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
+        state.reset()
     }
 
     /// Emptying the table discards every row it held.
@@ -122,6 +119,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -157,6 +156,8 @@ mod tests {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             }))
         };
@@ -203,6 +204,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }

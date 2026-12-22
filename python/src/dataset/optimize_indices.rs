@@ -27,6 +27,8 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
     let Some(kwargs) = kwargs else {
         return Ok(options);
     };
+    let mut transaction_properties: Option<HashMap<String, String>> = None;
+    let mut commit_message: Option<String> = None;
     for (key, value) in kwargs.iter() {
         let key: String = key.extract()?;
         match key.as_str() {
@@ -54,8 +56,17 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             "max_rows_to_consolidate" => {
                 options.max_rows_to_consolidate = value.extract()?;
             }
+            "max_rows_to_upgrade" => {
+                options.max_rows_to_upgrade = value.extract()?;
+            }
             "segments_to_consolidate" => {
                 options.segments_to_consolidate = parse_segments_to_consolidate(&value)?;
+            }
+            "transaction_properties" => {
+                transaction_properties = value.extract()?;
+            }
+            "commit_message" => {
+                commit_message = value.extract()?;
             }
             _ => {
                 return Err(PyValueError::new_err(format!(
@@ -63,6 +74,13 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
                 )));
             }
         }
+    }
+    if transaction_properties.is_some() || commit_message.is_some() {
+        let mut props = transaction_properties.unwrap_or_default();
+        if let Some(message) = commit_message {
+            props.insert(LANCE_COMMIT_MESSAGE_KEY.to_string(), message);
+        }
+        options.transaction_properties = Some(Arc::new(props));
     }
     Ok(options)
 }

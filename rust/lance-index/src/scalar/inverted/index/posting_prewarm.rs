@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::metrics::{Held, get_or_load};
 use lance_core::cache::CacheLoadOrigin;
 
 /// Extract per-token shared position streams directly from a raw chunk batch
@@ -1244,12 +1245,43 @@ impl PostingListReader {
         }
     }
 
+    /// The columns a token's positions are read from.
+    fn position_columns(&self) -> &'static [&'static str] {
+        match self.positions_layout {
+            PositionsLayout::None => &[],
+            PositionsLayout::LegacyPerDoc => &[POSITION_COL],
+            PositionsLayout::SharedStream(_) => {
+                &[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]
+            }
+        }
+    }
+
     pub(super) async fn read_positions(
         &self,
         token_id: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<Arc<Positions>> {
-        let result = self.index_cache.get_or_insert_with_key_hit(PositionKey { token_id }, || async move {
+    ) -> Result<Held<Positions>> {
+        #[cfg(test)]
+        {
+            let before = self.position_read_hooks.lock().unwrap().0.clone();
+            if let Some(hook) = before {
+                hook(token_id).await;
+            }
+        }
+        let estimate = || async {
+            if self.position_columns().is_empty() {
+                return Ok(0);
+            }
+            self.reader
+                .get()
+                .await?
+                .estimate_read(
+                    &[self.posting_list_range(token_id)],
+                    Some(self.position_columns()),
+                )
+                .await
+        };
+        let result = get_or_load(&self.index_cache, PositionKey { token_id }, metrics, estimate, || async move {
             let positions = match self.positions_layout {
                 PositionsLayout::None => {
                     return Err(Error::invalid_input(
@@ -1261,7 +1293,7 @@ impl PostingListReader {
                         .reader
                         .for_query(Some(metrics))
                         .await?
-                        .read_range(self.posting_list_range(token_id), Some(&[POSITION_COL]))
+                        .read_range(self.posting_list_range(token_id), Some(self.position_columns()))
                         .await
                         .map_err(|e| match e {
                             Error::Schema { .. } => Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position".to_owned()),
@@ -1283,26 +1315,59 @@ impl PostingListReader {
                     let batch = reader
                         .read_range(
                             self.posting_list_range(token_id),
-                            Some(&[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]),
+                            Some(self.position_columns()),
                         )
                         .await
                         .map_err(|e| match e {
                             Error::Schema { .. } => Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position".to_owned()),
                             e => e,
                         })?;
-                    let block_offsets = batch[POSITION_BLOCK_OFFSET_COL]
+                    let offsets_list = batch[POSITION_BLOCK_OFFSET_COL]
                         .as_list::<i32>()
-                        .value(0)
+                        .value(0);
+                    let offsets_slice = offsets_list
                         .as_primitive::<UInt32Type>()
-                        .values()
-                        .to_vec();
-                    let positions = batch[COMPRESSED_POSITION_COL].as_binary::<i64>().clone();
-                    drop(batch);
-                    CompressedPositionStorage::SharedStream(SharedPositionStream::from_arrow(
-                        codec,
-                        block_offsets,
-                        positions,
-                    ))
+                        .values();
+                    let positions = batch[COMPRESSED_POSITION_COL].as_binary::<i64>();
+                    let payload = positions.value(0);
+                    struct AdmittedArrowPositionPayload {
+                        bytes: bytes::Bytes,
+                        _reservation: Arc<dyn IndexReader>,
+                    }
+                    impl AsRef<[u8]> for AdmittedArrowPositionPayload {
+                        fn as_ref(&self) -> &[u8] {
+                            self.bytes.as_ref()
+                        }
+                    }
+                    let owned_bytes = (2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of::<AdmittedArrowPositionPayload>()
+                        + std::mem::size_of_val(offsets_slice.as_ref()))
+                    .checked_add(payload.len())
+                    .and_then(|bytes| u64::try_from(bytes).ok())
+                    .ok_or_else(|| {
+                        Error::backpressure("compressed position stream size overflows")
+                    })?;
+                    if let Some(stream_reservation) = reader.with_decode_budget(owned_bytes)? {
+                        let block_offsets: Arc<[u32]> = Arc::from(offsets_slice.as_ref());
+                        let copied = bytes::Bytes::copy_from_slice(payload);
+                        drop((offsets_list, batch));
+                        let bytes = bytes::Bytes::from_owner(AdmittedArrowPositionPayload {
+                            bytes: copied,
+                            _reservation: stream_reservation,
+                        });
+                        CompressedPositionStorage::SharedStream(
+                            SharedPositionStream::new_admitted(codec, block_offsets, bytes),
+                        )
+                    } else {
+                        let block_offsets = offsets_slice.to_vec();
+                        let positions = positions.clone();
+                        drop((offsets_list, batch));
+                        CompressedPositionStorage::SharedStream(SharedPositionStream::from_arrow(
+                            codec,
+                            block_offsets,
+                            positions,
+                        ))
+                    }
                 }
             };
             Result::Ok(Positions::new(positions))
@@ -1312,6 +1377,13 @@ impl PostingListReader {
             _ => metrics.record_index_cache_miss(),
         }
         let (positions, _) = result?;
+        #[cfg(test)]
+        {
+            let after = self.position_read_hooks.lock().unwrap().1.clone();
+            if let Some(hook) = after {
+                hook(token_id).await;
+            }
+        }
         Ok(positions)
     }
 
@@ -1329,7 +1401,7 @@ impl PostingListReader {
         }
     }
 
-    fn posting_columns(&self, with_position: bool) -> Vec<&'static str> {
+    pub(super) fn posting_columns(&self, with_position: bool) -> Vec<&'static str> {
         let mut base_columns = if self.is_legacy_layout() {
             vec![ROW_ID, FREQUENCY_COL]
         } else {

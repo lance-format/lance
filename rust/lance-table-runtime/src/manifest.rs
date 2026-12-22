@@ -30,8 +30,13 @@ use sha2::{Digest, Sha256};
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
+mod admitted_index_section;
+pub mod loads;
 mod tagged_manifest;
 mod tagged_reader;
+#[doc(hidden)]
+pub use admitted_index_section::AdmittedIndexSection;
+pub use admitted_index_section::read_admitted_manifest;
 pub use tagged_manifest::TaggedManifest;
 
 pub fn decode_index_metadata(
@@ -356,35 +361,12 @@ impl Table {
         let (meta, _, body) = object_store
             .read_snapshot_stream(&listed.path, Default::default())
             .await?;
-        let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
-        let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
-        if listed.size.is_some_and(|size| size != meta.size) {
-            return Err(snapshot_conflict(listed));
-        }
-        let mut expected_lfs_oid = None;
-        if let (Some(expected), Some(observed)) = (expected, observed)
-            && expected != observed
-        {
-            // The Hub lists an LFS SHA-256 OID. Its HTTP download can report
-            // the Xet storage hash for the same object instead.
-            if object_store.scheme() == "hf"
-                && expected.len() == 64
-                && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                expected_lfs_oid = Some(expected);
-            } else {
-                return Err(snapshot_conflict(listed));
-            }
-        }
-        let mut location = listed.clone();
-        location.size = Some(meta.size);
-        if expected.is_none() || expected != observed {
-            location.e_tag = None;
-            location.last_modified = None;
-        }
+        let size = meta.size;
+        let (location, expected_lfs_oid) =
+            catch_up_snapshot_location(object_store.scheme(), listed, meta)?;
         let reader = buffer_catch_up_snapshot(
             &location,
-            meta.size,
+            size,
             object_store.block_size(),
             body,
             session,
@@ -1068,25 +1050,82 @@ impl Table {
         uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
+    ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        // A version and path can be reused after a table is recreated. Only
+        // share a load when resolution identified the physical generation.
+        if !manifest_location.e_tag.as_deref().is_some_and(strong_etag) {
+            return Self::load_and_cache_manifest(
+                object_store,
+                manifest_location,
+                uri,
+                session,
+                prefetched_tail,
+                on_manifest_open,
+            )
+            .await;
+        }
+
+        let mut location = manifest_location.clone();
+        let loaded = session
+            .manifest_loads
+            .load(
+                object_store,
+                manifest_location,
+                uri,
+                prefetched_tail.as_ref(),
+                || {
+                    let prefetched_tail = prefetched_tail.clone();
+                    async move {
+                        let (manifest, indices) = Box::pin(Self::load_and_cache_manifest(
+                            object_store,
+                            &mut location,
+                            uri,
+                            session,
+                            prefetched_tail,
+                            on_manifest_open,
+                        ))
+                        .await?;
+                        Ok(loads::LoadedManifest {
+                            location,
+                            manifest,
+                            indices,
+                        })
+                    }
+                },
+            )
+            .await?;
+        manifest_location.size = loaded.location.size;
+        manifest_location.e_tag = loaded.location.e_tag;
+        Ok((loaded.manifest, loaded.indices))
+    }
+
+    async fn load_and_cache_manifest(
+        object_store: &ObjectStore,
+        manifest_location: &mut ManifestLocation,
+        uri: &str,
+        session: &TableSession,
+        prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
             OrdinaryManifestRead::Storage,
             OrdinaryManifestRead::PrefetchedTail,
         ));
+        let load = async |location: &mut ManifestLocation, session: &TableSession| {
+            on_manifest_open();
+            Self::load_manifest_sections(object_store, location, uri, session, read).await
+        };
         if session.require_manifest_etag && manifest_location.e_tag.is_none() {
             // A live branch can reuse a deleted version number. Keep the manifest
             // and its inline transaction and index metadata out of the shared caches.
             let isolated = session.with_cache_identity(None);
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, &isolated, read)
-                    .await?;
+            let sections = load(manifest_location, &isolated).await?;
             return Ok((Arc::new(sections.manifest), None));
         }
         if manifest_location.size.is_none() {
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                    .await?;
+            let sections = load(manifest_location, session).await?;
             return Ok((Arc::new(sections.manifest), sections.indices));
         }
         let metadata_cache = session.metadata_cache().for_dataset(uri);
@@ -1100,9 +1139,7 @@ impl Table {
                 return Ok((cached, None));
             }
         }
-        let sections =
-            Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                .await?;
+        let sections = load(manifest_location, session).await?;
         let loaded = Arc::new(sections.manifest);
         if manifest_location.size.is_some()
             && (!session.require_manifest_etag || manifest_location.e_tag.is_some())
@@ -1129,7 +1166,7 @@ impl Table {
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
         let mut location = manifest_location.clone();
-        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None)
+        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None, || {})
             .await
             .map(|(manifest, _)| manifest)
     }
@@ -1145,7 +1182,18 @@ impl TableView<'_> {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
         if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
-            return Ok(Some((*snapshot.transaction).clone()));
+            use crate::table::SnapshotTransaction;
+            return match &snapshot.transaction {
+                SnapshotTransaction::Loaded(tx) => Ok(Some((**tx).clone())),
+                SnapshotTransaction::Inline { reader, position } => {
+                    let tx: pb::Transaction = read_message(reader.as_ref(), *position).await?;
+                    Transaction::try_from(tx).map(Some)
+                }
+                SnapshotTransaction::Sidecar(Some(file)) => {
+                    self.state.read_transaction_file(file).await.map(Some)
+                }
+                SnapshotTransaction::Sidecar(None) => Ok(None),
+            };
         }
         let state = self.state;
         if state.manifest_location.version == self.manifest.version
@@ -1230,7 +1278,7 @@ impl TableView<'_> {
 
         // A fresh handle may have loaded its manifest before binding the branch
         // registration. Verify even the held manifest against the live location.
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
         let mut manifest_location = self
             .state
             .commit_handler
@@ -1290,7 +1338,7 @@ impl TableView<'_> {
             .state
             .read_transaction_from_storage(&manifest, &manifest_location)
             .await?;
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
 
         Ok((
             VersionTransaction {
@@ -1444,6 +1492,53 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
+fn unquote_etag(etag: &str) -> &str {
+    etag.strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(etag)
+}
+
+pub fn etags_match(scheme: &str, left: &str, right: &str) -> bool {
+    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
+    left == right || (matches!(scheme, "az" | "abfss") && unquote_etag(left) == unquote_etag(right))
+}
+
+fn catch_up_snapshot_location<'a>(
+    scheme: &str,
+    listed: &'a ManifestLocation,
+    meta: ObjectMeta,
+) -> Result<(ManifestLocation, Option<&'a str>)> {
+    if listed.size.is_some_and(|size| size != meta.size) {
+        return Err(snapshot_conflict(listed));
+    }
+    let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
+    let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
+    let mut expected_lfs_oid = None;
+    let same_etag = match (expected, observed) {
+        (Some(expected), Some(observed)) if etags_match(scheme, expected, observed) => true,
+        // The Hub lists an LFS SHA-256 OID. Its download can report a Xet hash instead.
+        (Some(expected), Some(_))
+            if scheme == "hf"
+                && expected.len() == 64
+                && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            expected_lfs_oid = Some(expected);
+            false
+        }
+        (Some(_), Some(_)) => return Err(snapshot_conflict(listed)),
+        _ => false,
+    };
+    let mut location = listed.clone();
+    location.size = Some(meta.size);
+    if same_etag {
+        location.e_tag = meta.e_tag;
+    } else {
+        location.e_tag = None;
+        location.last_modified = None;
+    }
+    Ok((location, expected_lfs_oid))
+}
+
 async fn buffer_catch_up_snapshot(
     location: &ManifestLocation,
     size: u64,
@@ -1484,8 +1579,53 @@ fn snapshot_conflict(location: &ManifestLocation) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use futures::StreamExt;
     use lance_table::transaction::Operation;
+
+    #[rstest::rstest]
+    #[case::azure("az", "0x123", "\"0x123\"", 8, Ok(Some("\"0x123\"")))]
+    #[case::adls("abfss", "0x123", "\"0x123\"", 8, Ok(Some("\"0x123\"")))]
+    #[case::replaced("az", "0x123", "\"0x456\"", 8, Err(()))]
+    #[case::different_size("az", "0x123", "\"0x123\"", 9, Err(()))]
+    #[case::other_provider("s3", "0x123", "\"0x123\"", 8, Err(()))]
+    #[case::weak("az", "W/\"0x123\"", "\"0x123\"", 8, Ok(None))]
+    fn test_catch_up_snapshot_metadata(
+        #[case] scheme: &str,
+        #[case] listed_etag: &str,
+        #[case] get_etag: &str,
+        #[case] get_size: u64,
+        #[case] expected_etag: std::result::Result<Option<&str>, ()>,
+    ) {
+        let mut listed =
+            ManifestLocation::from_external_path(7, "table/_versions/7.manifest").unwrap();
+        let modified = Utc::now();
+        listed.size = Some(8);
+        listed.e_tag = Some(listed_etag.to_owned());
+        listed.last_modified = Some(modified);
+        let fetched = ObjectMeta {
+            location: listed.path.clone(),
+            last_modified: modified,
+            size: get_size,
+            e_tag: Some(get_etag.to_owned()),
+            version: None,
+        };
+        let result = catch_up_snapshot_location(scheme, &listed, fetched);
+        match expected_etag {
+            Ok(expected_etag) => {
+                let (location, expected_lfs_oid) = result.unwrap();
+                assert_eq!(location.e_tag.as_deref(), expected_etag);
+                assert_eq!(location.size, Some(get_size));
+                assert_eq!(location.last_modified, expected_etag.map(|_| modified));
+                assert_eq!(expected_lfs_oid, None);
+            }
+            Err(()) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::CommitConflict { .. }));
+                assert!(error.to_string().contains("changed during commit catch-up"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_catch_up_snapshot_spills_above_maximum_buffer_size() {

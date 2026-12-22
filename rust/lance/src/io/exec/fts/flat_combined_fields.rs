@@ -26,7 +26,7 @@ use crate::index::scalar::inverted::{
     ResolvedFtsField, flatten_fts_document_column, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_restricted_to_fragments_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_restricted_to_fragments};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsSearchParams};
@@ -442,7 +442,10 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let prefilter_context = context.clone();
         let stats_mask_ds = self.dataset.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
         let elapsed_compute = metrics.baseline_metrics.elapsed_compute().clone();
@@ -490,7 +493,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
 
                 let emit_mask = {
-                    let pre_filter = build_prefilter_restricted_to_fragments_in_domain(
+                    let pre_filter = build_prefilter_restricted_to_fragments(
                         prefilter_context,
                         partition,
                         &emit_prefilter,
@@ -506,8 +509,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                         // read in that domain too.
                         /*address_domain=*/
                         true,
-                    )
-                    .await?;
+                    )?;
                     pre_filter.wait_for_ready().await?;
                     pre_filter.mask()
                 };
@@ -536,8 +538,8 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 let fragment_mask = |fragments: roaring::RoaringBitmap| {
                     let ds = stats_mask_ds.clone();
                     async move {
-                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain(
-                            ds, fragments,
+                        match DatasetPreFilter::create_restricted_deletion_mask(
+                            ds, fragments, /*address_domain=*/ true,
                         ) {
                             Some(mask) => mask.await,
                             None => Ok(Arc::new(RowAddrMask::all_rows())),

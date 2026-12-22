@@ -12,6 +12,7 @@ This module provides:
 The LanceNamespace ABC interface is provided by the lance_namespace package.
 """
 
+import json
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Mapping, Optional, Union
 
@@ -136,6 +137,84 @@ __all__ = [
     "RestAdapter",
     "DynamicContextProvider",
 ]
+
+
+class _NamespaceCallbackRequest(dict[str, Any]):
+    """Keep the mapping interface accepted by existing native callbacks."""
+
+    def model_dump(self) -> dict[str, Any]:
+        return dict(self)
+
+
+class _ModelCallbackRequest(_NamespaceCallbackRequest):
+    def __init__(self, values: dict[str, Any], model):
+        super().__init__(values)
+        # Mapping callbacks receive the native signed ID. The SDK exposes u64.
+        if (
+            model is DescribeTableVersionRequest
+            and (version := values.get("version")) is not None
+            and version < -1
+        ):
+            values = {**values, "version": version + 2**64}
+        self._request = model(**values)
+
+    def __getattr__(self, field: str) -> Any:
+        return getattr(self._request, field)
+
+
+def _with_native_version(record):
+    # The SDK exposes detached IDs as u64, while the namespace wire field is i64.
+    version = record.get("version")
+    if version is not None and 2**63 <= version < 2**64 - 1:
+        return {**record, "version": version - 2**64}
+    return record
+
+
+def _call_from_native(client: LanceNamespace, method: str, payload: str) -> str:
+    values = json.loads(payload)
+    if method == "list_table_tags":
+        response = client.list_table_tags(ListTableTagsRequest(**values))
+        if isinstance(response, ListTableTagsResponse):
+            # The Rust wire model uses aliases inside each TagContents.
+            page = response.to_dict()
+        else:
+            page = (
+                response.model_dump() if hasattr(response, "model_dump") else response
+            )
+        tags = {name: _with_native_version(tag) for name, tag in page["tags"].items()}
+        return json.dumps({**page, "tags": tags})
+    models = {
+        "describe_table": DescribeTableRequest,
+        "describe_table_version": DescribeTableVersionRequest,
+    }
+    request = (
+        _ModelCallbackRequest(values, models[method])
+        if method in models
+        else _NamespaceCallbackRequest(values)
+    )
+    response = getattr(client, method)(request)
+    result = response.model_dump() if hasattr(response, "model_dump") else response
+    if method == "describe_table_version":
+        result = {**result, "version": _with_native_version(result["version"])}
+    return json.dumps(result)
+
+
+def _describe_table_version(inner, request) -> DescribeTableVersionResponse:
+    if isinstance(request, DescribeTableVersionRequest):
+        request = request.model_dump()
+    response = inner.describe_table_version(_with_native_version(request))
+    version = response["version"]["version"]
+    if version < -1:
+        response["version"]["version"] = version + 2**64
+    return DescribeTableVersionResponse.from_dict(response)
+
+
+def _tag_page_from_native(page: dict) -> ListTableTagsResponse:
+    # The Rust namespace wire model carries native high-bit detached IDs as i64.
+    for tag in page["tags"].values():
+        if tag["version"] < -1:
+            tag["version"] += 2**64
+    return ListTableTagsResponse.from_dict(page)
 
 
 # =============================================================================
@@ -531,10 +610,7 @@ class DirectoryNamespace(LanceNamespace):
             Response whose ``version`` holds the version number, manifest path,
             manifest size, ETag and timestamp
         """
-        if isinstance(request, DescribeTableVersionRequest):
-            request = request.model_dump()
-        response_dict = self._inner.describe_table_version(request)
-        return DescribeTableVersionResponse.from_dict(response_dict)
+        return _describe_table_version(self._inner, request)
 
     def batch_delete_table_versions(
         self, request: Union[BatchDeleteTableVersionsRequest, Mapping[str, Any]]
@@ -867,7 +943,7 @@ class DirectoryNamespace(LanceNamespace):
     def list_table_tags(self, request: ListTableTagsRequest) -> ListTableTagsResponse:
         """List all tags on a table."""
         response_dict = self._inner.list_table_tags(request.model_dump())
-        return ListTableTagsResponse.from_dict(response_dict)
+        return _tag_page_from_native(response_dict)
 
     def get_table_tag_version(
         self, request: GetTableTagVersionRequest
@@ -1142,10 +1218,7 @@ class RestNamespace(LanceNamespace):
             Response whose ``version`` holds the version number, manifest path,
             manifest size, ETag and timestamp
         """
-        if isinstance(request, DescribeTableVersionRequest):
-            request = request.model_dump()
-        response_dict = self._inner.describe_table_version(request)
-        return DescribeTableVersionResponse.from_dict(response_dict)
+        return _describe_table_version(self._inner, request)
 
     def batch_delete_table_versions(
         self, request: Union[BatchDeleteTableVersionsRequest, Mapping[str, Any]]
@@ -1520,7 +1593,7 @@ class RestNamespace(LanceNamespace):
     def list_table_tags(self, request: ListTableTagsRequest) -> ListTableTagsResponse:
         """List all tags on a table."""
         response_dict = self._inner.list_table_tags(request.model_dump())
-        return ListTableTagsResponse.from_dict(response_dict)
+        return _tag_page_from_native(response_dict)
 
     def get_table_tag_version(
         self, request: GetTableTagVersionRequest

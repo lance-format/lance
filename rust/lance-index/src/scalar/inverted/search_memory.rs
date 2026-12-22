@@ -13,13 +13,30 @@ use arrow_array::Array;
 use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_io::scheduler::PayloadReadBudget;
 
 /// Accounting shared by the physical segments of one native FTS search.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
+    pool: Arc<dyn MemoryPool>,
+    // Shared by every physical segment, even when the segments run in
+    // separate execution streams. No partition peak is known before loading.
+    partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
+}
+
+impl PayloadReadBudget for FtsSearchMemory {
+    fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::invalid_input("FTS read allocation exceeds usize::MAX"))?;
+        let reservation = self.reservation();
+        reserve_bytes(Some(&reservation), bytes)?;
+        Ok(Box::new(reservation))
+    }
 }
 
 impl FtsSearchMemory {
@@ -30,6 +47,8 @@ impl FtsSearchMemory {
         }
         Some(Arc::new(Self {
             consumer: MemoryConsumer::new("FTS search").register(pool),
+            pool: pool.clone(),
+            partition: Arc::default(),
             backing: Mutex::default(),
         }))
     }
@@ -39,11 +58,80 @@ impl FtsSearchMemory {
         self.consumer.new_empty()
     }
 
+    pub(super) fn matches_budget(
+        &self,
+        budget: &dyn PayloadReadBudget,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> bool {
+        self.matches_budget_only(budget) && Arc::ptr_eq(&self.pool, pool)
+    }
+
+    pub(super) fn matches_budget_only(&self, budget: &dyn PayloadReadBudget) -> bool {
+        std::ptr::addr_eq(self as &dyn PayloadReadBudget, budget)
+    }
+
+    /// Pin the decoded backing of a cached value for the lifetime of a query reader.
+    /// Concurrent readers in this query share its reservation. The cache owns
+    /// its separate resident entry, which may be evicted while a reader is live.
+    pub fn pin_cached_metadata<T: DeepSizeOf>(
+        &self,
+        value: &Arc<T>,
+    ) -> Result<Arc<MemoryReservation>> {
+        let address = Arc::as_ptr(value) as usize;
+        let mut backing = self
+            .backing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pin) = backing.get(&address).and_then(Weak::upgrade) {
+            return Ok(pin);
+        }
+        if backing.len() == backing.capacity() {
+            backing.retain(|_, reservation| reservation.strong_count() != 0);
+        }
+        let pin = Arc::new(self.reservation());
+        reserve_bytes(Some(pin.as_ref()), value.as_ref().deep_size_of())?;
+        backing.insert(address, Arc::downgrade(&pin));
+        Ok(pin)
+    }
+
+    pub(super) async fn admit_partition(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.partition.clone().lock_owned().await
+    }
+
+    pub(super) fn pin_lengths(
+        &self,
+        allocations: PostingAllocations,
+    ) -> Result<Vec<Arc<MemoryReservation>>> {
+        let mut pins = self.pin_allocations(&[allocations], |pending, bytes| {
+            reserve_bytes(Some(pending), bytes)
+        })?;
+        Ok(pins.pop().unwrap_or_default())
+    }
+
     // The entire leaf is admitted together. The weak registrations allow
     // another partition to reuse a charge without keeping any of its data alive.
     pub(super) fn pin_postings(
         &self,
         postings: &[PostingAllocations],
+        strict: bool,
+    ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
+        self.pin_allocations(postings, |pending, bytes| {
+            if strict {
+                return reserve_bytes(Some(pending), bytes);
+            }
+            // The partition holds the search's only permit. Its match or phrase
+            // cursors advance together, so none can release to admit another.
+            if bytes != 0 && pending.try_grow(bytes).is_err() {
+                pending.grow(bytes);
+            }
+            Ok(())
+        })
+    }
+
+    fn pin_allocations(
+        &self,
+        postings: &[PostingAllocations],
+        reserve: impl FnOnce(&MemoryReservation, usize) -> Result<()>,
     ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
         let mut backing = self
             .backing
@@ -63,8 +151,8 @@ impl FtsSearchMemory {
             }
         }
         let pending = self.reservation();
-        reserve_bytes(
-            Some(&pending),
+        reserve(
+            &pending,
             new.values()
                 .fold(0usize, |sum, size| sum.saturating_add(*size)),
         )?;
@@ -178,6 +266,10 @@ impl FtsSearchResultMemory {
     /// The charge for the vector and any allocations first attached to it.
     pub fn reservation(&self) -> Option<&MemoryReservation> {
         self.reservation.as_ref()
+    }
+
+    pub(super) fn pop_transferred(&mut self) -> Option<MemoryReservation> {
+        self.transferred.pop()
     }
 }
 
@@ -375,4 +467,36 @@ pub fn reserve_heap<T: Ord>(
 ) -> Result<()> {
     reserve_capacity!(heap, 1, reservation, T);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
+
+    #[tokio::test]
+    async fn posting_admission_overdraws_only_the_active_leaf() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let allocation = |address| {
+            let mut allocation = PostingAllocations::default();
+            allocation.add(address, 4);
+            allocation
+        };
+        let permit = memory.admit_partition().await;
+        let strict = memory.pin_postings(&[allocation(1), allocation(2)], true);
+        assert!(matches!(strict, Err(Error::External { .. })));
+        assert_eq!(pool.reserved(), 0);
+        let pins = memory
+            .pin_postings(&[allocation(1), allocation(2)], false)
+            .unwrap();
+        assert_eq!(pool.reserved(), 8);
+        let error = memory.pin_lengths(allocation(3)).unwrap_err();
+        assert!(
+            matches!(error, Error::External { source } if source.to_string().contains("FTS search"))
+        );
+        drop(pins);
+        assert_eq!(pool.reserved(), 0);
+        drop(permit);
+    }
 }

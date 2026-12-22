@@ -5,10 +5,14 @@ use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::scorer::finite_doc_weight_upper_bound;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 mod search_union;
 
@@ -193,19 +197,30 @@ impl Automaton for AsciiFuzzyAutomaton {
 pub(in crate::scalar::inverted) enum FuzzyAutomaton {
     Ascii(AsciiFuzzyAutomaton),
     Unicode(UnicodeLevenshtein),
+    /// Accepts every term that starts with these bytes.
+    Prefix(Vec<u8>),
 }
 
 pub(in crate::scalar::inverted) enum FuzzyAutomatonState {
     Ascii(AsciiFuzzyState),
     Unicode(Option<usize>),
+    /// Bytes of the prefix matched so far, `None` once a byte differs.
+    Prefix(Option<usize>),
 }
 
 impl FuzzyAutomaton {
+    /// The automaton for one query token. With `as_prefix` it accepts every
+    /// term that starts with `token`, as `last_as_prefix` asks for the last
+    /// query position. Otherwise it applies the fuzzy options in `params`.
     pub(in crate::scalar::inverted) fn new(
         token: &str,
         token_type: &DocType,
         params: &FtsSearchParams,
+        as_prefix: bool,
     ) -> Result<Self> {
+        if as_prefix {
+            return Ok(Self::Prefix(token.as_bytes().to_vec()));
+        }
         let fuzzy = fuzzy_term_options(token, token_type, params.fuzziness, params.prefix_length);
         if token.is_ascii() {
             let levenshtein = fst::automaton::Levenshtein::new(token, fuzzy.edit_distance)
@@ -258,6 +273,7 @@ impl Automaton for FuzzyAutomaton {
         match self {
             Self::Ascii(automaton) => FuzzyAutomatonState::Ascii(automaton.start()),
             Self::Unicode(automaton) => FuzzyAutomatonState::Unicode(automaton.start()),
+            Self::Prefix(_) => FuzzyAutomatonState::Prefix(Some(0)),
         }
     }
 
@@ -269,6 +285,9 @@ impl Automaton for FuzzyAutomaton {
             }
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.is_match(state)
+            }
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                *matched == Some(prefix.len())
             }
             _ => false,
         }
@@ -283,6 +302,7 @@ impl Automaton for FuzzyAutomaton {
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.can_match(state)
             }
+            (Self::Prefix(_), FuzzyAutomatonState::Prefix(matched)) => matched.is_some(),
             _ => false,
         }
     }
@@ -300,7 +320,19 @@ impl Automaton for FuzzyAutomaton {
                 levenshtein: None,
                 exact_prefix_bytes_matched: None,
             }),
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                FuzzyAutomatonState::Prefix(matched.and_then(|position| {
+                    if position == prefix.len() {
+                        Some(position)
+                    } else if prefix[position] == byte {
+                        Some(position + 1)
+                    } else {
+                        None
+                    }
+                }))
+            }
             (Self::Unicode(_), _) => FuzzyAutomatonState::Unicode(None),
+            (Self::Prefix(_), _) => FuzzyAutomatonState::Prefix(None),
         }
     }
 }
@@ -552,9 +584,8 @@ pub(super) fn validate_no_impact_scorer_upper_bound(
             "global BM25 query weight for token {token:?} must be finite and non-negative, got {query_weight}"
         )));
     }
-    let has_finite_bound = scorer.doc_weight_upper_bound().is_some_and(|bound| {
-        bound.is_finite() && bound >= 0.0 && (query_weight * bound).is_finite()
-    });
+    let has_finite_bound = finite_doc_weight_upper_bound(scorer)
+        .is_some_and(|bound| (query_weight * bound).is_finite());
     if !has_finite_bound {
         return Err(Error::invalid_input(format!(
             "global BM25 scorer cannot provide a finite no-impact upper bound for token {token:?}"
@@ -716,6 +747,14 @@ pub struct InvertedPartition {
     /// documents use typed, independently-loaded lengths and addresses.
     pub(in super::super) docs: PartitionDocumentStore,
     pub(super) token_set_format: TokenSetFormat,
+    /// Test oracle: merge same-position postings up front, as legacy lists
+    /// must, so tests can compare the lazy group with the eager union.
+    #[cfg(test)]
+    pub(super) is_same_position_union_eager: bool,
+    /// Test counter, shared with every group this partition loads, of the
+    /// `Wand::seek` calls that find a group split.
+    #[cfg(test)]
+    pub(super) member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl InvertedPartition {
@@ -912,43 +951,20 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        Self::load_with_paths(
-            store,
-            id,
-            &token_file_path(id),
-            &posting_file_path(id),
-            &doc_file_path(id),
-            frag_reuse_index,
-            index_cache,
-            token_set_format,
-        )
-        .await
-    }
-
-    /// Load a partition whose three files sit at explicit paths, such as a
-    /// staged partition that has not been renumbered into the final layout.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn load_with_paths(
-        store: Arc<dyn IndexStore>,
-        id: u64,
-        token_path: &str,
-        posting_path: &str,
-        docs_path: &str,
-        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
-        index_cache: &LanceCache,
-        token_set_format: TokenSetFormat,
-    ) -> Result<Self> {
-        let docs_path_owned = docs_path.to_string();
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
+        let docs_path_owned = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
             TokenSet::load_partition_dictionary(
                 index_cache,
                 store.as_ref(),
-                token_path,
+                &token_path,
                 token_set_format
             ),
             async {
-                let invert_list_file = store.open_index_file(posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let invert_list_file = store.open_index_file(&posting_path).await?;
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path_owned),
         )?;
@@ -971,6 +987,10 @@ impl InvertedPartition {
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -996,7 +1016,8 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path),
         )?;
@@ -1019,6 +1040,10 @@ impl InvertedPartition {
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -1049,6 +1074,7 @@ impl InvertedPartition {
         let mut new_groups = Vec::with_capacity(new_tokens.capacity());
         let mut seen = HashSet::new();
         let mut seen_source_terms = HashSet::new();
+        let prefix_group = prefix_query_group(tokens, params);
         for token_idx in 0..tokens.len() {
             let remaining = params.max_expansions.saturating_sub(new_tokens.len());
             if remaining == 0 {
@@ -1061,7 +1087,12 @@ impl InvertedPartition {
                 continue;
             }
             let mut candidates = BTreeSet::new();
-            let automaton = FuzzyAutomaton::new(token, tokens.token_type(), params)?;
+            let automaton = FuzzyAutomaton::new(
+                token,
+                tokens.token_type(),
+                params,
+                prefix_group == Some(group),
+            )?;
             self.collect_fuzzy_candidates_with_automaton(&automaton, remaining, &mut candidates)?;
             for candidate in candidates {
                 if new_tokens.len() >= params.max_expansions {
@@ -1093,7 +1124,7 @@ impl InvertedPartition {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let TokenMap::Fst(ref map) = self.tokens.tokens {
+        if let TokenMap::Fst(map) = self.tokens.token_map() {
             let mut expanded = Vec::new();
             take_fst_keys(map.search(automaton), &mut expanded, limit);
             candidates.extend(expanded);
@@ -1577,7 +1608,8 @@ impl InvertedPartition {
                     PostingList::Plain(_) => Default::default(),
                 })
                 .collect::<Vec<_>>();
-            let pins = memory.pin_postings(&allocations)?;
+            let strict = index_payload_budget(self.store.as_ref()).is_some();
+            let pins = memory.pin_postings(&allocations, strict)?;
             for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
                 if let PostingList::Compressed(posting) = posting {
                     posting.pin_for_query(pins);
@@ -1585,9 +1617,19 @@ impl InvertedPartition {
             }
         }
 
-        // Only AND and phrase merge same-position postings; OR scores each
-        // expansion separately and never needs union lengths.
-        let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+        // Only legacy lists are still merged up front for AND and phrase; OR
+        // and compressed lists iterate each alternative separately.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        #[cfg(test)]
+        let is_same_position_union_eager = self.is_same_position_union_eager;
+        let docs_for_union = if has_same_position
+            && (is_and_query || is_phrase_query)
+            && (is_same_position_union_eager
+                || loaded_postings
+                    .iter()
+                    .any(|(_, _, _, posting)| matches!(posting, PostingList::Plain(_))))
+        {
             let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
@@ -1606,6 +1648,10 @@ impl InvertedPartition {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe: self.member_split_probe.clone(),
         }))
     }
 
@@ -1620,6 +1666,7 @@ impl InvertedPartition {
         impact_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
     ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         self.bm25_search_with_documents(
@@ -1631,7 +1678,8 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
-            None,
+            search_after,
+            &[],
             None,
             None,
         )
@@ -1664,6 +1712,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            &[],
             None,
             None,
         )
@@ -1682,6 +1731,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
@@ -1697,6 +1747,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                tiebreak_coordinates,
                 memory,
                 candidates,
             )
@@ -1712,6 +1763,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                tiebreak_coordinates,
                 memory,
                 candidates,
             )
@@ -1731,6 +1783,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
@@ -1747,7 +1800,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.with_memory(memory, candidates)?
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
                 .search(params, metrics)?
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
@@ -1756,7 +1810,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.with_memory(memory, candidates)?
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
                 .search(params, metrics)?
         };
         Ok(hits)
@@ -2073,8 +2128,12 @@ pub(super) struct FetchedPostings {
     is_phrase_query: bool,
     exact_scoring_required: bool,
     /// Scoring lengths for unioning same-position postings. Present only for
-    /// AND and phrase leaves that have same-position postings.
+    /// AND and phrase leaves whose same-position postings are merged up front.
     docs_for_union: Option<LoadedDocLengths>,
+    #[cfg(test)]
+    is_same_position_union_eager: bool,
+    #[cfg(test)]
+    member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl FetchedPostings {
@@ -2159,6 +2218,10 @@ impl FetchedPostings {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe,
         } = self;
         let has_same_position = loaded_postings
             .windows(2)
@@ -2271,8 +2334,23 @@ impl FetchedPostings {
             });
         }
 
-        // WAND's AND mode treats every iterator as required, so expansions from
-        // one original query position must be merged before scoring.
+        // WAND's AND mode treats every iterator as required, so the
+        // alternatives at one query position form one clause that is on a
+        // document when any of them is. Compressed alternatives are iterated
+        // lazily, each with its own block skipping and bounds; legacy lists
+        // are merged into one posting up front.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        // Each alternative of a group records its frequency on a candidate
+        // under its own term index, numbered after every query position.
+        let mut next_term_index = loaded_postings
+            .iter()
+            .map(|(_, _, position, _)| *position)
+            .max()
+            .map_or(Some(0), |position| position.checked_add(1))
+            .ok_or_else(|| {
+                Error::index("same-position query positions exceed the u32 term index range")
+            })?;
         let mut grouped_postings = Vec::new();
         let mut grouped_expansions = Vec::new();
         let mut iter = loaded_postings.into_iter().peekable();
@@ -2287,21 +2365,93 @@ impl FetchedPostings {
 
             let (token_id, token_index, posting) = if group.len() == 1 {
                 group.pop().expect("single-item group must exist")
-            } else {
-                let token_id = group[0].0;
+            } else if !is_same_position_union_eager
+                && group
+                    .iter()
+                    .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
+            {
                 let token = tokens.get_token(group[0].1).to_owned();
-                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
-                for (_, token_index, posting) in &group {
-                    terms.rows.push(GroupedTermScorer::for_query(
-                        impact_scorer.query_weight(tokens.get_token(*token_index)),
+                let first_term_index = next_term_index;
+                let mut query_weights = FtsSearchResults::with_capacity(group.len(), memory)?;
+                let mut members = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (member_token_id, member_token_index, posting) in group {
+                    if posting.is_empty() {
+                        continue;
+                    }
+                    let member_token = tokens.get_token(member_token_index);
+                    let query_weight = impact_scorer.query_weight(member_token);
+                    let needs_scorer_upper_bound = !posting.has_impacts();
+                    let member = PostingIterator::with_query_weight(
+                        member_token.to_owned(),
+                        member_token_id,
+                        next_term_index,
+                        query_weight,
                         posting,
-                        memory,
-                    )?);
+                        num_docs,
+                    )
+                    .with_memory(memory)?;
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                    query_weights.rows.push(query_weight);
+                    members.rows.push(if needs_scorer_upper_bound {
+                        member.with_scorer_upper_bound()
+                    } else {
+                        member
+                    });
                 }
+                // The rescore reads the weights after the group's iterators are
+                // dropped, so they keep their own reservation; the group's
+                // `with_memory` reserves the slice that holds its members.
                 let terms_memory = memory.map(FtsSearchMemory::reservation);
                 reserve_bytes(
                     terms_memory.as_ref(),
-                    2 * size_of::<usize>() + terms.len() * size_of::<GroupedTermScorer>(),
+                    2 * size_of::<usize>() + query_weights.len() * size_of::<f32>(),
+                )?;
+                let (query_weights, _weights_memory) = query_weights.into_parts();
+                let (members, _members_memory) = members.into_parts();
+                let Some(posting) =
+                    PostingIterator::same_position_union(token, token_id, position, members)
+                else {
+                    return Ok(LoadedPostings::empty());
+                };
+                #[cfg(test)]
+                let posting = posting.with_seek_probe(member_split_probe.clone());
+                grouped_expansions.push(GroupedExpansionTerms {
+                    position,
+                    first_term_index,
+                    query_weights: query_weights.into(),
+                    _terms_memory: terms_memory,
+                });
+                grouped_postings.push(posting.with_memory(memory)?);
+                continue;
+            } else {
+                let token_id = group[0].0;
+                let token = tokens.get_token(group[0].1).to_owned();
+                let first_term_index = next_term_index;
+                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (_, token_index, posting) in &group {
+                    terms.rows.push(
+                        GroupedTermScorer::for_query(
+                            impact_scorer.query_weight(tokens.get_token(*token_index)),
+                            posting,
+                            memory,
+                        )?
+                        .with_term_index(next_term_index),
+                    );
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                }
+                // Two `Arc` slices: the term scorers the union posting scores
+                // with, and the query weights the rescore reads.
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>()
+                        + terms.len() * size_of::<GroupedTermScorer>()
+                        + 2 * size_of::<usize>()
+                        + terms.len() * size_of::<f32>(),
                 )?;
                 let (terms, _vec_memory) = terms.into_parts();
                 let terms = Arc::<[GroupedTermScorer]>::from(terms);
@@ -2310,7 +2460,8 @@ impl FetchedPostings {
                 let query_weight = score_upper_bound.query_weight;
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
-                    terms: terms.clone(),
+                    first_term_index,
+                    query_weights: terms.iter().map(GroupedTermScorer::query_weight).collect(),
                     _terms_memory: terms_memory,
                 });
                 let postings = group
@@ -2422,6 +2573,8 @@ mod tests {
             is_phrase_query: false,
             exact_scoring_required: false,
             docs_for_union: None,
+            is_same_position_union_eager: false,
+            member_split_probe: None,
         };
         let retained = fetched.retained_bytes();
         assert!(retained >= backing);
@@ -2538,7 +2691,7 @@ mod tests {
         let params = FtsSearchParams::new()
             .with_fuzziness(Some(1))
             .with_prefix_length(1);
-        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params).unwrap();
+        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params, false).unwrap();
 
         assert!(automaton_accepts(&automaton, "café".as_bytes()));
         assert!(!automaton_accepts(&automaton, "dafé".as_bytes()));
@@ -2549,7 +2702,7 @@ mod tests {
     #[case::unicode("éabcdefghijklmnopqrstuvwxyz")]
     fn excessive_fuzziness_is_an_input_error(#[case] token: &str) {
         let params = FtsSearchParams::new().with_fuzziness(Some(10));
-        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params) else {
+        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params, false) else {
             panic!("fuzziness=10 must exceed the automaton construction budget");
         };
 

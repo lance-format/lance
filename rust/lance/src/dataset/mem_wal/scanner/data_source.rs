@@ -154,6 +154,26 @@ impl ShardSnapshot {
     }
 }
 
+impl From<lance_index::mem_wal::ShardManifest> for ShardSnapshot {
+    /// The flushed state a shard manifest records: its SSTables and the
+    /// generation the next flush will write.
+    fn from(manifest: lance_index::mem_wal::ShardManifest) -> Self {
+        Self {
+            shard_id: manifest.shard_id,
+            spec_id: manifest.shard_spec_id,
+            current_generation: manifest.current_generation,
+            sstables: manifest
+                .sstables
+                .into_iter()
+                .map(|sstable| SsTable {
+                    generation: sstable.generation,
+                    path: sstable.path,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A data source in the LSM tree that can be scanned.
 pub enum LsmDataSource {
     /// Base Lance table (generation = 0).

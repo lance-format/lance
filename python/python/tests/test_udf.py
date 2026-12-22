@@ -3,20 +3,11 @@
 
 """Tests for the ``BatchUDF`` public contract.
 
-This module is in the pyright target configured in ``pyproject.toml``, so it
+This module is in the ty target configured in ``pyproject.toml``, so it
 doubles as a strict client for the signatures: the annotated locals below fail
 the repository type check if a parameter or return type is narrowed or widened
-incorrectly -- narrowing ``checkpoint_file`` back to ``str``, for example,
-reports
-
-    error: Argument of type "Path" cannot be assigned to parameter
-           "checkpoint_file" of type "str | None"
-
-It cannot catch the annotations being *deleted*, because pyright infers the
-same types from the function bodies. That failure mode is mypy-specific
-(``no-untyped-call``); policing it would take
-``reportMissingParameterType`` on ``lance/udf.py``, which needs one more
-parameter annotated and a pre-existing narrowing diagnostic resolved.
+incorrectly. For example, narrowing ``checkpoint_file`` back to ``str``
+rejects the ``Path`` passed to the constructor below.
 """
 
 from pathlib import Path

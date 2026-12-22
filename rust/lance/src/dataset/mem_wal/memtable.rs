@@ -7,8 +7,8 @@ pub mod batch_store;
 pub mod flush;
 pub mod scanner;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{ops::RangeInclusive, sync::Arc};
 
 use arrow_array::{Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema as ArrowSchema;
@@ -118,6 +118,8 @@ pub struct MemTable {
     /// Used for WAL replay starting point during recovery.
     /// None means the memtable is still active (not frozen).
     frozen_at_wal_entry_position: Option<u64>,
+    /// Earliest write wall-clock time covered by this memtable, in UTC millis.
+    oldest_write_millis: Option<i64>,
 
     /// Reader for WAL flush completion notification.
     /// Set when the memtable is frozen and a WAL flush request is sent.
@@ -136,7 +138,7 @@ pub struct MemTable {
 }
 
 pub(super) struct ReplayedDataTarget {
-    pub(super) positions: RangeInclusive<u64>,
+    pub(super) positions: Vec<u64>,
     pub(super) schemas: Vec<Arc<ArrowSchema>>,
 }
 
@@ -334,6 +336,7 @@ impl MemTable {
             // test `test_unindexed_memtable_visibility_after_flush`.
             indexes: Some(Arc::new(IndexStore::new())),
             frozen_at_wal_entry_position: None,
+            oldest_write_millis: None,
             wal_flush_completion: std::sync::Mutex::new(None),
             memtable_flush_completion: std::sync::Mutex::new(Some(memtable_flush_cell)),
         })
@@ -443,6 +446,25 @@ impl MemTable {
         self.frozen_at_wal_entry_position.is_some()
     }
 
+    /// Earliest write wall-clock time covered by this memtable, in UTC millis.
+    pub fn oldest_write_millis(&self) -> Option<i64> {
+        self.oldest_write_millis
+    }
+
+    /// Record a write timestamp, keeping the earliest timestamp seen by this memtable.
+    pub(crate) fn record_oldest_write_millis(&mut self, ts_millis: i64) {
+        self.oldest_write_millis = Some(
+            self.oldest_write_millis
+                .map_or(ts_millis, |cur| cur.min(ts_millis)),
+        );
+    }
+
+    fn stamp_oldest_write_now(&mut self) {
+        if self.oldest_write_millis.is_none() {
+            self.oldest_write_millis = Some(crate::utils::temporal::utc_now().timestamp_millis());
+        }
+    }
+
     /// Insert a record batch into the MemTable.
     ///
     /// Narrow-key dictionaries must fit in one fragment across all admitted batches.
@@ -493,6 +515,7 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
+        self.stamp_oldest_write_now();
 
         Ok(batch_position)
     }
@@ -534,6 +557,7 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
+        self.stamp_oldest_write_now();
 
         Ok((batch_position, row_offset, estimated_size))
     }
@@ -586,6 +610,7 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
+        self.stamp_oldest_write_now();
 
         Ok(results)
     }
@@ -818,13 +843,13 @@ impl MemTable {
 
     pub(super) fn record_replayed_target(&mut self, position: u64, schema: Arc<ArrowSchema>) {
         if let Some(replay) = self.replayed_target.as_mut() {
-            replay.positions = *replay.positions.start()..=position;
+            replay.positions.push(position);
             if !replay.schemas.contains(&schema) {
                 replay.schemas.push(schema);
             }
         } else {
             self.replayed_target = Some(ReplayedDataTarget {
-                positions: position..=position,
+                positions: vec![position],
                 schemas: vec![schema],
             });
         }

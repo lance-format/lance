@@ -12,7 +12,7 @@ use lance_core::{Error, Result};
 
 use crate::{
     decoder::{
-        DecodedArray, FilterExpression, ScheduledScanLine, SchedulerContext,
+        DecodedArray, FilterExpression, RepeatedSizeEstimate, ScheduledScanLine, SchedulerContext,
         StructuralDecodeArrayTask, StructuralFieldDecoder, StructuralFieldScheduler,
         StructuralSchedulingJob,
     },
@@ -211,6 +211,33 @@ impl StructuralMapDecoder {
 }
 
 impl StructuralFieldDecoder for StructuralMapDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
+    }
+
+    fn decoded_repeated_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedSizeEstimate::default());
+        }
+        if !matches!(self.data_type, DataType::Map(_, false)) {
+            return Err(Error::not_supported(
+                "Map byte planning requires a Map with keys_sorted=false",
+            ));
+        }
+        let mut estimate = self.child.decoded_repeated_bytes(num_rows)?;
+        // Entries may be empty even when several enclosing maps need offsets.
+        estimate.bytes = estimate
+            .max_items
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(4))
+            .and_then(|offsets| estimate.bytes.checked_add(offsets))
+            .and_then(|bytes| bytes.checked_add(estimate.max_items.div_ceil(8)))
+            .ok_or_else(|| {
+                Error::not_supported("Repeated Map offsets or validity overflowed u64")
+            })?;
+        Ok(estimate)
+    }
+
     fn accept_page(&mut self, child: crate::decoder::LoadedPageShard) -> Result<()> {
         self.child.accept_page(child)
     }
@@ -303,7 +330,10 @@ mod tests {
     use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Fields};
 
-    use crate::decoder::{DecodedArray, StructuralDecodeArrayTask};
+    use crate::decoder::{
+        DecodedArray, LoadedPageShard, RepeatedSizeEstimate, StructuralDecodeArrayTask,
+        StructuralFieldDecoder,
+    };
     use crate::encoder::{ColumnIndexSequence, EncodingOptions};
     use crate::encodings::logical::primitive::sparse::{
         SparseCountPlan, SparsePositionPlan, SparseStructuralLayerPlan, SparseStructuralPlan,
@@ -316,7 +346,76 @@ mod tests {
     use arrow_schema::Field as ArrowField;
     use lance_core::datatypes::Field as LanceField;
 
-    use super::StructuralMapDecodeTask;
+    use super::{StructuralMapDecodeTask, StructuralMapDecoder};
+
+    #[derive(Debug)]
+    struct EstimatedEntries {
+        data_type: DataType,
+        estimate: RepeatedSizeEstimate,
+    }
+
+    impl StructuralFieldDecoder for EstimatedEntries {
+        fn accept_page(&mut self, _: LoadedPageShard) -> lance_core::Result<()> {
+            panic!("estimate must not schedule entries")
+        }
+
+        fn drain(&mut self, _: u64) -> lance_core::Result<Box<dyn StructuralDecodeArrayTask>> {
+            panic!("estimate must not drain entries")
+        }
+
+        fn data_type(&self) -> &DataType {
+            &self.data_type
+        }
+
+        fn decoded_repeated_bytes(
+            &self,
+            num_rows: u64,
+        ) -> lance_core::Result<RepeatedSizeEstimate> {
+            assert_eq!(num_rows, 3);
+            Ok(self.estimate)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::empty_entries(17, 0, Some(75))]
+    #[case::entries(17, 100, Some(175))]
+    #[case::offset_count(u64::MAX, 0, None)]
+    #[case::offset_bytes(u64::MAX / 4, 0, None)]
+    #[case::children(0, u64::MAX, None)]
+    #[case::validity(8, u64::MAX - 36, None)]
+    fn dictionary_map_item_bounds(
+        #[case] max_items: u64,
+        #[case] bytes: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        let data_type = make_map_type(
+            DataType::Int32,
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+        );
+        let DataType::Map(entries, _) = &data_type else {
+            unreachable!()
+        };
+        let decoder = StructuralMapDecoder::new(
+            Box::new(EstimatedEntries {
+                data_type: entries.data_type().clone(),
+                estimate: RepeatedSizeEstimate { bytes, max_items },
+            }),
+            data_type,
+        );
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            Default::default()
+        );
+        let result = decoder.decoded_repeated_bytes(3);
+        if let Some(bytes) = expected {
+            assert_eq!(result.unwrap(), RepeatedSizeEstimate { bytes, max_items });
+            assert_eq!(decoder.decoded_bytes(3).unwrap(), bytes);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("overflowed u64"));
+        }
+    }
 
     fn make_map_type(key_type: DataType, value_type: DataType) -> DataType {
         // Note: Arrow MapBuilder uses "keys" and "values" as field names (plural)

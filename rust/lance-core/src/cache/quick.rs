@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 
 use super::backend::{CacheBackend, CacheEntry, CacheLoader, ImmediateCacheRead};
 use super::backend_metrics::BackendCounters;

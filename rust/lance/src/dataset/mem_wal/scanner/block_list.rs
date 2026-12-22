@@ -315,7 +315,7 @@ pub async fn fresh_tier_block_list(
 /// `visible_batch_count` snapshot. A memtable without a primary-key index can't be
 /// probed, so it blocks nothing — the production vector-search path always
 /// enables the index.
-fn in_memory_membership(
+pub(super) fn in_memory_membership(
     batch_store: &Arc<BatchStore>,
     index_store: &Arc<IndexStore>,
     visible_batch_count: usize,

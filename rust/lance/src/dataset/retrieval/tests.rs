@@ -6,9 +6,11 @@ use std::ops::Not;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
-    RecordBatchIterator, StringArray, StructArray, UInt64Array, types::Float32Type,
+    RecordBatchIterator, StringArray, StructArray, UInt64Array, record_batch,
+    types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use datafusion_expr::{col, lit};
@@ -236,7 +238,7 @@ fn deterministic_top_k_bounds_and_score_domain() {
     ),
     DistanceType::Cosine,
     2.0,
-    1.0
+    0.5
 )]
 #[case::ivf_rq_cosine(
     VectorIndexParams::with_ivf_rq_params(
@@ -531,6 +533,63 @@ async fn vector_mode_a_owner_local_refine_handles_deleted_and_null_rows(#[case] 
         assert_eq!(refined.row_ids, vec![0, 2]);
         assert!(refined.distances[0] < refined.distances[1]);
     }
+}
+
+#[rstest]
+#[case::cosine_underflow(DistanceType::Cosine, 1e-30, 1)]
+#[case::l2_overflow(DistanceType::L2, f32::MAX, 2)]
+#[tokio::test]
+async fn vector_exact_refine_skips_non_finite_distances(
+    #[case] metric: DistanceType,
+    #[case] first_value: f32,
+    #[case] k: usize,
+) {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        [[first_value, 0.0], [1.0, 0.0]].map(|vector| Some(vector.map(Some))),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([("vec", Arc::new(vectors) as ArrayRef)]).unwrap();
+    let dataset = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let candidates = VectorCandidates {
+        row_ids: vec![0, 1],
+        distances: vec![0.0; 2],
+        query_indices: Some(vec![0; 2]),
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::IndexScaledDistance { metric, scale: 1.0 },
+    };
+
+    // The first row would win at k = 1 with a cosine distance of -Inf and
+    // occupy the spare slot at k = 2 with an L2 distance of +Inf.
+    let refined = refine_vector_candidates(
+        &dataset,
+        "vec",
+        metric,
+        &Float32Array::from(vec![1.0, 0.0]),
+        true,
+        candidates,
+        k,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(refined.row_ids, vec![1]);
+    assert_eq!(refined.distances, vec![0.0]);
+    assert_eq!(refined.query_indices, Some(vec![0]));
 }
 
 #[tokio::test]
@@ -1245,6 +1304,111 @@ async fn take_physical_projection_boundary_and_backfill() {
     assert!(!can_take_physical(&struct_ds, &cross_file_proj));
 }
 
+/// The rows returned by `take_physical` follow the selection order, but the
+/// schema must not: reordering an unsorted selection must not add `_rowaddr`
+/// when the projection did not ask for it.
+#[rstest]
+#[case::addresses_without_row_addr(false, false)]
+#[case::addresses_with_row_addr(false, true)]
+#[case::stable_row_ids_without_row_addr(true, false)]
+#[case::stable_row_ids_with_row_addr(true, true)]
+#[tokio::test]
+async fn take_physical_schema_does_not_depend_on_selection_order(
+    #[case] is_row_id_selection: bool,
+    #[case] has_row_addr: bool,
+) {
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: is_row_id_selection,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if is_row_id_selection {
+        // Move row id 0 into a new fragment so ascending row ids resolve to
+        // descending addresses.
+        ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("id", "10")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+    }
+    let mut projection = Arc::new(ds.clone())
+        .empty_projection()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    if has_row_addr {
+        projection = projection.with_row_addr();
+    }
+    let second_fragment = u64::from(RowAddress::new_from_parts(1, 0));
+    let third_fragment = u64::from(RowAddress::new_from_parts(2, 0));
+    // One order of each pair goes through the sorted path and the other through
+    // the unsorted reorder: by row id, `[0, 2]` resolves to descending addresses.
+    let cases: [(Vec<u64>, [i32; 2]); 2] = if is_row_id_selection {
+        [(vec![0, 2], [10, 2]), (vec![2, 0], [2, 10])]
+    } else {
+        [
+            (vec![0, second_fragment], [0, 2]),
+            (vec![second_fragment, 0], [2, 0]),
+        ]
+    };
+
+    let mut schemas = Vec::new();
+    for (selection_values, expected_ids) in &cases {
+        let selection = if is_row_id_selection {
+            TakeSelection::RowIds(selection_values)
+        } else {
+            TakeSelection::RowAddresses(selection_values)
+        };
+        let batch = take_physical(
+            &ds,
+            selection,
+            &projection,
+            false,
+            TakeOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids, expected_ids, "take {selection_values:?}");
+        if has_row_addr {
+            let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+            let expected_addrs: Vec<u64> = ids
+                .iter()
+                .map(|id| match id {
+                    10 => third_fragment,
+                    2 => second_fragment,
+                    _ => 0,
+                })
+                .collect();
+            assert_eq!(addrs, &expected_addrs, "take {selection_values:?}");
+        }
+        schemas.push(batch.schema());
+    }
+    assert_eq!(schemas[0], schemas[1]);
+    assert_eq!(
+        schemas[1].column_with_name(ROW_ADDR).is_some(),
+        has_row_addr,
+        "{:?}",
+        schemas[1].fields()
+    );
+}
+
 #[tokio::test]
 async fn vector_explicit_segment_only_preselected_and_target_mismatch() {
     let mut ds = write_vector_dataset(40, 4, 20, true).await;
@@ -1442,20 +1606,23 @@ async fn fts_explicit_segment_subset_and_fuzzy_scorer_guard() {
         std::collections::HashMap::from([("rocket".to_string(), 2)]),
     ));
     let fuzzy_params = FtsSearchParams::default().with_fuzziness(Some(1));
-    let err = target
-        .prepare_query(
-            tokens,
-            &fuzzy_params,
-            Operator::Or,
-            Some(dummy_scorer),
-            &NoOpMetricsCollector,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fuzzy"),
-        "unexpected error: {err}"
-    );
+    let prefix_params = FtsSearchParams::default().with_last_as_prefix(true);
+    for params in [fuzzy_params, prefix_params] {
+        let err = target
+            .prepare_query(
+                tokens.clone(),
+                &params,
+                Operator::Or,
+                Some(dummy_scorer.clone()),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fuzzy"),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1775,4 +1942,262 @@ async fn test_scoped_exact_scalar_filter_empty_fragment_scope_returns_allow_noth
         }
         other => panic!("expected empty Exact mask, got {other:?}"),
     }
+}
+
+/// The retrieval kernel's documented contract is that `VectorCandidates`
+/// carries logical row ids ([`MaskDomain::RowId`]). An address-domain segment
+/// ranks and reports the identifier its partitions store, so the kernel
+/// translates its surviving hits — and builds the mask it pushes into the
+/// index's own search in that same stored domain, which is what the deletion
+/// below exercises.
+///
+/// Every fragment past the first is where a row id and a row address diverge,
+/// so this queries near a row in the last one. Untranslated, the hit comes
+/// back as `frag << 32 | offset`, far outside the dataset's row ids, and the
+/// take in `refine_vector_candidates` finds nothing.
+#[tokio::test]
+async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
+    const ROWS: i32 = 40;
+    const PER_FRAGMENT: usize = 10;
+    let mut ds = write_vector_dataset(ROWS, 8, PER_FRAGMENT, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
+    assert!(ds.manifest().uses_stable_row_ids());
+    assert_eq!(ds.fragments().len(), 4);
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let segments = ds.load_indices().await.unwrap();
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.results_are_row_addrs()),
+        "this test is only meaningful over address-domain segments"
+    );
+
+    // Delete a row in the last fragment, so the deletion mask the prefilter
+    // builds is consulted against stored addresses too.
+    let deleted_row_id = (ROWS - 2) as u64;
+    ds.delete(&format!("id = {}", ROWS - 2)).await.unwrap();
+
+    let live: HashSet<u64> = ds
+        .scan()
+        .with_row_id()
+        .project::<&str>(&[])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect();
+    assert!(!live.contains(&deleted_row_id));
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            index_segments: None,
+            requested_fragments: None,
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+    assert!(target.address_domain);
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+
+    // Nearest the last fragment's rows, which sit furthest from their ids.
+    let last = (ROWS - 1) as f32;
+    let query = make_vector_query(
+        vec![last, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.25],
+        PER_FRAGMENT,
+        DistanceType::L2,
+    );
+    let hits = search_vector_segment(
+        &target.segments()[0],
+        &query,
+        false,
+        1,
+        None,
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(hits.coordinate_domain, MaskDomain::RowId);
+    assert!(!hits.is_empty());
+    for row_id in &hits.row_ids {
+        assert!(
+            live.contains(row_id),
+            "hit {row_id} is not a live logical row id; \
+             row addresses in the last fragment would be >= {}",
+            3u64 << 32
+        );
+    }
+    assert!(
+        hits.row_ids.contains(&((ROWS - 1) as u64)),
+        "the row nearest the query must come back, got {:?}",
+        hits.row_ids
+    );
+    assert!(
+        !hits.row_ids.contains(&deleted_row_id),
+        "the deleted row must be masked out, got {:?}",
+        hits.row_ids
+    );
+}
+
+/// A predicate mask reaches the index's own search, where it is consulted
+/// against the identifiers a partition stores. It therefore has to arrive in
+/// the segment's domain whichever domain the caller supplied it in -- a row id
+/// compared with a stored address selects whatever happens to collide, which
+/// for every row past the first fragment is nothing.
+#[tokio::test]
+async fn vector_predicate_is_translated_into_the_segment_domain() {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        None,
+        &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".into(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(target.address_domain);
+
+    let mut query = make_vector_query(
+        vec![40.0, 5.25, 6.25, 0.25, 1.25, 2.25, 3.25, 4.25],
+        5,
+        DistanceType::L2,
+    );
+    // Probe every partition, so the assertion is about the mask and not recall.
+    query.minimum_nprobes = 2;
+    // Row 39 lives in the last fragment, where its id and its address are
+    // furthest apart. Either spelling of "only row 39" must select it.
+    for (domain, selected) in [
+        (MaskDomain::RowAddress, (3u64 << 32) | 9),
+        (MaskDomain::RowId, 39u64),
+    ] {
+        let mask = Arc::new(RowAddrMask::from_allowed(
+            lance_select::RowAddrTreeMap::from_iter([selected]),
+        ));
+        let filter = target
+            .query_prefilter(Some(futures::future::ready(Ok(mask)).boxed()), domain)
+            .await
+            .unwrap();
+        let hits = search_vector_segment(
+            &target.segments()[0],
+            &query,
+            false,
+            1,
+            None,
+            &filter,
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.row_ids, vec![39], "predicate domain {domain:?}");
+    }
+}
+
+/// The fewer-than-k shortcut returns allowed rows probing never reached,
+/// after dropping those whose vector is null. It reads those vectors by the
+/// identifier the segment stores, so an address-domain segment is taken by
+/// address: resolving a stored address as a row id finds no row, which is
+/// indistinguishable from a null vector and would drop every allowed row
+/// outside the first fragment.
+#[rstest]
+#[tokio::test]
+async fn vector_late_search_returns_allowed_rows_it_never_probed(
+    #[values(false, true)] is_batch: bool,
+) {
+    let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
+    let batch = vector_batch(0, 40, 8);
+    let vectors = batch["vec"].as_fixed_size_list();
+    // Two centroids at opposite ends, so row 39 is not in row 0's partition.
+    let first = vectors.slice(0, 1);
+    let last = vectors.slice(39, 1);
+    let centers = arrow::compute::concat(&[&first, &last]).unwrap();
+    let mut params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    let crate::index::vector::StageParams::Ivf(ivf) = &mut params.stages[0] else {
+        unreachable!()
+    };
+    ivf.centroids = Some(Arc::new(centers.as_fixed_size_list().clone()));
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let segments = ds.load_indices().await.unwrap();
+    assert!(segments.iter().all(|s| s.results_are_row_addrs()));
+
+    let key: ArrayRef = if is_batch {
+        Arc::new(vectors.slice(0, 2))
+    } else {
+        vectors.value(0)
+    };
+    let run = async |max_nprobes| {
+        ds.scan()
+            .nearest("vec", key.as_ref(), 10)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(max_nprobes)
+            .search_effort(0.0)
+            .unwrap()
+            .prefilter(true)
+            .filter("id = 39")
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap()
+    };
+    let initial = run(1).await;
+    assert_eq!(
+        initial.num_rows(),
+        0,
+        "row 39 must be outside the first partition for this to test anything"
+    );
+    let result = run(2).await;
+    assert_eq!(
+        result.num_rows(),
+        if is_batch { 2 } else { 1 },
+        "late search must return the one allowed non-null row per query"
+    );
+    assert!(
+        result[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .all(|id| *id == 39)
+    );
 }

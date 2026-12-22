@@ -5,7 +5,6 @@ use crate::bbox::{BoundingBox, bounding_box};
 use crate::rtree::sort::Sorter;
 use arrow_array::{ArrayRef, UInt32Array};
 use arrow_schema::{ArrowError, DataType as ArrowDataType, Field as ArrowField, Field};
-use async_trait::async_trait;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use datafusion_execution::SendableRecordBatchStream;
@@ -21,6 +20,7 @@ use geoarrow_array::array::from_arrow_array;
 use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor};
 use lance_core::Result;
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_derive::async_trait;
 use std::sync::Arc;
 
 const HILBERT_FIELD_NAME: &str = "_hilbert";

@@ -489,17 +489,22 @@ pub fn vector_index_distance_scales<'a>(
         return (1.0, 1.0);
     }
 
-    let mut has_ivf_flat = false;
+    let mut has_flat = false;
     for index_type in index_types {
         match index_type {
-            // RaBitQ scores use squared L2 on unit vectors.
-            IndexType::IvfRq => return (2.0, 0.5),
-            IndexType::IvfFlat => has_ivf_flat = true,
+            // These quantizers score cosine as squared L2 on unit vectors.
+            IndexType::IvfRq
+            | IndexType::IvfPq
+            | IndexType::IvfSq
+            | IndexType::IvfHnswPq
+            | IndexType::IvfHnswSq
+            | IndexType::IvfHnswRq => return (2.0, 0.5),
+            IndexType::IvfFlat | IndexType::IvfHnswFlat => has_flat = true,
             _ => {}
         }
     }
     // Raw commits can declare a different type from the physical index.
-    if has_ivf_flat {
+    if has_flat {
         return (1.0, 1.0);
     }
 
@@ -1036,6 +1041,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1061,6 +1068,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1084,6 +1093,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1124,14 +1135,19 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
     #[rstest::rstest]
     #[case::flat_beats_declared_pq(DistanceType::Cosine, &[IndexType::IvfFlat], false, (1.0, 1.0))]
     #[case::rq_beats_flat(DistanceType::Cosine, &[IndexType::IvfFlat, IndexType::IvfRq], false, (2.0, 0.5))]
-    #[case::declared_pq(DistanceType::Cosine, &[IndexType::IvfPq], false, (2.0, 1.0))]
-    #[case::declared_sq(DistanceType::Cosine, &[IndexType::IvfSq], true, (2.0, 1.0))]
+    #[case::physical_pq(DistanceType::Cosine, &[IndexType::IvfPq], false, (2.0, 0.5))]
+    #[case::physical_sq(DistanceType::Cosine, &[IndexType::IvfSq], true, (2.0, 0.5))]
+    #[case::physical_hnsw_pq(DistanceType::Cosine, &[IndexType::IvfHnswPq], false, (2.0, 0.5))]
+    #[case::physical_hnsw_sq(DistanceType::Cosine, &[IndexType::IvfHnswSq], true, (2.0, 0.5))]
+    #[case::physical_hnsw_rq(DistanceType::Cosine, &[IndexType::IvfHnswRq], false, (2.0, 0.5))]
     #[case::l2(DistanceType::L2, &[IndexType::IvfRq], false, (1.0, 1.0))]
     fn test_vector_index_distance_scales(
         #[case] metric: DistanceType,
@@ -1247,6 +1263,8 @@ mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
 
             let metric = metric_type_from_index_metadata(&index);

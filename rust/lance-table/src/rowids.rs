@@ -18,6 +18,7 @@ use std::ops::{Range, RangeInclusive};
 mod bitmap;
 mod encoded_array;
 mod index;
+mod mask;
 mod offsets;
 mod runs;
 pub mod segment;
@@ -328,21 +329,23 @@ impl RowIdSequence {
 
     /// Combines this row id sequence with another row id sequence.
     pub fn extend(&mut self, other: Self) {
-        // If the last element of this sequence and the first element of next
-        // sequence are ranges, we might be able to combine them into a single
-        // range.
-        if let (Some(U64Segment::Range(range1)), Some(U64Segment::Range(range2))) =
-            (self.0.last(), other.0.first())
-            && range1.end == range2.start
-        {
-            let new_range = U64Segment::Range(range1.start..range2.end);
-            self.0.pop();
-            self.0.push(new_range);
-            self.0.extend(other.0.into_iter().skip(1));
-            return;
+        let mut segments = other.0.into_iter();
+        if let Some(first) = segments.next() {
+            self.push_segment(first);
+            self.0.extend(segments);
         }
-        // TODO: add other optimizations, such as combining two RangeWithHoles.
-        self.0.extend(other.0);
+    }
+
+    // Merge only at the join, preserving segment boundaries within the input.
+    fn push_segment(&mut self, segment: U64Segment) {
+        if let (Some(U64Segment::Range(last)), U64Segment::Range(next)) =
+            (self.0.last_mut(), &segment)
+            && last.end == next.start
+        {
+            last.end = next.end;
+        } else {
+            self.0.push(segment);
+        }
     }
 
     /// The same ids, in sequence order, in the smallest wire encoding every
@@ -442,6 +445,23 @@ impl RowIdSequence {
 
     /// Delete row ids by position.
     pub fn mask(&mut self, positions: impl IntoIterator<Item = u32>) -> Result<()> {
+        if let [segment] = self.0.as_mut_slice() {
+            // The physical offset starts at zero. Collecting the accepted
+            // prefix directly can reuse an owned input vector's allocation.
+            let cutoff = segment.len() as u32;
+            let local_positions: Vec<_> = positions
+                .into_iter()
+                .take_while(|&position| position < cutoff)
+                .collect();
+            if !local_positions.is_empty() {
+                segment.mask(&local_positions);
+            }
+            if segment.is_empty() {
+                self.0.clear();
+            }
+            return Ok(());
+        }
+
         let mut local_positions = Vec::new();
         let mut positions_iter = positions.into_iter();
         let mut curr_position = positions_iter.next();
@@ -683,194 +703,7 @@ impl RowIdSequence {
     /// a mask.
     #[instrument(level = "debug", skip_all)]
     pub fn mask_to_offset_ranges(&self, mask: &RowAddrMask) -> Vec<Range<u64>> {
-        let mut offset = 0;
-        let mut ranges = Vec::new();
-        let finite_allow_list = mask
-            .allow_list()
-            .and_then(|allow_list| allow_list.len().map(|len| (allow_list, len)));
-        // Bitmap segment count/span and the shared selection below are
-        // computed lazily on the first bitmap segment: masks and sequences
-        // that never reach the per-id path pay nothing extra.
-        let mut bitmap_info: Option<(u64, u64)> = None;
-        let mut shared_cache: Option<Option<Vec<u64>>> = None;
-        for segment in &self.0 {
-            match segment {
-                U64Segment::Range(range) => {
-                    let mut ids = RowAddrTreeMap::from(range.clone());
-                    ids.mask(mask);
-                    // Range-aware path: walk the bitmap's runs directly via
-                    // iter_runs so the per-row cost collapses to per-run cost.
-                    let mut cur: Option<Range<u64>> = None;
-                    for (fragment, run) in ids.iter_runs() {
-                        let frag = u64::from(fragment);
-                        let run_start = (frag << 32) | u64::from(*run.start());
-                        let run_end_excl = (frag << 32) + u64::from(*run.end()) + 1;
-                        let start = run_start - range.start + offset;
-                        let end = run_end_excl - range.start + offset;
-                        match cur.as_mut() {
-                            Some(c) if c.end == start => c.end = end,
-                            Some(c) => {
-                                ranges.push(std::mem::replace(c, start..end));
-                            }
-                            None => cur = Some(start..end),
-                        }
-                    }
-                    if let Some(c) = cur {
-                        ranges.push(c);
-                    }
-                    offset += range.end - range.start;
-                }
-                U64Segment::RangeWithHoles { range, holes } => {
-                    let offset_start = offset;
-                    let mut ids = RowAddrTreeMap::from(range.clone());
-                    offset += range.end - range.start;
-                    for hole in holes.iter() {
-                        if ids.remove(hole) {
-                            offset -= 1;
-                        }
-                    }
-                    ids.mask(mask);
-
-                    // Sadly we can't just subtract the offset because of the holes
-                    let mut sorted_holes = holes.clone().into_iter().collect::<Vec<_>>();
-                    sorted_holes.sort_unstable();
-                    let mut next_holes_iter = sorted_holes.into_iter().peekable();
-                    let mut holes_passed = 0;
-                    ranges.extend(GroupingIterator::new(ids.into_addr_iter().map(|addr| {
-                        while let Some(next_hole) = next_holes_iter.peek() {
-                            if *next_hole < addr {
-                                next_holes_iter.next();
-                                holes_passed += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        addr - range.start + offset_start - holes_passed
-                    })));
-                }
-                U64Segment::RangeWithBitmap { range, bitmap } => {
-                    // When the mask is a finite allow-list, walk the selected
-                    // ids directly instead of materializing the whole range.
-                    // `row_addrs()` yields addresses in sorted order, so bitmap
-                    // prefix counts accumulate incrementally. Per-id work grows
-                    // with the selection size while the range path grows with
-                    // the bitmap span, so selections broader than the span keep
-                    // the old range-based path below (a heuristic holding each
-                    // call near the old cost), as do masks without finite
-                    // cardinality (e.g. full-fragment markers).
-                    if let Some((allow_list, num_selected)) = finite_allow_list {
-                        // Count/span computed once, on first use, so masks and
-                        // sequences that never take this path pay nothing extra.
-                        let (bitmap_segments, bitmap_span) =
-                            *bitmap_info.get_or_insert_with(|| {
-                                let mut info = (0u64, 0u64);
-                                for segment in &self.0 {
-                                    if let U64Segment::RangeWithBitmap { range, .. } = segment {
-                                        info.0 += 1;
-                                        info.1 += range.end - range.start;
-                                    }
-                                }
-                                info
-                            });
-                        if num_selected <= bitmap_span {
-                            // Rescanning the whole selection in every bitmap
-                            // segment would cost O(segments x selected). With
-                            // more than one bitmap segment, the sorted selection
-                            // is materialized once so each segment only visits
-                            // its own id range (binary search); a single bitmap
-                            // segment streams the selection directly with no copy.
-                            let offset_start = offset;
-                            if bitmap_segments > 1 {
-                                let cached = shared_cache.get_or_insert_with(|| {
-                                    allow_list
-                                        .row_addrs()
-                                        .map(|selected| selected.map(u64::from).collect())
-                                });
-                                if let Some(ids) = cached {
-                                    offset += bitmap.count_ones() as u64;
-                                    let start = ids.partition_point(|id| *id < range.start);
-                                    let end = ids.partition_point(|id| *id < range.end);
-                                    ranges.extend(bitmap_selected_offsets(
-                                        ids[start..end].iter().copied(),
-                                        range,
-                                        bitmap,
-                                        offset_start,
-                                    ));
-                                    continue;
-                                }
-                            } else if let Some(selected) = allow_list.row_addrs() {
-                                offset += bitmap.count_ones() as u64;
-                                let in_range = selected.filter_map(|address| {
-                                    let row_id = u64::from(address);
-                                    range.contains(&row_id).then_some(row_id)
-                                });
-                                ranges.extend(bitmap_selected_offsets(
-                                    in_range,
-                                    range,
-                                    bitmap,
-                                    offset_start,
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                    let mut ids = RowAddrTreeMap::from(range.clone());
-                    let offset_start = offset;
-                    offset += range.end - range.start;
-                    for (i, val) in range.clone().enumerate() {
-                        if !bitmap.get(i) && ids.remove(val) {
-                            offset -= 1;
-                        }
-                    }
-                    ids.mask(mask);
-                    let mut bitmap_iter = bitmap.iter();
-                    let mut bitmap_iter_pos = 0;
-                    let mut holes_passed = 0;
-                    ranges.extend(GroupingIterator::new(ids.into_addr_iter().map(|addr| {
-                        let position_in_range = addr - range.start;
-                        while bitmap_iter_pos < position_in_range {
-                            if !bitmap_iter.next().unwrap() {
-                                holes_passed += 1;
-                            }
-                            bitmap_iter_pos += 1;
-                        }
-                        offset_start + position_in_range - holes_passed
-                    })));
-                }
-                U64Segment::Ranges { range, runs } => {
-                    let offset_start = offset;
-                    offset += runs.present_len() as u64;
-                    let mut ids = RowAddrTreeMap::new();
-                    for present in runs.present_ranges() {
-                        ids.insert_range(
-                            (range.start + present.start as u64)
-                                ..(range.start + present.end as u64),
-                        );
-                    }
-                    ids.mask(mask);
-                    ranges.extend(GroupingIterator::new(ids.into_addr_iter().map(|addr| {
-                        let position = runs
-                            .position((addr - range.start) as u32)
-                            .expect("addresses were inserted from the present ranges");
-                        offset_start + position as u64
-                    })));
-                }
-                U64Segment::SortedArray(array) | U64Segment::Array(array) => {
-                    // TODO: Could probably optimize the sorted array case to be O(N) instead of O(N log N)
-                    ranges.extend(GroupingIterator::new(array.iter().enumerate().filter_map(
-                        |(off, id)| {
-                            if mask.selected(id) {
-                                Some(off as u64 + offset)
-                            } else {
-                                None
-                            }
-                        },
-                    )));
-                    offset += array.len() as u64;
-                }
-            }
-        }
-        ranges
+        mask::mask_to_offset_ranges(&self.0, mask)
     }
 }
 
@@ -878,11 +711,13 @@ impl RowIdSequence {
 ///
 /// For example, given an input iterator of [1, 2, 3, 5, 6, 7, 10, 11, 12]
 /// this will return an iterator of [(1..4), (5..8), (10..13)]
+#[cfg(test)]
 struct GroupingIterator<I: Iterator<Item = u64>> {
     iter: I,
     cur_range: Option<Range<u64>>,
 }
 
+#[cfg(test)]
 impl<I: Iterator<Item = u64>> GroupingIterator<I> {
     fn new(iter: I) -> Self {
         Self {
@@ -892,6 +727,7 @@ impl<I: Iterator<Item = u64>> GroupingIterator<I> {
     }
 }
 
+#[cfg(test)]
 impl<I: Iterator<Item = u64>> Iterator for GroupingIterator<I> {
     type Item = Range<u64>;
 
@@ -911,31 +747,6 @@ impl<I: Iterator<Item = u64>> Iterator for GroupingIterator<I> {
         }
         self.cur_range.take()
     }
-}
-
-/// Offsets of sorted `ids` (all within `range`) via incremental bitmap
-/// prefix counts, grouped into ranges. Every id is visited once; the bitmap
-/// slice between consecutive ids is popcounted exactly once overall.
-fn bitmap_selected_offsets(
-    ids: impl Iterator<Item = u64>,
-    range: &Range<u64>,
-    bitmap: &bitmap::Bitmap,
-    offset_start: u64,
-) -> Vec<Range<u64>> {
-    let mut previous_position = 0;
-    let mut live_before = 0;
-    let selected_offsets = ids.filter_map(|row_id| {
-        let position = (row_id - range.start) as usize;
-        if !bitmap.get(position) {
-            return None;
-        }
-        live_before += bitmap
-            .slice(previous_position, position - previous_position)
-            .count_ones();
-        previous_position = position;
-        Some(offset_start + live_before as u64)
-    });
-    GroupingIterator::new(selected_offsets).collect()
 }
 
 impl From<&RowIdSequence> for RowAddrTreeMap {
@@ -1228,64 +1039,42 @@ pub fn rechunk_sequences(
         ))
     };
 
-    let mut segment_offset = 0_u64;
+    let mut active: Option<segment::split::SegmentSplit> = None;
 
-    for (chunk_index, chunk_size) in chunk_sizes_vec.iter().enumerate() {
-        let chunk_size = *chunk_size;
+    for (chunk_index, &chunk_size) in chunk_sizes_vec.iter().enumerate() {
         let mut sequence = RowIdSequence(Vec::new());
-        let mut remaining = chunk_size;
+        let mut needed = chunk_size;
 
-        while remaining > 0 {
-            let remaining_in_segment = segment_iter
-                .peek()
-                .map_or(0, |segment| segment.len() as u64 - segment_offset);
-
-            // Step 1: Handle segment remaining to be empty(also empty seg) - skip and continue
-            if remaining_in_segment == 0 {
-                if segment_iter.next().is_some() {
-                    segment_offset = 0;
-                    continue;
-                } else {
-                    // No more segments available
+        while needed > 0 {
+            if active.is_none() {
+                let Some(segment) = segment_iter.next() else {
                     if allow_incomplete {
                         break;
-                    } else {
-                        return Err(too_few_segments_error(chunk_index, chunk_size, remaining));
                     }
+                    return Err(too_few_segments_error(chunk_index, chunk_size, needed));
+                };
+                let split = segment::split::SegmentSplit::open(segment);
+                if split.remaining() == 0 {
+                    continue;
                 }
+                active = Some(split);
             }
 
-            // Step 2: Handle still remaining segment based on size comparison
-            match remaining_in_segment.cmp(&remaining) {
-                std::cmp::Ordering::Greater => {
-                    // Segment is larger than remaining space - slice it
-                    let segment = segment_iter
-                        .peek()
-                        .ok_or_else(|| too_few_segments_error(chunk_index, chunk_size, remaining))?
-                        .slice(segment_offset as usize, remaining as usize);
-                    sequence.extend(RowIdSequence(vec![segment]));
-                    segment_offset += remaining;
-                    remaining = 0;
-                }
-                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {
-                    // UNIFIED HANDLING: Both equal and less cases subtract from remaining
-                    // Equal case: remaining -= remaining_in_segment (remaining becomes 0)
-                    // Less case: remaining -= remaining_in_segment (remaining becomes positive)
-                    let segment = segment_iter
-                        .next()
-                        .ok_or_else(|| too_few_segments_error(chunk_index, chunk_size, remaining))?
-                        .slice(segment_offset as usize, remaining_in_segment as usize);
-                    sequence.extend(RowIdSequence(vec![segment]));
-                    segment_offset = 0;
-                    remaining -= remaining_in_segment;
-                }
+            let split = active.as_mut().expect("active segment initialized above");
+            let take = needed.min(split.remaining() as u64);
+            let piece = split.take_next(take as usize);
+            let exhausted = split.remaining() == 0;
+            sequence.push_segment(piece);
+            needed -= take;
+            if exhausted {
+                active = None;
             }
         }
 
         chunked_sequences.push(sequence);
     }
 
-    if segment_iter.peek().is_some() {
+    if active.is_some() || segment_iter.peek().is_some() {
         return Err(too_many_segments_error(
             chunked_sequences.len(),
             total_chunks,
@@ -1775,6 +1564,43 @@ mod test {
         sequence.mask(0..sequence.len() as u32).unwrap();
         let expected = RowIdSequence(vec![]);
         assert_eq!(sequence, expected);
+    }
+
+    #[test]
+    fn single_segment_mask_keeps_physical_order_and_encoding() {
+        const ROWS: u32 = 3 * 65_536;
+        const FIRST_ID: u64 = 100;
+        let removed = |offset| offset % 11 == 0 || matches!(offset, 65_535 | 65_536);
+        let offsets: Vec<_> = (0..ROWS).filter(|&offset| removed(offset)).collect();
+        let expected: Vec<_> = (0..ROWS)
+            .filter(|&offset| !removed(offset))
+            .map(|offset| FIRST_ID + u64::from(offset))
+            .collect();
+
+        let mut sequence = RowIdSequence::from(FIRST_ID..FIRST_ID + u64::from(ROWS));
+        sequence.mask(offsets).unwrap();
+        assert!(sequence.iter().eq(expected.iter().copied()));
+        assert_eq!(
+            write_row_ids(&sequence),
+            write_row_ids(&RowIdSequence::from(expected.as_slice()))
+        );
+    }
+
+    #[test]
+    fn single_segment_mask_consumes_only_through_the_cutoff() {
+        for (mut sequence, input, expected, consumed) in [
+            (RowIdSequence::new(), [0, 1, 0], vec![], 1),
+            (RowIdSequence::from(7..7), [0, 1, 0], vec![], 1),
+            (RowIdSequence::from(7..9), [0, 1, 2], vec![], 3),
+            (RowIdSequence::from(7..10), [1, 3, 2], vec![7, 9], 2),
+        ] {
+            let mut read_count = 0;
+            sequence
+                .mask(input.into_iter().inspect(|_| read_count += 1))
+                .unwrap();
+            assert!(sequence.iter().eq(expected));
+            assert_eq!(read_count, consumed);
+        }
     }
 
     #[test]

@@ -441,7 +441,7 @@ impl DocSet {
         let idf_scale = idf(length, self.len()) * (K1 + 1.0);
         let mut max_score = f32::MIN;
         for (i, (doc_id, freq)) in doc_ids.zip(freqs).enumerate() {
-            let doc_norm = K1 * (1.0 - B + B * self.num_tokens(*doc_id) as f32 / avgdl);
+            let doc_norm = bm25_length_norm(self.num_tokens(*doc_id) as f32, avgdl);
             let freq = *freq as f32;
             let score = freq / (freq + doc_norm);
             if score > max_score {
@@ -468,8 +468,8 @@ impl DocSet {
     /// The name has to match the version the segment will be labelled with --
     /// see `docs_identity_column_of`.
     pub fn to_batch(&self, identity_column: &str) -> Result<RecordBatch> {
-        let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().cloned());
-        let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().cloned());
+        let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().copied());
+        let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().copied());
 
         let mut fields = vec![
             arrow_schema::Field::new(identity_column, DataType::UInt64, false),

@@ -48,6 +48,9 @@
 mod restore;
 
 use std::fmt::Debug;
+#[cfg(feature = "bitpacking")]
+use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use crate::buffer::LanceBuffer;
 use crate::compression::MiniBlockDecompressor;
@@ -62,7 +65,8 @@ use crate::encodings::logical::primitive::miniblock::{
 use crate::encodings::physical::bitpacking::bitpack_out_of_line_vec;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::{
-    bitpack_out_of_line_slice_into, out_of_line_payload_byte_lengths, unpack_out_of_line,
+    ELEMS_PER_CHUNK, InlineBitpacking, bitpack_out_of_line_slice_into,
+    out_of_line_payload_byte_lengths, unpack_out_of_line,
 };
 use crate::encodings::physical::try_vec_with_capacity;
 use crate::encodings::physical::value::ValueEncoder;
@@ -71,6 +75,10 @@ use crate::format::metadata;
 use crate::format::metadata::CompressiveEncoding;
 use crate::statistics::{GetStat, Stat};
 use arrow_array::cast::AsArray;
+#[cfg(feature = "bitpacking")]
+use bytemuck::Pod;
+#[cfg(feature = "bitpacking")]
+use lance_bitpacking::{BitPackingUninit, FL_ORDER};
 
 #[cfg(all(feature = "bitpacking", target_arch = "x86_64"))]
 use lance_core::utils::cpu::CpuFeatures;
@@ -213,6 +221,33 @@ fn fill_sample<T: Copy>(words: &[T], out: &mut [T; SAMPLE_SIZE]) -> usize {
     }
 }
 
+/// Copy a sample across both rows and intra-row components of a flattened
+/// fixed-size list so periodic per-component anomalies (such as NaNs in column
+/// 0) do not alias with a fixed stride.
+#[inline]
+fn fill_fsl_sample<T: Copy>(words: &[T], dimension: usize, out: &mut [T; SAMPLE_SIZE]) -> usize {
+    let n = words.len();
+    if n <= SAMPLE_SIZE {
+        out[..n].copy_from_slice(words);
+        return n;
+    }
+    if dimension <= 1 || !n.is_multiple_of(dimension) {
+        return fill_sample(words, out);
+    }
+    let rows = n / dimension;
+    let col_step = (dimension / SAMPLE_SIZE) | 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let row = ((i as u128 * rows as u128) / SAMPLE_SIZE as u128) as usize;
+        let col = if dimension >= SAMPLE_SIZE {
+            (i * col_step) % dimension
+        } else {
+            i % dimension
+        };
+        *slot = words[row * dimension + col];
+    }
+    SAMPLE_SIZE
+}
+
 #[inline]
 fn try_encode_f32(v: f32, params: AlpParams) -> Option<i32> {
     let bits = v.to_bits();
@@ -274,9 +309,17 @@ fn try_encode_f64(v: f64, params: AlpParams) -> Option<i64> {
 /// exception cost alone reaches the current best: the full-page estimate is a
 /// superset of the partial one, so the pruned candidate cannot win.
 fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
+    select_params_with_cost_f32(words).map(|(params, _)| params)
+}
+
+/// [`select_params_f32`] plus the estimated sample cost of the selected candidate.
+fn select_params_with_cost_f32(words: &[u32]) -> Option<(AlpParams, usize)> {
     let mut sample_buf = [0u32; SAMPLE_SIZE];
     let sample_len = fill_sample(words, &mut sample_buf);
-    let sample = &sample_buf[..sample_len];
+    select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+}
+
+fn select_params_with_cost_f32_sample(sample: &[u32]) -> Option<(AlpParams, usize)> {
     let mut best = None;
     let mut best_cost = usize::MAX;
     for params in candidate_params(MAX_EXP_F32) {
@@ -288,7 +331,7 @@ fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
             best = Some(params);
         }
     }
-    best
+    best.map(|params| (params, best_cost))
 }
 
 fn select_params_f64(words: &[u64]) -> Option<AlpParams> {
@@ -465,6 +508,30 @@ impl AlpChunking {
                 0
             },
         }
+    }
+}
+
+/// Whether the ALP transform is expected to save at least 1/8 of raw storage,
+/// judged on a 32-value sample drawn across rows and intra-row components of a
+/// fixed-size list of flattened `dimension`.
+///
+/// The entropy gate in [`should_use_alp`] also admits low-precision floats such
+/// as `f16`/`bf16` values widened to `f32`. Their best sample candidate costs
+/// about as much as the raw sample, sometimes slightly less, and the page
+/// encoder then rejects ALP. `f64` pages always pass because ALP-RD, the `f64`
+/// fallback, has no sample estimate.
+pub(crate) fn alp_sample_applicable(data: &FixedWidthDataBlock, dimension: usize) -> bool {
+    match data.bits_per_value {
+        32 => {
+            let words = data.data.borrow_to_typed_view::<u32>();
+            let mut sample_buf = [0u32; SAMPLE_SIZE];
+            let sample_len = fill_fsl_sample(&words, dimension, &mut sample_buf);
+            let sample_bytes = sample_len * size_of::<u32>();
+            select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+                .is_some_and(|(_, cost)| cost * 8 <= sample_bytes * 7)
+        }
+        64 => true,
+        _ => false,
     }
 }
 
@@ -1950,9 +2017,548 @@ fn validate_packed_buffer(
     Ok(())
 }
 
+#[cfg(feature = "bitpacking")]
+const FASTLANES_BLOCK_LEN: usize = ELEMS_PER_CHUNK as usize;
+
+#[cfg(feature = "bitpacking")]
+#[repr(align(64))]
+struct AlignedBlock<T>([MaybeUninit<T>; FASTLANES_BLOCK_LEN]);
+
+#[cfg(feature = "bitpacking")]
+impl<T> AlignedBlock<T> {
+    #[inline]
+    fn uninit() -> Self {
+        Self([const { MaybeUninit::uninit() }; FASTLANES_BLOCK_LEN])
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+trait OutOfLineWord: BitPackingUninit + Pod + Default {
+    const WORD_BITS: usize;
+    const WORD_BYTES: usize;
+    const LANES: usize = FASTLANES_BLOCK_LEN / Self::WORD_BITS;
+
+    fn read_le(bytes: &[u8]) -> Self;
+    fn wrapping_add(self, rhs: Self) -> Self;
+    fn unpack_single_unaligned(width: usize, block_bytes: &[u8], index: usize) -> Self;
+}
+
+#[cfg(feature = "bitpacking")]
+trait AlpWord: OutOfLineWord {
+    const BITS_PER_VALUE: u64 = Self::WORD_BITS as u64;
+
+    fn add_offset(base: i64, offset: Self) -> i64;
+    fn delta_at(base: i64, delta_base: i64, steps: usize, offset_sum: Self) -> i64;
+    fn restore_single(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]);
+    fn fill_constant(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]);
+    fn fill_linear_delta(
+        start: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    ) -> i64;
+    fn restore_chunk(offsets: &[Self], base: i64, div: bool, e: usize, f: usize, out: &mut [u8]);
+    fn restore_delta_chunk(
+        offsets: &[Self],
+        base: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    );
+}
+
+#[cfg(feature = "bitpacking")]
+impl OutOfLineWord for u32 {
+    const WORD_BITS: usize = 32;
+    const WORD_BYTES: usize = 4;
+
+    #[inline]
+    fn read_le(bytes: &[u8]) -> Self {
+        Self::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[inline]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        Self::wrapping_add(self, rhs)
+    }
+
+    #[inline]
+    fn unpack_single_unaligned(width: usize, block_bytes: &[u8], index: usize) -> Self {
+        debug_assert!(index < FASTLANES_BLOCK_LEN);
+        debug_assert!(width < Self::WORD_BITS);
+        if width == 0 {
+            return 0;
+        }
+        let lane = index & (Self::LANES - 1);
+        let fl_o = (index & 127 & !(Self::LANES - 1)) >> 4;
+        let o = FL_ORDER[fl_o];
+        let row = (o << 3) | (index >> 7);
+        let mask: Self = (1u32 << width) - 1;
+        let bit_pos = row * width;
+        let curr_word = bit_pos / Self::WORD_BITS;
+        let shift = bit_pos % Self::WORD_BITS;
+        let off0 = (Self::LANES * curr_word + lane) * Self::WORD_BYTES;
+        let src0 = Self::read_le(&block_bytes[off0..off0 + Self::WORD_BYTES]);
+        if shift + width <= Self::WORD_BITS {
+            (src0 >> shift) & mask
+        } else {
+            let off1 = (Self::LANES * (curr_word + 1) + lane) * Self::WORD_BYTES;
+            let src1 = Self::read_le(&block_bytes[off1..off1 + Self::WORD_BYTES]);
+            ((src0 >> shift) | (src1 << (Self::WORD_BITS - shift))) & mask
+        }
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+impl OutOfLineWord for u64 {
+    const WORD_BITS: usize = 64;
+    const WORD_BYTES: usize = 8;
+
+    #[inline]
+    fn read_le(bytes: &[u8]) -> Self {
+        Self::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])
+    }
+
+    #[inline]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        Self::wrapping_add(self, rhs)
+    }
+
+    #[inline]
+    fn unpack_single_unaligned(width: usize, block_bytes: &[u8], index: usize) -> Self {
+        debug_assert!(index < FASTLANES_BLOCK_LEN);
+        debug_assert!(width < Self::WORD_BITS);
+        if width == 0 {
+            return 0;
+        }
+        let lane = index & (Self::LANES - 1);
+        let fl_o = (index & 127 & !(Self::LANES - 1)) >> 4;
+        let o = FL_ORDER[fl_o];
+        let row = (o << 3) | (index >> 7);
+        let mask: Self = (1u64 << width) - 1;
+        let bit_pos = row * width;
+        let curr_word = bit_pos / Self::WORD_BITS;
+        let shift = bit_pos % Self::WORD_BITS;
+        let off0 = (Self::LANES * curr_word + lane) * Self::WORD_BYTES;
+        let src0 = Self::read_le(&block_bytes[off0..off0 + Self::WORD_BYTES]);
+        if shift + width <= Self::WORD_BITS {
+            (src0 >> shift) & mask
+        } else {
+            let off1 = (Self::LANES * (curr_word + 1) + lane) * Self::WORD_BYTES;
+            let src1 = Self::read_le(&block_bytes[off1..off1 + Self::WORD_BYTES]);
+            ((src0 >> shift) | (src1 << (Self::WORD_BITS - shift))) & mask
+        }
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+#[inline]
+fn restore_value32_bytes(enc: i32, div: bool, e: usize, f: usize) -> [u8; 4] {
+    let value = if div {
+        (enc as f32) / F10_F32[e]
+    } else {
+        (enc as f32) * F10_F32[f] * IF10_F32[e]
+    };
+    value.to_bits().to_le_bytes()
+}
+
+#[cfg(feature = "bitpacking")]
+#[inline]
+fn restore_value64_bytes(enc: i64, div: bool, e: usize, f: usize) -> [u8; 8] {
+    let value = if div {
+        (enc as f64) / F10_F64[e]
+    } else {
+        (enc as f64) * F10_F64[f] * IF10_F64[e]
+    };
+    value.to_bits().to_le_bytes()
+}
+
+#[cfg(feature = "bitpacking")]
+impl AlpWord for u32 {
+    #[inline]
+    fn add_offset(base: i64, offset: Self) -> i64 {
+        (base as i32).wrapping_add(offset as i32) as i64
+    }
+
+    #[inline]
+    fn delta_at(base: i64, delta_base: i64, steps: usize, offset_sum: Self) -> i64 {
+        (base as i32)
+            .wrapping_add((delta_base as i32).wrapping_mul(steps as i32))
+            .wrapping_add(offset_sum as i32) as i64
+    }
+
+    #[inline]
+    fn restore_single(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        out.copy_from_slice(&restore_value32_bytes(enc as i32, div, e, f));
+    }
+
+    #[inline]
+    fn fill_constant(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        let pattern = restore_value32_bytes(enc as i32, div, e, f);
+        debug_assert_eq!(out.len() % 4, 0);
+        for slot in out.as_chunks_mut::<4>().0 {
+            *slot = pattern;
+        }
+    }
+
+    #[inline]
+    fn fill_linear_delta(
+        start: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    ) -> i64 {
+        debug_assert_eq!(out.len() % 4, 0);
+        let step = delta_base as i32;
+        let mut cursor = start as i32;
+        for slot in out.as_chunks_mut::<4>().0 {
+            *slot = restore_value32_bytes(cursor, div, e, f);
+            cursor = cursor.wrapping_add(step);
+        }
+        cursor as i64
+    }
+
+    #[inline]
+    fn restore_chunk(offsets: &[Self], base: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        restore::restore_chunk32(offsets, base, div, e, f, out);
+    }
+
+    #[inline]
+    fn restore_delta_chunk(
+        offsets: &[Self],
+        base: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    ) {
+        restore::restore_delta_chunk32(offsets, base, delta_base, div, e, f, out);
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+impl AlpWord for u64 {
+    #[inline]
+    fn add_offset(base: i64, offset: Self) -> i64 {
+        base.wrapping_add(offset as i64)
+    }
+
+    #[inline]
+    fn delta_at(base: i64, delta_base: i64, steps: usize, offset_sum: Self) -> i64 {
+        base.wrapping_add(delta_base.wrapping_mul(steps as i64))
+            .wrapping_add(offset_sum as i64)
+    }
+
+    #[inline]
+    fn restore_single(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        out.copy_from_slice(&restore_value64_bytes(enc, div, e, f));
+    }
+
+    #[inline]
+    fn fill_constant(enc: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        let pattern = restore_value64_bytes(enc, div, e, f);
+        debug_assert_eq!(out.len() % 8, 0);
+        for slot in out.as_chunks_mut::<8>().0 {
+            *slot = pattern;
+        }
+    }
+
+    #[inline]
+    fn fill_linear_delta(
+        start: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    ) -> i64 {
+        debug_assert_eq!(out.len() % 8, 0);
+        let mut cursor = start;
+        for slot in out.as_chunks_mut::<8>().0 {
+            *slot = restore_value64_bytes(cursor, div, e, f);
+            cursor = cursor.wrapping_add(delta_base);
+        }
+        cursor
+    }
+
+    #[inline]
+    fn restore_chunk(offsets: &[Self], base: i64, div: bool, e: usize, f: usize, out: &mut [u8]) {
+        restore::restore_chunk64(offsets, base, div, e, f, out);
+    }
+
+    #[inline]
+    fn restore_delta_chunk(
+        offsets: &[Self],
+        base: i64,
+        delta_base: i64,
+        div: bool,
+        e: usize,
+        f: usize,
+        out: &mut [u8],
+    ) {
+        restore::restore_delta_chunk64(offsets, base, delta_base, div, e, f, out);
+    }
+}
+
+/// Validated view over an out-of-line FastLanes bitpacked stream of `u32` or `u64` words.
+///
+/// Supports O(1) single-value extraction, per-block SIMD unpacking, and partial-range
+/// slicing without unpacking unselected 1,024-value FastLanes blocks or heap allocation.
+#[cfg(feature = "bitpacking")]
+struct OutOfLineStream<'a, T: OutOfLineWord> {
+    bytes: &'a [u8],
+    words_aligned: Option<&'a [T]>,
+    total_items: usize,
+    bit_width: usize,
+    words_per_block: usize,
+    bytes_per_block: usize,
+    num_whole_blocks: usize,
+    tail_is_raw: bool,
+}
+
+#[cfg(feature = "bitpacking")]
+impl<'a, T: OutOfLineWord> OutOfLineStream<'a, T> {
+    fn try_new(name: &str, bytes: &'a [u8], total_items: u64, bit_width: u8) -> Result<Self> {
+        let [raw_tail_bytes, padded_tail_bytes] =
+            out_of_line_payload_byte_lengths(total_items, T::WORD_BITS as u64, bit_width as u64)?;
+        if bytes.len() as u64 != raw_tail_bytes && bytes.len() as u64 != padded_tail_bytes {
+            return Err(Error::corrupt_file_named(
+                name,
+                format!(
+                    "packed payload has {} bytes, expected {raw_tail_bytes} bytes (raw tail) or \
+                     {padded_tail_bytes} bytes (padded tail) for {total_items} values at \
+                     {bit_width} bits per value in {}-bit words",
+                    bytes.len(),
+                    T::WORD_BITS
+                ),
+            ));
+        }
+        let total_items = usize::try_from(total_items)
+            .map_err(|_| Error::invalid_input("ALP chunk too large for usize"))?;
+        let bit_width = bit_width as usize;
+        let words_per_block = (FASTLANES_BLOCK_LEN * bit_width) / T::WORD_BITS;
+        let bytes_per_block = words_per_block * T::WORD_BYTES;
+        let num_whole_blocks = total_items / FASTLANES_BLOCK_LEN;
+        let tail_items = total_items % FASTLANES_BLOCK_LEN;
+        let full_block_bytes = num_whole_blocks * bytes_per_block;
+        // At equal lengths the writer stores the tail raw, so check raw length first.
+        let tail_is_raw =
+            tail_items > 0 && bytes.len() == full_block_bytes + tail_items * T::WORD_BYTES;
+        let words_aligned = bytemuck::try_cast_slice::<u8, T>(bytes).ok();
+
+        Ok(Self {
+            bytes,
+            words_aligned,
+            total_items,
+            bit_width,
+            words_per_block,
+            bytes_per_block,
+            num_whole_blocks,
+            tail_is_raw,
+        })
+    }
+
+    #[inline]
+    fn is_raw_tail_block(&self, block_idx: usize) -> bool {
+        self.tail_is_raw && block_idx == self.num_whole_blocks
+    }
+
+    #[inline]
+    fn raw_tail_word(&self, in_block: usize) -> T {
+        if let Some(words) = self.words_aligned {
+            words[self.num_whole_blocks * self.words_per_block + in_block]
+        } else {
+            let off = self.num_whole_blocks * self.bytes_per_block + in_block * T::WORD_BYTES;
+            T::read_le(&self.bytes[off..off + T::WORD_BYTES])
+        }
+    }
+
+    #[inline]
+    fn unpack_single(&self, index: usize) -> T {
+        debug_assert!(index < self.total_items);
+        let block_idx = index / FASTLANES_BLOCK_LEN;
+        let in_block = index % FASTLANES_BLOCK_LEN;
+        if self.is_raw_tail_block(block_idx) {
+            return self.raw_tail_word(in_block);
+        }
+        if self.bit_width == 0 {
+            return T::default();
+        }
+        if let Some(words) = self.words_aligned {
+            let start = block_idx * self.words_per_block;
+            // SAFETY: `try_new` verified exact payload byte length for `total_items`,
+            // `bit_width < T::WORD_BITS`, and `in_block < FASTLANES_BLOCK_LEN` (1024).
+            unsafe {
+                T::unchecked_unpack_single(
+                    self.bit_width,
+                    &words[start..start + self.words_per_block],
+                    in_block,
+                )
+            }
+        } else {
+            let start = block_idx * self.bytes_per_block;
+            T::unpack_single_unaligned(
+                self.bit_width,
+                &self.bytes[start..start + self.bytes_per_block],
+                in_block,
+            )
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpack_packed_block_uninit_unaligned(&self, block_idx: usize, dst: &mut [MaybeUninit<T>]) {
+        let mut aligned = [T::default(); FASTLANES_BLOCK_LEN];
+        let byte_start = block_idx * self.bytes_per_block;
+        for (i, slot) in aligned[..self.words_per_block].iter_mut().enumerate() {
+            let off = byte_start + i * T::WORD_BYTES;
+            *slot = T::read_le(&self.bytes[off..off + T::WORD_BYTES]);
+        }
+        // SAFETY: `aligned[..self.words_per_block]` holds exact packed input for `bit_width`,
+        // `bit_width < T::WORD_BITS`, and `dst` has length 1024.
+        unsafe {
+            T::unchecked_unpack_uninit(self.bit_width, &aligned[..self.words_per_block], dst);
+        }
+    }
+
+    #[inline(never)]
+    fn unpack_packed_block_uninit(&self, block_idx: usize, dst: &mut [MaybeUninit<T>]) {
+        debug_assert_eq!(dst.len(), FASTLANES_BLOCK_LEN);
+        debug_assert!(self.bit_width > 0);
+        if let Some(words) = self.words_aligned {
+            let start = block_idx * self.words_per_block;
+            // SAFETY: `try_new` verified exact payload byte length for `total_items`,
+            // `bit_width < T::WORD_BITS`, and `dst` has length 1024.
+            unsafe {
+                T::unchecked_unpack_uninit(
+                    self.bit_width,
+                    &words[start..start + self.words_per_block],
+                    dst,
+                );
+            }
+        } else {
+            self.unpack_packed_block_uninit_unaligned(block_idx, dst);
+        }
+    }
+
+    /// Returns a slice covering `local_start..local_end` within `block_idx`, initializing
+    /// only the portion of `scratch` needed (or borrowing aligned raw tail words directly).
+    #[inline]
+    fn block_slice<'b>(
+        &'b self,
+        block_idx: usize,
+        local_start: usize,
+        local_end: usize,
+        scratch: &'b mut [MaybeUninit<T>; FASTLANES_BLOCK_LEN],
+    ) -> &'b [T] {
+        debug_assert!(local_start <= local_end && local_end <= FASTLANES_BLOCK_LEN);
+        let local_len = local_end - local_start;
+        if local_len == 0 {
+            return &[];
+        }
+        if self.is_raw_tail_block(block_idx) {
+            if let Some(words) = self.words_aligned {
+                let raw_base = self.num_whole_blocks * self.words_per_block;
+                return &words[raw_base + local_start..raw_base + local_end];
+            }
+            for (dst, j) in scratch[..local_len].iter_mut().zip(local_start..local_end) {
+                dst.write(self.raw_tail_word(j));
+            }
+            // SAFETY: The loop above initialized `scratch[..local_len]`, and `MaybeUninit<T>`
+            // has the same layout as `T`.
+            return unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<T>(), local_len) };
+        }
+        debug_assert!(self.bit_width > 0);
+        if local_len as u64 <= InlineBitpacking::SPARSE_UNPACK_THRESHOLD {
+            let block_base = block_idx * FASTLANES_BLOCK_LEN;
+            for (dst, j) in scratch[..local_len].iter_mut().zip(local_start..local_end) {
+                dst.write(self.unpack_single(block_base + j));
+            }
+            // SAFETY: The loop above initialized `scratch[..local_len]`, and `MaybeUninit<T>`
+            // has the same layout as `T`.
+            unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<T>(), local_len) }
+        } else {
+            self.unpack_packed_block_uninit(block_idx, scratch);
+            // SAFETY: `unpack_packed_block_uninit` initialized all 1024 elements of `scratch`,
+            // `local_start <= local_end <= 1024`, and `MaybeUninit<T>` has the same layout as `T`.
+            unsafe {
+                std::slice::from_raw_parts(scratch.as_ptr().add(local_start).cast::<T>(), local_len)
+            }
+        }
+    }
+
+    /// Wrapping sum of the first `count` items (`0..count`) in the stream.
+    fn sum_prefix(&self, count: usize) -> T {
+        debug_assert!(count <= self.total_items);
+        if count == 0 {
+            return T::default();
+        }
+        // Whole zero-width blocks contribute 0; skip them in O(1) so huge zero-width
+        // counts never spin.
+        if self.bit_width == 0 {
+            let mut sum = T::default();
+            if self.tail_is_raw {
+                let tail_start = self.num_whole_blocks * FASTLANES_BLOCK_LEN;
+                if count > tail_start {
+                    let take = count - tail_start;
+                    if let Some(words) = self.words_aligned {
+                        let raw_base = self.num_whole_blocks * self.words_per_block;
+                        for &w in &words[raw_base..raw_base + take] {
+                            sum = sum.wrapping_add(w);
+                        }
+                    } else {
+                        for j in 0..take {
+                            sum = sum.wrapping_add(self.raw_tail_word(j));
+                        }
+                    }
+                }
+            }
+            return sum;
+        }
+        // Keep the small-prefix path off the 4-8 KiB scratch stack frame.
+        if count as u64 <= InlineBitpacking::SPARSE_UNPACK_THRESHOLD {
+            let mut sum = T::default();
+            for i in 0..count {
+                sum = sum.wrapping_add(self.unpack_single(i));
+            }
+            return sum;
+        }
+        self.sum_prefix_blocks(count)
+    }
+
+    #[inline(never)]
+    fn sum_prefix_blocks(&self, count: usize) -> T {
+        let mut sum = T::default();
+        let last_block = (count - 1) / FASTLANES_BLOCK_LEN;
+        let mut scratch = AlignedBlock::<T>::uninit();
+        for block_idx in 0..=last_block {
+            let block_base = block_idx * FASTLANES_BLOCK_LEN;
+            let take = (count - block_base).min(FASTLANES_BLOCK_LEN);
+            let slice = self.block_slice(block_idx, 0, take, &mut scratch.0);
+            for &w in slice {
+                sum = sum.wrapping_add(w);
+            }
+        }
+        sum
+    }
+}
+
 impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
     fn num_buffers(&self) -> usize {
         4
+    }
+
+    fn allocates_output(&self) -> bool {
+        true
     }
 
     fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
@@ -2058,6 +2664,237 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
             block_info: BlockInfo::new(),
         }))
     }
+
+    fn decompress_range(
+        &self,
+        data: Vec<LanceBuffer>,
+        num_values: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_values {
+            return Err(Error::corrupt_file_named(
+                "alp",
+                format!(
+                    "mini-block selection {:?} exceeds {} values in chunk",
+                    range, num_values
+                ),
+            ));
+        }
+        // Full-chunk selections (including `num_values == 0` with `0..0`) delegate directly
+        // to `decompress` so full scans pay zero range-slicing overhead.
+        if range.start == 0 && range.end == num_values {
+            return self.decompress(data, num_values);
+        }
+
+        if data.len() != 4 {
+            return Err(Error::invalid_input(format!(
+                "ALP decompression expects 4 buffers, got {}",
+                data.len()
+            )));
+        }
+
+        let n = validate_chunk_cardinality(num_values, self.bits_per_value)?;
+        let range_start = range.start as usize;
+        let range_end = range.end as usize;
+
+        let mut iter = data.into_iter();
+        let packed = iter.next().unwrap();
+        let header = iter.next().unwrap();
+        let buffer2 = iter.next().unwrap();
+        let buffer3 = iter.next().unwrap();
+
+        if header.as_ref().first() == Some(&MODE_RD) {
+            if self.bits_per_value != 64 {
+                return Err(Error::invalid_input(
+                    "ALP-RD is only defined for 64-bit values",
+                ));
+            }
+            let rd = parse_rd_header(header.as_ref())?;
+            #[cfg(feature = "bitpacking")]
+            {
+                let rights = OutOfLineStream::<u64>::try_new(
+                    "ALP-RD right parts",
+                    packed.as_ref(),
+                    num_values,
+                    rd.d,
+                )?;
+                let indices = if rd.index_bits > 0 {
+                    Some(OutOfLineStream::<u64>::try_new(
+                        "ALP-RD indices",
+                        buffer3.as_ref(),
+                        num_values,
+                        rd.index_bits,
+                    )?)
+                } else {
+                    None
+                };
+                return decode_rd64_range(
+                    &rd,
+                    &rights,
+                    indices.as_ref(),
+                    buffer2.as_ref(),
+                    range_start,
+                    range_end,
+                );
+            }
+            #[cfg(not(feature = "bitpacking"))]
+            {
+                let _ = (rd, packed, buffer2, buffer3, n, range_start, range_end);
+                return Err(Error::not_supported("ALP requires bitpacking support"));
+            }
+        }
+
+        let header = parse_header(header.as_ref(), self.bits_per_value)?;
+
+        #[cfg(not(feature = "bitpacking"))]
+        {
+            let _ = (&header, packed, buffer2, buffer3, n, range_start, range_end);
+            Err(Error::not_supported("ALP requires bitpacking support"))
+        }
+
+        #[cfg(feature = "bitpacking")]
+        match self.bits_per_value {
+            32 => decode_alp_range_block::<u32>(
+                &header,
+                packed.as_ref(),
+                buffer2.as_ref(),
+                buffer3.as_ref(),
+                n,
+                range_start,
+                range_end,
+            ),
+            64 => decode_alp_range_block::<u64>(
+                &header,
+                packed.as_ref(),
+                buffer2.as_ref(),
+                buffer3.as_ref(),
+                n,
+                range_start,
+                range_end,
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        matches!(self.bits_per_value, 32 | 64).then_some((self.bits_per_value / 8) as usize)
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn single_fixed_is_random_access(&self, buffers: &[&[u8]]) -> bool {
+        // ALP-DELTA chunks with packed residuals (non-zero bit width or a raw tail) sum
+        // the prefix from index 0 on each single-row call, so multi-row takes should use
+        // `decompress_range` instead of repeating prefix accumulation per row.
+        !(buffers.len() == 4
+            && buffers[1].len() >= 4
+            && (buffers[1][0] & MODE_DELTA) != 0
+            && (buffers[1][3] != 0 || !buffers[0].is_empty()))
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        Some((|| {
+            if row_idx >= num_values {
+                return Err(Error::corrupt_file_named(
+                    "alp",
+                    format!(
+                        "row index {} exceeds {} values in chunk",
+                        row_idx, num_values
+                    ),
+                ));
+            }
+            let value_bytes = (self.bits_per_value / 8) as usize;
+            if out.len() != value_bytes {
+                return Err(Error::invalid_input(format!(
+                    "ALP single-value output expects {value_bytes} bytes, got {}",
+                    out.len()
+                )));
+            }
+            if buffers.len() != 4 {
+                return Err(Error::invalid_input(format!(
+                    "ALP decompression expects 4 buffers, got {}",
+                    buffers.len()
+                )));
+            }
+            let n = validate_chunk_cardinality(num_values, self.bits_per_value)?;
+            let row = row_idx as usize;
+            let packed = buffers[0];
+            let header_bytes = buffers[1];
+            let buffer2 = buffers[2];
+            let buffer3 = buffers[3];
+
+            if header_bytes.first() == Some(&MODE_RD) {
+                if self.bits_per_value != 64 {
+                    return Err(Error::invalid_input(
+                        "ALP-RD is only defined for 64-bit values",
+                    ));
+                }
+                let rd = parse_rd_header(header_bytes)?;
+                let rights = OutOfLineStream::<u64>::try_new(
+                    "ALP-RD right parts",
+                    packed,
+                    num_values,
+                    rd.d,
+                )?;
+                let indices = if rd.index_bits > 0 {
+                    Some(OutOfLineStream::<u64>::try_new(
+                        "ALP-RD indices",
+                        buffer3,
+                        num_values,
+                        rd.index_bits,
+                    )?)
+                } else {
+                    None
+                };
+                let expected_dict_bytes = rd.dict_len.checked_mul(8).ok_or_else(|| {
+                    Error::invalid_input("ALP-RD dictionary size overflows usize")
+                })?;
+                if buffer2.len() != expected_dict_bytes {
+                    return Err(Error::invalid_input(format!(
+                        "ALP-RD dictionary buffer size {} does not match dict_len {}",
+                        buffer2.len(),
+                        rd.dict_len
+                    )));
+                }
+                // Only the selected row's dictionary index is validated to preserve O(1) lookup.
+                let dict_words = bytemuck::try_cast_slice::<u8, u64>(buffer2).ok();
+                let right = rights.unpack_single(row);
+                let idx = indices.as_ref().map_or(0, |s| s.unpack_single(row));
+                let high = read_rd_dict_word(buffer2, dict_words, rd.dict_len, idx)?;
+                out.copy_from_slice(&(high | right).to_le_bytes());
+                return Ok(());
+            }
+
+            let header = parse_header(header_bytes, self.bits_per_value)?;
+
+            match self.bits_per_value {
+                32 => decode_alp_single::<u32>(&header, packed, buffer2, buffer3, n, row, out),
+                64 => decode_alp_single::<u64>(&header, packed, buffer2, buffer3, n, row, out),
+                _ => unreachable!(),
+            }
+        })())
+    }
+}
+
+fn validate_chunk_cardinality(num_values: u64, bits_per_value: u64) -> Result<usize> {
+    let n = usize::try_from(num_values)
+        .map_err(|_| Error::invalid_input("ALP chunk too large for usize"))?;
+    let total_bytes = num_values
+        .checked_mul(bits_per_value / 8)
+        .ok_or_else(|| Error::invalid_input("ALP output byte length overflows u64"))?;
+    if total_bytes > isize::MAX as u64 {
+        return Err(Error::invalid_input(format!(
+            "ALP output byte length {total_bytes} exceeds isize::MAX"
+        )));
+    }
+    Ok(n)
 }
 
 /// ALP-RD chunk header: `[mode][d][index_bits][0][dict_len u32]`.
@@ -2213,7 +3050,11 @@ impl AlpMiniBlockDecompressor {
         index_buffer: LanceBuffer,
         n: usize,
     ) -> Result<DataBlock> {
-        if dict_buffer.len() != header.dict_len * 8 {
+        let expected_dict_bytes = header
+            .dict_len
+            .checked_mul(8)
+            .ok_or_else(|| Error::invalid_input("ALP-RD dictionary size overflows usize"))?;
+        if dict_buffer.len() != expected_dict_bytes {
             return Err(Error::invalid_input(format!(
                 "ALP-RD dictionary buffer size {} does not match dict_len {}",
                 dict_buffer.len(),
@@ -2268,7 +3109,8 @@ impl AlpMiniBlockDecompressor {
             )?;
             let indices = indices_block.data.borrow_to_typed_view::<u64>();
             for (right, &idx) in out.iter_mut().zip(indices.iter()) {
-                let Some(&raw_dict) = dict_words.get(idx as usize) else {
+                let Some(&raw_dict) = usize::try_from(idx).ok().and_then(|i| dict_words.get(i))
+                else {
                     return Err(Error::invalid_input("ALP-RD index out of bounds"));
                 };
                 #[cfg(target_endian = "little")]
@@ -2284,6 +3126,11 @@ impl AlpMiniBlockDecompressor {
             *w = w.to_le();
         }
 
+        // Preserve `allocates_output()` exact-capacity invariant even for small padded-tail chunks.
+        if out.capacity() > out.len() {
+            out.shrink_to_fit();
+        }
+
         Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
             data: LanceBuffer::reinterpret_vec(out),
             bits_per_value: 64,
@@ -2293,6 +3140,490 @@ impl AlpMiniBlockDecompressor {
     }
 }
 
+#[cfg(feature = "bitpacking")]
+fn decode_alp_single<T: AlpWord>(
+    header: &ChunkHeader,
+    packed: &[u8],
+    exception_positions: &[u8],
+    exception_bits: &[u8],
+    n: usize,
+    row: usize,
+    out: &mut [u8],
+) -> Result<()> {
+    let is_delta = header.mode & MODE_DELTA != 0;
+    let offset_count = if is_delta { (n - 1) as u64 } else { n as u64 };
+    let stream =
+        OutOfLineStream::<T>::try_new("ALP offsets", packed, offset_count, header.bit_width)?;
+    if let Some(exc) = find_exception(
+        T::BITS_PER_VALUE,
+        exception_positions,
+        exception_bits,
+        n,
+        row,
+    )? {
+        out.copy_from_slice(exc);
+        return Ok(());
+    }
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let enc = if is_delta {
+        let prefix_sum = stream.sum_prefix(row);
+        T::delta_at(header.base, header.delta_base, row, prefix_sum)
+    } else {
+        let offset = stream.unpack_single(row);
+        T::add_offset(header.base, offset)
+    };
+    T::restore_single(enc, div, e, f, out);
+    Ok(())
+}
+
+#[cfg(feature = "bitpacking")]
+fn decode_alp_range_block<T: AlpWord>(
+    header: &ChunkHeader,
+    packed: &[u8],
+    exception_positions: &[u8],
+    exception_bits: &[u8],
+    n: usize,
+    range_start: usize,
+    range_end: usize,
+) -> Result<DataBlock> {
+    let is_delta = header.mode & MODE_DELTA != 0;
+    let offset_count = if is_delta { (n - 1) as u64 } else { n as u64 };
+    let stream =
+        OutOfLineStream::<T>::try_new("ALP offsets", packed, offset_count, header.bit_width)?;
+    let selected = range_end - range_start;
+    if selected == 0 {
+        apply_exceptions_range(
+            T::BITS_PER_VALUE,
+            exception_positions,
+            exception_bits,
+            n,
+            0,
+            0,
+            &mut [],
+        )?;
+        return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::empty(),
+            bits_per_value: T::BITS_PER_VALUE,
+            num_values: 0,
+            block_info: BlockInfo::new(),
+        }));
+    }
+
+    let selected_u64 = selected as u64;
+    let output_bytes = selected_u64
+        .checked_mul(T::WORD_BYTES as u64)
+        .ok_or_else(|| Error::invalid_input("ALP output byte length overflows u64"))?;
+    let mut out: Vec<u8> = try_vec_with_capacity(output_bytes, "ALP output")?;
+    out.resize(output_bytes as usize, 0);
+
+    decode_alp_range(header, &stream, range_start, range_end, &mut out);
+    apply_exceptions_range(
+        T::BITS_PER_VALUE,
+        exception_positions,
+        exception_bits,
+        n,
+        range_start,
+        range_end,
+        &mut out,
+    )?;
+    Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+        data: LanceBuffer::from(out),
+        bits_per_value: T::BITS_PER_VALUE,
+        num_values: selected_u64,
+        block_info: BlockInfo::new(),
+    }))
+}
+
+#[cfg(feature = "bitpacking")]
+fn decode_alp_range<T: AlpWord>(
+    header: &ChunkHeader,
+    stream: &OutOfLineStream<'_, T>,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) {
+    let selected = range_end - range_start;
+    debug_assert!(selected > 0);
+    debug_assert_eq!(out.len(), selected * T::WORD_BYTES);
+
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let is_delta = header.mode & MODE_DELTA != 0;
+
+    if !is_delta {
+        if selected == 1 {
+            let offset = stream.unpack_single(range_start);
+            let enc = T::add_offset(header.base, offset);
+            T::restore_single(enc, div, e, f, out);
+            return;
+        }
+        if stream.bit_width == 0 {
+            decode_for_zero_width(header, stream, range_start, range_end, out);
+            return;
+        }
+        if (selected as u64) <= InlineBitpacking::SPARSE_UNPACK_THRESHOLD {
+            let mut small = [T::default(); InlineBitpacking::SPARSE_UNPACK_THRESHOLD as usize];
+            for (dst, idx) in small[..selected].iter_mut().zip(range_start..range_end) {
+                *dst = stream.unpack_single(idx);
+            }
+            T::restore_chunk(&small[..selected], header.base, div, e, f, out);
+            return;
+        }
+        decode_for_blocks(header, stream, range_start, range_end, out);
+        return;
+    }
+
+    if selected == 1 {
+        let prefix_sum = stream.sum_prefix(range_start);
+        let enc = T::delta_at(header.base, header.delta_base, range_start, prefix_sum);
+        T::restore_single(enc, div, e, f, out);
+        return;
+    }
+
+    if stream.bit_width == 0 {
+        decode_delta_zero_width(header, stream, range_start, range_end, out);
+        return;
+    }
+
+    decode_delta_blocks(header, stream, range_start, range_end, out);
+}
+
+#[cfg(feature = "bitpacking")]
+fn decode_for_zero_width<T: AlpWord>(
+    header: &ChunkHeader,
+    stream: &OutOfLineStream<'_, T>,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) {
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let tail_start = stream.num_whole_blocks * FASTLANES_BLOCK_LEN;
+    let zero_end = if stream.tail_is_raw {
+        range_end.min(tail_start)
+    } else {
+        range_end
+    };
+    let zero_count = zero_end.saturating_sub(range_start);
+    if zero_count > 0 {
+        T::fill_constant(
+            header.base,
+            div,
+            e,
+            f,
+            &mut out[..zero_count * T::WORD_BYTES],
+        );
+    }
+    let tail_range_start = range_start.max(tail_start);
+    if stream.tail_is_raw && tail_range_start < range_end {
+        let local_start = tail_range_start - tail_start;
+        let local_end = range_end - tail_start;
+        let mut scratch = AlignedBlock::<T>::uninit();
+        let offsets = stream.block_slice(
+            stream.num_whole_blocks,
+            local_start,
+            local_end,
+            &mut scratch.0,
+        );
+        T::restore_chunk(
+            offsets,
+            header.base,
+            div,
+            e,
+            f,
+            &mut out[zero_count * T::WORD_BYTES..],
+        );
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+fn decode_delta_zero_width<T: AlpWord>(
+    header: &ChunkHeader,
+    stream: &OutOfLineStream<'_, T>,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) {
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let tail_start = stream.num_whole_blocks * FASTLANES_BLOCK_LEN;
+
+    // Whole blocks at bit_width == 0 have zero offsets; only offsets inside the raw tail
+    // (indices >= tail_start) can be non-zero.
+    if !stream.tail_is_raw || range_end - 1 <= tail_start {
+        let start = T::delta_at(header.base, header.delta_base, range_start, T::default());
+        T::fill_linear_delta(start, header.delta_base, div, e, f, out);
+        return;
+    }
+
+    let mut out_off = 0usize;
+    let mut carry = T::delta_at(header.base, header.delta_base, range_start, T::default());
+    if range_start < tail_start {
+        let prefix_vals = tail_start - range_start;
+        carry = T::fill_linear_delta(
+            carry,
+            header.delta_base,
+            div,
+            e,
+            f,
+            &mut out[..prefix_vals * T::WORD_BYTES],
+        );
+        out_off = prefix_vals;
+    } else if range_start > tail_start {
+        let prefix_sum = stream.sum_prefix(range_start);
+        carry = T::add_offset(carry, prefix_sum);
+    }
+
+    let local_start = range_start.saturating_sub(tail_start);
+    let local_end = (range_end - 1) - tail_start;
+    let mut scratch = AlignedBlock::<T>::uninit();
+    let active = stream.block_slice(
+        stream.num_whole_blocks,
+        local_start,
+        local_end,
+        &mut scratch.0,
+    );
+    T::restore_delta_chunk(
+        active,
+        carry,
+        header.delta_base,
+        div,
+        e,
+        f,
+        &mut out[out_off * T::WORD_BYTES..],
+    );
+}
+
+#[cfg(feature = "bitpacking")]
+#[inline(never)]
+fn decode_for_blocks<T: AlpWord>(
+    header: &ChunkHeader,
+    stream: &OutOfLineStream<'_, T>,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) {
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let first_block = range_start / FASTLANES_BLOCK_LEN;
+    let last_block = (range_end - 1) / FASTLANES_BLOCK_LEN;
+    let mut scratch = AlignedBlock::<T>::uninit();
+    let mut out_off = 0usize;
+    for block_idx in first_block..=last_block {
+        let block_base = block_idx * FASTLANES_BLOCK_LEN;
+        let local_start = range_start.saturating_sub(block_base);
+        let local_end = (range_end - block_base).min(FASTLANES_BLOCK_LEN);
+        let local_len = local_end - local_start;
+        let dst = &mut out[out_off * T::WORD_BYTES..(out_off + local_len) * T::WORD_BYTES];
+        let offsets = stream.block_slice(block_idx, local_start, local_end, &mut scratch.0);
+        T::restore_chunk(offsets, header.base, div, e, f, dst);
+        out_off += local_len;
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+#[inline(never)]
+fn decode_delta_blocks<T: AlpWord>(
+    header: &ChunkHeader,
+    stream: &OutOfLineStream<'_, T>,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) {
+    let div = header.mode & MODE_DIV != 0;
+    let e = header.e as usize;
+    let f = header.f as usize;
+    let offsets_end = range_end - 1;
+    let start_block = range_start / FASTLANES_BLOCK_LEN;
+    let last_off_block = (offsets_end - 1) / FASTLANES_BLOCK_LEN;
+
+    let mut prefix_sum = if start_block == 0 {
+        T::default()
+    } else {
+        stream.sum_prefix(start_block * FASTLANES_BLOCK_LEN)
+    };
+
+    let mut scratch = AlignedBlock::<T>::uninit();
+    let mut carry = 0i64;
+    let mut out_off = 0usize;
+
+    for block_idx in start_block..=last_off_block {
+        let block_base = block_idx * FASTLANES_BLOCK_LEN;
+        let prefix_in_block = range_start.saturating_sub(block_base);
+        let off_hi = (offsets_end - block_base).min(FASTLANES_BLOCK_LEN);
+        debug_assert!(off_hi > prefix_in_block);
+
+        let block_offsets = stream.block_slice(block_idx, 0, off_hi, &mut scratch.0);
+        if block_idx == start_block {
+            for &w in &block_offsets[..prefix_in_block] {
+                prefix_sum = prefix_sum.wrapping_add(w);
+            }
+            carry = T::delta_at(header.base, header.delta_base, range_start, prefix_sum);
+        }
+
+        let active = &block_offsets[prefix_in_block..off_hi];
+        let m = active.len();
+        T::restore_delta_chunk(
+            active,
+            carry,
+            header.delta_base,
+            div,
+            e,
+            f,
+            &mut out[out_off * T::WORD_BYTES..(out_off + m + 1) * T::WORD_BYTES],
+        );
+        if block_idx < last_off_block {
+            let mut active_sum = T::default();
+            for &w in active {
+                active_sum = active_sum.wrapping_add(w);
+            }
+            carry = T::delta_at(carry, header.delta_base, m, active_sum);
+        }
+        out_off += m;
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+#[inline]
+fn read_rd_dict_word(
+    dict_bytes: &[u8],
+    dict_words: Option<&[u64]>,
+    dict_len: usize,
+    idx: u64,
+) -> Result<u64> {
+    let idx = usize::try_from(idx)
+        .ok()
+        .filter(|&i| i < dict_len)
+        .ok_or_else(|| Error::invalid_input("ALP-RD index out of bounds"))?;
+    if let Some(words) = dict_words {
+        Ok(words[idx])
+    } else {
+        let off = idx * 8;
+        Ok(u64::read_le(&dict_bytes[off..off + 8]))
+    }
+}
+
+#[cfg(feature = "bitpacking")]
+fn decode_rd64_range(
+    header: &RdHeader,
+    rights: &OutOfLineStream<'_, u64>,
+    indices: Option<&OutOfLineStream<'_, u64>>,
+    dict_bytes: &[u8],
+    range_start: usize,
+    range_end: usize,
+) -> Result<DataBlock> {
+    let expected_dict_bytes = header
+        .dict_len
+        .checked_mul(8)
+        .ok_or_else(|| Error::invalid_input("ALP-RD dictionary size overflows usize"))?;
+    if dict_bytes.len() != expected_dict_bytes {
+        return Err(Error::invalid_input(format!(
+            "ALP-RD dictionary buffer size {} does not match dict_len {}",
+            dict_bytes.len(),
+            header.dict_len
+        )));
+    }
+
+    let selected = range_end - range_start;
+    if selected == 0 {
+        return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::empty(),
+            bits_per_value: 64,
+            num_values: 0,
+            block_info: BlockInfo::new(),
+        }));
+    }
+
+    // Only dictionary indices within `range_start..range_end` are unpacked and validated,
+    // keeping random-access sub-range extraction O(selected) rather than O(num_values).
+    let dict_words = bytemuck::try_cast_slice::<u8, u64>(dict_bytes).ok();
+    let mut out: Vec<u64> = try_vec_with_capacity(selected as u64, "ALP-RD output")?;
+
+    if (selected as u64) <= InlineBitpacking::SPARSE_UNPACK_THRESHOLD {
+        if let Some(indices) = indices {
+            for idx in range_start..range_end {
+                let right = rights.unpack_single(idx);
+                let dict_idx = indices.unpack_single(idx);
+                let high = read_rd_dict_word(dict_bytes, dict_words, header.dict_len, dict_idx)?;
+                out.push(high | right);
+            }
+        } else {
+            let single = read_rd_dict_word(dict_bytes, dict_words, header.dict_len, 0)?;
+            for idx in range_start..range_end {
+                out.push(single | rights.unpack_single(idx));
+            }
+        }
+    } else {
+        let first_block = range_start / FASTLANES_BLOCK_LEN;
+        let last_block = (range_end - 1) / FASTLANES_BLOCK_LEN;
+        let mut right_buf = AlignedBlock::<u64>::uninit();
+        if let Some(indices) = indices {
+            let mut idx_buf = AlignedBlock::<u64>::uninit();
+            for block_idx in first_block..=last_block {
+                let block_base = block_idx * FASTLANES_BLOCK_LEN;
+                let local_start = range_start.saturating_sub(block_base);
+                let local_end = (range_end - block_base).min(FASTLANES_BLOCK_LEN);
+                let right_slice =
+                    rights.block_slice(block_idx, local_start, local_end, &mut right_buf.0);
+                let idx_slice =
+                    indices.block_slice(block_idx, local_start, local_end, &mut idx_buf.0);
+                for (&right, &dict_idx) in right_slice.iter().zip(idx_slice.iter()) {
+                    let high =
+                        read_rd_dict_word(dict_bytes, dict_words, header.dict_len, dict_idx)?;
+                    out.push(high | right);
+                }
+            }
+        } else {
+            let single = read_rd_dict_word(dict_bytes, dict_words, header.dict_len, 0)?;
+            for block_idx in first_block..=last_block {
+                let block_base = block_idx * FASTLANES_BLOCK_LEN;
+                let local_start = range_start.saturating_sub(block_base);
+                let local_end = (range_end - block_base).min(FASTLANES_BLOCK_LEN);
+                let right_slice =
+                    rights.block_slice(block_idx, local_start, local_end, &mut right_buf.0);
+                out.extend(right_slice.iter().map(|&right| single | right));
+            }
+        }
+    }
+
+    debug_assert_eq!(out.len(), selected);
+    debug_assert_eq!(out.capacity(), selected);
+
+    Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+        data: LanceBuffer::reinterpret_vec(out),
+        bits_per_value: 64,
+        num_values: selected as u64,
+        block_info: BlockInfo::new(),
+    }))
+}
+
+fn validate_exception_buffers(
+    bits_per_value: u64,
+    exception_positions: &[u8],
+    exception_bits: &[u8],
+) -> Result<(usize, usize)> {
+    let value_bytes = (bits_per_value / 8) as usize;
+    if !exception_positions.len().is_multiple_of(2) {
+        return Err(Error::invalid_input(
+            "ALP exception positions not u16-aligned",
+        ));
+    }
+    let count = exception_positions.len() / 2;
+    let expected_exc_bytes = count
+        .checked_mul(value_bytes)
+        .ok_or_else(|| Error::invalid_input("ALP exception values length mismatch"))?;
+    if exception_bits.len() != expected_exc_bytes {
+        return Err(Error::invalid_input("ALP exception values length mismatch"));
+    }
+    Ok((count, value_bytes))
+}
+
 fn apply_exceptions(
     bits_per_value: u64,
     exception_positions: &LanceBuffer,
@@ -2300,18 +3631,9 @@ fn apply_exceptions(
     n: usize,
     out: &mut [u8],
 ) -> Result<()> {
-    let value_bytes = (bits_per_value / 8) as usize;
     let pos_bytes = exception_positions.as_ref();
     let exc_bytes = exception_bits.as_ref();
-    if pos_bytes.len() % 2 != 0 {
-        return Err(Error::invalid_input(
-            "ALP exception positions not u16-aligned",
-        ));
-    }
-    let count = pos_bytes.len() / 2;
-    if exc_bytes.len() != count * value_bytes {
-        return Err(Error::invalid_input("ALP exception values length mismatch"));
-    }
+    let (count, value_bytes) = validate_exception_buffers(bits_per_value, pos_bytes, exc_bytes)?;
     for i in 0..count {
         let pos = u16::from_le_bytes([pos_bytes[i * 2], pos_bytes[i * 2 + 1]]) as usize;
         if pos >= n {
@@ -2320,6 +3642,129 @@ fn apply_exceptions(
         let start = i * value_bytes;
         let end = start + value_bytes;
         out[pos * value_bytes..(pos + 1) * value_bytes].copy_from_slice(&exc_bytes[start..end]);
+    }
+    Ok(())
+}
+
+/// Validates exception buffers (including every stored position `< n`) and returns the
+/// raw IEEE-754 bytes for `row_idx` if present.
+///
+/// Entries are applied in stored order so on repeated positions the last entry takes
+/// effect, and malformed buffers may contain unsorted or out-of-bounds positions. Scanning
+/// all `u16` positions in one pass preserves exact parity with full-chunk decoding while
+/// remaining L1-bound (real 8 KiB mini-blocks hold at most ~1,364 exceptions).
+#[cfg(feature = "bitpacking")]
+fn find_exception<'a>(
+    bits_per_value: u64,
+    exception_positions: &[u8],
+    exception_bits: &'a [u8],
+    n: usize,
+    row_idx: usize,
+) -> Result<Option<&'a [u8]>> {
+    let (count, value_bytes) =
+        validate_exception_buffers(bits_per_value, exception_positions, exception_bits)?;
+    if count == 0 {
+        return Ok(None);
+    }
+
+    let aligned_positions = bytemuck::try_cast_slice::<u8, u16>(exception_positions).ok();
+
+    if n > u16::MAX as usize {
+        if row_idx > u16::MAX as usize {
+            return Ok(None);
+        }
+        let target = row_idx as u16;
+        let found = if let Some(positions) = aligned_positions {
+            positions.iter().rposition(|&p| p == target)
+        } else {
+            exception_positions
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .rposition(|&c| u16::from_le_bytes(c) == target)
+        };
+        return Ok(found.map(|i| {
+            let start = i * value_bytes;
+            &exception_bits[start..start + value_bytes]
+        }));
+    }
+
+    let limit = n as u16;
+    let target = row_idx as u16;
+    let mut max_pos = 0u16;
+    let mut found: Option<usize> = None;
+    if let Some(positions) = aligned_positions {
+        for (i, &pos) in positions.iter().enumerate() {
+            max_pos = max_pos.max(pos);
+            if pos == target {
+                found = Some(i);
+            }
+        }
+    } else {
+        for (i, &chunk) in exception_positions.as_chunks::<2>().0.iter().enumerate() {
+            let pos = u16::from_le_bytes(chunk);
+            max_pos = max_pos.max(pos);
+            if pos == target {
+                found = Some(i);
+            }
+        }
+    }
+    if max_pos >= limit {
+        return Err(Error::invalid_input("ALP exception position out of range"));
+    }
+    Ok(found.map(|i| {
+        let start = i * value_bytes;
+        &exception_bits[start..start + value_bytes]
+    }))
+}
+
+#[cfg(feature = "bitpacking")]
+fn apply_exceptions_range(
+    bits_per_value: u64,
+    exception_positions: &[u8],
+    exception_bits: &[u8],
+    n: usize,
+    range_start: usize,
+    range_end: usize,
+    out: &mut [u8],
+) -> Result<()> {
+    let (count, value_bytes) =
+        validate_exception_buffers(bits_per_value, exception_positions, exception_bits)?;
+    if count == 0 {
+        return Ok(());
+    }
+    if n > u16::MAX as usize && (range_start == range_end || range_start > u16::MAX as usize) {
+        return Ok(());
+    }
+
+    let aligned_positions = bytemuck::try_cast_slice::<u8, u16>(exception_positions).ok();
+
+    if let Some(positions) = aligned_positions {
+        for (i, &pos) in positions.iter().enumerate() {
+            let pos = pos as usize;
+            if pos >= n {
+                return Err(Error::invalid_input("ALP exception position out of range"));
+            }
+            if pos >= range_start && pos < range_end {
+                let dst = (pos - range_start) * value_bytes;
+                let src = i * value_bytes;
+                out[dst..dst + value_bytes]
+                    .copy_from_slice(&exception_bits[src..src + value_bytes]);
+            }
+        }
+    } else {
+        for (i, &chunk) in exception_positions.as_chunks::<2>().0.iter().enumerate() {
+            let pos = u16::from_le_bytes(chunk) as usize;
+            if pos >= n {
+                return Err(Error::invalid_input("ALP exception position out of range"));
+            }
+            if pos >= range_start && pos < range_end {
+                let dst = (pos - range_start) * value_bytes;
+                let src = i * value_bytes;
+                out[dst..dst + value_bytes]
+                    .copy_from_slice(&exception_bits[src..src + value_bytes]);
+            }
+        }
     }
     Ok(())
 }
@@ -2517,6 +3962,65 @@ mod tests {
         };
         block.compute_stat();
         block
+    }
+
+    /// Widened f16 values pass the entropy gate, but their sample estimate shows
+    /// that ALP cannot shrink them, unlike two-decimal values.
+    #[test]
+    fn test_alp_sample_applicable_rejects_widened_f16() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let block = |values: Vec<f32>| {
+            let mut block = FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(values),
+                bits_per_value: 32,
+                num_values: 4096,
+                block_info: BlockInfo::new(),
+            };
+            block.compute_stat();
+            block
+        };
+        let widened_f16 = block(
+            (0..4096)
+                .map(|_| {
+                    <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(
+                        rng.random::<f32>() - 0.5,
+                    )
+                    .to_f32()
+                })
+                .collect(),
+        );
+        let decimals = block(
+            (0..4096)
+                .map(|_| rng.random_range(0..100_000) as f32 / 100.0)
+                .collect(),
+        );
+        assert!(should_use_alp(&widened_f16, AlpMode::Auto));
+        assert!(!alp_sample_applicable(&widened_f16, 64));
+        assert!(alp_sample_applicable(&decimals, 64));
+
+        // Periodic NaNs in component 0 of a 64-wide FSL must not alias with the
+        // 32-value sample and evict ALP.
+        let mut x = 57u64;
+        let aliased_values: Vec<f32> = (0..1024 * 64)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if i % 64 == 0 && (i / 2048) % 4 != 0 {
+                    f32::NAN
+                } else {
+                    (x % 256) as f32 / 10.0
+                }
+            })
+            .collect();
+        let mut aliased_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(aliased_values),
+            bits_per_value: 32,
+            num_values: 1024 * 64,
+            block_info: BlockInfo::new(),
+        };
+        aliased_block.compute_stat();
+        assert!(alp_sample_applicable(&aliased_block, 64));
     }
 
     #[test]
@@ -3058,5 +4562,608 @@ mod tests {
             assert_eq!(bits_avx2, bits_scalar);
             assert_eq!(enc_avx2, enc_scalar);
         }
+    }
+
+    fn encode_single_alp_chunk(
+        bits_per_value: u64,
+        raw_bytes: Vec<u8>,
+        num_values: u64,
+    ) -> (AlpMiniBlockDecompressor, Vec<LanceBuffer>) {
+        let encoder = AlpMiniBlockEncoder::new(bits_per_value);
+        let fw = FixedWidthDataBlock {
+            data: LanceBuffer::from(raw_bytes),
+            bits_per_value,
+            num_values,
+            block_info: BlockInfo::new(),
+        };
+        let (compressed, desc) = encoder
+            .try_compress_rows(&fw, 1, num_values as usize)
+            .unwrap()
+            .expect("expected ALP compression");
+        let metadata::compressive_encoding::Compression::Alp(alp_desc) =
+            desc.compression.expect("expected ALP compression")
+        else {
+            panic!("expected ALP compression");
+        };
+        assert_eq!(compressed.chunks.len(), 1, "expected single ALP chunk");
+        let chunk = &compressed.chunks[0];
+        let bufs: Vec<LanceBuffer> = chunk
+            .buffer_sizes
+            .iter()
+            .zip(compressed.data.iter())
+            .map(|(&sz, buf)| buf.slice_with_length(0, sz as usize))
+            .collect();
+        let decoder = AlpMiniBlockDecompressor::from_description(&alp_desc).unwrap();
+        (decoder, bufs)
+    }
+
+    fn shift_unaligned(bufs: &[LanceBuffer]) -> Vec<LanceBuffer> {
+        bufs.iter()
+            .map(|b| {
+                let mut shifted = Vec::with_capacity(b.len() + 1);
+                shifted.push(0xA5);
+                shifted.extend_from_slice(b.as_ref());
+                LanceBuffer::from(shifted).slice_with_length(1, b.len())
+            })
+            .collect()
+    }
+
+    fn assert_range_and_single_parity(
+        decoder: &AlpMiniBlockDecompressor,
+        bufs: &[LanceBuffer],
+        num_values: u64,
+        ranges: &[Range<u64>],
+        single_indices: &[u64],
+    ) {
+        assert!(decoder.allocates_output());
+        let width = (decoder.bits_per_value / 8) as usize;
+        let full = match decoder.decompress(bufs.to_vec(), num_values).unwrap() {
+            DataBlock::FixedWidth(fw) => fw,
+            other => panic!("expected FixedWidth, got {other:?}"),
+        };
+        assert_eq!(full.num_values, num_values);
+        assert_eq!(full.bits_per_value, decoder.bits_per_value);
+        let full_bytes = full.data.as_ref();
+
+        for test_bufs in [bufs.to_vec(), shift_unaligned(bufs)] {
+            for range in ranges {
+                let got = match decoder
+                    .decompress_range(test_bufs.clone(), num_values, range.clone())
+                    .unwrap()
+                {
+                    DataBlock::FixedWidth(fw) => fw,
+                    other => panic!("expected FixedWidth, got {other:?}"),
+                };
+                let expected_len = range.end - range.start;
+                assert_eq!(got.num_values, expected_len);
+                assert_eq!(got.bits_per_value, decoder.bits_per_value);
+                let byte_start = range.start as usize * width;
+                let byte_end = range.end as usize * width;
+                assert_eq!(
+                    got.data.as_ref(),
+                    &full_bytes[byte_start..byte_end],
+                    "range mismatch for {range:?} (n={num_values})"
+                );
+            }
+
+            let refs: Vec<&[u8]> = test_bufs.iter().map(AsRef::as_ref).collect();
+            let mut single = vec![0u8; width];
+            for &idx in single_indices {
+                decoder
+                    .decompress_single_fixed(&refs, num_values, idx, &mut single)
+                    .expect("ALP must support decompress_single_fixed")
+                    .unwrap();
+                let off = idx as usize * width;
+                assert_eq!(
+                    single.as_slice(),
+                    &full_bytes[off..off + width],
+                    "single mismatch at row {idx} (n={num_values})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_alp_decompress_range_and_single_fixed_all_modes() {
+        // 1. f32 FOR (multiply & divide) with exceptions, NaN payloads, -0.0, subnormals.
+        let n_multi = 2500usize;
+        let mut f32_for: Vec<f32> = (0..n_multi)
+            .map(|i| ((i * 73) % 10_000) as f32 / 100.0)
+            .collect();
+        f32_for[0] = -0.0;
+        f32_for[17] = f32::from_bits(0x7FC0_1234);
+        f32_for[1023] = f32::from_bits(1); // subnormal
+        f32_for[1024] = f32::INFINITY;
+        f32_for[2048] = f32::NEG_INFINITY;
+        f32_for[n_multi - 1] = f32::from_bits(0x7FC0_BEEF);
+
+        let f32_for_bytes: Vec<u8> = f32_for
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(32, f32_for_bytes, n_multi as u64);
+        assert_eq!(bufs[1][0] & (MODE_DELTA | MODE_RD), 0);
+
+        let multi_ranges = vec![
+            0..0,
+            17..17,
+            2500..2500,
+            0..1,
+            17..18,
+            1023..1024,
+            1024..1025,
+            2499..2500,
+            0..16,
+            10..26,
+            1020..1030,
+            1023..1026,
+            1024..1026,
+            1024..2048,
+            2040..2060,
+            2480..2500,
+            500..2200,
+            0..2500,
+        ];
+        let multi_singles = vec![
+            0, 1, 17, 63, 64, 512, 1022, 1023, 1024, 1025, 2047, 2048, 2499,
+        ];
+        assert_range_and_single_parity(&dec, &bufs, n_multi as u64, &multi_ranges, &multi_singles);
+
+        // 2. f64 DELTA with exceptions spanning multiple FastLanes blocks.
+        let mut f64_delta: Vec<f64> = (0..n_multi)
+            .map(|i| (10_000 + (i as i64) * 3 + ((i % 7) as i64)) as f64 / 100.0)
+            .collect();
+        f64_delta[0] = -0.0;
+        f64_delta[1023] = f64::from_bits(0x7FF8_0000_0000_0042);
+        f64_delta[1024] = f64::from_bits(1);
+        f64_delta[2049] = f64::INFINITY;
+        let f64_delta_bytes: Vec<u8> = f64_delta
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(64, f64_delta_bytes, n_multi as u64);
+        assert_ne!(bufs[1][0] & MODE_DELTA, 0);
+        assert_range_and_single_parity(&dec, &bufs, n_multi as u64, &multi_ranges, &multi_singles);
+
+        // 3. f32 DELTA multi-block with exceptions.
+        let mut f32_delta: Vec<f32> = (0..n_multi)
+            .map(|i| (1_000 + (i as i32) * 2 + (i % 5) as i32) as f32 / 10.0)
+            .collect();
+        f32_delta[1024] = f32::from_bits(0x7FC0_0077);
+        let f32_delta_bytes: Vec<u8> = f32_delta
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(32, f32_delta_bytes, n_multi as u64);
+        assert_ne!(bufs[1][0] & MODE_DELTA, 0);
+        assert_range_and_single_parity(&dec, &bufs, n_multi as u64, &multi_ranges, &multi_singles);
+
+        // 4. f64 FOR multi-block with exceptions.
+        let mut f64_for: Vec<f64> = (0..n_multi)
+            .map(|i| ((i * 97) % 10_000) as f64 / 100.0)
+            .collect();
+        f64_for[1023] = f64::from_bits(0x7FF8_1234_5678_9ABC);
+        let f64_for_bytes: Vec<u8> = f64_for
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(64, f64_for_bytes, n_multi as u64);
+        assert_eq!(bufs[1][0] & (MODE_DELTA | MODE_RD), 0);
+        assert_range_and_single_parity(&dec, &bufs, n_multi as u64, &multi_ranges, &multi_singles);
+
+        // 5. f64 ALP-RD multi-prefix (index_bits > 0) multi-block (fits within MAX_MINIBLOCK_BYTES).
+        let n_rd = 1100usize;
+        let rd_ranges = vec![
+            0..0,
+            17..17,
+            1100..1100,
+            0..1,
+            17..18,
+            1023..1024,
+            1024..1025,
+            1099..1100,
+            0..16,
+            10..26,
+            1020..1030,
+            1023..1026,
+            1024..1026,
+            1024..1100,
+            500..1080,
+            0..1100,
+        ];
+        let rd_singles = vec![0, 1, 17, 63, 64, 512, 1022, 1023, 1024, 1025, 1099];
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let prefixes = [
+            1000.0_f64.to_bits() & !((1u64 << 32) - 1),
+            (-1000.0_f64).to_bits() & !((1u64 << 32) - 1),
+            2048.0_f64.to_bits() & !((1u64 << 32) - 1),
+            (-2048.0_f64).to_bits() & !((1u64 << 32) - 1),
+        ];
+        let f64_rd: Vec<f64> = (0..n_rd)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let low = (state ^ (i as u64)) & ((1u64 << 32) - 1);
+                f64::from_bits(prefixes[i % prefixes.len()] | low)
+            })
+            .collect();
+        let f64_rd_bytes: Vec<u8> = f64_rd
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(64, f64_rd_bytes, n_rd as u64);
+        assert_eq!(bufs[1][0], MODE_RD);
+        assert!(bufs[1][2] > 0, "expected multi-prefix ALP-RD");
+        assert_range_and_single_parity(&dec, &bufs, n_rd as u64, &rd_ranges, &rd_singles);
+
+        // 6. f64 ALP-RD single-prefix (index_bits == 0) multi-block.
+        let base_high = 1e18_f64.to_bits() & !((1u64 << 32) - 1);
+        let f64_rd_single: Vec<f64> = (0..n_rd)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let low = (state ^ (i as u64)) & ((1u64 << 32) - 1);
+                f64::from_bits(base_high | low)
+            })
+            .collect();
+        let f64_rd_single_bytes: Vec<u8> = f64_rd_single
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(64, f64_rd_single_bytes, n_rd as u64);
+        assert_eq!(bufs[1][0], MODE_RD);
+        assert_eq!(bufs[1][2], 0, "expected single-prefix ALP-RD");
+        assert_range_and_single_parity(&dec, &bufs, n_rd as u64, &rd_ranges, &rd_singles);
+    }
+
+    #[test]
+    fn test_alp_decompress_range_synthetic_edge_cases() {
+        // Synthetic chunks covering zero-width with raw tail vs padded tail,
+        // duplicate/unsorted exceptions (last-wins), n == 1, n == 0, and n > u16::MAX.
+        for bits in [32u64, 64u64] {
+            let dec = AlpMiniBlockDecompressor::from_description(&metadata::Alp {
+                bits_per_value: bits as u32,
+            })
+            .unwrap();
+            let value_bytes = (bits / 8) as usize;
+
+            // A. bit_width == 0 with raw tail (non-zero tail offsets) for both FOR and DELTA.
+            let n = 1030u64;
+            for mode in [0u8, MODE_DIV, MODE_DELTA, MODE_DELTA | MODE_DIV] {
+                let is_delta = mode & MODE_DELTA != 0;
+                let offset_count = if is_delta { n - 1 } else { n };
+                let tail_items = (offset_count as usize) % FASTLANES_BLOCK_LEN;
+                let mut raw_tail = Vec::with_capacity(tail_items * value_bytes);
+                for j in 0..tail_items {
+                    let v = (j as u64 + 1) * 3;
+                    if bits == 32 {
+                        raw_tail.extend_from_slice(&(v as u32).to_le_bytes());
+                    } else {
+                        raw_tail.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let mut header = vec![mode, 2, 0, 0]; // e=2, f=0, bit_width=0
+                if bits == 32 {
+                    header.extend_from_slice(&100i32.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&5i32.to_le_bytes());
+                    }
+                } else {
+                    header.extend_from_slice(&100i64.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&5i64.to_le_bytes());
+                    }
+                }
+                // Unsorted + duplicate exception positions: pos 1025 appears twice (last wins).
+                let exc_pos: Vec<u8> = [1025u16, 10, 1025u16, 1029u16]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let mut exc_bits = Vec::new();
+                for k in 0..4u64 {
+                    if bits == 32 {
+                        exc_bits.extend_from_slice(&(0x7FC0_0001u32 + k as u32).to_le_bytes());
+                    } else {
+                        exc_bits.extend_from_slice(&(0x7FF8_0000_0000_0001u64 + k).to_le_bytes());
+                    }
+                }
+                let bufs = vec![
+                    LanceBuffer::from(raw_tail),
+                    LanceBuffer::from(header.clone()),
+                    LanceBuffer::from(exc_pos.clone()),
+                    LanceBuffer::from(exc_bits.clone()),
+                ];
+                let ranges = vec![
+                    0..0,
+                    0..1,
+                    10..11,
+                    0..20,
+                    1020..1024,
+                    1020..1025,
+                    1020..1028,
+                    1024..1026,
+                    1025..1030,
+                    1026..1029,
+                    0..n,
+                ];
+                let singles = vec![0, 10, 500, 1023, 1024, 1025, 1026, 1029];
+                assert_range_and_single_parity(&dec, &bufs, n, &ranges, &singles);
+
+                // Also test padded tail (0 bytes for bit_width == 0).
+                let padded_bufs = vec![
+                    LanceBuffer::empty(),
+                    LanceBuffer::from(header),
+                    LanceBuffer::from(exc_pos),
+                    LanceBuffer::from(exc_bits),
+                ];
+                assert_range_and_single_parity(&dec, &padded_bufs, n, &ranges, &singles);
+            }
+
+            // B. Padded-tail non-zero bit_width (n = 50, padded 1024-value FastLanes block).
+            let n_small = 50u64;
+            for mode in [0u8, MODE_DELTA] {
+                let is_delta = mode & MODE_DELTA != 0;
+                let offset_count = if is_delta { n_small - 1 } else { n_small } as usize;
+                let padded_payload = packed_zeros(offset_count, bits, 4, true);
+                let mut header = vec![mode, 2, 0, 4];
+                if bits == 32 {
+                    header.extend_from_slice(&42i32.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&3i32.to_le_bytes());
+                    }
+                } else {
+                    header.extend_from_slice(&42i64.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&3i64.to_le_bytes());
+                    }
+                }
+                let bufs = vec![
+                    padded_payload,
+                    LanceBuffer::from(header),
+                    LanceBuffer::empty(),
+                    LanceBuffer::empty(),
+                ];
+                assert_range_and_single_parity(
+                    &dec,
+                    &bufs,
+                    n_small,
+                    &[0..0, 0..1, 10..20, 45..50, 0..50],
+                    &[0, 1, 25, 49],
+                );
+            }
+
+            // C. n == 1 (FOR & DELTA) and n == 0.
+            let empty_out = dec.decompress_range(vec![], 0, 0..0).unwrap();
+            assert_eq!(empty_out.num_values(), 0);
+            for mode in [0u8, MODE_DELTA] {
+                let is_delta = mode & MODE_DELTA != 0;
+                let packed = if is_delta {
+                    LanceBuffer::empty()
+                } else if bits == 32 {
+                    LanceBuffer::from(7u32.to_le_bytes().to_vec())
+                } else {
+                    LanceBuffer::from(7u64.to_le_bytes().to_vec())
+                };
+                let mut header = vec![mode, 1, 0, 4];
+                if bits == 32 {
+                    header.extend_from_slice(&10i32.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&2i32.to_le_bytes());
+                    }
+                } else {
+                    header.extend_from_slice(&10i64.to_le_bytes());
+                    if is_delta {
+                        header.extend_from_slice(&2i64.to_le_bytes());
+                    }
+                }
+                let bufs = vec![
+                    packed,
+                    LanceBuffer::from(header),
+                    LanceBuffer::empty(),
+                    LanceBuffer::empty(),
+                ];
+                assert_range_and_single_parity(&dec, &bufs, 1, &[0..0, 1..1, 0..1], &[0]);
+            }
+
+            // D. n > u16::MAX (65,537) zero-width chunk exercises the > u16::MAX exception path.
+            let n_huge = u16::MAX as u64 + 2;
+            let mut header = vec![0u8, 2, 0, 0];
+            if bits == 32 {
+                header.extend_from_slice(&123i32.to_le_bytes());
+            } else {
+                header.extend_from_slice(&123i64.to_le_bytes());
+            }
+            let exc_pos: Vec<u8> = [0u16, u16::MAX]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let exc_bits = vec![0x7Fu8; 2 * value_bytes];
+            let bufs = vec![
+                LanceBuffer::empty(),
+                LanceBuffer::from(header),
+                LanceBuffer::from(exc_pos),
+                LanceBuffer::from(exc_bits),
+            ];
+            assert_range_and_single_parity(
+                &dec,
+                &bufs,
+                n_huge,
+                &[0..2, 65534..65537, 65536..65537, 65536..65536],
+                &[0, 100, u16::MAX as u64, u16::MAX as u64 + 1],
+            );
+        }
+
+        // E. Padded-tail ALP-RD (n = 10) verifies exact-capacity shrink and range parity.
+        let rd_dec =
+            AlpMiniBlockDecompressor::from_description(&metadata::Alp { bits_per_value: 64 })
+                .unwrap();
+        let n_rd = 10u64;
+        let rd_header = vec![MODE_RD, 16, 1, 0, 2, 0, 0, 0];
+        let mut dict = Vec::new();
+        dict.extend_from_slice(&(0x4024_0000_0000_0000u64).to_le_bytes());
+        dict.extend_from_slice(&(0xC024_0000_0000_0000u64).to_le_bytes());
+        let bufs = vec![
+            packed_zeros(n_rd as usize, 64, 16, true),
+            LanceBuffer::from(rd_header),
+            LanceBuffer::from(dict),
+            packed_zeros(n_rd as usize, 64, 1, true),
+        ];
+        assert_range_and_single_parity(
+            &rd_dec,
+            &bufs,
+            n_rd,
+            &[0..0, 0..1, 3..8, 0..10],
+            &[0, 5, 9],
+        );
+        // Verify `allocates_output()` exact-capacity contract (no 8 KiB padded tail retained).
+        let DataBlock::FixedWidth(full_rd) = rd_dec.decompress(bufs.clone(), n_rd).unwrap() else {
+            panic!("expected FixedWidth");
+        };
+        assert_eq!(full_rd.data.into_buffer().capacity(), n_rd as usize * 8);
+        let DataBlock::FixedWidth(sub_rd) = rd_dec.decompress_range(bufs, n_rd, 3..8).unwrap()
+        else {
+            panic!("expected FixedWidth");
+        };
+        assert_eq!(sub_rd.data.into_buffer().capacity(), 5 * 8);
+    }
+
+    #[test]
+    fn test_alp_decompress_range_and_single_fixed_corrupt_inputs() {
+        let dec32 =
+            AlpMiniBlockDecompressor::from_description(&metadata::Alp { bits_per_value: 32 })
+                .unwrap();
+        let dec64 =
+            AlpMiniBlockDecompressor::from_description(&metadata::Alp { bits_per_value: 64 })
+                .unwrap();
+
+        let vals: Vec<f32> = (0..64).map(|i| i as f32 / 10.0).collect();
+        let raw: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        let (dec, bufs) = encode_single_alp_chunk(32, raw, 64);
+        let refs: Vec<&[u8]> = bufs.iter().map(AsRef::as_ref).collect();
+
+        // Out-of-bounds / inverted ranges.
+        #[allow(clippy::reversed_empty_ranges)]
+        let bad_ranges = [10..5, 0..65, 64..65, 65..65];
+        for bad in bad_ranges {
+            assert!(dec.decompress_range(bufs.clone(), 64, bad).is_err());
+        }
+        assert!(dec32.decompress_range(vec![], 0, 0..1).is_err());
+
+        // Single-fixed OOB row_idx, wrong output width, wrong buffer count.
+        let mut out4 = [0u8; 4];
+        let mut out8 = [0u8; 8];
+        assert!(
+            dec.decompress_single_fixed(&refs, 64, 64, &mut out4)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            dec.decompress_single_fixed(&refs, 0, 0, &mut out4)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            dec.decompress_single_fixed(&refs, 64, 0, &mut out8)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            dec.decompress_single_fixed(&refs[..3], 64, 0, &mut out4)
+                .unwrap()
+                .is_err()
+        );
+        assert!(dec.decompress_range(bufs[..3].to_vec(), 64, 0..1).is_err());
+
+        // Out-of-bounds exception position must fail on non-empty range, empty range, and single.
+        let mut bad_exc_bufs = bufs.clone();
+        bad_exc_bufs[2] = LanceBuffer::from(64u16.to_le_bytes().to_vec());
+        bad_exc_bufs[3] = LanceBuffer::from(0u32.to_le_bytes().to_vec());
+        let bad_exc_refs: Vec<&[u8]> = bad_exc_bufs.iter().map(AsRef::as_ref).collect();
+        assert!(
+            dec.decompress_range(bad_exc_bufs.clone(), 64, 0..1)
+                .is_err()
+        );
+        assert!(
+            dec.decompress_range(bad_exc_bufs.clone(), 64, 5..5)
+                .is_err()
+        );
+        assert!(
+            dec.decompress_single_fixed(&bad_exc_refs, 64, 0, &mut out4)
+                .unwrap()
+                .is_err()
+        );
+
+        // Unaligned exception positions / mismatched exception values length.
+        let mut odd_exc_bufs = bufs.clone();
+        odd_exc_bufs[2] = LanceBuffer::from(vec![0u8; 3]);
+        assert!(dec.decompress_range(odd_exc_bufs, 64, 0..1).is_err());
+
+        // ALP-RD OOB dictionary index must error on both range and single-fixed.
+        let rd_header = vec![MODE_RD, 16, 2, 0, 2, 0, 0, 0]; // dict_len=2, index_bits=2 allows idx=3
+        let dict = vec![0u8; 16];
+        let mut bad_indices = Vec::new();
+        bad_indices.extend_from_slice(&0u64.to_le_bytes());
+        bad_indices.extend_from_slice(&3u64.to_le_bytes()); // OOB!
+        let rd_bufs = vec![
+            LanceBuffer::from(vec![0u8; 16]),
+            LanceBuffer::from(rd_header),
+            LanceBuffer::from(dict),
+            LanceBuffer::from(bad_indices),
+        ];
+        let rd_refs: Vec<&[u8]> = rd_bufs.iter().map(AsRef::as_ref).collect();
+        assert!(dec64.decompress_range(rd_bufs.clone(), 2, 1..2).is_err());
+        assert!(
+            dec64
+                .decompress_single_fixed(&rd_refs, 2, 1, &mut out8)
+                .unwrap()
+                .is_err()
+        );
+        // Valid index 0 succeeds without touching OOB index 1 on single/range(0..1).
+        assert!(dec64.decompress_range(rd_bufs.clone(), 2, 0..1).is_ok());
+        assert!(
+            dec64
+                .decompress_single_fixed(&rd_refs, 2, 0, &mut out8)
+                .unwrap()
+                .is_ok()
+        );
+
+        // Deterministic full-chunk output byte-size overflow must fail even on 1-row reads.
+        let zero_hdr_f64 = vec![MODE_DIV, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let huge_n = (isize::MAX as u64 / 8) + 1;
+        let huge_bufs = vec![
+            LanceBuffer::empty(),
+            LanceBuffer::from(zero_hdr_f64),
+            LanceBuffer::empty(),
+            LanceBuffer::empty(),
+        ];
+        let huge_refs: Vec<&[u8]> = huge_bufs.iter().map(AsRef::as_ref).collect();
+        assert!(
+            dec64
+                .decompress_range(huge_bufs.clone(), huge_n, 0..1)
+                .is_err()
+        );
+        assert!(
+            dec64
+                .decompress_single_fixed(&huge_refs, huge_n, 0, &mut out8)
+                .unwrap()
+                .is_err()
+        );
+        let overflow_n = u64::MAX / 4;
+        assert!(
+            dec64
+                .decompress_range(huge_bufs.clone(), overflow_n, 0..1)
+                .is_err()
+        );
+        assert!(
+            dec64
+                .decompress_single_fixed(&huge_refs, overflow_n, 0, &mut out8)
+                .unwrap()
+                .is_err()
+        );
     }
 }

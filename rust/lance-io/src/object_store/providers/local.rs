@@ -27,7 +27,7 @@ struct FileSystemDirOperations {
 }
 
 #[cfg(any(windows, test, feature = "test-util"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
         // This maps directory prefixes, which may themselves end in '#<digits>'.
@@ -142,8 +142,13 @@ mod windows {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for FileStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Local,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
@@ -179,10 +184,17 @@ impl ObjectStoreProvider for FileStoreProvider {
             *DEFAULT_MAX_IOP_SIZE
         };
         Ok(ObjectStore {
+            directory_store: None,
             mutation_backend: Some((
                 MutationBackend::Local {
                     external_tag_coordination,
                 },
+                Arc::downgrade(&inner),
+            )),
+            opendal_path_encoding: None,
+            native_s3_lister_backend: None,
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Local,
                 Arc::downgrade(&inner),
             )),
             commit_handler_type: cfg!(windows)
@@ -191,11 +203,10 @@ impl ObjectStoreProvider for FileStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,
@@ -397,6 +408,13 @@ mod tests {
         #[cfg(unix)]
         {
             symlink(&dataset, root.join("alias")).unwrap();
+            assert_eq!(
+                store
+                    .resolve_local_reference(&Path::from("alias/missing/empty.blob"))
+                    .await
+                    .unwrap(),
+                Some(canonical.join("missing/empty.blob"))
+            );
             assert_eq!(
                 store
                     .canonicalize_local_path(&Path::from("alias"))

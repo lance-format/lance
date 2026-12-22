@@ -3,6 +3,7 @@
 
 //! Cross-field BM25F (`combined_fields`) execution node.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Float32Array, RecordBatch, UInt64Array};
@@ -26,9 +27,10 @@ use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::scalar::inverted::{
     load_segment_details, load_segment_params, load_segments_with_index_name,
 };
+use crate::index::segment_coverage::SegmentCoverage;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
-    PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
+    PreFilterMasks, build_prefilter, build_prefilter_restricted_to_fragments,
 };
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::ScalarIndex;
@@ -38,17 +40,20 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     CombinedCorpusStats, CombinedFieldColumn, CombinedFieldsBM25Scorer, DocumentGranularity,
-    FTS_SCHEMA, InvertedIndexParams, build_combined_bm25_scorer, combined_fields_search,
+    FTS_SCHEMA, FtsSearchMemory, InvertedIndex, InvertedIndexParams, build_combined_bm25_scorer,
+    combined_fields_search, combined_fields_search_with_stable_row_ids,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::corpus::SharedFtsScorer;
+use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
-    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
+    open_fts_segment, resolve_fts_segment_coverage, translate_legacy_row_ids_and_scores,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -100,6 +105,7 @@ pub struct CombinedFieldsQueryExec {
     /// requires them to share a tokenizer, so the scan tokenizes once.
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// When set, `execute()` skips `build_combined_bm25_scorer` and threads this
     /// blended scorer down to the merged scan (distributed corpus-global stats).
@@ -162,6 +168,7 @@ impl CombinedFieldsQueryExec {
             index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
@@ -171,6 +178,13 @@ impl CombinedFieldsQueryExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
     }
 
     /// See [`super::MatchQueryExec::with_external_mask`].
@@ -295,6 +309,7 @@ impl CombinedFieldsQueryExec {
             index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             prefilter_source,
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
@@ -372,6 +387,158 @@ pub(super) struct CombinedFieldsScan {
     pub(super) tokenizer: Box<dyn LanceTokenizer>,
 }
 
+struct ColumnPlanInput<'a> {
+    slot: usize,
+    column: &'a str,
+    weight: f32,
+    selection: FtsSegmentSelection,
+}
+
+struct ColumnPlan<'a> {
+    slot: usize,
+    column: &'a str,
+    weight: f32,
+    selected: Vec<IndexMetadata>,
+    omitted: Vec<IndexMetadata>,
+}
+
+enum OpenWork<'a> {
+    Segment {
+        slot: usize,
+        column: &'a str,
+        segment: &'a IndexMetadata,
+        coverage: Option<(Arc<SegmentCoverage>, usize)>,
+    },
+    OmittedParams {
+        slot: usize,
+        segment: &'a IndexMetadata,
+    },
+}
+
+enum OpenOutput {
+    Segment {
+        slot: usize,
+        index: Arc<InvertedIndex>,
+    },
+    OmittedParams {
+        slot: usize,
+        params: InvertedIndexParams,
+    },
+}
+
+async fn resolve_column_plan<'a>(
+    dataset: &Dataset,
+    input: ColumnPlanInput<'a>,
+    index_selection: &CombinedFieldsIndexSelection<'_>,
+    selected_fragments: Option<&RoaringBitmap>,
+    metrics: &FtsIndexMetrics,
+) -> DataFusionResult<ColumnPlan<'a>> {
+    let ColumnPlanInput {
+        slot,
+        column,
+        weight,
+        selection,
+    } = input;
+    let segments = match index_selection.requirement {
+        CombinedFieldsIndexRequirement::EveryColumn => Some(
+            selection
+                .resolve(
+                    dataset,
+                    column,
+                    DocumentGranularity::Row,
+                    &metrics.segment_bind_duration,
+                )
+                .await?,
+        ),
+        CombinedFieldsIndexRequirement::AtLeastOneColumn => load_segments_with_index_name(
+            dataset,
+            column,
+            DocumentGranularity::Row,
+            index_selection.index_name,
+        )
+        .await?
+        .map(Arc::from),
+    };
+    let (selected, omitted) = match segments {
+        Some(segments) => match selected_fragments {
+            None => (segments.iter().cloned().collect(), Vec::new()),
+            Some(fragments) if fragments.is_empty() => {
+                (Vec::new(), segments.iter().cloned().collect())
+            }
+            Some(fragments) => {
+                let refs: Vec<&IndexMetadata> = segments.iter().collect();
+                match resolve_query_segment_coverages(dataset, &refs).await {
+                    Ok(coverages) => {
+                        let mut selected = Vec::new();
+                        let mut omitted = Vec::new();
+                        for (segment, coverage) in segments.iter().zip(coverages) {
+                            if coverage.is_disjoint(fragments) {
+                                omitted.push(segment.clone());
+                            } else {
+                                selected.push(segment.clone());
+                            }
+                        }
+                        (selected, omitted)
+                    }
+                    Err(_) => (segments.iter().cloned().collect(), Vec::new()),
+                }
+            }
+        },
+        None => (Vec::new(), Vec::new()),
+    };
+    Ok(ColumnPlan {
+        slot,
+        column,
+        weight,
+        selected,
+        omitted,
+    })
+}
+
+async fn resolve_column_coverage(
+    dataset: &Dataset,
+    plan: &ColumnPlan<'_>,
+) -> DataFusionResult<Option<Arc<SegmentCoverage>>> {
+    if plan.selected.is_empty() {
+        return Ok(None);
+    }
+    let _details = load_segment_details(dataset, plan.column, &plan.selected).await?;
+    let coverage = resolve_fts_segment_coverage(dataset, &plan.selected).await?;
+    Ok(coverage.map(Arc::new))
+}
+
+async fn run_open_work(
+    dataset: &Dataset,
+    item: OpenWork<'_>,
+    metrics: &FtsIndexMetrics,
+) -> DataFusionResult<OpenOutput> {
+    match item {
+        OpenWork::Segment {
+            slot,
+            column,
+            segment,
+            coverage,
+        } => {
+            let coverage_ref = coverage
+                .as_ref()
+                .map(|(cov, seg_idx)| (cov.as_ref(), *seg_idx));
+            let index = open_fts_segment(
+                dataset,
+                column,
+                segment,
+                coverage_ref,
+                &metrics.index_metrics,
+            )
+            .await?;
+            Ok(OpenOutput::Segment { slot, index })
+        }
+        OpenWork::OmittedParams { slot, segment } => {
+            let params = load_segment_params(dataset, segment).await?;
+            Ok(OpenOutput::OmittedParams { slot, params })
+        }
+    }
+}
+
 /// Open target columns' segments, pair each with its boost, validate tokenizer
 /// consistency across every committed segment, and tokenize the query once.
 ///
@@ -394,90 +561,126 @@ pub(super) async fn open_combined_fields_scan(
     tokenized_query: &OnceLock<TokenizedQuery>,
     metrics: &FtsIndexMetrics,
 ) -> DataFusionResult<CombinedFieldsScan> {
-    let mut columns = Vec::with_capacity(query.column_names().len());
-    let mut all_segments = Vec::new();
-    let mut reference_tokenizer: Option<(&str, InvertedIndexParams)> = None;
-
-    for (slot, (column, weight)) in query.weighted_columns().enumerate() {
+    let weighted_columns: Vec<(&str, f32)> = query.weighted_columns().collect();
+    let num_columns = weighted_columns.len();
+    let mut selections = Vec::with_capacity(num_columns);
+    for _ in 0..num_columns {
         let mut selection = FtsSegmentSelection::all_committed();
         if let Some(index_name) = index_selection.index_name {
             selection = selection.with_index_name(index_name.to_owned())?;
         }
-        let segments = match index_selection.requirement {
-            CombinedFieldsIndexRequirement::EveryColumn => Some(
-                selection
-                    .resolve(
-                        dataset,
-                        column,
-                        DocumentGranularity::Row,
-                        &metrics.segment_bind_duration,
-                    )
-                    .await?,
-            ),
-            CombinedFieldsIndexRequirement::AtLeastOneColumn => load_segments_with_index_name(
-                dataset,
-                column,
-                DocumentGranularity::Row,
-                index_selection.index_name,
-            )
-            .await?
-            .map(Arc::from),
-        };
-        let (indices, omitted_segments) = match segments {
-            Some(segments) => {
-                let (selected, omitted): (Vec<IndexMetadata>, Vec<IndexMetadata>) =
-                    match selected_fragments {
-                        None => (segments.iter().cloned().collect(), Vec::new()),
-                        Some(fragments) if fragments.is_empty() => {
-                            (Vec::new(), segments.iter().cloned().collect())
-                        }
-                        Some(fragments) => {
-                            let refs: Vec<&IndexMetadata> = segments.iter().collect();
-                            match resolve_query_segment_coverages(dataset, &refs).await {
-                                Ok(coverages) => {
-                                    let mut selected = Vec::new();
-                                    let mut omitted = Vec::new();
-                                    for (segment, coverage) in segments.iter().zip(coverages) {
-                                        if coverage.is_disjoint(fragments) {
-                                            omitted.push(segment.clone());
-                                        } else {
-                                            selected.push(segment.clone());
-                                        }
-                                    }
-                                    (selected, omitted)
-                                }
-                                Err(_) => (segments.iter().cloned().collect(), Vec::new()),
-                            }
-                        }
-                    };
-                let indices = if selected.is_empty() {
-                    Vec::new()
-                } else {
-                    let _details = load_segment_details(dataset, column, &selected).await?;
-                    let indices =
-                        open_fts_segments(dataset, column, &selected, &metrics.index_metrics)
-                            .await?;
-                    all_segments.extend(selected);
-                    indices
-                };
-                (indices, omitted)
-            }
-            None => (Vec::new(), Vec::new()),
-        };
+        selections.push(selection);
+    }
 
-        let mut field_params = Vec::with_capacity(indices.len() + omitted_segments.len());
-        for index in &indices {
-            field_params.push(index.params().clone());
+    // Phase 1: resolve per-column segment metadata in slot order and compute
+    // the tightest store io_parallelism across the primary and registered bases.
+    let primary_cap = dataset.table_state.object_store.io_parallelism().max(1);
+    let mut column_plan_futs = Vec::with_capacity(num_columns);
+    for (slot, ((column, weight), selection)) in
+        weighted_columns.into_iter().zip(selections).enumerate()
+    {
+        column_plan_futs.push(resolve_column_plan(
+            dataset,
+            ColumnPlanInput {
+                slot,
+                column,
+                weight,
+                selection,
+            },
+            &index_selection,
+            selected_fragments,
+            metrics,
+        ));
+    }
+
+    let column_plans: Vec<ColumnPlan<'_>> = stream::iter(column_plan_futs)
+        .buffered(primary_cap)
+        .try_collect()
+        .await?;
+
+    let mut cap = dataset.table_state.object_store.io_parallelism();
+    let mut seen_bases = HashSet::new();
+    for plan in &column_plans {
+        for meta in plan.selected.iter().chain(plan.omitted.iter()) {
+            if let Some(base_id) = meta.base_id
+                && seen_bases.insert(base_id)
+            {
+                let store = dataset.object_store_for_index(meta).await?;
+                cap = cap.min(store.io_parallelism());
+            }
         }
-        if !omitted_segments.is_empty() {
-            let omitted_loaded: Vec<InvertedIndexParams> = stream::iter(omitted_segments)
-                .map(|segment| async move { load_segment_params(dataset, &segment).await })
-                .buffered(dataset.table_state.object_store.io_parallelism())
-                .try_collect()
-                .await?;
-            field_params.extend(omitted_loaded);
+    }
+    let cap = cap.max(1);
+
+    // Phase 2: validate details and resolve coverage in slot order, then run all
+    // segment opens and omitted param loads through one bounded flat stream.
+    let mut coverage_futs = Vec::with_capacity(column_plans.len());
+    for plan in &column_plans {
+        coverage_futs.push(resolve_column_coverage(dataset, plan));
+    }
+    let coverages: Vec<Option<Arc<SegmentCoverage>>> = stream::iter(coverage_futs)
+        .buffered(cap)
+        .try_collect()
+        .await?;
+
+    let mut open_futs = Vec::new();
+    for (plan, coverage) in column_plans.iter().zip(coverages.iter()) {
+        for (seg_idx, segment) in plan.selected.iter().enumerate() {
+            let seg_coverage = coverage.as_ref().map(|cov| (Arc::clone(cov), seg_idx));
+            open_futs.push(run_open_work(
+                dataset,
+                OpenWork::Segment {
+                    slot: plan.slot,
+                    column: plan.column,
+                    segment,
+                    coverage: seg_coverage,
+                },
+                metrics,
+            ));
         }
-        for params in field_params {
+        for segment in &plan.omitted {
+            open_futs.push(run_open_work(
+                dataset,
+                OpenWork::OmittedParams {
+                    slot: plan.slot,
+                    segment,
+                },
+                metrics,
+            ));
+        }
+    }
+
+    let outputs: Vec<OpenOutput> = stream::iter(open_futs).buffered(cap).try_collect().await?;
+
+    // Phase 3: reassemble in canonical query column order, validate tokenizers,
+    // and translate legacy stale_rows when needed.
+    let mut slot_indices: Vec<Vec<Arc<InvertedIndex>>> = column_plans
+        .iter()
+        .map(|plan| Vec::with_capacity(plan.selected.len()))
+        .collect();
+    let mut slot_omitted_params: Vec<Vec<InvertedIndexParams>> = column_plans
+        .iter()
+        .map(|plan| Vec::with_capacity(plan.omitted.len()))
+        .collect();
+    for output in outputs {
+        match output {
+            OpenOutput::Segment { slot, index } => slot_indices[slot].push(index),
+            OpenOutput::OmittedParams { slot, params } => slot_omitted_params[slot].push(params),
+        }
+    }
+
+    let mut all_segments = Vec::new();
+    let mut reference_tokenizer: Option<(&str, InvertedIndexParams)> = None;
+    for (plan, (indices, omitted_params)) in column_plans
+        .iter()
+        .zip(slot_indices.iter().zip(slot_omitted_params))
+    {
+        let column = plan.column;
+        let params_iter = indices
+            .iter()
+            .map(|index| index.params().clone())
+            .chain(omitted_params);
+        for params in params_iter {
             if let Some((reference, expected)) = &reference_tokenizer {
                 if !expected.same_tokenization(&params) {
                     return Err(DataFusionError::Execution(format!(
@@ -488,43 +691,79 @@ pub(super) async fn open_combined_fields_scan(
                 reference_tokenizer = Some((column, params));
             }
         }
-
-        // The scanner builds `stale_rows` by row address, which is the domain
-        // the flat sibling's own stats mask is read in, so that side takes the
-        // set unchanged. This side does not: `bm25_row_stats_for_terms` looks
-        // each row up in *this column's* `docs` to subtract its pre-overlay
-        // statistics, and `docs` is keyed by whatever that index stores (see
-        // `CombinedFieldColumn::stale_rows`).
-        //
-        // That is the address for anything built since
-        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`, and the row id for an index
-        // written before it. Handing a legacy index addresses would subtract
-        // nothing -- every lookup misses -- while the flat arm folds the
-        // overlaid row in again, so an overlay that changed no searchable value
-        // would still move every BM25F score. The domain is this column's own;
-        // a query whose columns disagree is rejected where their segments are
-        // resolved together.
-        let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
-            Some(rows)
-                if dataset.manifest.uses_stable_row_ids()
-                    && indices
-                        .first()
-                        .is_some_and(|index| !index.results_are_row_addresses()) =>
-            {
-                Some(Arc::new(
-                    crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, rows)
-                        .await?,
-                ))
-            }
-            other => other.cloned(),
-        };
-        columns.push(CombinedFieldColumn {
-            column: column.to_string(),
-            weight,
-            indices,
-            stale_rows: column_stale_rows,
-        });
+        all_segments.extend(plan.selected.iter().cloned());
     }
+
+    // The scanner builds `stale_rows` by row address, which is the domain
+    // the flat sibling's own stats mask is read in, so that side takes the
+    // set unchanged. This side does not: `bm25_row_stats_for_terms` looks
+    // each row up in *this column's* `docs` to subtract its pre-overlay
+    // statistics, and `docs` is keyed by whatever that index stores (see
+    // `CombinedFieldColumn::stale_rows`).
+    //
+    // That is the address for anything built since
+    // `INVERTED_ROW_ADDR_DOMAIN_VERSION`, and the row id for an index
+    // written before it. Handing a legacy index addresses would subtract
+    // nothing -- every lookup misses -- while the flat arm folds the
+    // overlaid row in again, so an overlay that changed no searchable value
+    // would still move every BM25F score. The domain is this column's own;
+    // a query whose columns disagree is rejected where their segments are
+    // resolved together.
+    let uses_stable_row_ids = dataset.manifest.uses_stable_row_ids();
+    let legacy_translate_slots: Vec<usize> = (0..num_columns)
+        .filter(|&slot| {
+            let has_stale = stale_rows.get(slot).is_some_and(|rows| !rows.is_empty());
+            let is_legacy = slot_indices[slot]
+                .first()
+                .is_some_and(|index| !index.results_are_row_addresses());
+            has_stale && uses_stable_row_ids && is_legacy
+        })
+        .collect();
+
+    let mut column_stale_rows: Vec<Option<Arc<RowAddrTreeMap>>> = (0..num_columns)
+        .map(|slot| {
+            stale_rows
+                .get(slot)
+                .filter(|rows| !rows.is_empty())
+                .cloned()
+        })
+        .collect();
+    if legacy_translate_slots.len() == 1 {
+        let slot = legacy_translate_slots[0];
+        let rows = stale_rows[slot].as_ref();
+        column_stale_rows[slot] = Some(Arc::new(
+            crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, rows).await?,
+        ));
+    } else if legacy_translate_slots.len() > 1 {
+        let translated: Vec<(usize, Arc<RowAddrTreeMap>)> = stream::iter(legacy_translate_slots)
+            .map(|slot| {
+                let rows = stale_rows[slot].clone();
+                async move {
+                    let translated =
+                        crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, &rows)
+                            .await?;
+                    Ok::<_, DataFusionError>((slot, Arc::new(translated)))
+                }
+            })
+            .buffered(cap)
+            .try_collect()
+            .await?;
+        for (slot, rows) in translated {
+            column_stale_rows[slot] = Some(rows);
+        }
+    }
+
+    let columns: Vec<CombinedFieldColumn> = column_plans
+        .into_iter()
+        .zip(slot_indices)
+        .zip(column_stale_rows)
+        .map(|((plan, indices), stale_rows)| CombinedFieldColumn {
+            column: plan.column.to_string(),
+            weight: plan.weight,
+            indices,
+            stale_rows,
+        })
+        .collect();
     metrics.record_parts_searched(
         columns
             .iter()
@@ -625,17 +864,18 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let shared_scorer = self.shared_scorer.clone();
         let covered_fragments = self.covered_fragments.clone();
-        let masks = PreFilterMasks {
-            overlay_block: self.overlay_block.clone(),
-            external_mask: self.external_mask.clone(),
-        };
+        let masks = PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone());
         let exec_metrics = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
             let ds_for_scope = ds.clone();
@@ -685,35 +925,29 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rest go to the flat sibling. Otherwise the prefilter spans the union
             // of the target columns' segments.
             let mut pre_filter = match covered_fragments {
-                Some(covered) => {
-                    build_prefilter_restricted_to_fragments_in_domain(
-                        context.clone(),
-                        partition,
-                        &prefilter_source,
-                        ds,
-                        covered,
-                        masks,
-                        &exec_metrics,
-                        // The whole FTS path is address domain
-                        // (`fts_segments_are_address_domain`), so the masks pushed
-                        // into the index's own search are read in that domain.
-                        address_domain,
-                    )
-                    .await?
-                }
-                None => {
-                    build_prefilter_in_domain(
-                        context.clone(),
-                        partition,
-                        &prefilter_source,
-                        ds,
-                        &all_segments,
-                        masks,
-                        &exec_metrics,
-                        address_domain,
-                    )
-                    .await?
-                }
+                Some(covered) => build_prefilter_restricted_to_fragments(
+                    context.clone(),
+                    partition,
+                    &prefilter_source,
+                    ds,
+                    covered,
+                    masks,
+                    &exec_metrics,
+                    // The whole FTS path is address domain
+                    // (`fts_segments_are_address_domain`), so the masks pushed
+                    // into the index's own search are read in that domain.
+                    address_domain,
+                )?,
+                None => build_prefilter(
+                    context.clone(),
+                    partition,
+                    &prefilter_source,
+                    ds,
+                    &all_segments,
+                    masks,
+                    &exec_metrics,
+                    address_domain,
+                )?,
             };
             let deleted_fragments = columns.iter().flat_map(|column| &column.indices).fold(
                 roaring::RoaringBitmap::new(),
@@ -764,7 +998,11 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
-            let search_params = match widen_limit_for_tie_rerank(params.limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && params.limit.is_some();
+            let search_params = match widen_limit_for_tie_rerank(
+                params.limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != params.limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -772,36 +1010,60 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 }
                 _ => params.clone(),
             };
-            let (doc_ids, scores) = combined_fields_search(
-                &columns,
-                &tokens,
-                &search_params,
-                &query,
-                scorer.as_ref(),
-                pre_filter.clone(),
-                metrics.as_ref(),
-            )
-            .await?;
+            let memory = stable_row_id_tiebreak
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
+            let (doc_ids, scores) = if stable_bounded {
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
+                    address_domain,
+                    memory.clone(),
+                );
+                combined_fields_search_with_stable_row_ids(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                    rank_key,
+                )
+                .await
+                .map_err(native_search_error)?
+            } else {
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                )
+                .await?
+            };
             // A tie larger than the widened cap cannot be ordered from what
             // came back, so complete it exactly rather than truncating it at an
             // arbitrary address.
-            let (doc_ids, scores) =
-                if cutoff_tie_unresolved(&scores, params.limit, search_params.limit) {
-                    let mut exact_params = params.clone();
-                    exact_params.limit = None;
-                    combined_fields_search(
-                        &columns,
-                        &tokens,
-                        &exact_params,
-                        &query,
-                        scorer.as_ref(),
-                        pre_filter,
-                        metrics.as_ref(),
-                    )
-                    .await?
-                } else {
-                    (doc_ids, scores)
-                };
+            let (doc_ids, scores) = if !stable_bounded
+                && cutoff_tie_unresolved(&scores, params.limit, search_params.limit)
+            {
+                let mut exact_params = params.clone();
+                exact_params.limit = None;
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &exact_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter,
+                    metrics.as_ref(),
+                )
+                .await?
+            } else {
+                (doc_ids, scores)
+            };
             // The one conversion boundary for this node: legacy segments
             // searched and merged in the row ids they store, and everything
             // above here -- the re-rank, the emitted `_rowaddr` column, the
@@ -811,8 +1073,16 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
             };
-            let (doc_ids, scores) =
-                finalize_row_addrs_and_scores(doc_ids, scores, completing_ties, params.limit);
+            let (doc_ids, scores) = finalize_row_addrs_and_scores(
+                doc_ids,
+                scores,
+                completing_ties && !stable_bounded,
+                params.limit,
+                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(

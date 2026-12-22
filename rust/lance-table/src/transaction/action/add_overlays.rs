@@ -3,13 +3,15 @@
 
 //! Append overlay files to a fragment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::pb;
 use crate::format::pb_actions;
-use crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols;
+use crate::rowids::version::{
+    DEFAULT_ROW_VERSION, refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
+};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
@@ -61,7 +63,7 @@ impl AddOverlays {
         &self.overlays
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         // The same refusal the legacy DataOverlay meets on such a table: the
         // read path does not yet mask overlaid cells out of segments that
         // translate into the fragment.
@@ -120,11 +122,8 @@ impl AddOverlays {
             fragment,
             &offsets,
             committed_version,
-            // A fragment with no sequence, such as one migrated to stable row
-            // ids, gets one. Scans read missing lineage as version 1, so that
-            // keeps every uncovered row where it was, as the legacy path does.
-            1,
-            spilled,
+            DEFAULT_ROW_VERSION,
+            &spilled,
         )
         // Fails only when the kept lineage is stored outside the manifest and
         // not loaded; apply does no IO.
@@ -251,6 +250,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
@@ -336,6 +337,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 add(Ref::Local(0), vec![overlay("a.lance", &[0])]),

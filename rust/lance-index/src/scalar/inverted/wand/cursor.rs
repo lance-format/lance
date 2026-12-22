@@ -422,7 +422,7 @@ impl<'a, D: WandDocuments> WandCursor<'a, D> {
         let phrase_slop = self.phrase_slop.ok_or_else(|| {
             Error::internal("posting FTS scorer requires phrase slop for position confirmation")
         })?;
-        let confirmed = self.wand.check_positions(phrase_slop as i32)?;
+        let confirmed = self.wand.check_positions(phrase_slop)?;
         self.confirmation = Some(confirmed);
         Ok(confirmed)
     }
@@ -520,6 +520,15 @@ impl<S: Scorer, D: WandDocuments> Wand<'_, S, D> {
         self.and_last_doc = None;
         self.invalidate_score_first_and_window();
         if self.operator == Operator::And {
+            // The split belongs to the window cleared above. A group at or past
+            // `target` is not moved below, so its other members come up here.
+            if self.is_member_split_active {
+                #[cfg(test)]
+                for posting in &self.lead {
+                    posting.count_seek_with_a_split();
+                }
+                self.end_member_splits();
+            }
             for posting in &mut self.lead {
                 if posting.doc().is_some_and(|doc| doc.doc_id() < target) {
                     posting.next(target);
@@ -548,6 +557,27 @@ impl<S: Scorer, D: WandDocuments> Wand<'_, S, D> {
 
     pub(super) fn compound_shallow_bound(&mut self, target: u64) -> (u64, f32) {
         if self.operator == Operator::Or {
+            // `update_max_scores` probes `head` entries at their own `doc_id`,
+            // which can end before `target` (violating `advance_shallow(target) >= target`
+            // for wrappers such as `RowAddressScorer`) and would advance `lead`
+            // block anchors ahead of the current document. Fall back to the
+            // conservative global bound without mutating cursor state.
+            if self.head_doc().is_some_and(|doc| doc < target)
+                || self
+                    .lead
+                    .iter()
+                    .any(|posting| posting.current_doc_id().is_some_and(|doc| doc < target))
+                || (target > u32::MAX as u64
+                    && self
+                        .tail
+                        .iter()
+                        .any(|posting| posting.posting.is_compressed()))
+            {
+                let upper = self
+                    .compound_global_score_upper_bound()
+                    .unwrap_or(f32::INFINITY);
+                return (TERMINATED_DOC_ID, upper);
+            }
             self.update_max_scores(target);
             return (
                 self.up_to.unwrap_or(TERMINATED_DOC_ID),
@@ -561,6 +591,10 @@ impl<S: Scorer, D: WandDocuments> Wand<'_, S, D> {
                         .chain(self.tail.iter().map(|posting| posting.upper_bound)),
                 ),
             );
+        }
+
+        if target > u32::MAX as u64 && self.lead.iter().any(|posting| posting.is_compressed()) {
+            return (TERMINATED_DOC_ID, 0.0);
         }
 
         let saved_block_indices = self.score_first_and_enabled.then(|| {

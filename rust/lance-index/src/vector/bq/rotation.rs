@@ -344,7 +344,6 @@ fn kacs_walk(values: &mut [f32]) {
     {
         // SAFETY: NEON is part of the aarch64 baseline.
         unsafe { aarch64::kacs_walk_neon(values) };
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -368,7 +367,6 @@ fn rescale(values: &mut [f32], factor: f32) {
     {
         // SAFETY: NEON is part of the aarch64 baseline.
         unsafe { aarch64::rescale_neon(values, factor) };
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

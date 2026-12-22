@@ -22,9 +22,8 @@ use super::scanner::{FreshTierWatermark, SsTable};
 use super::util::sstable_uri;
 use super::wal::WalRetryConfig;
 use super::{
-    DatasetMemWalExt, LsmScanner, MemTableDataTarget, ShardSnapshot, ShardWriter,
-    ShardWriterConfig, WalAppender, arrow_schema_with_field_ids, relax_non_pk_nullability,
-    schema_with_tombstone,
+    DatasetMemWalExt, LsmScanner, MemTableDataTarget, ShardSnapshot, ShardWriter, WalAppender,
+    arrow_schema_with_field_ids, relax_non_pk_nullability, schema_with_tombstone,
 };
 use crate::Dataset;
 use crate::dataset::write::InsertBuilder;
@@ -199,8 +198,7 @@ async fn test_nested_btree_fresh_replay_and_flush() {
         .await
         .unwrap();
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard).with_durable_write(true);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     writer
         .put(vec![rows(&[
             (10, true, Some(7), 90),
@@ -215,7 +213,7 @@ async fn test_nested_btree_fresh_replay_and_flush() {
         .await
         .unwrap();
 
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert_eq!(writer.maintained_index_names().await, vec![INDEX]);
     let before = snapshot(&writer).await;
     assert_eq!(before.sstables.len(), 1);
@@ -286,14 +284,14 @@ async fn test_nested_btree_fresh_replay_and_flush() {
     let old_epoch = writer.epoch();
     drop(writer);
 
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert!(writer.epoch() > old_epoch);
     assert_eq!(snapshot(&writer).await.sstables.len(), 1);
     assert_in_memory(&writer).await;
     writer.close().await.unwrap();
 
     let mut reopened = Dataset::open(&uri).await.unwrap();
-    let writer = reopened.mem_wal_writer(shard, config).await.unwrap();
+    let writer = reopened.mem_wal_writer_builder(shard).open().await.unwrap();
     let persisted = snapshot(&writer).await;
     assert_eq!(persisted.sstables.len(), 2);
     writer.close().await.unwrap();
@@ -351,8 +349,7 @@ async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
         .unwrap();
 
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     let dir_id = writer.config().dir_id.clone();
     let manifest_store = writer.manifest_store();
     let before = writer.manifest().await.unwrap().unwrap();
@@ -415,7 +412,7 @@ async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
         .await
         .unwrap();
     assert_eq!(dataset.schema().field("attrs.status").unwrap().id, id);
-    let successor = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let successor = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert!(successor.epoch() > epoch);
     successor.close().await.unwrap();
 
@@ -482,13 +479,13 @@ async fn test_nested_btree_unsupported_rebind_precedes_epoch_claim(
     );
 
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard).with_durable_write(true);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     let epoch = writer.epoch();
     dataset.drop_index(INDEX).await.unwrap();
     create_index(&mut dataset, "attrs.code", INDEX).await;
     let error = dataset
-        .mem_wal_writer(shard, config)
+        .mem_wal_writer_builder(shard)
+        .open()
         .await
         .err()
         .expect("older files cannot preserve Struct validity");

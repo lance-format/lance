@@ -3,10 +3,13 @@
 
 use std::num::NonZero;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
@@ -22,15 +25,20 @@ use lance_file::{
     },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::object_writer::{PendingSinglePutCollector, WriteResult};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
-    feature_flags::managed_blobs_enabled, format::DataFile, io::manifest::ManifestDescribing,
+    feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled},
+    format::DataFile,
+    io::manifest::ManifestDescribing,
 };
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+
+use tokio::io::AsyncWrite;
 
 use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
 use super::schema::validate_decimal32_and_decimal64;
@@ -43,7 +51,7 @@ use crate::blob::{
 use crate::fragment::write::generate_random_filename;
 use crate::paths::DATA_DIR;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait GenericWriter: Send {
     /// Write the given batches to the file
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()>;
@@ -120,7 +128,7 @@ where
     base_id: Option<u32>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<M> GenericWriter for V1WriterAdapter<M>
 where
     M: V1ManifestProvider + Send + Sync,
@@ -388,10 +396,20 @@ impl V2WriterAdapter {
 
     async fn finish_file_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         let result = async {
-            if let Some(pre) = self.preprocessor.as_mut() {
+            let summary = if let Some(pre) = self.preprocessor.as_mut() {
                 pre.finish().await?;
-            }
-            let write_result = self.writer.finish_with_metadata_size().await?;
+                pre.take_ref_summary()
+            } else {
+                None
+            };
+            let write_result = match summary {
+                Some(summary) => {
+                    self.writer
+                        .finish_with_managed_blob_ref_summary(&summary)
+                        .await?
+                }
+                None => self.writer.finish_with_metadata_size().await?,
+            };
             if let Some(promotion) = &self.promotion {
                 promotion.promote(write_result).await?;
             }
@@ -418,7 +436,7 @@ impl V2WriterAdapter {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl GenericWriter for V2WriterAdapter {
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
         for batch in batches {
@@ -478,6 +496,13 @@ impl GenericWriter for V2WriterAdapter {
             .collect::<Vec<_>>();
         let write_result = self.finish_file_with_metadata_size().await?;
         let write_summary = write_result.summary();
+        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
+            Error::internal(format!(
+                "data file has {} rows, exceeding the fragment capacity of {} rows",
+                write_summary.num_rows,
+                u32::MAX
+            ))
+        })?;
         let mut data_file = self
             .data_file
             .take()
@@ -486,13 +511,6 @@ impl GenericWriter for V2WriterAdapter {
         data_file.column_indices = column_indices.into();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
         data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
-        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
-            Error::internal(format!(
-                "data file has {} rows, exceeding the fragment capacity of {} rows",
-                write_summary.num_rows,
-                u32::MAX
-            ))
-        })?;
         Ok((num_rows, data_file))
     }
 
@@ -519,6 +537,7 @@ pub struct WriterOptions {
     pub(super) file_writer_options: FileWriterOptions,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(super) sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    pub(super) pending_single_puts: Option<PendingSinglePutCollector>,
 }
 
 impl WriterOptions {
@@ -610,6 +629,7 @@ where
         base_id,
         preassigned_data_file_name,
         file_writer_options,
+        pending_single_puts,
         ..
     } = options;
     let (_data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
@@ -620,7 +640,9 @@ where
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
     let writer = if promotion_target.is_none() {
-        object_store.create_new_data_file(&writer_path).await?
+        object_store
+            .create_new_data_file_with_pending_collector(&writer_path, pending_single_puts)
+            .await?
     } else {
         object_store.create(&writer_path).await?
     };
@@ -642,6 +664,86 @@ where
         None,
         promotion,
     )))
+}
+
+// A nested data base can receive External descriptors, but the first batch
+// might instead bind a Managed payload to it. Delay even local temporary file
+// creation until preprocessing has accepted the batch.
+enum DeferredBlobWriter {
+    Opening(BoxFuture<'static, Result<Box<dyn Writer>>>),
+    Open(Box<dyn Writer>),
+    Failed,
+}
+
+impl DeferredBlobWriter {
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Pin<&mut dyn Writer>>> {
+        if let Self::Opening(open) = self {
+            *self = match ready!(open.as_mut().poll(cx)) {
+                Ok(writer) => Self::Open(writer),
+                Err(error) => {
+                    *self = Self::Failed;
+                    return Poll::Ready(Err(std::io::Error::other(error)));
+                }
+            };
+        }
+        let Self::Open(writer) = self else {
+            return Poll::Ready(Err(std::io::Error::other("Data file creation failed")));
+        };
+        Poll::Ready(Ok(Pin::new(writer.as_mut())))
+    }
+}
+
+impl AsyncWrite for DeferredBlobWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        ready!(self.poll_open(cx))?.poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_open(cx))?.poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_open(cx))?.poll_shutdown(cx)
+    }
+}
+
+#[lance_derive::async_trait]
+impl Writer for DeferredBlobWriter {
+    async fn tell(&mut self) -> Result<usize> {
+        match self {
+            Self::Opening(_) => Ok(0),
+            Self::Open(writer) => writer.tell().await,
+            Self::Failed => Err(Error::io("Data file creation failed")),
+        }
+    }
+    async fn shutdown(&mut self) -> Result<WriteResult> {
+        std::future::poll_fn(|cx| self.poll_open(cx).map_ok(|_| ())).await?;
+        let Self::Open(writer) = self else {
+            unreachable!()
+        };
+        writer.shutdown().await
+    }
+    fn needs_batch_flush(&self) -> bool {
+        matches!(self, Self::Open(writer) if writer.needs_batch_flush())
+    }
+}
+
+pub(super) async fn create_blob_data_writer(
+    store: &ObjectStore,
+    path: &Path,
+    resolver: Option<&ExternalBaseResolver>,
+) -> Result<Box<dyn Writer>> {
+    if resolver.is_some_and(|resolver| !resolver.nested_managed_bases.is_empty()) {
+        let store = store.clone();
+        let path = path.clone();
+        Ok(Box::new(DeferredBlobWriter::Opening(Box::pin(
+            async move { store.create(&path).await },
+        ))))
+    } else {
+        store.create(path).await
+    }
 }
 
 pub(super) async fn open_current_blob_v2_writer<F>(
@@ -674,6 +776,7 @@ where
         file_writer_options,
         created_blob_payloads,
         sidecar_rewrite,
+        pending_single_puts: _,
     } = options;
     let (data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
         base_dir,
@@ -685,7 +788,12 @@ where
         final_path,
         preassigned_data_file_name.is_some(),
     );
-    let writer = object_store.create(&writer_path).await?;
+    let writer = create_blob_data_writer(
+        object_store,
+        &writer_path,
+        external_base_resolver.as_deref(),
+    )
+    .await?;
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,
@@ -720,6 +828,9 @@ where
         preprocessor = preprocessor
             .with_managed_base(base_id, base_dir.clone())
             .with_created_payloads(created_blob_payloads);
+    }
+    if preassigned_data_file_name.is_some() {
+        preprocessor = preprocessor.with_preassigned_data_file();
     }
     Ok(Box::new(V2WriterAdapter::new(
         file_writer,
@@ -900,19 +1011,44 @@ pub async fn open_update_writer_in_base_with_options(
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
-    let promoted;
-    let schema = if writes_blob_v2(version)
+    // On unflagged tables, force `lance.blob.managed` to match the committed
+    // table schema so update/column writers cannot stage Managed payloads that
+    // cleanup would miss. On already-flagged tables, inherit the table setting
+    // when omitted while allowing explicit overrides (such as deep-clone
+    // rebinding of existing Managed descriptors after an opt-out).
+    let needs_promotion = writes_blob_v2(version)
         && schema
             .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2())
-    {
+            .any(|field| field.is_blob() && !field.is_blob_v2());
+    let dataset_managed = dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY);
+    let sync_managed_policy = if dataset.manifest.has_managed_blobs() {
+        !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY) && dataset_managed.is_some()
+    } else {
+        schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed
+    };
+    let adjusted;
+    let schema = if needs_promotion || sync_managed_policy {
         let mut schema = schema.clone();
-        for field in &mut schema.fields {
-            field.promote_blob_v2()?;
+        if needs_promotion {
+            for field in &mut schema.fields {
+                field.promote_blob_v2()?;
+            }
+            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
         }
-        schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
-        promoted = schema;
-        &promoted
+        if sync_managed_policy {
+            match dataset_managed {
+                Some(value) => {
+                    schema
+                        .metadata
+                        .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+                }
+                None => {
+                    schema.metadata.remove(MANAGED_BLOBS_META_KEY);
+                }
+            }
+        }
+        adjusted = schema;
+        &adjusted
     } else {
         schema
     };

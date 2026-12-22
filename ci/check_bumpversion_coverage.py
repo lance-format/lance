@@ -61,10 +61,10 @@ def pinned_deps(cargo_text):
 
 
 def cargo_entries(bump_text):
-    """Return the `search` template of each block targeting the root manifest."""
+    """Return the search and replacement templates for the root manifest."""
     config = tomllib.loads(bump_text)["tool"]["bumpversion"]
     return [
-        entry["search"]
+        (entry["search"], entry.get("replace", config.get("replace", "{new_version}")))
         for entry in config.get("files", [])
         if entry.get("filename") == CARGO_FILE and "search" in entry
     ]
@@ -79,12 +79,16 @@ def expected_search(name, version):
     return f'{name} = {{ version = "={version}"'
 
 
+def expected_replacement(name):
+    return f'{name} = {{{{ version = "={{new_version}}"'
+
+
 def block_for(name):
     return (
         "[[tool.bumpversion.files]]\n"
         f'filename = "{CARGO_FILE}"\n'
         f"search = '{name} = {{{{ version = \"={{current_version}}\"'\n"
-        f"replace = '{name} = {{{{ version = \"={{new_version}}\"'\n"
+        f"replace = '{expected_replacement(name)}'\n"
     )
 
 
@@ -105,8 +109,9 @@ def evaluate(cargo_text, bump_text):
         )
 
     deps = pinned_deps(cargo_text)
-    searches = cargo_entries(bump_text)
-    covered = {render(search, current_version=declared) for search in searches}
+    entries = cargo_entries(bump_text)
+    covered = {render(search, current_version=declared) for search, _ in entries}
+    pins = {expected_search(name, version): name for name, version in deps.items()}
     for name, version in sorted(deps.items()):
         if expected_search(name, version) not in covered:
             problems.append(
@@ -120,7 +125,7 @@ def evaluate(cargo_text, bump_text):
                 )
             )
 
-    for search in searches:
+    for search, replacement in entries:
         rendered = render(search, current_version=declared)
         if rendered not in cargo_text:
             problems.append(
@@ -132,6 +137,19 @@ def evaluate(cargo_text, bump_text):
                     "dependency was reformatted; update or delete it.",
                 )
             )
+        elif rendered in pins:
+            # A copied block can match the right crate but rename it or keep
+            # its old pin. Compare the template before expanding placeholders.
+            name = pins[rendered]
+            if replacement != expected_replacement(name):
+                problems.append(
+                    (
+                        "error",
+                        "Invalid bumpversion replacement",
+                        f"The replacement for `{name}` must preserve the crate "
+                        f"name and pin the new version. Expected:\n{block_for(name)}",
+                    )
+                )
     return problems
 
 

@@ -646,8 +646,8 @@ impl DirectoryNamespace {
     /// Resolves a branch to its `(uri, object-store path, parent_version)` for
     /// `create_table_version`.
     ///
-    /// `BranchContents` is the source of truth, so check the ref first: a
-    /// registered branch commits directly and returns its `parent_version` for
+    /// Resolve the ref through the table's branch registry so its backing store
+    /// selects the metadata key. A registered branch returns its `parent_version` for
     /// empty-chain CAS. With no ref, accept the commit only on an empty chain
     /// (the `create_branch` bootstrap, whose first commit precedes its ref) and
     /// return `parent_version = None`; reject a chain that already holds

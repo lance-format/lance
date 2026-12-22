@@ -20,13 +20,13 @@ use arrow_array::{
     UInt64Array, make_array,
 };
 use arrow_schema::{DataType, Field, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use itertools::{Itertools, izip};
 use lance_arrow::{ArrowFloatType, FixedSizeListArrayExt, FloatArray, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_linalg::distance::{DistanceType, Dot, dot};
 use lance_linalg::simd::{
@@ -54,8 +54,8 @@ use crate::vector::bq::dist_table_quant::{
     DistTableDequant, quantize_dist_table_into, quantize_dist_table_u16_into,
 };
 use crate::vector::bq::ex_dot::{
-    EX_DOT_BLOCK_DIMS, ExDotKernelFn, blocked_ex_code_bytes, ex_dot_kernel, pad_query_into,
-    padded_query_len, repack_sequential_row, sequential_matches_blocked,
+    EX_DOT_BLOCK_DIMS, ExDotKernelFn, blocked_ex_code_bytes, ex_dot_kernel, ex_dot_scalar_kernel,
+    pad_query_into, padded_query_len, repack_sequential_row, sequential_matches_blocked,
 };
 use crate::vector::bq::pairwise::{RQKernel, RQPairScorer};
 use crate::vector::bq::prune::{
@@ -65,7 +65,10 @@ use crate::vector::bq::prune::{
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 use crate::vector::bq::sign_unpack::{SIGN_BYTES_512, unpack_512_blocks};
 use crate::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
@@ -523,6 +526,56 @@ impl RabitQuantizationMetadata {
             sum_q,
         ))
     }
+
+    /// Canonical cross-ISA (`CanonicalF32x8NoFma`) raw query context preparation
+    /// isolated from native SIMD/FMA dense matrix dot routines.
+    pub fn prepare_canonical_raw_query_context(
+        &self,
+        query: &dyn Array,
+    ) -> Result<RabitRawQueryContext> {
+        if self.rotation_type == RQRotationType::Fast {
+            return self.prepare_raw_query_context(query);
+        }
+        validate_rq_num_bits(self.num_bits)?;
+        let code_dim = self.code_dim();
+        let ex_bits = rabit_ex_bits(self.num_bits)?;
+        let dist_table_len = code_dim * 4;
+
+        let query_f32 = crate::vector::canonical::array_to_f32_vec(query)?;
+        let rotate_mat = self
+            .rotate_mat
+            .as_ref()
+            .expect("RabitQ dense rotation metadata not loaded");
+        let dim = query_f32.len();
+        let mut mat_row = Vec::with_capacity(rotate_mat.value_length() as usize);
+        let mut rotated_query = vec![0.0_f32; code_dim];
+        for (r, dst) in rotated_query.iter_mut().enumerate() {
+            crate::vector::canonical::fsl_row_to_f32_buf(rotate_mat, r, &mut mat_row)?;
+            *dst = crate::vector::canonical::canonical_dot_f32_x8_no_fma(
+                &mat_row[..dim],
+                &query_f32[..dim],
+            );
+        }
+
+        let mut dist_table = vec![0.0; dist_table_len];
+        build_dist_table_direct_into::<Float32Type>(&rotated_query, &mut dist_table);
+
+        let mut ex_query = Vec::new();
+        if ex_bits > 0 && !code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
+            ex_query.resize(padded_query_len(code_dim), 0.0);
+            pad_query_into(&rotated_query, &mut ex_query);
+        }
+
+        let sum_q = rotated_query.iter().copied().sum();
+        Ok(RabitRawQueryContext::new(
+            code_dim,
+            ex_bits,
+            rotated_query,
+            dist_table,
+            ex_query,
+            sum_q,
+        ))
+    }
 }
 
 impl DeepSizeOf for RabitQuantizationMetadata {
@@ -676,13 +729,81 @@ impl RabitQuantizationStorage {
         rotated_centroid: Option<&[f32]>,
     ) -> RabitQueryFactors {
         let gated = self.metadata.num_bits > 1 && self.error_factors.is_some();
-        compute_raw_query_factors(
+        compute_raw_query_factors_impl(
             self.distance_type,
             gated,
             dist_q_c,
             rotated_query,
             rotated_centroid,
+            false,
         )
+    }
+
+    fn raw_query_factors_canonical(
+        &self,
+        dist_q_c: f32,
+        rotated_query: &[f32],
+        rotated_centroid: Option<&[f32]>,
+    ) -> RabitQueryFactors {
+        let gated = self.metadata.num_bits > 1 && self.error_factors.is_some();
+        compute_raw_query_factors_impl(
+            self.distance_type,
+            gated,
+            dist_q_c,
+            rotated_query,
+            rotated_centroid,
+            true,
+        )
+    }
+
+    fn rotate_query_vector_canonical_into(
+        &self,
+        code_dim: usize,
+        qr: &dyn Array,
+        residual_centroid: Option<&dyn Array>,
+        output: &mut [f32],
+    ) {
+        let mut input_f32 = crate::vector::canonical::array_to_f32_vec(qr)
+            .expect("RabitQ query must be a float array");
+        if let Some(centroid) = residual_centroid {
+            let centroid_f32 = crate::vector::canonical::array_to_f32_vec(centroid)
+                .expect("RabitQ centroid must be a float array");
+            for (q, c) in input_f32.iter_mut().zip(centroid_f32.iter()) {
+                *q -= *c;
+            }
+        }
+        match self.metadata.rotation_type {
+            RQRotationType::Matrix => {
+                let rotate_mat = self
+                    .metadata
+                    .rotate_mat
+                    .as_ref()
+                    .expect("RabitQ dense rotation metadata not loaded");
+                let dim = input_f32.len();
+                let mut mat_row = Vec::with_capacity(rotate_mat.value_length() as usize);
+                for (r, dst) in output.iter_mut().take(code_dim).enumerate() {
+                    crate::vector::canonical::fsl_row_to_f32_buf(rotate_mat, r, &mut mat_row)
+                        .expect("RabitQ rotation matrix must be float");
+                    *dst = crate::vector::canonical::canonical_dot_f32_x8_no_fma(
+                        &mat_row[..dim],
+                        &input_f32[..dim],
+                    );
+                }
+            }
+            RQRotationType::Fast => {
+                let signs = self
+                    .metadata
+                    .fast_rotation_signs
+                    .as_ref()
+                    .expect("RabitQ fast rotation metadata not loaded");
+                let copy_len = input_f32.len().min(code_dim);
+                output[..copy_len].copy_from_slice(&input_f32[..copy_len]);
+                if copy_len < code_dim {
+                    output[copy_len..code_dim].fill(0.0);
+                }
+                apply_fast_rotation_in_place(&mut output[..code_dim], signs);
+            }
+        }
     }
 
     fn distance_calculator_from_parts<'a>(
@@ -995,6 +1116,24 @@ fn compute_raw_query_factors(
     rotated_query: &[f32],
     rotated_centroid: Option<&[f32]>,
 ) -> RabitQueryFactors {
+    compute_raw_query_factors_impl(
+        distance_type,
+        gated,
+        dist_q_c,
+        rotated_query,
+        rotated_centroid,
+        false,
+    )
+}
+
+fn compute_raw_query_factors_impl(
+    distance_type: DistanceType,
+    gated: bool,
+    dist_q_c: f32,
+    rotated_query: &[f32],
+    rotated_centroid: Option<&[f32]>,
+    canonical: bool,
+) -> RabitQueryFactors {
     match distance_type {
         DistanceType::L2 | DistanceType::Cosine => RabitQueryFactors {
             add_scale: 1.0,
@@ -1008,8 +1147,14 @@ fn compute_raw_query_factors(
         },
         DistanceType::Dot => {
             let (ip, alpha) = rotated_centroid.map_or((1.0 - dist_q_c, 0.0), |c| {
-                let ip = dot(rotated_query, c);
-                let norm_square = dot(c, c);
+                let (ip, norm_square) = if canonical {
+                    (
+                        crate::vector::canonical::canonical_dot_f32_x8_no_fma(rotated_query, c),
+                        crate::vector::canonical::canonical_dot_f32_x8_no_fma(c, c),
+                    )
+                } else {
+                    (dot(rotated_query, c), dot(c, c))
+                };
                 let alpha = ip / norm_square;
                 (ip, if alpha.is_finite() { alpha } else { 0.0 })
             });
@@ -1229,6 +1374,13 @@ impl<'a> RabitDistCalculator<'a> {
     /// FastScan LUT is quantized once per query instead of once per partition.
     pub fn with_raw_query_context(mut self, raw_query: Option<&'a RabitRawQueryContext>) -> Self {
         self.raw_query = raw_query;
+        self
+    }
+
+    /// Switch multi-bit ex-code scoring to the portable non-FMA scalar kernel
+    /// for cross-ISA bit-identical pagination (`CanonicalF32x8NoFma`).
+    pub fn with_canonical_scalar(mut self) -> Self {
+        self.ex_dot = (self.num_bits > 1).then(|| ex_dot_scalar_kernel(self.num_bits - 1));
         self
     }
 
@@ -1768,7 +1920,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -2635,7 +2787,7 @@ impl<'a> RabitDistCalculator<'a> {
                     let start = next_id * self.ex_code_len;
                     let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                     if start < end {
-                        do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                        do_prefetch(&ctx.ex_codes[start..end]);
                     }
                 }
                 let binary_ip = dists[id];
@@ -2818,7 +2970,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -3364,14 +3516,14 @@ impl DistCalculator for RabitDistCalculator<'_> {
         if let Some(walk) = &self.walk {
             // The walk reads the sign words and the add/scale columns.
             walk.prefetch(id);
-            do_prefetch(self.add_factors[id..id + 1].as_ptr_range());
-            do_prefetch(self.scale_factors[id..id + 1].as_ptr_range());
+            do_prefetch(&self.add_factors[id..id + 1]);
+            do_prefetch(&self.scale_factors[id..id + 1]);
         } else if let Some(ex) = self.ex_codes
             && self.ex_code_len > 0
         {
             // `rerank` rescores with the ex codes.
             let off = id * self.ex_code_len;
-            do_prefetch(ex[off..off + self.ex_code_len].as_ptr_range());
+            do_prefetch(&ex[off..off + self.ex_code_len]);
         }
     }
 
@@ -3836,6 +3988,113 @@ impl VectorStore for RabitQuantizationStorage {
         })
     }
 
+    #[inline(never)]
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        qr: Arc<dyn Array>,
+        dist_q_c: f32,
+        residual: Option<QueryResidual<'a>>,
+        f32_scratch: &'a mut Vec<f32>,
+        options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        let code_dim = self.code_dim();
+        if let (
+            RabitQueryEstimator::RawQuery,
+            Some(QueryResidual::RabitRawQuery {
+                rotated_centroid,
+                query: Some(raw_query),
+            }),
+        ) = (self.metadata.query_estimator, residual)
+        {
+            debug_assert_eq!(raw_query.code_dim, code_dim);
+            debug_assert_eq!(raw_query.ex_bits, self.metadata.num_bits - 1);
+            let query_factors = self.raw_query_factors_canonical(
+                dist_q_c,
+                &raw_query.rotated_query,
+                rotated_centroid,
+            );
+            return self
+                .distance_calculator_from_parts(RabitDistCalculatorParts {
+                    dim: code_dim,
+                    dist_table: Cow::Borrowed(raw_query.dist_table()),
+                    ex_query: Cow::Borrowed(kernel_query(
+                        &raw_query.rotated_query,
+                        &raw_query.ex_query,
+                    )),
+                    sum_q: raw_query.sum_q,
+                    query_factors,
+                    approx_mode: options.approx_mode,
+                    raw_query: Some(raw_query),
+                })
+                .with_canonical_scalar();
+        }
+
+        let dist_table_len = code_dim * 4;
+        let ex_bits = self.metadata.num_bits - 1;
+        let ex_query_table_len = if ex_bits == 0 || code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
+            0
+        } else {
+            padded_query_len(code_dim)
+        };
+        f32_scratch.resize(code_dim + dist_table_len + ex_query_table_len, 0.0);
+
+        let query_factors;
+        let sum_q = {
+            let (rotated_qr, remaining) = f32_scratch.split_at_mut(code_dim);
+            let (dist_table, ex_query) = remaining.split_at_mut(dist_table_len);
+            match residual {
+                Some(QueryResidual::Centroid(residual_centroid)) => {
+                    self.rotate_query_vector_canonical_into(
+                        code_dim,
+                        &qr,
+                        Some(residual_centroid),
+                        rotated_qr,
+                    );
+                }
+                Some(QueryResidual::RabitRawQuery { .. }) | None => {
+                    self.rotate_query_vector_canonical_into(code_dim, &qr, None, rotated_qr);
+                }
+            }
+            query_factors = match (self.metadata.query_estimator, residual) {
+                (RabitQueryEstimator::ResidualQuery, _) => RabitQueryFactors {
+                    add_scale: 1.0,
+                    add_offset: 0.0,
+                    add: self.residual_query_factor(dist_q_c),
+                    error: 0.0,
+                },
+                (
+                    RabitQueryEstimator::RawQuery,
+                    Some(QueryResidual::RabitRawQuery {
+                        rotated_centroid, ..
+                    }),
+                ) => self.raw_query_factors_canonical(dist_q_c, rotated_qr, rotated_centroid),
+                (RabitQueryEstimator::RawQuery, _) => {
+                    self.raw_query_factors_canonical(dist_q_c, rotated_qr, None)
+                }
+            };
+            build_dist_table_direct_into::<Float32Type>(rotated_qr, dist_table);
+            if ex_query_table_len > 0 {
+                pad_query_into(rotated_qr, ex_query);
+            }
+            rotated_qr.iter().copied().sum()
+        };
+
+        let ex_query_start = code_dim + dist_table_len;
+        self.distance_calculator_from_parts(RabitDistCalculatorParts {
+            dim: code_dim,
+            dist_table: Cow::Borrowed(&f32_scratch[code_dim..ex_query_start]),
+            ex_query: Cow::Borrowed(kernel_query(
+                &f32_scratch[..code_dim],
+                &f32_scratch[ex_query_start..ex_query_start + ex_query_table_len],
+            )),
+            sum_q,
+            query_factors,
+            approx_mode: options.approx_mode,
+            raw_query: None,
+        })
+        .with_canonical_scalar()
+    }
+
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         let (scorer, rows) = self
             .pairs
@@ -4073,7 +4332,19 @@ fn unpack_code_bytes(codes: &FixedSizeListArray, row_stride: usize, unpacked: &m
     }
 }
 
-fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacked: &mut [u8]) {
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) fn use_unpack_512_neon(code_len: usize, row_stride: usize) -> bool {
+    code_len == SIGN_BYTES_512
+        && row_stride == SIGN_BYTES_512
+        && std::arch::is_aarch64_feature_detected!("neon")
+}
+
+pub(super) fn unpack_code_blocks(
+    packed: &[u8],
+    code_len: usize,
+    row_stride: usize,
+    unpacked: &mut [u8],
+) {
     if packed.is_empty() {
         return;
     }
@@ -4087,10 +4358,17 @@ fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacke
         unsafe { unpack_512_blocks(packed, unpacked) };
         return;
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if use_unpack_512_neon(code_len, row_stride) {
+        // SAFETY: the gate verifies NEON, and the caller split both slices
+        // after the same number of full batches.
+        unsafe { unpack_512_blocks(packed, unpacked) };
+        return;
+    }
     unpack_code_blocks_scalar(packed, code_len, row_stride, unpacked);
 }
 
-fn unpack_code_blocks_scalar(
+pub(super) fn unpack_code_blocks_scalar(
     packed: &[u8],
     code_len: usize,
     row_stride: usize,
@@ -4792,7 +5070,7 @@ mod tests {
     fn test_pack_unpack_codes(#[case] code_len: i32) {
         let mut rng = SmallRng::seed_from_u64(19);
         // Test with multiple batch sizes to cover both packed and transposed sections
-        for num_vectors in [10, 32, 50, 64, 100] {
+        for num_vectors in [0, 10, 31, 32, 33, 50, 64, 100] {
             let codes_data: Vec<u8> = (0..num_vectors * code_len).map(|_| rng.random()).collect();
             let original_codes =
                 FixedSizeListArray::try_new_from_values(UInt8Array::from(codes_data), code_len)
@@ -7567,7 +7845,7 @@ mod tests {
         mask: Arc<lance_select::RowAddrMask>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::prefilter::PreFilter for AllowedRowsPreFilter {
         async fn wait_for_ready(&self) -> Result<()> {
             Ok(())

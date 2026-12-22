@@ -39,6 +39,7 @@ impl FragmentOpener {
                 schemas.read_schema.as_ref(),
                 frag_read_config,
                 &schemas.open_cache,
+                self.global_metrics.scoped_io_stats.clone(),
             )
             .await?;
 

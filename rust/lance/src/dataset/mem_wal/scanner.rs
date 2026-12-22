@@ -31,15 +31,17 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
-use arrow_array::Array;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
+use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::{Error, Result};
 
 mod block_list;
 mod builder;
 mod collector;
+mod count;
 mod data_source;
 pub mod exec;
 mod fts_search;
@@ -64,6 +66,7 @@ pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
 pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer};
 pub use vector_search::LsmVectorSearchPlanner;
+pub(crate) use vector_search::eligible_fsl_mask;
 
 /// Parse a SQL filter expression against a MemWAL source schema.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
@@ -160,6 +163,52 @@ impl<V, F> SearchState<V, F> {
     }
 }
 
+/// Validate that a query vector array contains neither outer nulls nor child
+/// element nulls within its active slice.
+pub(crate) fn validate_query_non_null(query: &dyn Array) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    if query.null_count() != 0 {
+        return Err(Error::invalid_input(
+            "query vector must be non-null".to_string(),
+        ));
+    }
+    let has_child_nulls = match query.data_type() {
+        DataType::FixedSizeList(_, _) => {
+            let fsl = query.as_fixed_size_list();
+            (0..fsl.len()).any(|i| fsl.value(i).null_count() != 0)
+        }
+        DataType::List(_) => {
+            let list = query.as_list::<i32>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        DataType::LargeList(_) => {
+            let list = query.as_list::<i64>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        _ => false,
+    };
+    if has_child_nulls {
+        return Err(Error::invalid_input(
+            "query vector values must be non-null".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the `nearest` setter arguments shared by both MemWAL scanners.
 pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> {
     if k == 0 {
@@ -170,5 +219,43 @@ pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> 
             "query vector must have non-zero length".to_string(),
         ));
     }
-    Ok(())
+    validate_query_non_null(query)
+}
+
+/// Coerce a non-null query for a Float16 column as the dataset scanner does.
+pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
+    match query.data_type() {
+        DataType::Float16 => Ok(query),
+        DataType::Float32 => Ok(coerce_float_vector(
+            query.as_primitive::<Float32Type>(),
+            FloatType::Float16,
+        )?),
+        dtype => Err(Error::invalid_input(format!(
+            "Float16 vector column requires a Float16 or Float32 query, got {dtype}"
+        ))),
+    }
+}
+
+/// Validate a single list query for a Float16 column and coerce its values.
+pub(super) fn coerce_f16_fsl_query(
+    query: &FixedSizeListArray,
+    dim: i32,
+) -> Result<FixedSizeListArray> {
+    validate_query_non_null(query)?;
+    if query.len() != 1 || query.value_length() != dim {
+        return Err(Error::invalid_input(format!(
+            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
+            query.len(),
+            query.value_length()
+        )));
+    }
+    if query.value_type() == DataType::Float16 {
+        return Ok(query.clone());
+    }
+    Ok(FixedSizeListArray::try_new(
+        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+        dim,
+        coerce_f16_query(query.value(0))?,
+        None,
+    )?)
 }

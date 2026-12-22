@@ -13,7 +13,8 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
-from ._dataset.scanner import LanceScanner
+from ._dataset.refs import _timestamp_from_nanos
+from ._dataset.scanner import AggregateSplitPlan, LanceScanner
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -31,6 +32,7 @@ from .blob import (
     read_blob_file_ranges,
     read_blob_files,
 )
+from .commit import AppendAlreadyCommittedError
 from .dataset import (
     LanceDataset,
     Session,
@@ -40,6 +42,7 @@ from .dataset import (
 )
 from .fragment import FragmentMetadata, FragmentSlice, LanceFragment
 from .lance import (
+    CancelToken,
     CleanupCandidateFile,
     CleanupExplanation,
     CleanupReferencedBranch,
@@ -49,12 +52,14 @@ from .lance import (
     FragmentAddColumnsCleanup,
     FtsToken,
     InsertedRowsFilter,
+    QueryCancelledError,
     ScanStatistics,
     bytes_read_counter,
     iops_counter,
     simd_info,
     tokenize,
 )
+from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -80,6 +85,10 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AggregateSplitPlan",
+    "AppendAlreadyCommittedError",
+    "CancelToken",
+    "QueryCancelledError",
     "Blob",
     "BlobArray",
     "BlobColumn",
@@ -117,6 +126,7 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
+    "ObjectStoreRegistry",
     "ScanStatistics",
     "Transaction",
     "__version__",
@@ -146,29 +156,6 @@ __all__ = [
 ]
 
 
-def _latest_version_before(ds, ts_cutoff, is_aware):
-    """Return the newest version whose timestamp is earlier than the cutoff.
-
-    A recent cutoff is answered from the newest page of versions. On a miss the
-    whole history is listed once; continuing by offset would skip the answer if
-    cleanup removed versions between two calls. The largest matching version is
-    returned whatever the order of the timestamps.
-    """
-
-    def older(version):
-        # Version timestamps are naive local times. An aware cutoff is compared
-        # as an instant, which their fold keeps exact even in a repeated hour.
-        ts = version["timestamp"].astimezone() if is_aware else version["timestamp"]
-        return ts < ts_cutoff
-
-    page_size = 16
-    newest = ds.versions(limit=page_size, descending=True)
-    matches = [v["version"] for v in newest if older(v)]
-    if not matches and len(newest) == page_size:
-        matches = [v["version"] for v in ds.versions() if older(v)]
-    return max(matches, default=None)
-
-
 def dataset(
     uri: Optional[Union[str, Path]] = None,
     version: Optional[int | str] = None,
@@ -195,18 +182,22 @@ def dataset(
         Address to the Lance dataset. It can be a local file path `/tmp/data.lance`,
         or a cloud object store URI, i.e., `s3://bucket/data.lance`.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
-        A physical branch URI grants access within that prefix. To open a
-        branch with access to its inherited data, use
-        ``lance.dataset(table_uri).checkout_version((branch, None))``.
     version : optional, int | str
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
     asof : optional, datetime or str
-        If specified, find the latest retained version created before the given
-        timestamp. Only versions still listed by :meth:`LanceDataset.versions`
-        are considered. If cleanup removed the version that was current at that
-        time, this can return an older retained version instead. Raises
-        ``ValueError`` if no retained version predates the timestamp.
+        Select the highest retained version number whose commit timestamp is
+        strictly before the given time. If cleanup removed the version that was
+        current then, this can return an older version. Raises ``ValueError``
+        if no retained version predates the timestamp.
+
+        By default, lookup uses the history listed by :meth:`LanceDataset.versions`.
+        When a namespace manages versions independently, its registrations take
+        precedence and can include versions absent from that listing. Storage
+        fills gaps and supplies history from before registration. Lookup fails
+        if a registered manifest is missing or still staged. Keep the table
+        registration stable until the selected version has opened.
+
         If a version is already specified, this arg is ignored.
         Pandas timestamps are accepted, but ``pandas.NaT`` raises ``ValueError``.
         Strings use pandas parsing when installed; otherwise they must match
@@ -233,9 +224,11 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        These options apply within the supplied table root. Use
-        ``base_store_params`` to authorize registered bases outside that root
-        and configure their connections.
+        Unscoped options apply to the primary store and registered bases
+        within the same storage authority. A ``base_<id>.<key>`` entry overrides
+        ``<key>`` for the base with that manifest ID within that authority.
+        Use ``base_store_params`` to supply independent options for a base,
+        including when it uses a different storage authority.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The
@@ -259,12 +252,16 @@ def dataset(
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
         - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
-          to read unregistered External blobs and follow bases outside the table
-          root. Defaults to False. Prefer ``base_store_params`` to grant specific
-          registered bases.
+          to read unregistered External Blobs (``base_id = 0``) and cross-store
+          registered bases without explicit ``base_store_params``. Defaults to
+          False. Cross-store reads never inherit primary credentials, and
+          remote tables still reject local destinations.
     session : optional, lance.Session
-        A session to use for this dataset. This contains the caches used by the
-        across multiple datasets.
+        A session to use for this dataset. It holds the caches and optional
+        ``read_memory_limit`` shared by the datasets opened with it, and its
+        ``store_registry`` (a :class:`lance.ObjectStoreRegistry`) resolves the
+        dataset URI to an object store, so a URI whose scheme is registered
+        there opens through the registered provider.
     namespace_client : optional, LanceNamespace
         A namespace client from which to fetch table location and storage options.
         Use lance.namespace.connect() to create a namespace instance.
@@ -275,11 +272,15 @@ def dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
     base_store_params : dict of str to dict, optional
-        Authorize registered bases below URI prefixes such as "s3://bucket/path".
-        The most specific matching prefix supplies the base's storage options.
-        Matching uses whole path components and the storage authority, including
-        the revision for ``hf://`` locations. The top-level ``storage_options``
-        apply only within the table's own storage root.
+        Runtime-only object store parameters keyed by registered base path URI
+        or URI prefix (e.g. ``"s3://bucket/path"``). The most specific matching
+        prefix within the same canonical scheme and storage authority supplies
+        that base's independent storage options and takes precedence over
+        primary store reuse and ``base_<id>.<key>`` entries. Registered bases
+        in the same storage authority as the dataset reuse the primary store by
+        default; cross-store registered bases require explicit entries here
+        (or ``read_params={"allow_external_blob_outside_bases": True}`` for
+        trusted legacy tables).
 
     Notes
     -----
@@ -306,6 +307,7 @@ def dataset(
 
     # Handle namespace resolution in Python
     namespace_client_managed_versioning = False
+    caller_option_keys = None
     if namespace_client is not None:
         if table_id is None:
             raise ValueError(
@@ -329,6 +331,12 @@ def dataset(
         )
 
         namespace_storage_options = response.storage_options
+        if namespace_client_managed_versioning and storage_options:
+            # An option supplied by both parties belongs to the namespace,
+            # even if the two values match at open time.
+            caller_option_keys = (
+                storage_options.keys() - (namespace_storage_options or {}).keys()
+            )
 
         # Merge namespace storage options with user-provided options
         # Namespace options take precedence
@@ -360,13 +368,19 @@ def dataset(
         table_id=table_id,
         namespace_client_managed_versioning=namespace_client_managed_versioning,
         base_store_params=base_store_params,
+        _caller_option_keys=caller_option_keys,
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
         # A tzinfo whose utcoffset() is None does not make the cutoff aware:
         # Python still compares such datetimes as naive local times.
         is_aware = ts_cutoff.utcoffset() is not None
-        ver_cutoff = _latest_version_before(ds, ts_cutoff, is_aware)
+
+        def older(ts_nanos: int) -> bool:
+            ts = _timestamp_from_nanos(ts_nanos)
+            return (ts.astimezone() if is_aware else ts) < ts_cutoff
+
+        ver_cutoff = ds._ds._version_as_of(older)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"
@@ -389,6 +403,7 @@ def dataset(
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 base_store_params=base_store_params,
+                _caller_option_keys=caller_option_keys,
             )
     else:
         return ds

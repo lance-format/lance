@@ -21,6 +21,49 @@ use rstest::rstest;
 mod recovery;
 
 #[tokio::test]
+async fn test_batch_limit_preserves_blob_writer() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    // A payload above the dedicated threshold writes a sidecar during preparation.
+    let batch = create_blob_v2_batch(0, &[BlobTestValue::Bytes(vec![7; 9])]);
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri,
+        ShardWriterConfig {
+            max_memtable_batches: 2,
+            max_wal_buffer_size: 1,
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let error = writer
+        .put_no_wait(vec![batch.clone(); 3])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("3 batches"));
+    assert!(error.to_string().contains("max_memtable_batches=2"));
+    assert!(blob_sidecars(&store, &base_path).await.is_empty());
+
+    writer.put(vec![batch]).await.unwrap();
+    let generation = writer.memtable_stats().await.unwrap().generation;
+    let error = writer
+        .delete_no_wait(vec![id_only_keys(&[0]); 3])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("max_memtable_batches=2"));
+    assert_eq!(
+        writer.memtable_stats().await.unwrap().generation,
+        generation
+    );
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_dictionary_capacity_rejection_preserves_shared_blob_pack() {
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let shard_id = Uuid::new_v4();
@@ -1090,7 +1133,7 @@ async fn test_recovered_blob_target_requires_freeze_admission_before_delete() {
     #[derive(Debug)]
     struct DenyFreeze;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BackpressureController for DenyFreeze {
         async fn maybe_apply_backpressure(&self, shard: ShardMemory) -> Result<()> {
             assert!(shard.freeze_required());
@@ -1230,6 +1273,7 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
         ShardWriterConfig {
             shard_id,
             durable_write: false,
+            max_memtable_rows: 2,
             ..Default::default()
         },
         schema,
@@ -1237,7 +1281,7 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
     )
     .await
     .unwrap();
-    assert!(writer.put(vec![rejected]).await.is_err());
+    assert!(writer.put(vec![rejected.clone()]).await.is_err());
 
     let target = match &writer.mode {
         WriterMode::MemTable { state, .. } => state.read().await.memtable.target().unwrap().clone(),
@@ -1252,6 +1296,23 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
         .put(vec![create_blob_v2_batch(
             2,
             &[BlobTestValue::Bytes(vec![8])],
+        )])
+        .await
+        .unwrap();
+    // With one pending row, the same invalid URI must fail before rotation.
+    let before = writer.memtable_stats().await.unwrap();
+    let error = writer.put(vec![rejected]).await.unwrap_err();
+    assert!(error.to_string().contains("not a valid absolute URI"));
+    let after = writer.memtable_stats().await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.row_count, 1);
+    writer
+        .put(vec![create_blob_v2_batch(
+            3,
+            &[
+                BlobTestValue::Uri("s3://bucket/key".to_string()),
+                BlobTestValue::Null,
+            ],
         )])
         .await
         .unwrap();
@@ -1669,4 +1730,47 @@ fn test_view_slices_copy_only_their_rows() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn test_mem_wal_put_rejects_unregistered_external_blob_under_deny_policy() {
+    use crate::dataset::Session;
+    use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
+
+    let (store, base_path, base_uri, _tmp) = create_local_store().await;
+    let ext_dir = tempfile::tempdir().unwrap();
+    let ext_path = ext_dir.path().join("external.bin");
+    std::fs::write(&ext_path, b"external").unwrap();
+    let ext_uri = url::Url::from_file_path(&ext_path).unwrap().to_string();
+
+    let batch = create_blob_v2_batch(0, &[BlobTestValue::Uri(ext_uri)]);
+    let schema = batch.schema();
+    let session = Arc::new(
+        Session::default()
+            .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
+    );
+    let config = ShardWriterConfig {
+        shard_id: Uuid::new_v4(),
+        durable_write: true,
+        session: Some(session),
+        ..Default::default()
+    };
+    let writer = ShardWriter::open(store, base_path, base_uri, config, schema, vec![])
+        .await
+        .unwrap();
+
+    let err = writer.put(vec![batch]).await.unwrap_err();
+    assert!(
+        err.to_string().contains("registered storage bases"),
+        "{err}"
+    );
+    // Subsequent valid put + close remain healthy (writer not poisoned).
+    writer
+        .put(vec![create_blob_v2_batch(
+            1,
+            &[BlobTestValue::Bytes(b"ok".to_vec())],
+        )])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
 }

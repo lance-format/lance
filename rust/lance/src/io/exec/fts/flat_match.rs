@@ -28,34 +28,31 @@ use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::index::scalar::inverted::{
-    ResolvedFtsField, load_segment_details, load_segment_params, load_segments_with_index_name,
-    resolve_fts_field,
+    ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
+    load_segments_with_index_name, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
-use crate::io::exec::utils::{
-    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter, is_prefilter_union,
-    row_id_mask_to_row_addr_domain,
-};
+use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
 use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, Operator, Tokens, has_query_token, try_collect_query_tokens,
-    uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
     MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
     flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
 };
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::{
     TokenizedQuery, default_text_tokenizer, fmt_tokenized_query, record_tokenized_query,
-    tokenizer_for_match_query_from_base,
 };
 use super::segments::{open_fts_segment, open_fts_segments};
 use super::selection::{FtsIndexMetrics, validate_index_name};
@@ -309,7 +306,10 @@ impl FlatMatchFilterExec {
                 .await?
                 .tokenizer());
         }
-        Ok(default_text_tokenizer())
+        match load_fts_tokenizer_params(dataset, column, document_granularity, index_name).await? {
+            Some(params) => Ok(params.build()?),
+            None => Ok(default_text_tokenizer()),
+        }
     }
 
     async fn load_tokenizer_from_preset_segments(
@@ -460,7 +460,7 @@ impl FlatMatchFilterExec {
                 "column not set for MatchQuery {}",
                 query.terms
             )))?;
-        if uses_fuzzy_expansion(query.fuzziness) {
+        if query.expands_vocabulary() {
             return Err(DataFusionError::NotImplemented(format!(
                 "Fuzzy MatchQuery is not supported when FTS is used as a post-filter: column={}, fuzziness={:?}",
                 column, query.fuzziness
@@ -1110,7 +1110,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
         let index_name = self.index_name.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
         let document_granularity = self.document_granularity;
@@ -1123,6 +1126,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         // avoids registering a duplicate metric.
         let elapsed_compute = metrics.baseline_metrics.elapsed_compute().clone();
 
+        let is_fuzzy = query.expands_vocabulary();
         let column = query.column.ok_or(DataFusionError::Execution(format!(
             "column not set for MatchQuery {}",
             query.terms
@@ -1144,7 +1148,6 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
-                let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
                 let segments = match preset_segments {
                     Some(segments) => Some(segments),
                     None => {
@@ -1157,13 +1160,14 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         .await?
                     }
                 };
+                let segments = segments.filter(|segments| !segments.is_empty());
                 let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
-                    Some(segments) if segments.is_empty() => {
+                    None => {
                         // A residual-only distributed scope must not implicitly
                         // open every committed segment. Read tokenizer metadata
                         // from the pinned snapshot without constructing an index
                         // or borrowing any of its document/term statistics.
-                        let doc_tokenizer = match load_segments_with_index_name(
+                        let (doc_tokenizer, mut query_tokenizer) = match load_fts_tokenizer_params(
                             &ds,
                             &column,
                             document_granularity,
@@ -1171,18 +1175,21 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         )
                         .await?
                         {
-                            Some(metadata) => {
-                                let segment = metadata.first().ok_or_else(|| {
-                                    Error::internal("FTS tokenizer metadata has no segment")
-                                })?;
-                                load_segment_params(&ds, segment).await?.build()?
+                            Some(params) => {
+                                let tokenizer = params.build()?;
+                                let query_tokenizer = params
+                                    .match_query_tokenizer_override(
+                                        tokenizer.as_ref(),
+                                        query.fuzziness,
+                                    )
+                                    .unwrap_or_else(|| tokenizer.clone());
+                                (tokenizer, query_tokenizer)
                             }
-                            None => default_text_tokenizer(),
+                            None => {
+                                let tokenizer = default_text_tokenizer();
+                                (tokenizer.clone(), tokenizer)
+                            }
                         };
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1205,10 +1212,8 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             format!("FTS index for column {} has no segments", column),
                         ))?;
                         let doc_tokenizer = first_index.tokenizer();
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
+                        let mut query_tokenizer =
+                            first_index.tokenizer_for_match_query(query.fuzziness);
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1230,22 +1235,6 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             }
                         };
                         (doc_tokenizer, query_tokenizer, indices, base_scorer)
-                    }
-                    None => {
-                        let doc_tokenizer = default_text_tokenizer();
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        (
-                            doc_tokenizer,
-                            query_tokenizer,
-                            Vec::new(),
-                            preset_base_scorer.map(|s| (*s).clone()),
-                        )
                     }
                 };
 
@@ -1269,6 +1258,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         fuzziness: query.fuzziness,
                         max_expansions: query.max_expansions,
                         prefix_length: query.prefix_length,
+                        last_as_prefix: query.last_as_prefix,
                         prepared_query: preset_prepared_query,
                     },
                 )
@@ -1284,33 +1274,28 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // Candidate selection is deliberately inside this node: even
                     // an empty selection must not remove the corpus producer.
                     let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => {
+                        PreFilterSource::FilteredRowIds(input) => DomainMask::row_ids(
                             Box::new(FilteredRowIdsToPrefilter::new(
                                 input.execute(partition, context)?,
                             ))
                             .load()
-                            .await?
-                        }
+                            .await?,
+                        ),
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            let already_row_id_domain = is_prefilter_union(&input);
-                            Box::new(
-                                SelectionVectorToPrefilter::new(
-                                    input.execute(partition, context)?,
-                                    ds.clone(),
-                                )
-                                .with_already_row_id_domain(already_row_id_domain),
-                            )
+                            SelectionVectorToPrefilter::try_new(
+                                &input,
+                                partition,
+                                context,
+                                ds.clone(),
+                            )?
                             .load()
                             .await?
                         }
                         PreFilterSource::None => return Ok(stream),
                     };
-                    // Both sources finalize to the row-id domain every
-                    // `PreFilter` mask is expressed in, while this node emits
-                    // the row addresses the FTS path ranks on -- the same
-                    // translation `build_prefilter_in_domain` does for the
-                    // indexed sibling's masks.
-                    let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
+                    // This node emits the row addresses the FTS path ranks
+                    // on, so a source that produced row ids is translated.
+                    let mask = mask.into_domain(&ds, MaskDomain::RowAddress).await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();

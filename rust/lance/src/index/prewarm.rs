@@ -115,7 +115,7 @@ impl Dataset {
     }
 
     async fn prewarm_at_verified_head(&self) -> Result<bool> {
-        match self.table_view().ensure_branch_exists_for_read().await {
+        match self.table_view().ensure_branch_exists().await {
             Ok(()) => {}
             Err(Error::RefNotFound { .. } | Error::NotFound { .. }) => return Ok(false),
             Err(error) => return Err(error),

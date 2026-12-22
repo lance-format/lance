@@ -18,8 +18,9 @@
 //! search) defines it. It is evaluated as
 //! `(‖x̂a − x̂b‖² − (‖x̂a‖ − ‖x̂b‖)²) / (2‖x̂a‖‖x̂b‖)` from norms staged once per
 //! row, so identical codes score exactly zero. A zero-norm reconstruction has
-//! no cosine distance (NaN). Unrefined ANN search over quantized cosine indices
-//! reports `‖q̂ − x̂‖²` of normalized vectors instead, about twice this value.
+//! no cosine distance (NaN). The underlying PQ, SQ, and RQ ANN scorers use
+//! squared L2 for cosine. A dense scanner can convert those scores to public
+//! cosine units without renormalizing the reconstructed index vectors.
 //!
 //! Each distance depends only on its two rows, with the lower storage position
 //! as the anchor, so results are bit-identical for every batch, block, spill and
@@ -623,7 +624,8 @@ mod tests {
         let mut aborted = PairwiseSpillWriter::new(&store).await.unwrap();
         aborted.write(batch.clone()).await.unwrap();
         drop(aborted);
-        // Accepted writes retain the backing until their blocking I/O finishes.
+        // Dispatched writes retain the backing until their blocking I/O
+        // finishes; undispatched buffered writes are discarded on drop.
         tokio::time::timeout(Duration::from_secs(1), async {
             while std::fs::read_dir(&spill_dir).unwrap().count() != 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -692,6 +694,14 @@ mod tests {
             ready.await.unwrap();
 
             aborted.write(batch.clone()).await.unwrap();
+            // Push the buffered write into the blocked worker before aborting
+            // so the test exercises an in-flight local I/O task.
+            let mut flush = Box::pin(aborted.writer.flush());
+            assert!(matches!(
+                futures::poll!(flush.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(flush);
             drop(aborted);
             assert_eq!(
                 std::fs::read_dir(&spill_dir).unwrap().count(),

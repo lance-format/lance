@@ -3,9 +3,48 @@
 
 use super::partition::FuzzyAutomaton;
 use super::*;
-use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use crate::scalar::inverted::search_memory::{
+    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+};
+use crate::scalar::lance_format::index_payload_budget;
+use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
+use lance_core::utils::address::RowAddress;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
+    match permits {
+        Some(semaphore) => Some(
+            Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .expect("semaphore is never closed"),
+        ),
+        None => None,
+    }
+}
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
+
+struct WindowPreFilter(Arc<RowAddrMask>);
+
+#[async_trait::async_trait]
+impl PreFilter for WindowPreFilter {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        self.0.clone()
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.0.selected_indices(row_ids)
+    }
+}
 
 /// Segment BM25 statistics read without I/O, with the dictionary lookups they
 /// were derived from.
@@ -15,6 +54,149 @@ pub(in crate::scalar::inverted) struct LoadedTermStats {
     pub(in crate::scalar::inverted) stats: (u64, usize, Vec<usize>),
     /// Partition-major token ids: `token_ids[partition * terms.len() + term]`.
     pub(in crate::scalar::inverted) token_ids: Box<[Option<u32>]>,
+}
+
+/// The ranking key can differ from the stored identifier returned to the plan.
+struct ExactCandidate {
+    rank: RankedScoredDoc,
+    output_id: u64,
+    coordinate_charge: Option<MemoryReservation>,
+}
+
+impl Ord for ExactCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+
+impl PartialOrd for ExactCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ExactCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for ExactCandidate {}
+
+enum ExactPartitionCandidates {
+    // Address cursors keep compact candidates. Stable ordering must retain the
+    // stored identifier and any coordinate separately from its ranking key.
+    Addresses(FtsSearchResults<(u64, f32)>),
+    StableRows(FtsSearchResults<ExactCandidate>),
+}
+
+fn push_exact_candidate(
+    ranked: &mut BinaryHeap<Reverse<ExactCandidate>>,
+    mut candidate: ExactCandidate,
+    limit: usize,
+    heap_memory: Option<&MemoryReservation>,
+    source_memory: Option<&MemoryReservation>,
+) -> Result<()> {
+    if ranked.len() < limit {
+        reserve_heap(ranked, heap_memory)?;
+    } else if ranked.peek().is_some_and(|worst| worst.0 < candidate) {
+        ranked.pop();
+    } else {
+        return Ok(());
+    }
+    let coordinate_bytes = candidate.rank.0.doc_index.capacity() * size_of::<u32>();
+    if coordinate_bytes > 0
+        && let Some(source_memory) = source_memory
+    {
+        candidate.coordinate_charge = Some(source_memory.split(coordinate_bytes));
+    }
+    ranked.push(Reverse(candidate));
+    Ok(())
+}
+
+/// Merge bounded per-segment FTS hits on an alternate row key.
+#[doc(hidden)]
+pub struct FtsRankedDocumentHeap<'a> {
+    candidates: BinaryHeap<Reverse<ExactCandidate>>,
+    limit: usize,
+    memory: Option<&'a FtsSearchMemory>,
+    heap_memory: Option<MemoryReservation>,
+}
+
+impl<'a> FtsRankedDocumentHeap<'a> {
+    /// Create a heap retaining at most `limit` documents.
+    pub fn new(limit: usize, memory: Option<&'a FtsSearchMemory>) -> Self {
+        Self {
+            candidates: BinaryHeap::new(),
+            limit,
+            memory,
+            heap_memory: memory.map(FtsSearchMemory::reservation),
+        }
+    }
+
+    /// Merge documents carrying their stable sort key and stored identifier.
+    /// Transfer the surviving coordinate charges into this heap.
+    pub fn merge_segment(&mut self, documents: FtsSearchResults<(ScoredDoc, u64)>) -> Result<()> {
+        let (documents, mut memory) = documents.into_parts();
+        // into_results attaches one reservation per nonempty coordinate in row order.
+        for (document, output_id) in documents.into_iter().rev() {
+            let coordinate_charge =
+                if !document.doc_index.is_empty() && memory.reservation().is_some() {
+                    Some(memory.pop_transferred().ok_or_else(|| {
+                        Error::internal("ranked FTS document is missing its coordinate reservation")
+                    })?)
+                } else {
+                    None
+                };
+            self.push_candidate(
+                ExactCandidate {
+                    rank: RankedScoredDoc(document),
+                    output_id,
+                    coordinate_charge,
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn push_candidate(
+        &mut self,
+        candidate: ExactCandidate,
+        source_memory: Option<&MemoryReservation>,
+    ) -> Result<()> {
+        push_exact_candidate(
+            &mut self.candidates,
+            candidate,
+            self.limit,
+            self.heap_memory.as_ref(),
+            source_memory,
+        )
+    }
+
+    /// Return the selected documents with their stored identifiers.
+    pub fn into_documents(self) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.into_results(|mut document, output_id| {
+            document.row_id = output_id;
+            document
+        })
+    }
+
+    fn into_results<T>(
+        self,
+        mut output: impl FnMut(ScoredDoc, u64) -> T,
+    ) -> Result<FtsSearchResults<T>> {
+        let mut results = FtsSearchResults::with_capacity(self.candidates.len(), self.memory)?;
+        for Reverse(candidate) in self.candidates.into_sorted_vec() {
+            results
+                .rows
+                .push(output(candidate.rank.0, candidate.output_id));
+            if let Some(charge) = candidate.coordinate_charge {
+                results.retain_allocation(charge)?;
+            }
+        }
+        Ok(results)
+    }
 }
 
 fn reuse_prepared_scorer_enabled_from_value(value: Option<&str>) -> bool {
@@ -58,6 +240,7 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
     operator: Operator,
     flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
 ) -> Result<Tokens> {
+    let prefix_group = prefix_query_group(tokens, params);
     super::super::select_fuzzy_terms(
         tokens,
         operator,
@@ -77,7 +260,12 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
             }
             if indices.len() != 0 {
                 for source in sources {
-                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    let automaton = FuzzyAutomaton::new(
+                        source,
+                        tokens.token_type(),
+                        params,
+                        prefix_group == Some(group),
+                    )?;
                     for index in indices.clone() {
                         index.collect_fuzzy_candidates_with_automaton(
                             &automaton,
@@ -134,7 +322,7 @@ impl InvertedIndex {
         params: &FtsSearchParams,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<MemBM25Scorer> {
-        if uses_fuzzy_expansion(params.fuzziness) {
+        if params.expands_vocabulary() {
             let expanded = self.expand_fuzzy_tokens(query_tokens, params)?;
             self.bm25_scorer_for_final_tokens(&expanded, metrics).await
         } else {
@@ -178,17 +366,30 @@ impl InvertedIndex {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
+        self.bm25_stats_for_terms_with_permits(terms, metrics, None)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn bm25_stats_for_terms_with_permits(
+        &self,
+        terms: &[String],
+        metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize, Vec<usize>)> {
         let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
-        let (total_tokens, num_docs) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
+        let (total_tokens, num_docs) = self
+            .aggregate_corpus_stats_with_io_stats_and_permits(io_stats, permits.clone())
+            .await?;
         if terms.is_empty() {
             return Ok((total_tokens, num_docs, Vec::new()));
         }
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|part| {
                 let part = part.clone();
+                let permits = permits.clone();
                 async move {
                     let mut present_positions = Vec::new();
                     let mut token_ids = Vec::new();
@@ -201,6 +402,7 @@ impl InvertedIndex {
                     if token_ids.is_empty() {
                         return Result::Ok(Vec::new());
                     }
+                    let _permit = acquire_opt_permit(&permits).await;
                     let lens = part
                         .inverted_list
                         .posting_lens_for_tokens(&token_ids, metrics)
@@ -220,6 +422,89 @@ impl InvertedIndex {
             }
         }
         Ok((total_tokens, num_docs, token_docs))
+    }
+
+    /// Fold exact modern row-document statistics into a caller-owned term vector.
+    ///
+    /// The caller must keep the vocabulary and accumulator charged to `memory`.
+    /// On error, discard the accumulator. This path visits one partition and one
+    /// posting metadata record at a time and never applies the candidate mask.
+    #[doc(hidden)]
+    pub async fn accumulate_bm25_stats_admitted(
+        &self,
+        terms: &[String],
+        doc_freq: &mut [usize],
+        memory: &FtsSearchMemory,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<(u64, usize)> {
+        let _permit = memory.admit_partition().await;
+        self.accumulate_bm25_stats_with_budget(terms, doc_freq, memory, metrics)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn accumulate_bm25_stats_with_budget(
+        &self,
+        terms: &[String],
+        doc_freq: &mut [usize],
+        memory: &dyn lance_io::scheduler::PayloadReadBudget,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<(u64, usize)> {
+        self.validate_admitted_row_documents(memory)?;
+        if terms.len() != doc_freq.len() {
+            return Err(Error::invalid_input(
+                "FTS statistics must have one slot per term",
+            ));
+        }
+
+        let io_stats = metrics.and_then(|metrics| metrics.io_stats().map(|stats| stats.recorder()));
+        let mut total_tokens = 0_u64;
+        let mut num_docs = 0_usize;
+        for partition in &self.partitions {
+            let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
+            total_tokens = total_tokens
+                .checked_add(stats.total_tokens)
+                .ok_or_else(|| Error::index("FTS corpus token count overflows u64"))?;
+            num_docs = num_docs
+                .checked_add(stats.num_docs)
+                .ok_or_else(|| Error::index("FTS corpus document count overflows usize"))?;
+            for (term, total) in terms.iter().zip(doc_freq.iter_mut()) {
+                if let Some(token_id) = partition.tokens.get(term) {
+                    let count = partition
+                        .inverted_list
+                        .posting_len_for_token(token_id, metrics)
+                        .await?;
+                    *total = total
+                        .checked_add(count)
+                        .ok_or_else(|| Error::index("FTS corpus term frequency overflows usize"))?;
+                }
+            }
+        }
+        let _ = self.corpus_stats.set((total_tokens, num_docs));
+        Ok((total_tokens, num_docs))
+    }
+
+    pub(in crate::scalar::inverted) fn validate_admitted_row_documents(
+        &self,
+        memory: &dyn lance_io::scheduler::PayloadReadBudget,
+    ) -> Result<()> {
+        let same_budget = |store: &dyn IndexStore| {
+            index_payload_budget(store).is_some_and(|budget| std::ptr::addr_eq(budget, memory))
+        };
+        if !same_budget(self.store.as_ref())
+            || !self.identities_are_row_addresses
+            || self.params().get_document_granularity() != DocumentGranularity::Row
+            || !self.deleted_fragments().is_empty()
+            || self.partitions.iter().any(|partition| {
+                !same_budget(partition.store())
+                    || partition.is_legacy()
+                    || partition.docs.modern().is_none()
+            })
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires modern row-address documents opened with the same query budget",
+            ));
+        }
+        Ok(())
     }
 
     /// Return BM25 statistics synchronously when every required value is loaded.
@@ -319,14 +604,35 @@ impl InvertedIndex {
         stale_rows: Option<&RowAddrTreeMap>,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let base = self.bm25_row_stats_for_terms_unrestricted(terms, metrics);
+        self.bm25_row_stats_for_terms_with_permits(terms, stale_rows, metrics, None)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn bm25_row_stats_for_terms_with_permits(
+        &self,
+        terms: &[String],
+        stale_rows: Option<&RowAddrTreeMap>,
+        metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize, Vec<usize>)> {
         let Some(stale_rows) = stale_rows.filter(|rows| !rows.is_empty()) else {
-            return base.await;
+            return self
+                .bm25_row_stats_for_terms_unrestricted_with_permits(terms, metrics, permits)
+                .await;
         };
-        let (total_tokens, num_rows, mut row_freqs) = base.await?;
-        let (stale_tokens, stale_num_rows, stale_freqs) = self
-            .stale_row_stats_for_terms(terms, stale_rows, metrics)
-            .await?;
+        let permits =
+            permits.unwrap_or_else(|| Arc::new(Semaphore::new(self.store.io_parallelism().max(1))));
+        let base = self.bm25_row_stats_for_terms_unrestricted_with_permits(
+            terms,
+            metrics,
+            Some(Arc::clone(&permits)),
+        );
+        let stale =
+            self.stale_row_stats_for_terms_with_permits(terms, stale_rows, metrics, Some(permits));
+        let (base_res, stale_res) = futures::future::join(base, stale).await;
+        // Preserve serial error precedence: surface base errors before stale errors.
+        let (total_tokens, num_rows, mut row_freqs) = base_res?;
+        let (stale_tokens, stale_num_rows, stale_freqs) = stale_res?;
         for (total, stale) in row_freqs.iter_mut().zip(stale_freqs) {
             *total = total.saturating_sub(stale);
         }
@@ -344,19 +650,22 @@ impl InvertedIndex {
     /// scan folds in their current ones. Counting both inflates `docCount` and
     /// `docFreq`, which is enough to reorder results after an overlay that changed
     /// no searchable value.
-    async fn stale_row_stats_for_terms(
+    async fn stale_row_stats_for_terms_with_permits(
         &self,
         terms: &[String],
         stale_rows: &RowAddrTreeMap,
         metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|partition| {
                 let partition = partition.clone();
+                let permits = permits.clone();
                 async move {
+                    let _permit = acquire_opt_permit(&permits).await;
                     partition
                         .stale_row_stats_for_terms(terms, stale_rows, metrics)
                         .await
@@ -383,27 +692,36 @@ impl InvertedIndex {
     }
 
     /// [`Self::bm25_row_stats_for_terms`] with nothing subtracted.
-    async fn bm25_row_stats_for_terms_unrestricted(
+    async fn bm25_row_stats_for_terms_unrestricted_with_permits(
         &self,
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
     ) -> Result<(u64, usize, Vec<usize>)> {
         if !matches!(
             self.format_version,
             InvertedListFormatVersion::V1 | InvertedListFormatVersion::V2
         ) {
-            return self.bm25_stats_for_terms(terms, metrics).await;
+            return self
+                .bm25_stats_for_terms_with_permits(terms, metrics, permits)
+                .await;
         }
 
         let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
-        let (total_tokens, _) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
-        let io_parallelism = self.store.io_parallelism();
+        let (total_tokens, _) = self
+            .aggregate_corpus_stats_with_io_stats_and_permits(io_stats, permits.clone())
+            .await?;
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|partition| {
                 let partition = partition.clone();
-                async move { partition.row_stats_for_terms(terms, metrics).await }
+                let permits = permits.clone();
+                async move {
+                    let _permit = acquire_opt_permit(&permits).await;
+                    partition.row_stats_for_terms(terms, metrics).await
+                }
             })
             .collect::<Vec<_>>();
         let per_partition: Vec<(usize, Vec<usize>)> = stream::iter(futures)
@@ -435,16 +753,44 @@ impl InvertedIndex {
         &self,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(u64, usize)> {
+        self.aggregate_corpus_stats_with_io_stats_and_permits(io_stats, None)
+            .await
+    }
+
+    async fn aggregate_corpus_stats_with_io_stats_and_permits(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize)> {
         self.corpus_stats
             .get_or_try_init(|| async {
-                let io_parallelism = self.store.io_parallelism();
+                if let Some(budget) = index_payload_budget(self.store.as_ref()) {
+                    self.validate_admitted_row_documents(budget)?;
+                    let mut total_tokens = 0_u64;
+                    let mut num_docs = 0_usize;
+                    for partition in &self.partitions {
+                        let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
+                        total_tokens = total_tokens
+                            .checked_add(stats.total_tokens)
+                            .ok_or_else(|| Error::index("FTS corpus token count overflows u64"))?;
+                        num_docs = num_docs.checked_add(stats.num_docs).ok_or_else(|| {
+                            Error::index("FTS corpus document count overflows usize")
+                        })?;
+                    }
+                    return Ok((total_tokens, num_docs));
+                }
+                let io_parallelism = self.store.io_parallelism().max(1);
                 let futures = self
                     .partitions
                     .iter()
                     .map(|p| {
                         let part = p.clone();
                         let io_stats = io_stats.clone();
-                        async move { part.docs.stats_with_io_stats(io_stats).await }
+                        let permits = permits.clone();
+                        async move {
+                            let _permit = acquire_opt_permit(&permits).await;
+                            part.docs.stats_with_io_stats(io_stats).await
+                        }
                     })
                     .collect::<Vec<_>>();
                 let stats = stream::iter(futures)
@@ -581,7 +927,12 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         self.validate_initial_score_floor(initial_score_floor)?;
-        if base_scorer.is_some() && uses_fuzzy_expansion(params.fuzziness) {
+        if index_payload_budget(self.store.as_ref()).is_some() {
+            return Err(Error::backpressure(
+                "admitted FTS readers require a prepared query",
+            ));
+        }
+        if base_scorer.is_some() && params.expands_vocabulary() {
             return Err(Error::invalid_input(
                 "fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents",
             ));
@@ -590,7 +941,7 @@ impl InvertedIndex {
         // budget, instead of once per partition: partitions receive the
         // final token list, so the matched terms cannot depend on how the
         // corpus happens to be partitioned.
-        let tokens = if uses_fuzzy_expansion(params.fuzziness) {
+        let tokens = if params.expands_vocabulary() {
             let expanded = Arc::new(expand_fuzzy_vocabulary(
                 std::iter::once(self),
                 tokens.as_ref(),
@@ -638,6 +989,7 @@ impl InvertedIndex {
             None,
             None,
             memory,
+            None,
         )
         .await
     }
@@ -777,6 +1129,40 @@ impl InvertedIndex {
         .await
     }
 
+    fn validate_prepared_admission(
+        &self,
+        prepared: &PreparedBm25Query,
+        memory: Option<&FtsSearchMemory>,
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        require_pool: bool,
+    ) -> Result<()> {
+        let index_budget = index_payload_budget(self.store.as_ref());
+        if index_budget.is_none() && !prepared.is_admitted() {
+            return Ok(());
+        }
+        let Some(budget) = index_budget else {
+            return Err(Error::invalid_input(
+                "an admitted prepared FTS scorer requires the same admitted index reader",
+            ));
+        };
+        if !prepared.matches_budget(budget) {
+            return Err(Error::invalid_input(
+                "the prepared FTS scorer requires the same budget used to open its index",
+            ));
+        }
+        let memory_ok = match (memory, memory_pool, require_pool) {
+            (Some(memory), Some(pool), _) => memory.matches_budget(budget, pool),
+            (Some(memory), None, false) => memory.matches_budget_only(budget),
+            _ => false,
+        };
+        if !memory_ok {
+            return Err(Error::invalid_input(
+                "the prepared FTS scorer requires the same budget used to open its index",
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn bm25_search_prepared_documents_impl(
         &self,
@@ -789,12 +1175,14 @@ impl InvertedIndex {
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.validate_prepared_admission(&prepared, memory.as_deref(), None, false)?;
         self.validate_initial_score_floor(initial_score_floor)?;
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
         {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
+        let prepared_owner = prepared.clone();
         let scorer = prepared.scorer();
         let reusable_scorer = prepared.reusable_scorer();
         let term_ids = prepared
@@ -812,6 +1200,7 @@ impl InvertedIndex {
             term_ids,
             locations,
             memory,
+            Some(prepared_owner),
         )
         .await
     }
@@ -854,13 +1243,83 @@ impl InvertedIndex {
         .map(|results| results.rows)
     }
 
+    /// Produce all exact Match/Phrase scores in one pinned physical window.
+    /// Use the same prepared corpus statistics when the window moves between
+    /// workers. The bound is the window's cardinality, including ties, so no
+    /// result is lost before the parent combines its clauses.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_score_window_admitted(
+        &self,
+        prepared: &PreparedBm25Query,
+        params: &FtsSearchParams,
+        operator: Operator,
+        boost: f32,
+        window: Range<u64>,
+        mask: &RowAddrMask,
+        metrics: Arc<dyn MetricsCollector>,
+        pool: Arc<dyn MemoryPool>,
+        memory: Arc<FtsSearchMemory>,
+    ) -> Result<FtsSearchResults<(u64, f32)>> {
+        if window.start > window.end
+            || (!window.is_empty()
+                && RowAddress::from(window.start).fragment_id()
+                    != RowAddress::from(window.end - 1).fragment_id())
+        {
+            return Err(Error::invalid_input(
+                "FTS requires one physical fragment window",
+            ));
+        }
+        if params.limit.is_some() || params.wand_factor != 1.0 || params.expands_vocabulary() {
+            return Err(Error::invalid_input(
+                "FTS window requires exact prepared terms and no leaf limit",
+            ));
+        }
+        self.validate_prepared_admission(prepared, Some(memory.as_ref()), Some(&pool), true)?;
+        self.validate_admitted_row_documents(memory.as_ref())?;
+        if self.allowed_rows().is_some() {
+            return Err(Error::backpressure(
+                "admitted FTS windows require native segment ownership",
+            ));
+        }
+        let rows = usize::try_from(window.end - window.start)
+            .map_err(|_| Error::backpressure("FTS row window does not fit in usize"))?;
+        if rows == 0 || prepared.tokens().is_empty() {
+            return Ok(FtsSearchResults::new(Some(memory.as_ref())));
+        }
+        let workspace = rows
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(8192))
+            .ok_or_else(|| Error::backpressure("FTS row mask exceeds its size bound"))?;
+        let lease = memory.reservation();
+        reserve_bytes(Some(&lease), workspace)?;
+        let allowed = window.filter(|&address| mask.selected(address)).collect();
+        let filter = Arc::new(WindowPreFilter(Arc::new(RowAddrMask::from_allowed(
+            allowed,
+        ))));
+        let prepared = Arc::new(prepared.clone().with_input_reservation(lease));
+        self.bm25_search_prepared_after_with_memory(
+            prepared,
+            Arc::new(params.clone().with_limit(Some(rows))),
+            operator,
+            filter,
+            metrics,
+            None,
+            boost,
+            None,
+            Some(pool),
+            Some(memory),
+        )
+        .await
+    }
+
     /// Execute a cursor search with shared posting and scoring accounting.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn bm25_search_prepared_after_with_memory(
         &self,
         prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
-        mut params: Arc<FtsSearchParams>,
+        params: Arc<FtsSearchParams>,
         operator: Operator,
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
@@ -900,6 +1359,85 @@ impl InvertedIndex {
                 cursor.score_bits
             )));
         }
+        self.bm25_search_ranked_prepared(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            after,
+            boost,
+            row_id_to_addr,
+            None,
+            memory_pool,
+            memory,
+            |doc, output_id| (output_id, doc.score.0),
+        )
+        .await
+    }
+
+    /// Select exact bounded candidates by score, stable row ID and list coordinate.
+    /// The output callback receives the ranked document and its stored identifier.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_prepared_with_stable_row_ids<T: Send>(
+        &self,
+        prepared: Arc<PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        boost: f32,
+        stable_row_id: FtsStableRowIdResolver,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        memory: Option<Arc<FtsSearchMemory>>,
+        output: impl FnMut(ScoredDoc, u64) -> T + Send,
+    ) -> Result<FtsSearchResults<T>> {
+        if !boost.is_finite() {
+            return Err(Error::invalid_input(format!(
+                "stable row ID FTS requires finite boost, got {boost}"
+            )));
+        }
+        // An approximate competitive floor can discard equal-score candidates.
+        let params = if params.wand_factor == 1.0 {
+            params
+        } else {
+            Arc::new(params.as_ref().clone().with_wand_factor(1.0))
+        };
+        self.bm25_search_ranked_prepared(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            None,
+            boost,
+            None,
+            Some(stable_row_id),
+            memory_pool,
+            memory,
+            output,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bm25_search_ranked_prepared<T: Send>(
+        &self,
+        prepared: Arc<PreparedBm25Query>,
+        mut params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        after: Option<FtsSearchAfter>,
+        boost: f32,
+        resolve_rank_key: Option<RowIdToAddrFn>,
+        stable_resolver: Option<FtsStableRowIdResolver>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        memory: Option<Arc<FtsSearchMemory>>,
+        output: impl FnMut(ScoredDoc, u64) -> T + Send,
+    ) -> Result<FtsSearchResults<T>> {
+        self.validate_prepared_admission(&prepared, memory.as_deref(), memory_pool.as_ref(), true)?;
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
         {
@@ -918,6 +1456,24 @@ impl InvertedIndex {
             || *LANCE_FTS_REUSE_PREPARED_SCORER_ENABLED,
         );
         let mask = self.restrict_mask(prefilter.mask());
+        if self.is_legacy() {
+            let ranked = stable_resolver.map(|resolver| (resolver, boost));
+            return self
+                .bm25_search_legacy(
+                    tokens,
+                    params,
+                    operator,
+                    mask,
+                    metrics,
+                    scorer,
+                    impact_scorer,
+                    limit,
+                    ranked,
+                    memory.as_deref(),
+                    output,
+                )
+                .await;
+        }
 
         if params.phrase_slop == Some(0)
             && tokens.len() == 1
@@ -936,7 +1492,7 @@ impl InvertedIndex {
             .term_ids()
             .and_then(|term_ids| term_ids.for_segment(self, tokens.len()));
         self.bm25_search_modern_after(
-            tokens,
+            prepared.clone(),
             params,
             operator,
             mask,
@@ -946,17 +1502,19 @@ impl InvertedIndex {
             term_ids,
             after,
             boost,
-            row_id_to_addr,
+            resolve_rank_key,
+            stable_resolver,
             memory_pool,
             memory,
+            output,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn bm25_search_modern_after(
+    async fn bm25_search_modern_after<T: Send>(
         &self,
-        tokens: Arc<Tokens>,
+        prepared: Arc<PreparedBm25Query>,
         params: Arc<FtsSearchParams>,
         operator: Operator,
         mask: Arc<RowAddrMask>,
@@ -966,12 +1524,15 @@ impl InvertedIndex {
         term_ids: Option<SegmentTermIds<'_>>,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
         boost: f32,
-        row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
+        resolve_rank_key: Option<RowIdToAddrFn>,
+        stable_resolver: Option<FtsStableRowIdResolver>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
-    ) -> Result<FtsSearchResults<(u64, f32)>> {
-        use crate::scalar::inverted::query::normalize_fts_score;
-
+        mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
+    ) -> Result<FtsSearchResults<T>> {
+        let tokens = prepared.tokens();
+        let stable_order = stable_resolver.is_some();
+        let strict = index_payload_budget(self.store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
@@ -992,6 +1553,7 @@ impl InvertedIndex {
                     },
                 )
             })
+            .map(|(ordinal, part)| (ordinal, Arc::clone(part)))
             .collect::<Vec<_>>();
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
@@ -999,20 +1561,16 @@ impl InvertedIndex {
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.store.io_parallelism();
-        let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
-        let buffered_chunks = super::scheduling::buffered_search_chunks(
+        let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
-            chunk_size,
             workers,
             io_parallelism,
+            memory.as_deref(),
         );
-        let parts = searched_partitions
+        let mut parts = stream::iter(searched_partitions)
             .chunks(chunk_size)
             .map(|chunk| {
-                let chunk = chunk
-                    .iter()
-                    .map(|&(partition_ordinal, part)| (partition_ordinal, Arc::clone(part)))
-                    .collect::<Vec<_>>();
+                let prepared = prepared.clone();
                 let tokens = tokens.clone();
                 let params = params.clone();
                 let mask = mask.clone();
@@ -1020,7 +1578,8 @@ impl InvertedIndex {
                 let impact_scorer = impact_scorer.clone();
                 let impact_shared_threshold = impact_shared_threshold.clone();
                 let shared_norm_addends = shared_norm_addends.clone();
-                let row_id_to_addr = row_id_to_addr.clone();
+                let resolve_rank_key = resolve_rank_key.clone();
+                let stable_resolver = stable_resolver.clone();
                 let memory_pool = memory_pool.clone();
                 let memory = memory.clone();
                 async move {
@@ -1030,6 +1589,7 @@ impl InvertedIndex {
                     let load_metrics = metrics.clone();
                     let load_memory_pool = memory_pool.clone();
                     let load_memory = memory.clone();
+                    let load_stable_resolver = stable_resolver;
                     let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
@@ -1037,6 +1597,7 @@ impl InvertedIndex {
                         let metrics = load_metrics.clone();
                         let memory_pool = load_memory_pool.clone();
                         let memory = load_memory.clone();
+                        let stable_resolver = load_stable_resolver.clone();
                         let partition_term_ids =
                             term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
                         async move {
@@ -1046,53 +1607,25 @@ impl InvertedIndex {
                             if mask.max_len() == Some(0) {
                                 return Result::Ok(None);
                             }
-                            let materialize_selected = operator == Operator::Or
+                            // The admitted path uses the exact address mask
+                            // without a retained reverse-lookup permutation.
+                            let materialize_selected = !strict
+                                && operator == Operator::Or
                                 && mask.max_len().is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)
                                 });
-                            // Atomically pin any resident address projection and
-                            // acquire/reuse a pool-scoped `8N` reservation for
-                            // evictable `Shared` buffers (never double-charging
-                            // concurrent readers on the same pool, and never
-                            // sharing reservations across distinct pools). Also
-                            // admit the worst-case `4N` reverse-lookup buffer
-                            // BEFORE decoding `ROW_ID` when selective visibility
-                            // may materialize `AddressDocIdLookup`.
-                            let resident = documents
-                                .acquire_resident_address_projection(memory_pool.as_ref())?;
-                            let cold_reverse_lookup_bytes =
-                                if materialize_selected && !mask.is_select_all() {
-                                    documents.reverse_lookup_build_bytes()
-                                } else {
-                                    0
-                                };
+                            // Admit the reverse lookup before decoding the address column.
+                            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
+                                documents.reverse_lookup_build_bytes()
+                            } else {
+                                0
+                            };
                             let addr_bytes = documents
                                 .address_projection_decode_bytes()
-                                .saturating_add(cold_reverse_lookup_bytes);
-                            let (resident_proj, addr_reservation) = match resident {
-                                Some((proj, res)) => (Some(proj), res),
-                                None => {
-                                    let cold_addr_bytes =
-                                        documents.address_projection_decode_bytes();
-                                    let res = if cold_addr_bytes > 0
-                                        && let Some(pool) = &memory_pool
-                                    {
-                                        let reservation =
-                                            datafusion_execution::memory_pool::MemoryConsumer::new(
-                                                "FtsSearchAfterAddressProjection",
-                                            )
-                                            .register(pool);
-                                        reserve_bytes(Some(&reservation), cold_addr_bytes)?;
-                                        Some(Arc::new(reservation))
-                                    } else {
-                                        None
-                                    };
-                                    (None, res)
-                                }
-                            };
-                            let lookup_reservation = if cold_reverse_lookup_bytes > 0
+                                .saturating_add(lookup_bytes);
+                            let lookup_reservation = if lookup_bytes > 0
                                 && let Some(pool) = &memory_pool
                             {
                                 let reservation =
@@ -1100,25 +1633,17 @@ impl InvertedIndex {
                                         "FtsSearchAfterReverseLookup",
                                     )
                                     .register(pool);
-                                reserve_bytes(Some(&reservation), cold_reverse_lookup_bytes)?;
+                                reserve_bytes(Some(&reservation), lookup_bytes)?;
                                 Some(Arc::new(reservation))
                             } else {
                                 None
                             };
-                            let (address_projection, addr_reservation) = match resident_proj {
-                                Some(proj) => (proj, addr_reservation),
-                                None => {
-                                    let pool_res = memory_pool.as_ref().zip(addr_reservation);
-                                    let doc_io_stats =
-                                        metrics.io_stats().map(|stats| stats.recorder());
-                                    documents
-                                        .address_projection_with_pool_reservation(
-                                            pool_res,
-                                            doc_io_stats,
-                                        )
-                                        .await?
-                                }
-                            };
+                            let (address_projection, addr_reservation) = documents
+                                .address_projection_for_search(
+                                    memory_pool.as_ref(),
+                                    metrics.io_stats().map(|stats| stats.recorder()),
+                                )
+                                .await?;
                             let visibility = documents
                                 .visibility_with_projection(
                                     address_projection.clone(),
@@ -1137,7 +1662,17 @@ impl InvertedIndex {
                             {
                                 return Result::Ok(None);
                             }
-                            let (postings, lengths) = tokio::try_join!(
+                            let coordinate_projection = async {
+                                if stable_order {
+                                    let io_stats = metrics.io_stats().map(|stats| stats.recorder());
+                                    documents
+                                        .tiebreak_coordinates(memory.as_deref(), io_stats)
+                                        .await
+                                } else {
+                                    Ok((Vec::new(), None))
+                                }
+                            };
+                            let (postings, coordinates, lengths) = tokio::try_join!(
                                 part.fetch_posting_lists(
                                     tokens.as_ref(),
                                     params.as_ref(),
@@ -1147,6 +1682,7 @@ impl InvertedIndex {
                                     partition_term_ids,
                                     memory.as_deref(),
                                 ),
+                                coordinate_projection,
                                 async {
                                     match documents.cached_lengths() {
                                         Some(lengths) => Ok(lengths),
@@ -1166,12 +1702,26 @@ impl InvertedIndex {
                                 return Result::Ok(None);
                             };
                             let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
+                            let scoped_rank_key = if let Some(resolver) = stable_resolver {
+                                let fragments = if resolver.needs_fragment_scope() {
+                                    address_projection
+                                        .candidate_fragment_scope(&visibility)
+                                        .await?
+                                } else {
+                                    RoaringBitmap::new()
+                                };
+                                Some(resolver.prepare(fragments).await?)
+                            } else {
+                                None
+                            };
                             Result::Ok(Some((
                                 part,
                                 lengths,
                                 visibility,
                                 postings,
                                 address_projection,
+                                coordinates,
+                                scoped_rank_key,
                                 addr_bytes,
                                 (addr_reservation, lookup_reservation, lengths_memory),
                             )))
@@ -1182,12 +1732,21 @@ impl InvertedIndex {
                         .try_filter_map(|loaded| async move { Ok(loaded) });
 
                     let results = super::scheduling::score_ready_partitions(
+                        memory.clone(),
                         loads,
                         chunk_size,
-                        |(_, _, _, postings, _, addr_bytes, _)| {
-                            postings.approx_retained_bytes().saturating_add(*addr_bytes)
+                        |(_, _, _, postings, _, (_, coordinates_memory), _, addr_bytes, _)| {
+                            postings
+                                .approx_retained_bytes()
+                                .saturating_add(*addr_bytes)
+                                .saturating_add(
+                                    coordinates_memory
+                                        .as_ref()
+                                        .map_or(0, MemoryReservation::size),
+                                )
                         },
                         move |loaded| {
+                            let _prepared = &prepared;
                             let mut results =
                                 FtsSearchResults::with_capacity(loaded.len(), memory.as_deref())?;
                             for (
@@ -1196,6 +1755,8 @@ impl InvertedIndex {
                                 visibility,
                                 postings,
                                 address_projection,
+                                (coordinates, _coordinate_memory),
+                                scoped_rank_key,
                                 _addr_bytes,
                                 _addr_reservation,
                             ) in loaded
@@ -1218,20 +1779,19 @@ impl InvertedIndex {
                                 // `PostingIterator::score` evaluates `grouped_terms` directly via
                                 // `impact_scorer` in query order, so `use_global_scorer` keeps
                                 // grouped fuzzy AND strictly O(limit) inside `TopKCollector`.
-                                let exact_wand_score = use_global_scorer;
+                                let exact_wand_score = use_global_scorer || stable_order;
                                 let threshold = if exact_wand_score {
                                     impact_shared_threshold.clone()
                                 } else {
                                     Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                                 };
-                                let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
-                                let idf_by_position =
-                                    idf_by_position(&postings, impact_scorer.as_ref());
+                                let wand_scorer = exact_wand_score.then(|| impact_scorer.clone());
                                 let idf_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
-                                reserve_bytes(
+                                let idf_by_position = idf_by_position(
+                                    &postings,
+                                    impact_scorer.as_ref(),
                                     idf_memory.as_ref(),
-                                    idf_by_position.capacity() * size_of::<f32>(),
                                 )?;
                                 let candidate_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
@@ -1244,7 +1804,7 @@ impl InvertedIndex {
                                     else {
                                         return Ok(None);
                                     };
-                                    match &row_id_to_addr {
+                                    match scoped_rank_key.as_ref().or(resolve_rank_key.as_ref()) {
                                         Some(map) => map(stored),
                                         None => Ok(Some(stored)),
                                     }
@@ -1265,6 +1825,7 @@ impl InvertedIndex {
                                             resolve_row_addr: &resolver,
                                             boost,
                                         }),
+                                        &coordinates,
                                         memory.as_deref(),
                                         candidate_memory.as_ref(),
                                     )?
@@ -1281,6 +1842,7 @@ impl InvertedIndex {
                                         metrics.as_ref(),
                                         threshold,
                                         None,
+                                        &[],
                                         memory.as_deref(),
                                         candidate_memory.as_ref(),
                                     )?
@@ -1296,13 +1858,30 @@ impl InvertedIndex {
                                     candidate_memory,
                                     idf_memory,
                                 )?;
-                                let mut resolved = FtsSearchResults::with_capacity(
-                                    scored.len(),
-                                    memory.as_deref(),
+                                let mut addresses = FtsSearchResults::unaccounted(Vec::new());
+                                let mut stable_rows = FtsSearchResults::unaccounted(Vec::new());
+                                if stable_order {
+                                    stable_rows = FtsSearchResults::with_capacity(
+                                        scored.len(),
+                                        memory.as_deref(),
+                                    )?;
+                                } else {
+                                    addresses = FtsSearchResults::with_capacity(
+                                        scored.len(),
+                                        memory.as_deref(),
+                                    )?;
+                                }
+                                let (mut stable_rows, stable_memory) = stable_rows.into_parts();
+                                reserve_bytes(
+                                    stable_memory.reservation(),
+                                    scored
+                                        .len()
+                                        .saturating_mul(coordinates.len())
+                                        .saturating_mul(size_of::<u32>()),
                                 )?;
                                 let (scored, _scored_memory) = scored.into_parts();
                                 for (doc_id, raw_score) in scored {
-                                    let Some(row_addr) = resolver(u64::from(doc_id.get()))? else {
+                                    let Some(tie_key) = resolver(u64::from(doc_id.get()))? else {
                                         continue;
                                     };
                                     let boosted = if boost == 1.0 {
@@ -1315,14 +1894,40 @@ impl InvertedIndex {
                                         continue;
                                     }
                                     if let Some(cursor) = after
-                                        && !cursor.accepts(score, row_addr)
+                                        && !cursor.accepts(score, tie_key)
                                     {
                                         continue;
                                     }
-                                    resolved.rows.push((row_addr, score));
+                                    if !stable_order {
+                                        addresses.rows.push((tie_key, score));
+                                        continue;
+                                    }
+                                    let output_id =
+                                        address_projection.address(doc_id).ok_or_else(|| {
+                                            Error::internal(
+                                                "FTS ranked document lacks a stored identifier",
+                                            )
+                                        })?;
+                                    let doc_index = coordinates
+                                        .iter()
+                                        .map(|column| column.value(doc_id.get() as usize))
+                                        .collect();
+                                    stable_rows.push(ExactCandidate {
+                                        rank: RankedScoredDoc(ScoredDoc::with_doc_index(
+                                            tie_key, doc_index, score,
+                                        )),
+                                        output_id,
+                                        coordinate_charge: None,
+                                    });
                                 }
-                                if !resolved.is_empty() {
-                                    results.rows.push(resolved);
+                                if !stable_rows.is_empty() {
+                                    results.rows.push(ExactPartitionCandidates::StableRows(
+                                        FtsSearchResults::from_parts(stable_rows, stable_memory),
+                                    ));
+                                } else if !addresses.is_empty() {
+                                    results
+                                        .rows
+                                        .push(ExactPartitionCandidates::Addresses(addresses));
                                 }
                             }
                             Result::Ok(results)
@@ -1332,27 +1937,53 @@ impl InvertedIndex {
                     Result::Ok(results)
                 }
             })
-            .collect::<Vec<_>>();
+            .buffer_unordered(buffered_chunks);
 
-        let mut ranked = BinaryHeap::new();
-        let ranked_memory = memory.as_deref().map(FtsSearchMemory::reservation);
-        let mut parts = stream::iter(parts).buffer_unordered(buffered_chunks);
-        while let Some(results) = parts.try_next().await? {
+        let mut ranked_addresses = BinaryHeap::new();
+        let address_memory = memory
+            .as_deref()
+            .filter(|_| !stable_order)
+            .map(FtsSearchMemory::reservation);
+        let mut ranked_rows =
+            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
+        while let Some((results, _permit)) = parts.try_next().await? {
             let (results, _batch_memory) = results.into_parts();
             for scored in results {
-                let (scored, _scored_memory) = scored.into_parts();
-                for (row_addr, score) in scored {
-                    push_scored_key(&mut ranked, limit, row_addr, score, ranked_memory.as_ref())?;
+                match scored {
+                    ExactPartitionCandidates::Addresses(scored) => {
+                        let (scored, _scored_memory) = scored.into_parts();
+                        for (row_addr, score) in scored {
+                            push_scored_key(
+                                &mut ranked_addresses,
+                                limit,
+                                row_addr,
+                                score,
+                                address_memory.as_ref(),
+                            )?;
+                        }
+                    }
+                    ExactPartitionCandidates::StableRows(scored) => {
+                        let (scored, scored_memory) = scored.into_parts();
+                        for candidate in scored {
+                            ranked_rows.push_candidate(candidate, scored_memory.reservation())?;
+                        }
+                    }
                 }
             }
         }
-        FtsSearchResults::collect(
-            ranked
-                .into_sorted_vec()
-                .into_iter()
-                .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0)),
-            memory.as_deref(),
-        )
+        if stable_order {
+            ranked_rows.into_results(output)
+        } else {
+            FtsSearchResults::collect(
+                ranked_addresses.into_sorted_vec().into_iter().map(
+                    |Reverse(RankedScoredDoc(doc))| {
+                        let row_addr = doc.row_id;
+                        output(doc, row_addr)
+                    },
+                ),
+                memory.as_deref(),
+            )
+        }
     }
 
     // This is the boundary between query preparation and final document search;
@@ -1372,6 +2003,7 @@ impl InvertedIndex {
         term_ids: Option<SegmentTermIds<'_>>,
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
+        prepared_owner: Option<Arc<crate::scalar::inverted::PreparedBm25Query>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         // The wand only consults `scorer.doc_weight`, which is metadata-free.
         // Candidate rescoring also consults `query_weight`. The impact scorer
@@ -1391,25 +2023,20 @@ impl InvertedIndex {
         }
         let mask = self.restrict_mask(prefilter.mask());
         if self.is_legacy() {
-            let (row_ids, scores) = self
-                .bm25_search_legacy(
-                    tokens,
-                    params,
-                    operator,
-                    mask,
-                    metrics,
-                    scorer,
-                    impact_scorer,
-                    limit,
-                )
-                .await?;
-            Ok(FtsSearchResults::unaccounted(
-                row_ids
-                    .into_iter()
-                    .zip(scores)
-                    .map(|(row_id, score)| ScoredDoc::new(row_id, score))
-                    .collect(),
-            ))
+            self.bm25_search_legacy(
+                tokens,
+                params,
+                operator,
+                mask,
+                metrics,
+                scorer,
+                impact_scorer,
+                limit,
+                None,
+                None,
+                |doc, _| doc,
+            )
+            .await
         } else {
             self.bm25_search_modern(ModernSearchRequest {
                 tokens,
@@ -1423,13 +2050,14 @@ impl InvertedIndex {
                 term_ids,
                 locations,
                 memory,
+                prepared_owner,
             })
             .await
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn bm25_search_legacy(
+    async fn bm25_search_legacy<T: Send>(
         &self,
         tokens: Arc<Tokens>,
         params: Arc<FtsSearchParams>,
@@ -1439,7 +2067,10 @@ impl InvertedIndex {
         scorer: &MemBM25Scorer,
         impact_scorer: Arc<MemBM25Scorer>,
         limit: usize,
-    ) -> Result<(Vec<u64>, Vec<f32>)> {
+        stable_rank: Option<(FtsStableRowIdResolver, f32)>,
+        memory: Option<&FtsSearchMemory>,
+        mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
+    ) -> Result<FtsSearchResults<T>> {
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let io_parallelism = self.store.io_parallelism();
         let parts = self
@@ -1453,13 +2084,17 @@ impl InvertedIndex {
                 let metrics = metrics.clone();
                 let impact_scorer = impact_scorer.clone();
                 let impact_shared_threshold = impact_shared_threshold.clone();
+                let stable_rank = stable_rank.clone();
                 async move {
+                    let require_exact = stable_rank.is_some();
                     let loads = chunk.into_iter().map(|part| {
                         let tokens = tokens.clone();
                         let params = params.clone();
                         let metrics = metrics.clone();
                         let impact_scorer = impact_scorer.clone();
                         let impact_shared_threshold = impact_shared_threshold.clone();
+                        let stable_rank = stable_rank.clone();
+                        let mask = mask.clone();
                         async move {
                             let LoadedPostings {
                                 postings,
@@ -1482,13 +2117,24 @@ impl InvertedIndex {
                             let docs = part.docs.legacy().cloned().ok_or_else(|| {
                                 Error::internal("legacy index contains modern partition documents")
                             })?;
-                            let use_global_scorer = impact_safe || exact_scoring_required;
+                            let use_global_scorer =
+                                impact_safe || exact_scoring_required || require_exact;
                             let threshold = if use_global_scorer {
                                 impact_shared_threshold
                             } else {
                                 Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                             };
                             let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
+                            let rank = if let Some((resolver, boost)) = stable_rank {
+                                let mut fragments = RoaringBitmap::new();
+                                if resolver.needs_fragment_scope() {
+                                    AddressKeyedDocuments::from_docset(docs.clone())
+                                        .extend_candidate_fragments(mask.as_ref(), &mut fragments);
+                                }
+                                Some((resolver.prepare(fragments).await?, boost))
+                            } else {
+                                None
+                            };
                             Result::Ok(Some((
                                 part,
                                 docs,
@@ -1496,6 +2142,7 @@ impl InvertedIndex {
                                 wand_scorer,
                                 threshold,
                                 grouped_expansions,
+                                rank,
                             )))
                         }
                     });
@@ -1512,11 +2159,23 @@ impl InvertedIndex {
 
                     let results = spawn_cpu(move || {
                         let mut results = Vec::with_capacity(loaded.len());
-                        for (part, docs, postings, wand_scorer, threshold, grouped_expansions) in
-                            loaded
+                        for (
+                            part,
+                            docs,
+                            postings,
+                            wand_scorer,
+                            threshold,
+                            grouped_expansions,
+                            rank,
+                        ) in loaded
                         {
+                            let config = rank.as_ref().map(|(lookup, boost)| SearchAfterConfig {
+                                after: None,
+                                resolve_row_addr: lookup.as_ref(),
+                                boost: *boost,
+                            });
                             let idf_by_position =
-                                idf_by_position(&postings, impact_scorer.as_ref());
+                                idf_by_position(&postings, impact_scorer.as_ref(), None)?;
                             let candidates = part.bm25_search_legacy(
                                 docs.as_ref(),
                                 params.as_ref(),
@@ -1526,12 +2185,16 @@ impl InvertedIndex {
                                 wand_scorer,
                                 metrics.as_ref(),
                                 threshold,
+                                config,
                             )?;
-                            results.push(PartitionCandidates {
-                                idf_by_position,
-                                grouped_expansions,
-                                candidates,
-                            });
+                            results.push((
+                                PartitionCandidates {
+                                    idf_by_position,
+                                    grouped_expansions,
+                                    candidates,
+                                },
+                                rank,
+                            ));
                         }
                         Result::Ok(results)
                     })
@@ -1542,20 +2205,43 @@ impl InvertedIndex {
             .collect::<Vec<_>>();
 
         let mut ranked = BinaryHeap::new();
-        let mut parts = stream::iter(parts)
-            .buffer_unordered(get_num_compute_intensive_cpus().min(32))
-            .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
-            .try_flatten();
-        while let Some(partition) = parts.try_next().await? {
-            for (row_id, score) in rescore_partition_candidates(partition, scorer) {
-                push_scored_key(&mut ranked, limit, row_id, score, None)?;
+        let mut stable_candidates = FtsRankedDocumentHeap::new(limit, memory);
+        let mut parts =
+            stream::iter(parts).buffer_unordered(get_num_compute_intensive_cpus().min(32));
+        while let Some(results) = parts.try_next().await? {
+            for (partition, rank) in results {
+                for (row_id, score) in rescore_partition_candidates(partition, scorer) {
+                    if let Some((lookup, boost)) = &rank {
+                        let normalized = normalize_fts_score(score * boost);
+                        if !normalized.is_nan()
+                            && let Some(rank_id) = lookup(row_id)?
+                        {
+                            let candidate = ExactCandidate {
+                                rank: RankedScoredDoc(ScoredDoc::new(rank_id, normalized)),
+                                output_id: row_id,
+                                coordinate_charge: None,
+                            };
+                            stable_candidates.push_candidate(candidate, None)?;
+                        }
+                    } else {
+                        push_scored_key(&mut ranked, limit, row_id, score, None)?;
+                    }
+                }
             }
         }
-        Ok(ranked
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0))
-            .unzip())
+        if stable_rank.is_some() {
+            return stable_candidates.into_results(output);
+        }
+        FtsSearchResults::collect(
+            ranked
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(RankedScoredDoc(doc))| {
+                    let stored = doc.row_id;
+                    output(doc, stored)
+                }),
+            memory,
+        )
     }
 
     pub(super) async fn bm25_search_modern(
@@ -1583,7 +2269,7 @@ impl InvertedIndex {
         }
     }
 
-    pub(super) fn has_resident_document_projections(&self) -> bool {
+    pub(in crate::scalar::inverted) fn has_resident_document_projections(&self) -> bool {
         if self.document_projections_resident.load(Ordering::Acquire) {
             return true;
         }
@@ -1660,6 +2346,7 @@ impl InvertedIndex {
             term_ids,
             locations,
             memory,
+            prepared_owner,
         } = request;
         if self.partitions.len() > u32::MAX as usize {
             return Err(Error::index(format!(
@@ -1667,6 +2354,7 @@ impl InvertedIndex {
                 self.partitions.len()
             )));
         }
+        let strict = index_payload_budget(self.store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(
             initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
         ));
@@ -1691,6 +2379,7 @@ impl InvertedIndex {
                     },
                 )
             })
+            .map(|(ordinal, part)| (ordinal, Arc::clone(part)))
             .collect::<Vec<_>>();
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
@@ -1698,20 +2387,15 @@ impl InvertedIndex {
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.store.io_parallelism();
-        let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
-        let buffered_chunks = super::scheduling::buffered_search_chunks(
+        let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
-            chunk_size,
             workers,
             io_parallelism,
+            memory.as_deref(),
         );
-        let parts = searched_partitions
+        let mut parts = stream::iter(searched_partitions)
             .chunks(chunk_size)
             .map(|chunk| {
-                let chunk = chunk
-                    .iter()
-                    .map(|&(partition_ordinal, part)| (partition_ordinal, Arc::clone(part)))
-                    .collect::<Vec<_>>();
                 let tokens = tokens.clone();
                 let params = params.clone();
                 let mask = mask.clone();
@@ -1720,6 +2404,7 @@ impl InvertedIndex {
                 let impact_shared_threshold = impact_shared_threshold.clone();
                 let shared_norm_addends = shared_norm_addends.clone();
                 let memory = memory.clone();
+                let prepared_owner = prepared_owner.clone();
                 async move {
                     let load_tokens = tokens.clone();
                     let load_params = params.clone();
@@ -1738,7 +2423,11 @@ impl InvertedIndex {
                             let documents = part.docs.modern().ok_or_else(|| {
                                 Error::internal("modern index contains legacy partition documents")
                             })?;
-                            let materialize_selected = operator == Operator::Or
+                            if mask.max_len() == Some(0) {
+                                return Result::Ok(None);
+                            }
+                            let materialize_selected = !strict
+                                && operator == Operator::Or
                                 && mask.max_len().is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
@@ -1808,10 +2497,12 @@ impl InvertedIndex {
                     // Build iterators and score on the CPU pool, where their
                     // decode buffers are allocated and freed on the same thread.
                     let results = super::scheduling::score_ready_partitions(
+                        memory.clone(),
                         loads,
                         chunk_size,
                         |(_, _, _, _, postings, _)| postings.approx_retained_bytes(),
                         move |loaded| {
+                            let _prepared = &prepared_owner;
                             let mut results =
                                 FtsSearchResults::with_capacity(loaded.len(), memory.as_deref())?;
                             for (
@@ -1844,13 +2535,12 @@ impl InvertedIndex {
                                     Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                                 };
                                 let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
-                                let idf_by_position =
-                                    idf_by_position(&postings, impact_scorer.as_ref());
                                 let idf_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
-                                reserve_bytes(
+                                let idf_by_position = idf_by_position(
+                                    &postings,
+                                    impact_scorer.as_ref(),
                                     idf_memory.as_ref(),
-                                    idf_by_position.capacity() * size_of::<f32>(),
                                 )?;
                                 let candidate_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
@@ -1865,6 +2555,7 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     threshold,
                                     None,
+                                    &[],
                                     memory.as_deref(),
                                     candidate_memory.as_ref(),
                                 )?;
@@ -1892,12 +2583,11 @@ impl InvertedIndex {
                     Result::Ok(results)
                 }
             })
-            .collect::<Vec<_>>();
+            .buffer_unordered(buffered_chunks);
 
         let mut ranked = BinaryHeap::new();
         let ranked_memory = memory.as_deref().map(FtsSearchMemory::reservation);
-        let mut parts = stream::iter(parts).buffer_unordered(buffered_chunks);
-        while let Some(results) = parts.try_next().await? {
+        while let Some((results, _permit)) = parts.try_next().await? {
             let (results, _batch_memory) = results.into_parts();
             for (partition_ordinal, scored) in results {
                 let (scored, _scored_memory) = scored.into_parts();
@@ -2057,6 +2747,41 @@ fn group_candidate_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_segment_merge_moves_coordinate_reservations() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let mut merged = FtsRankedDocumentHeap::new(1, Some(&memory));
+        for (address, coordinate) in [(1, 4), (2, 3)] {
+            let reservation = memory.reservation();
+            let mut coordinates = Vec::with_capacity(256);
+            coordinates.push(coordinate);
+            reserve_bytes(
+                Some(&reservation),
+                coordinates.capacity() * size_of::<u32>(),
+            )?;
+            let mut segment = FtsRankedDocumentHeap::new(1, Some(&memory));
+            segment.push_candidate(
+                ExactCandidate {
+                    rank: RankedScoredDoc(ScoredDoc::with_doc_index(0, coordinates, 1.0)),
+                    output_id: address,
+                    coordinate_charge: None,
+                },
+                Some(&reservation),
+            )?;
+            merged.merge_segment(segment.into_results(|doc, stored| (doc, stored))?)?;
+        }
+        let selected = merged.into_documents()?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].row_id, 2);
+        assert_eq!(selected[0].doc_index, [3]);
+        drop(selected);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
 
     fn scorer() -> Arc<MemBM25Scorer> {
         Arc::new(MemBM25Scorer::new(10, 2, HashMap::new()))

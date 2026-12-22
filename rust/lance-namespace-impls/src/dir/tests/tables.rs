@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod table_stats;
+mod transaction_lookup;
+
 #[tokio::test]
 async fn test_create_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -585,6 +588,79 @@ async fn test_table_exists() {
     assert!(result.unwrap_err().to_string().contains("Table not found"));
 }
 
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_table_exists_checks_requested_version(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id.clone());
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+
+    let exists = |version: Option<i64>| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(id.clone());
+        request.version = version;
+        namespace.table_exists(request)
+    };
+    exists(None).await.unwrap();
+    exists(Some(1)).await.unwrap();
+
+    let err = exists(Some(2)).await.unwrap_err();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableVersionNotFound);
+}
+
+#[rstest]
+#[case::directory_only(false)]
+#[case::manifest(true)]
+#[tokio::test]
+async fn test_table_exists_finds_a_readable_version_under_an_unreadable_head(
+    #[case] manifest_enabled: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+    let dataset = open_dataset(&namespace, "t").await;
+    let head = append_unreadable_manifest(&namespace, &dataset).await;
+
+    let exists = |version: i64| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(vec!["t".to_string()]);
+        request.version = Some(version);
+        namespace.table_exists(request)
+    };
+    exists(1).await.unwrap();
+    exists(head).await.unwrap_err();
+}
+
 #[tokio::test]
 async fn test_drop_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -647,6 +723,119 @@ async fn test_list_all_tables() {
     let mut tables = response.tables;
     tables.sort();
     assert_eq!(tables, vec!["alpha", "beta"]);
+}
+
+#[rstest]
+#[case::directory_first(true, false)]
+#[case::manifest_first(true, true)]
+#[case::manifest_only(false, false)]
+#[tokio::test]
+async fn test_list_all_tables_includes_child_namespaces(
+    #[case] dir_listing_enabled: bool,
+    #[case] migration_enabled: bool,
+) {
+    use lance_namespace::models::{DeclareTableRequest, ListTablesRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_enabled(dir_listing_enabled)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    for id in [vec!["n"], vec!["n", "c"]] {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    for id in [vec!["alpha"], vec!["n", "t1"], vec!["n", "c", "t2"]] {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace
+            .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+            .await
+            .unwrap();
+    }
+    let mut declare = DeclareTableRequest::new();
+    declare.id = Some(vec!["n".to_string(), "declared".to_string()]);
+    namespace.declare_table(declare).await.unwrap();
+
+    let list_all = |include_declared: Option<bool>| {
+        let request = ListTablesRequest {
+            include_declared,
+            ..Default::default()
+        };
+        namespace.list_all_tables(request)
+    };
+    assert_eq!(
+        list_all(None).await.unwrap().tables,
+        vec!["alpha", "n$c$t2", "n$declared", "n$t1"]
+    );
+    assert_eq!(
+        list_all(Some(false)).await.unwrap().tables,
+        vec!["alpha", "n$c$t2", "n$t1"]
+    );
+
+    let request = ListTablesRequest {
+        limit: Some(2),
+        page_token: Some("alpha".to_string()),
+        ..Default::default()
+    };
+    let response = namespace.list_all_tables(request).await.unwrap();
+    assert_eq!(response.tables, vec!["n$c$t2", "n$declared"]);
+    assert_eq!(response.page_token.as_deref(), Some("n$declared"));
+}
+
+#[rstest]
+#[case::directory_first(true, false)]
+#[case::manifest_first(true, true)]
+#[case::manifest_only(false, false)]
+#[tokio::test]
+async fn test_list_all_tables_root_name_with_delimiter(
+    #[case] dir_listing_enabled: bool,
+    #[case] migration_enabled: bool,
+) {
+    use lance_namespace::models::ListTablesRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_enabled(dir_listing_enabled)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["a".to_string()]);
+    namespace.create_namespace(request).await.unwrap();
+    // The root table `a$b` and the table `b` in namespace `a` must get different IDs.
+    for id in [vec!["a$b"], vec!["a", "b"]] {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace
+            .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+            .await
+            .unwrap();
+    }
+
+    let mut tables = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = ListTablesRequest {
+            page_token: page_token.clone(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let response = namespace.list_all_tables(request).await.unwrap();
+        assert_eq!(response.tables.len(), 1);
+        tables.extend(response.tables);
+        page_token = response.page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(tables, vec!["a$b", "a%24b"]);
 }
 
 #[tokio::test]
@@ -853,6 +1042,14 @@ async fn test_alter_table_alter_columns_rename() {
     );
 }
 
+#[rstest]
+#[case::known_sizes(0)]
+#[case::unknown_size(1)]
+#[tokio::test]
+async fn test_get_table_stats_uses_manifest_file_sizes(#[case] unknown_sizes: usize) {
+    table_stats::assert_manifest_file_sizes(unknown_sizes).await;
+}
+
 #[tokio::test]
 async fn test_get_table_stats() {
     use lance_namespace::models::{CountTableRowsRequest, GetTableStatsRequest};
@@ -870,10 +1067,14 @@ async fn test_get_table_stats() {
 
     // Stats and row counts read the branch the request names, and a
     // version resolves on that branch.
-    create_branch_with_commits(&namespace, "items", "exp", 1).await;
+    let branch = create_branch_with_commits(&namespace, "items", "exp", 1).await;
     req.branch = Some("exp".to_string());
     let response = namespace.get_table_stats(req).await.unwrap();
     assert_eq!(response.num_rows, 5);
+    assert_eq!(
+        response.total_bytes as u64,
+        branch.manifest().summary().total_files_size
+    );
 
     let versions = list_versions(&namespace, "items", Some("exp")).await;
     let branch_latest = versions.unwrap().iter().map(|v| v.version).max();
@@ -891,6 +1092,65 @@ async fn test_get_table_stats() {
     assert_eq!(namespace.count_table_rows(at_version).await.unwrap(), 5);
     let missing_on_main = count(None, branch_latest);
     assert!(namespace.count_table_rows(missing_on_main).await.is_err());
+}
+
+#[tokio::test]
+async fn test_get_table_stats_excludes_deleted_rows() {
+    use lance_namespace::models::{DeleteFromTableRequest, GetTableStatsRequest};
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "items").await;
+    namespace
+        .delete_from_table(DeleteFromTableRequest {
+            id: Some(vec!["items".to_string()]),
+            predicate: "id = 1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["items".to_string()]);
+    let response = namespace.get_table_stats(req).await.unwrap();
+    assert_eq!(response.num_rows, 2);
+    assert_eq!(response.fragment_stats.num_fragments, 1);
+    assert_eq!(response.fragment_stats.lengths.max, 2);
+    let dataset = open_dataset(&namespace, "items").await;
+    assert_eq!(dataset.count_deleted_rows().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn test_get_table_stats_fails_when_a_fragment_cannot_be_counted() {
+    use lance_namespace::models::GetTableStatsRequest;
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    // Lance 0.7.5 wrote deletion files without their row count, so counting the fragment's
+    // rows reads the deletion file. Removing that file makes the count fail.
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test_data/v0.7.5/with_deletions");
+    let table_path = temp_dir.join("legacy.lance");
+    copy_dir(&source, &table_path);
+    std::fs::remove_dir_all(table_path.join("_deletions")).unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["legacy".to_string()]);
+    let err = namespace.get_table_stats(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to count fragment rows"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

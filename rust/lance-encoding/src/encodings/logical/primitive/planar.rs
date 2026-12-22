@@ -6,11 +6,10 @@
 use std::collections::HashMap;
 
 use super::fullzip_decode::has_padded_fixed_control_words;
-use super::repetition_index::compress_repetition_index;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
-    MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
-    PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
+    MiniblockChunkSize, PageFinalizer, PrimitiveEncodeAttempt, PrimitiveEncodeContext,
+    PrimitivePageData, PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
 };
 use super::*;
 use crate::compression::{CompressionStrategy, PlanarDecompressionStrategy};
@@ -205,14 +204,39 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 num_rows,
             }]));
         }
-        Ok(Some(PrimitiveStructuralEncoder::split_dense_pages(
+        let mut pages = PrimitiveStructuralEncoder::split_dense_pages(
             ctx,
             arrays.to_vec(),
             repdef,
             budget,
             row_number,
             num_rows,
-        )?))
+        )?;
+        // The page had values before the split, but a long run of null or empty lists can
+        // leave some of the new pages without any. Dense structure cannot describe those.
+        if pages.len() > 1 {
+            for page in &mut pages {
+                let PrimitivePageStructure::Dense { repdef, .. } = &page.structure else {
+                    continue;
+                };
+                // Level 0 is a valid leaf. Without definition levels every leaf is valid.
+                let has_values = repdef
+                    .definition_levels
+                    .as_ref()
+                    .is_none_or(|levels| levels.contains(&0));
+                if has_values {
+                    continue;
+                }
+                let start = (page.row_number - row_number) as usize;
+                let rows = normalized.slice_rows(start..start + page.num_rows as usize);
+                let num_values = page.arrays.iter().map(|array| array.len() as u64).sum();
+                page.structure = PrimitivePageStructure::Sparse {
+                    plan: sparse::writer::plan(&rows, num_values)?,
+                    constant: None,
+                };
+            }
+        }
+        Ok(Some(pages))
     }
 
     fn try_encode_page(
@@ -232,7 +256,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                     "Planar sparse page lost its structural plan",
                 ));
             };
-            return Ok(PrimitiveEncodeAttempt::Encoded(sparse::planar::encode(
+            return sparse::planar::encode(
                 ctx,
                 arrays,
                 plan,
@@ -240,7 +264,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 row_number,
                 num_rows,
                 self.compression.clone(),
-            )?));
+            );
         }
         // Nontrivial constant pages were selected before dense page splitting.
         // Only all-valid pages still need constant detection here.
@@ -274,6 +298,12 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             PrimitiveEncodeAttempt::FullZip(request) => {
                 return Ok(PrimitiveEncodeAttempt::FullZip(request));
             }
+            PrimitiveEncodeAttempt::MiniBlock(request) => {
+                return Ok(PrimitiveEncodeAttempt::MiniBlock(request));
+            }
+            PrimitiveEncodeAttempt::FixedSizeList(request) => {
+                return Ok(PrimitiveEncodeAttempt::FixedSizeList(request));
+            }
         };
         let mut dense_ctx = ctx.clone();
         if dense_ctx
@@ -306,7 +336,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             );
             dense_ctx.encoding_metadata = Arc::new(metadata);
         }
-        let mut encoded = match PrimitiveStructuralEncoder::encode_dense_page(
+        match PrimitiveStructuralEncoder::encode_dense_page(
             dense_ctx,
             page,
             self.compression.clone(),
@@ -314,33 +344,22 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             ComplexNullEncoding::CompressedLevels,
             DictionaryEncodingPolicy::Planar,
         )? {
-            DensePageEncoding::Encoded(page) => page,
+            DensePageEncoding::Encoded(page) => Ok(PrimitiveEncodeAttempt::Encoded(
+                PageFinalizer::DensePlanar.finalize(page)?,
+            )),
             DensePageEncoding::FullZip(mut request) => {
-                request.planar = true;
-                return Ok(PrimitiveEncodeAttempt::FullZip(request));
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::FullZip(request))
             }
-        };
-        let PageEncoding::Structural(mut layout) = encoded.description else {
-            return Err(Error::internal(
-                "Dense encoder returned unexpected metadata",
-            ));
-        };
-        if let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) = &mut layout.layout
-            && miniblock.repetition_index_depth != 0
-        {
-            let buffer_index = 2 + usize::from(miniblock.dictionary.is_some());
-            let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
-                Error::internal("Dense mini-block writer omitted its repetition index")
-            })?;
-            if let Some((buffer, codec)) =
-                compress_repetition_index(index, miniblock.repetition_index_depth)?
-            {
-                *index = buffer;
-                miniblock.repetition_index = Some(Box::new(codec));
+            DensePageEncoding::MiniBlock(mut request) => {
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::MiniBlock(request))
+            }
+            DensePageEncoding::FixedSizeList(mut request) => {
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::FixedSizeList(request))
             }
         }
-        encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
-        Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }
 
@@ -423,11 +442,10 @@ pub(super) fn validate_page(
                             levels.bits_repetition as u8,
                             levels.bits_definition as u8,
                         );
-                        let expected = v
-                            .num_items
+                        let expected = u64::from(v.num_items)
                             .checked_mul(parser.bytes_per_word() as u64)
                             .and_then(|controls| {
-                                v.num_visible_items
+                                u64::from(v.num_visible_items)
                                     .checked_mul(u64::from(bits / 8))?
                                     .checked_add(controls)
                             })
@@ -498,9 +516,13 @@ pub(super) fn validate_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::PACKED_STRUCT_META_KEY;
     use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
-    use arrow_array::{FixedSizeListArray, Int32Array, StringArray};
-    use arrow_buffer::NullBuffer;
+    use arrow_array::{
+        FixedSizeListArray, Int32Array, ListArray, StringArray, StructArray, UInt32Array,
+        types::Int32Type,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::Field as ArrowField;
     use std::collections::HashMap;
 
@@ -578,6 +600,106 @@ mod tests {
                 }
             }));
         check_round_trip_encoding_of_data(vec![array], &cases, HashMap::new()).await;
+    }
+
+    /// Splitting a list column into dense pages can leave a page with no values. Only sparse
+    /// structure can describe that page, and the pages with values keep the requested layout.
+    #[rstest::rstest]
+    #[case::int(Arc::new(Int32Array::from(vec![Some(1), Some(2), None])), false)]
+    #[case::utf8(Arc::new(StringArray::from(vec![Some("a"), Some("bc"), None])), false)]
+    #[case::vector(
+        Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some([Some(1), Some(2)]), Some([Some(3), Some(4)]), None],
+            2,
+        )),
+        false
+    )]
+    #[case::nested_list(
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some(vec![Some(1)]), Some(vec![Some(2), Some(3)]), None],
+        )),
+        false
+    )]
+    #[case::nested_struct(nullable_struct(), false)]
+    #[case::packed_struct(nullable_struct(), true)]
+    #[tokio::test]
+    async fn split_page_without_values_is_sparse(
+        #[case] items: ArrayRef,
+        #[case] packed: bool,
+        #[values("empty_lists", "null_lists", "null_items")] gap: &str,
+        #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)] layout: &str,
+    ) {
+        const GAP: usize = 200_000;
+        const NULL_ITEM: u32 = 2;
+
+        // Two lists with values, a gap without any, and one more list with a value.
+        let in_gap = |row: usize| (2..GAP + 2).contains(&row);
+        let has_item =
+            |row: usize| !in_gap(row) || (gap == "null_items" && row.is_multiple_of(100));
+        let rows = GAP + 3;
+        let indices =
+            UInt32Array::from_iter_values((0..rows).filter(|row| has_item(*row)).map(|row| {
+                if in_gap(row) {
+                    NULL_ITEM
+                } else {
+                    row as u32 % 2
+                }
+            }));
+        let items = arrow_select::take::take(&items, &indices, None).unwrap();
+        let mut item_field = ArrowField::new("item", items.data_type().clone(), true);
+        if packed {
+            item_field = item_field.with_metadata(HashMap::from([(
+                PACKED_STRUCT_META_KEY.to_owned(),
+                "true".to_owned(),
+            )]));
+        }
+        let validity =
+            (gap == "null_lists").then(|| NullBuffer::from_iter((0..rows).map(|row| !in_gap(row))));
+        let array = Arc::new(ListArray::new(
+            Arc::new(item_field),
+            OffsetBuffer::from_lengths((0..rows).map(|row| usize::from(has_item(row)))),
+            items,
+            validity,
+        ));
+
+        let last = rows as u64 - 1;
+        let cases = TestCases::default()
+            .with_encoding(TestEncoding::StructuralSparse)
+            .with_page_sizes(vec![64 << 20])
+            .with_ingest_batch_counts([1, 3])
+            .with_range(0..3)
+            .with_range(100_000..100_101)
+            .with_range(last - 1..last + 1)
+            .with_indices(vec![0, 1, 2, 100_000, last - 1, last])
+            .with_batch_size(50_000)
+            .with_verify_column_pages(Arc::new(|columns| {
+                use crate::format::pb23::value_plane::Codec;
+                let layouts = columns
+                    .iter()
+                    .flat_map(|column| column.page_infos.iter())
+                    .map(|page| match &page.encoding {
+                        PageEncoding::Planar(layout) => layout,
+                        _ => panic!("Expected planar page"),
+                    })
+                    .collect::<Vec<_>>();
+                assert!(layouts.iter().any(|layout| layout.sparse().is_some()));
+                assert!(layouts.iter().any(|layout| layout.sparse().is_none()));
+                for layout in layouts {
+                    let values = layout.values.as_ref().unwrap().codec.as_ref().unwrap();
+                    assert_eq!(layout.sparse().is_some(), matches!(values, Codec::None(_)));
+                }
+            }));
+        let metadata =
+            HashMap::from([(STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned())]);
+        check_round_trip_encoding_of_data(vec![array], &cases, metadata).await;
+    }
+
+    fn nullable_struct() -> ArrayRef {
+        Arc::new(StructArray::new(
+            vec![ArrowField::new("value", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 0]))],
+            Some(NullBuffer::from(vec![true, true, false])),
+        ))
     }
 
     #[rstest::rstest]
@@ -1090,9 +1212,9 @@ mod tests {
                 EncodingUtils::constant(Some(vec![4_u8].into())),
                 0,
             ),
-            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64), 64),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(32, 0, 16), None),
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 16)),
                 128,
             ),
         ]);
@@ -1226,7 +1348,7 @@ mod tests {
                                 meaning:
                                     pb23::sparse_validity_set::Meaning::SparseValidityValidPositions
                                         as i32,
-                                positions: Some(EncodingUtils::flat(64, None)),
+                                positions: Some(EncodingUtils::flat(64)),
                                 num_positions: 2,
                             },
                         )),

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod folded_match;
+mod leaf_prepare;
 mod should_maxscore;
 
 use std::cell::RefCell;
@@ -9,28 +11,27 @@ use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_select::RowAddrMask;
-use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
 use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
-    document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer},
     documents::{
-        CachedRowAddressOrder, DocId, DocLengths, DocVisibility, OrderedRowAddressProjection,
-        PartitionDocuments, ResidentAddressProjection, RowAddressProjectionOrderError,
+        AddressKeyedDocuments, CachedRowAddressOrder, DocId, DocLengths, DocVisibility,
+        OrderedRowAddressProjection, PartitionDocuments, ResidentAddressProjection,
+        RowAddressProjectionOrderError,
     },
     index::{DocSet, InvertedPartition},
-    prepare_bm25_query_with_operator,
     query::{
-        FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery, Tokens,
-        try_collect_query_tokens,
+        FtsQuery, FtsSearchParams, FtsStableRowIdFn, FtsStableRowIdResolver, MatchQuery, Operator,
+        PhraseQuery, Tokens, try_collect_query_tokens,
     },
     scorer::MemBM25Scorer,
-    tokenizer::document_tokenizer::TextTokenizer,
+    search_memory::reserve_bytes,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
         SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
@@ -237,6 +238,64 @@ pub fn exclusive_scaled_score_floor(scaled_score_floor: f32, factor: f32) -> Opt
         }
     }
     Some(f32::from_bits(lower_bits))
+}
+
+/// Find the first non-negative `f32` child score whose conservative sum
+/// with `other_upper_f64` reaches `total_floor`. A score equal to the floor
+/// remains competitive. Return `None` if zero already meets the bound or
+/// the inputs are invalid.
+///
+/// Uses `score_sum_upper_bound_factor(num_terms)` so any `f32` summation order
+/// of the `num_terms` non-negative values remains conservatively bounded.
+pub(super) fn residual_competitive_score_floor(
+    total_floor: f32,
+    other_upper_f64: f64,
+    num_terms: usize,
+) -> Option<f32> {
+    if !total_floor.is_finite()
+        || total_floor <= 0.0
+        || !other_upper_f64.is_finite()
+        || other_upper_f64 < 0.0
+        || num_terms < 2
+    {
+        return None;
+    }
+    let factor = score_sum_upper_bound_factor(num_terms);
+    // The outward-rounded upper bound is the least f32 at least as large
+    // as the wide sum. It is below total_floor exactly when the wide sum
+    // is at most the f32 predecessor of total_floor.
+    let upper_limit = f64::from(next_down(total_floor));
+    let strictly_below = |score: f32| (f64::from(score) + other_upper_f64) * factor <= upper_limit;
+    if !strictly_below(0.0) {
+        return None;
+    }
+
+    // Invert the bound for an estimate, then verify both adjacent values.
+    let estimate = (((upper_limit / factor) - other_upper_f64) as f32).clamp(0.0, total_floor);
+    if strictly_below(estimate) {
+        let successor = next_up(estimate);
+        if !strictly_below(successor) {
+            return Some(successor);
+        }
+    } else if strictly_below(next_down(estimate)) {
+        return Some(estimate);
+    }
+
+    // Binary search over non-negative finite `f32` bit patterns for the
+    // greatest `limit` whose conservative sum with `other_upper_f64` stays
+    // strictly below `total_floor`. Every score `< next_up(limit)` is `<= limit`
+    // and therefore cannot compete for `total_floor`.
+    let mut lower_bits = 0_u32;
+    let mut upper_bits = total_floor.to_bits();
+    while lower_bits < upper_bits {
+        let midpoint = lower_bits + (upper_bits - lower_bits).div_ceil(2);
+        if strictly_below(f32::from_bits(midpoint)) {
+            lower_bits = midpoint;
+        } else {
+            upper_bits = midpoint - 1;
+        }
+    }
+    Some(next_up(f32::from_bits(lower_bits)))
 }
 
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
@@ -703,7 +762,11 @@ impl CompoundScorerPlan {
                             "compound FTS scorer references missing leaf index {index}"
                         ))
                     })?;
-                Ok(Box::new(ScaleScorer::try_new(leaf, *boost)?))
+                if boost.to_bits() == 1.0_f32.to_bits() {
+                    Ok(leaf)
+                } else {
+                    Ok(Box::new(ScaleScorer::try_new(leaf, *boost)?))
+                }
             }
             Self::Boost {
                 positive,
@@ -2143,6 +2206,14 @@ impl<K: Copy + Ord> TopKCollector<K> {
         scorer: &mut dyn ComposableScorer,
         mut map_document: impl FnMut(u64) -> Result<K>,
     ) -> Result<CollectionStatus> {
+        self.collect_filter_map(scorer, |document| map_document(document).map(Some))
+    }
+
+    pub(super) fn collect_filter_map(
+        &mut self,
+        scorer: &mut dyn ComposableScorer,
+        mut map_document: impl FnMut(u64) -> Result<Option<K>>,
+    ) -> Result<CollectionStatus> {
         if self.limit == 0 {
             return Ok(CollectionStatus::Complete);
         }
@@ -2215,12 +2286,11 @@ impl<K: Copy + Ord> TopKCollector<K> {
                             "compound FTS scorer did not expose its current document key",
                         )
                     })?;
-                    let status = self.insert(ScoredRow {
-                        row_id: map_document(document_key)?,
-                        score,
-                    });
-                    if status == CollectionStatus::ScoreFloorOverflow {
-                        return Ok(status);
+                    if let Some(row_id) = map_document(document_key)? {
+                        let status = self.insert(ScoredRow { row_id, score });
+                        if status == CollectionStatus::ScoreFloorOverflow {
+                            return Ok(status);
+                        }
                     }
                 }
             }
@@ -2262,6 +2332,34 @@ pub fn materialized_compound_top_k(
     leaves: Vec<Vec<(u64, f32)>>,
     limit: usize,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    let rows = collect_materialized_compound(query, leaves, limit, Ok)?;
+    Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
+}
+
+/// Evaluate materialized leaves, using the caller's key to break score ties.
+/// The leaf keys still identify documents and are returned with the scores.
+#[doc(hidden)]
+pub fn materialized_compound_top_k_with_tiebreak(
+    query: &FtsQuery,
+    leaves: Vec<Vec<(u64, f32)>>,
+    limit: usize,
+    mut tiebreak: impl FnMut(u64) -> Result<u64>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    let rows = collect_materialized_compound(query, leaves, limit, |document| {
+        Ok((tiebreak(document)?, document))
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.row_id.1, row.score))
+        .unzip())
+}
+
+fn collect_materialized_compound<K: Copy + Ord>(
+    query: &FtsQuery,
+    leaves: Vec<Vec<(u64, f32)>>,
+    limit: usize,
+    rank_key: impl FnMut(u64) -> Result<K>,
+) -> Result<Vec<ScoredRow<K>>> {
     let mut leaf_count = 0;
     let plan = CompoundScorerPlan::from_query(query, &mut leaf_count)?;
     if leaf_count != leaves.len() {
@@ -2281,8 +2379,9 @@ pub fn materialized_compound_top_k(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut scorer = plan.build(&mut scorers)?;
-    let rows = TopKCollector::new(limit).collect(scorer.as_mut())?;
-    Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
+    let mut collector = TopKCollector::new(limit);
+    collector.collect_mapped(scorer.as_mut(), rank_key)?;
+    Ok(collector.into_rows())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2708,6 +2807,20 @@ impl ComposableScorer for DisjunctionScorer<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConjunctionShallowWindow {
+    start: u64,
+    up_to: u64,
+    bounds: ScoreBounds,
+    /// Block upper bound of the cheapest lead child in `[start, up_to]`.
+    lead_upper: f32,
+    /// Conservative sum of non-lead children's block upper bounds in `[start, up_to]`,
+    /// used to prune the cheapest lead child before aligning more frequent clauses.
+    rest_upper: f64,
+    cached_lead_floor_at: f32,
+    lead_block_floor: Option<f32>,
+}
+
 /// Intersection scorer that requires and scores every Boolean MUST child.
 pub(super) struct RequiredConjunctionScorer<'a> {
     children: Vec<BoxScorer<'a>>,
@@ -2718,35 +2831,16 @@ pub(super) struct RequiredConjunctionScorer<'a> {
     /// Child indices sorted by two-phase confirmation cost. Children without a
     /// cost hint remain in query order after costed confirmations.
     confirmation_order: Option<Vec<usize>>,
+    /// Precomputed guarded sibling upper-bound sums for each child, present when
+    /// every child exposes a finite non-negative global upper bound and residual
+    /// floor propagation across >= 2 children is sound.
+    sibling_global_uppers: Option<Vec<f64>>,
+    last_min_competitive_score: f32,
+    shallow_window: Option<ConjunctionShallowWindow>,
+    reported_shallow: Option<ConjunctionShallowWindow>,
     current: Option<u64>,
     confirmed_doc: Option<u64>,
     confirmed: bool,
-}
-
-fn align_conjunction_children(
-    children: &mut [BoxScorer<'_>],
-    mut target: u64,
-    child_index: impl Fn(usize) -> usize,
-) -> Result<Option<u64>> {
-    loop {
-        for position in 0..children.len() {
-            let child = &mut children[child_index(position)];
-            if child.doc().is_none_or(|doc| doc < target) {
-                let Some(doc) = child.advance(target)? else {
-                    return Ok(None);
-                };
-                target = target.max(doc);
-            }
-        }
-        let min_doc = children.iter().filter_map(|child| child.doc()).min();
-        let max_doc = children.iter().filter_map(|child| child.doc()).max();
-        if min_doc == max_doc {
-            return Ok(min_doc);
-        }
-        target = max_doc.ok_or_else(|| {
-            Error::internal("FTS conjunction lost a child while aligning scorers")
-        })?;
-    }
 }
 
 fn compare_confirmation_cost(
@@ -2811,27 +2905,267 @@ impl<'a> RequiredConjunctionScorer<'a> {
             });
             Some(order)
         };
+        let sibling_global_uppers =
+            if children.len() >= 2 && children.iter().all(|child| child.scores_non_negative()) {
+                children
+                    .iter()
+                    .map(|child| {
+                        child
+                            .global_score_upper_bound()
+                            .filter(|upper| upper.is_finite() && *upper >= 0.0)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|uppers| {
+                        let num_children = uppers.len();
+                        // Guard against f64 rounding drift when summing multiple sibling bounds.
+                        let sum_guard = if num_children == 2 {
+                            1.0
+                        } else {
+                            1.0 + (num_children as f64) * f64::EPSILON
+                        };
+                        let mut prefix = vec![0.0_f64; num_children];
+                        for i in 1..num_children {
+                            prefix[i] = prefix[i - 1] + f64::from(uppers[i - 1]);
+                        }
+                        let mut sibling_uppers = vec![0.0_f64; num_children];
+                        let mut suffix = 0.0_f64;
+                        for i in (0..num_children).rev() {
+                            sibling_uppers[i] = (prefix[i] + suffix) * sum_guard;
+                            suffix += f64::from(uppers[i]);
+                        }
+                        sibling_uppers
+                    })
+            } else {
+                None
+            };
         Ok(Self {
             children,
             approximation_order,
             confirmation_order,
+            sibling_global_uppers,
+            last_min_competitive_score: f32::NEG_INFINITY,
+            shallow_window: None,
+            reported_shallow: None,
             current: None,
             confirmed_doc: None,
             confirmed: false,
         })
     }
 
-    fn align(&mut self, target: u64) -> Result<Option<u64>> {
-        self.current = if let Some(order) = &self.approximation_order {
-            align_conjunction_children(&mut self.children, target, |position| order[position])?
-        } else {
-            align_conjunction_children(&mut self.children, target, |position| position)?
-        };
-        if self.current.is_some() {
-            self.confirmed_doc = None;
-            self.confirmed = false;
+    #[inline]
+    fn approx_child_index(&self, position: usize) -> usize {
+        match &self.approximation_order {
+            Some(order) => order[position],
+            None => position,
         }
-        Ok(self.current)
+    }
+
+    fn exhaust(&mut self) -> Option<u64> {
+        self.current = None;
+        self.confirmed_doc = None;
+        self.confirmed = false;
+        self.shallow_window = None;
+        self.reported_shallow = None;
+        None
+    }
+
+    fn probe_shallow_window(
+        &mut self,
+        target: u64,
+        min_score: f32,
+    ) -> Result<Option<ConjunctionShallowWindow>> {
+        let mut up_to = u64::MAX;
+        for child in &mut self.children {
+            let Some(doc) = child.doc() else {
+                return Ok(None);
+            };
+            debug_assert!(doc <= target);
+            let child_up_to = child.advance_shallow(target)?;
+            if child_up_to < target {
+                return Ok(None);
+            }
+            up_to = up_to.min(child_up_to);
+        }
+        let lead_idx = self.approx_child_index(0);
+        let num_children = self.children.len();
+        let mut bounds = ScoreBounds::ZERO;
+        let mut lead_upper = 0.0_f32;
+        let mut rest_upper = 0.0_f64;
+        for (index, child) in self.children.iter_mut().enumerate() {
+            let child_bounds = child.score_bounds(up_to)?;
+            if !child_bounds.upper.is_finite() {
+                return Ok(None);
+            }
+            let clamped_upper = child_bounds.upper.max(0.0);
+            if index == lead_idx {
+                lead_upper = clamped_upper;
+            } else {
+                rest_upper += f64::from(clamped_upper);
+            }
+            bounds = bounds.add(child_bounds);
+        }
+        if num_children > 2 {
+            rest_upper *= 1.0 + (num_children as f64) * f64::EPSILON;
+        }
+        // Only pay per-doc frequency decoding for lead/doc-local pruning when
+        // the required residual reaches at least half of the lead's block max;
+        // loose floors (e.g. from ReqOpt residual subtraction) reject too few
+        // postings to amortize eager frequency decoding.
+        let lead_block_floor =
+            residual_competitive_score_floor(min_score, rest_upper, num_children)
+                .filter(|&floor| floor >= lead_upper * 0.5);
+        Ok(bounds
+            .upper
+            .is_finite()
+            .then_some(ConjunctionShallowWindow {
+                start: target,
+                up_to,
+                bounds,
+                lead_upper,
+                rest_upper,
+                cached_lead_floor_at: min_score,
+                lead_block_floor,
+            }))
+    }
+
+    fn align(&mut self, mut target: u64) -> Result<Option<u64>> {
+        self.reported_shallow = None;
+        let min_score = self.last_min_competitive_score;
+        let can_prune = min_score.is_finite()
+            && min_score > 0.0
+            && self.children.len() >= 2
+            && self.scores_non_negative();
+
+        loop {
+            if can_prune
+                && let Some(window) = self.shallow_window
+                && target >= window.start
+                && target <= window.up_to
+                && window.bounds.upper < min_score
+            {
+                self.shallow_window = None;
+                if window.up_to == u64::MAX {
+                    return Ok(self.exhaust());
+                }
+                target = window.up_to + 1;
+            }
+
+            let lead_idx = self.approx_child_index(0);
+            let lead_doc = if self.children[lead_idx].doc().is_none_or(|doc| doc < target) {
+                match self.children[lead_idx].advance(target)? {
+                    Some(doc) => doc,
+                    None => return Ok(self.exhaust()),
+                }
+            } else {
+                self.children[lead_idx]
+                    .doc()
+                    .expect("checked lead child doc is present")
+            };
+            target = target.max(lead_doc);
+
+            let mut tight_window = false;
+            if can_prune {
+                let mut all_positioned = true;
+                let mut max_doc = target;
+                for child in &self.children {
+                    match child.doc() {
+                        Some(doc) => max_doc = max_doc.max(doc),
+                        None => {
+                            all_positioned = false;
+                            break;
+                        }
+                    }
+                }
+                if all_positioned {
+                    target = max_doc;
+                    let window = match self.shallow_window {
+                        Some(mut window) if target >= window.start && target <= window.up_to => {
+                            if min_score != window.cached_lead_floor_at {
+                                window.lead_block_floor = residual_competitive_score_floor(
+                                    min_score,
+                                    window.rest_upper,
+                                    self.children.len(),
+                                )
+                                .filter(|&floor| floor >= window.lead_upper * 0.5);
+                                window.cached_lead_floor_at = min_score;
+                                self.shallow_window = Some(window);
+                            }
+                            Some(window)
+                        }
+                        _ => {
+                            let probed = self.probe_shallow_window(target, min_score)?;
+                            self.shallow_window = probed;
+                            probed
+                        }
+                    };
+                    if let Some(window) = window {
+                        if window.bounds.upper < min_score {
+                            self.shallow_window = None;
+                            if window.up_to == u64::MAX {
+                                return Ok(self.exhaust());
+                            }
+                            target = window.up_to + 1;
+                            continue;
+                        }
+                        if target > lead_doc {
+                            continue;
+                        }
+                        if let Some(lead_floor) = window.lead_block_floor {
+                            tight_window = true;
+                            if self.children[lead_idx]
+                                .current_score_upper_bound()?
+                                .is_some_and(|upper| upper.is_finite() && upper < lead_floor)
+                            {
+                                if target == u64::MAX {
+                                    return Ok(self.exhaust());
+                                }
+                                target += 1;
+                                continue;
+                            }
+                        }
+                    } else if target > lead_doc {
+                        continue;
+                    }
+                }
+            }
+
+            let mut aligned = true;
+            for position in 1..self.children.len() {
+                let idx = self.approx_child_index(position);
+                let child = &mut self.children[idx];
+                let doc = if child.doc().is_none_or(|doc| doc < target) {
+                    match child.advance(target)? {
+                        Some(doc) => doc,
+                        None => return Ok(self.exhaust()),
+                    }
+                } else {
+                    child.doc().expect("checked child doc is present")
+                };
+                if doc > target {
+                    target = doc;
+                    aligned = false;
+                    break;
+                }
+            }
+
+            if aligned {
+                self.current = Some(target);
+                self.confirmed_doc = None;
+                self.confirmed = false;
+                if tight_window
+                    && self
+                        .current_score_upper_bound()?
+                        .is_some_and(|upper| upper < min_score)
+                {
+                    if target == u64::MAX {
+                        return Ok(self.exhaust());
+                    }
+                    target += 1;
+                    continue;
+                }
+                return Ok(Some(target));
+            }
+        }
     }
 
     fn ensure_confirmed(&mut self) -> Result<bool> {
@@ -2898,6 +3232,17 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
     }
 
     fn advance_shallow(&mut self, target: u64) -> Result<u64> {
+        if let Some(window) = self.shallow_window
+            && target >= window.start
+            && target <= window.up_to
+        {
+            self.reported_shallow = Some(ConjunctionShallowWindow {
+                start: target,
+                ..window
+            });
+            return Ok(window.up_to);
+        }
+        self.reported_shallow = None;
         let mut up_to = u64::MAX;
         for child in &mut self.children {
             let child_target = child.doc().map_or(target, |doc| target.max(doc));
@@ -2907,6 +3252,15 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
     }
 
     fn score_bounds(&mut self, up_to: u64) -> Result<ScoreBounds> {
+        if let Some(reported) = self.reported_shallow {
+            if up_to < reported.start || up_to > reported.up_to {
+                return Err(Error::internal(format!(
+                    "FTS conjunction score bound up_to={up_to} is outside shallow range [{}, {}]",
+                    reported.start, reported.up_to
+                )));
+            }
+            return Ok(reported.bounds);
+        }
         let mut bounds = ScoreBounds::ZERO;
         for child in &mut self.children {
             bounds = bounds.add(child.score_bounds(up_to)?);
@@ -2926,10 +3280,24 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
                 "minimum competitive FTS score cannot be NaN",
             ));
         }
-        // Propagating the full conjunction floor to one child is unsafe because
-        // individually sub-threshold MUST scores may sum to a competitive hit.
         if self.children.len() == 1 {
             self.children[0].set_min_competitive_score(min_score)?;
+            return Ok(());
+        }
+        if min_score <= self.last_min_competitive_score {
+            return Ok(());
+        }
+        self.last_min_competitive_score = min_score;
+        let Some(sibling_uppers) = &self.sibling_global_uppers else {
+            return Ok(());
+        };
+        let num_children = sibling_uppers.len();
+        for (child, &other_upper) in self.children.iter_mut().zip(sibling_uppers) {
+            if let Some(child_floor) =
+                residual_competitive_score_floor(min_score, other_upper, num_children)
+            {
+                child.set_min_competitive_score(child_floor)?;
+            }
         }
         Ok(())
     }
@@ -3122,6 +3490,7 @@ impl ComposableScorer for BoostScorer<'_> {
 /// cannot reach the floor on its own.
 #[derive(Clone, Copy)]
 struct ReqOptBounds {
+    start: u64,
     up_to: u64,
     required: ScoreBounds,
     combined: ScoreBounds,
@@ -3130,6 +3499,7 @@ struct ReqOptBounds {
 struct ReqOptScorer<'a> {
     required: BoxScorer<'a>,
     optional: BoxScorer<'a>,
+    optional_global_upper: Option<f32>,
     current: Option<u64>,
     exhausted: bool,
     optional_initialized: bool,
@@ -3139,6 +3509,7 @@ struct ReqOptScorer<'a> {
     confirmed_doc: Option<u64>,
     confirmed: bool,
     min_competitive_score: f32,
+    shallow_target: Option<u64>,
     shallow_bounds: Option<ReqOptBounds>,
 }
 
@@ -3146,9 +3517,13 @@ impl<'a> ReqOptScorer<'a> {
     fn new(required: BoxScorer<'a>, optional: BoxScorer<'a>) -> Self {
         debug_assert!(required.scores_non_negative());
         debug_assert!(optional.scores_non_negative());
+        let optional_global_upper = optional
+            .global_score_upper_bound()
+            .filter(|upper| upper.is_finite() && *upper >= 0.0);
         Self {
             required,
             optional,
+            optional_global_upper,
             current: None,
             exhausted: false,
             optional_initialized: false,
@@ -3158,6 +3533,7 @@ impl<'a> ReqOptScorer<'a> {
             confirmed_doc: None,
             confirmed: false,
             min_competitive_score: f32::NEG_INFINITY,
+            shallow_target: None,
             shallow_bounds: None,
         }
     }
@@ -3214,11 +3590,13 @@ impl<'a> ReqOptScorer<'a> {
 
     fn bounds(&mut self, up_to: u64) -> Result<ReqOptBounds> {
         if let Some(bounds) = self.shallow_bounds
-            && bounds.up_to == up_to
+            && up_to >= self.shallow_target.unwrap_or(bounds.start)
+            && up_to <= bounds.up_to
         {
             return Ok(bounds);
         }
 
+        let start = self.shallow_target.unwrap_or(0);
         let required = self.required.score_bounds(up_to)?;
         let optional = if self.optional.doc().is_some_and(|doc| doc <= up_to) {
             let bounds = self.optional.score_bounds(up_to)?;
@@ -3232,6 +3610,7 @@ impl<'a> ReqOptScorer<'a> {
         };
         let combined = required.add(optional);
         let bounds = ReqOptBounds {
+            start,
             up_to,
             required,
             combined,
@@ -3246,7 +3625,9 @@ impl<'a> ReqOptScorer<'a> {
         }
 
         'search: loop {
-            let bounds = self.shallow_bounds.filter(|bounds| target <= bounds.up_to);
+            let bounds = self
+                .shallow_bounds
+                .filter(|bounds| target >= bounds.start && target <= bounds.up_to);
 
             if self.min_competitive_score.is_finite()
                 && self.min_competitive_score > 0.0
@@ -3381,11 +3762,14 @@ impl ComposableScorer for ReqOptScorer<'_> {
     fn advance_shallow(&mut self, target: u64) -> Result<u64> {
         let target = self.current.map_or(target, |current| target.max(current));
         if let Some(bounds) = self.shallow_bounds
+            && target >= bounds.start
             && target <= bounds.up_to
         {
+            self.shallow_target = Some(target);
             return Ok(bounds.up_to);
         }
         self.shallow_bounds = None;
+        self.shallow_target = Some(target);
         let mut up_to = self.required.advance_shallow(target)?;
         match self.ensure_optional_at_or_after(target)? {
             Some(optional_doc) if optional_doc <= target => {
@@ -3426,6 +3810,12 @@ impl ComposableScorer for ReqOptScorer<'_> {
         }
         if min_score > self.min_competitive_score {
             self.min_competitive_score = min_score;
+            if let Some(opt_upper) = self.optional_global_upper
+                && let Some(req_floor) =
+                    residual_competitive_score_floor(min_score, f64::from(opt_upper), 2)
+            {
+                self.required.set_min_competitive_score(req_floor)?;
+            }
         }
         Ok(())
     }
@@ -3507,7 +3897,7 @@ impl<'a> BooleanScorer<'a> {
     pub(super) fn try_new(
         should: Vec<BoxScorer<'a>>,
         must: Vec<BoxScorer<'a>>,
-        must_not: Vec<BoxScorer<'a>>,
+        mut must_not: Vec<BoxScorer<'a>>,
     ) -> Result<Self> {
         let (driver, optional) = if must.is_empty() {
             if should.is_empty() {
@@ -3548,13 +3938,13 @@ impl<'a> BooleanScorer<'a> {
             };
             (driver, optional)
         };
-        let prohibited = if must_not.is_empty() {
-            None
-        } else {
-            Some(
+        let prohibited = match must_not.len() {
+            0 => None,
+            1 => must_not.pop(),
+            _ => Some(
                 Box::new(DisjunctionScorer::try_new(must_not, DisjunctionScore::Max)?)
                     as BoxScorer<'a>,
-            )
+            ),
         };
         let scores_non_negative = driver.scores_non_negative()
             && optional
@@ -3828,7 +4218,8 @@ impl LeafQuery {
                 .with_phrase_slop(None)
                 .with_fuzziness(query.fuzziness)
                 .with_max_expansions(query.max_expansions)
-                .with_prefix_length(query.prefix_length),
+                .with_prefix_length(query.prefix_length)
+                .with_last_as_prefix(query.last_as_prefix),
             Self::Phrase(query) => params
                 .clone()
                 .with_limit(None)
@@ -3956,63 +4347,14 @@ pub async fn prepare_fts_global_statistics(
         ));
     }
 
-    let mut combined: Option<MemBM25Scorer> = None;
-    let mut query_leaves = Vec::with_capacity(leaf_queries.len());
-    for leaf in leaf_queries {
-        let effective_params = leaf.effective_params(params);
-        let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
-        let prepared = prepare_bm25_query_with_operator(
-            indices,
-            tokens,
-            &effective_params,
-            leaf.operator(),
-            metrics,
-            None,
-        )
-        .await?;
-        let leaf_scorer = prepared.scorer().as_ref().clone();
-        match &mut combined {
-            None => combined = Some(leaf_scorer),
-            Some(combined) => {
-                if combined.total_tokens != leaf_scorer.total_tokens
-                    || combined.num_docs != leaf_scorer.num_docs
-                {
-                    return Err(Error::internal(
-                        "FTS query leaves produced inconsistent corpus statistics",
-                    ));
-                }
-                for (term, document_frequency) in leaf_scorer.token_docs {
-                    match combined.token_docs.entry(term) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(document_frequency);
-                        }
-                        std::collections::hash_map::Entry::Occupied(entry)
-                            if *entry.get() != document_frequency =>
-                        {
-                            return Err(Error::internal(format!(
-                                "FTS term '{}' produced inconsistent document frequencies {} and {}",
-                                entry.key(),
-                                entry.get(),
-                                document_frequency
-                            )));
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
-                    }
-                }
-            }
-        }
-        query_leaves.push(match leaf {
-            LeafQuery::Match(_) => PreparedFtsQueryLeaf::Match(prepared),
-            LeafQuery::Phrase(_) => PreparedFtsQueryLeaf::Phrase(prepared),
-        });
-    }
-
-    let scorer =
-        combined.ok_or_else(|| Error::internal("FTS global scorer was not initialized"))?;
-    Ok(PreparedFtsGlobalStatistics {
-        scorer: Arc::new(scorer),
-        query_leaves,
-    })
+    leaf_prepare::prepare_fts_global_statistics_leaves(
+        indices,
+        first_index,
+        leaf_queries,
+        params,
+        metrics,
+    )
+    .await
 }
 
 struct PreparedLeaf {
@@ -4026,19 +4368,9 @@ pub(super) fn tokenize_leaf(
     leaf: &LeafQuery,
     params: &FtsSearchParams,
 ) -> Result<Tokens> {
-    // Keep the legacy explicit-fuzzy rewrite independent of index analysis.
-    // AUTO fuzziness still expands later, but its source terms must first use
-    // the same normalization and filtering as the indexed vocabulary.
-    let is_explicit_fuzzy_match = matches!(leaf, LeafQuery::Match(_))
-        && matches!(params.fuzziness, Some(distance) if distance > 0);
-    let mut tokenizer = if is_explicit_fuzzy_match {
-        let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
-        match index.tokenizer().doc_type() {
-            DocType::Text => Box::new(TextTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
-            DocType::Json => Box::new(JsonTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
-        }
-    } else {
-        index.tokenizer()
+    let mut tokenizer = match leaf {
+        LeafQuery::Match(_) => index.tokenizer_for_match_query(params.fuzziness),
+        LeafQuery::Phrase(_) => index.tokenizer(),
     };
     try_collect_query_tokens(leaf.terms(), &mut tokenizer)
 }
@@ -4074,32 +4406,16 @@ async fn prepare_compound_query(
             leaf_queries.len()
         )));
     }
-    let mut leaves = Vec::with_capacity(leaf_queries.len());
-    for (leaf_idx, leaf) in leaf_queries.into_iter().enumerate() {
-        let effective_params = leaf.effective_params(params);
-        let prepared = match prepared_leaves {
-            Some(prepared_leaves) => prepared_leaves[leaf_idx].clone(),
-            None => {
-                let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
-                Arc::new(
-                    prepare_bm25_query_with_operator(
-                        indices,
-                        tokens,
-                        &effective_params,
-                        leaf.operator(),
-                        Some(metrics),
-                        base_scorer.clone(),
-                    )
-                    .await?,
-                )
-            }
-        };
-        leaves.push(PreparedLeaf {
-            query: prepared,
-            params: Arc::new(effective_params),
-            operator: leaf.operator(),
-        });
-    }
+    let leaves = leaf_prepare::prepare_compound_leaves(
+        indices,
+        first_index,
+        leaf_queries,
+        params,
+        metrics,
+        base_scorer,
+        prepared_leaves,
+    )
+    .await?;
     Ok((plan, leaves))
 }
 
@@ -4120,12 +4436,18 @@ enum LoadedDocuments {
     },
 }
 
+pub(super) struct StableCompoundSearch {
+    pub(super) resolver: FtsStableRowIdResolver,
+    pub(super) pool: Arc<dyn MemoryPool>,
+}
+
 struct LoadedPartition {
     segment_ordinal: usize,
     partition_ordinal: usize,
     partition: Arc<InvertedPartition>,
     documents: LoadedDocuments,
     leaves: Vec<LoadedLeaf>,
+    stable_row_id: Option<FtsStableRowIdFn>,
 }
 
 async fn load_compound_partition(
@@ -4135,10 +4457,10 @@ async fn load_compound_partition(
     leaves: &[PreparedLeaf],
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
+    stable_order: Option<&StableCompoundSearch>,
 ) -> Result<Option<LoadedPartition>> {
-    // Resolve visibility BEFORE issuing posting reads so partitions filtered
     let io_stats = metrics.io_stats().map(|s| s.recorder());
-    // out by a selective prefilter skip 100% of posting and length I/O.
+    // Resolve visibility first so a selective prefilter can skip posting and length I/O.
     let modern_prep = if partition.docs.legacy().is_none() {
         let documents = partition.docs.modern().cloned().ok_or_else(|| {
             Error::internal("FTS partition contains neither legacy nor modern documents")
@@ -4148,18 +4470,56 @@ async fn load_compound_partition(
                 <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                     .saturating_mul(documents.len() as u128)
         });
-        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
-            Some(visibility) => visibility,
-            None => {
-                documents
-                    .visibility_with_io_stats(mask.clone(), materialize_selected, io_stats.clone())
-                    .await?
-            }
+        if mask.max_len() == Some(0) {
+            return Ok(None);
+        }
+        let (visibility, projection) = if let Some(stable) = stable_order {
+            // Reserve before resolving visibility, which can load the column.
+            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
+                documents.reverse_lookup_build_bytes()
+            } else {
+                0
+            };
+            let lookup_reservation = if lookup_bytes > 0 {
+                let reservation =
+                    MemoryConsumer::new("FtsStableRowIdReverseLookup").register(&stable.pool);
+                reserve_bytes(Some(&reservation), lookup_bytes)?;
+                Some(Arc::new(reservation))
+            } else {
+                None
+            };
+            let (projection, _) = documents
+                .address_projection_for_search(Some(&stable.pool), io_stats.clone())
+                .await?;
+            let visibility = documents
+                .visibility_with_projection(
+                    projection.clone(),
+                    mask.clone(),
+                    materialize_selected,
+                    lookup_reservation,
+                )
+                .await?;
+            (visibility, Some(projection))
+        } else {
+            let visibility =
+                match documents.immediate_visibility(mask.clone(), materialize_selected) {
+                    Some(visibility) => visibility,
+                    None => {
+                        documents
+                            .visibility_with_io_stats(
+                                mask.clone(),
+                                materialize_selected,
+                                io_stats.clone(),
+                            )
+                            .await?
+                    }
+                };
+            (visibility, None)
         };
         if visibility.is_empty() {
             return Ok(None);
         }
-        Some((documents, visibility))
+        Some((documents, visibility, projection))
     } else {
         None
     };
@@ -4202,15 +4562,15 @@ async fn load_compound_partition(
         }
     });
 
-    let (leaves, documents) = if let Some((documents, visibility)) = modern_prep {
+    let (leaves, documents) = if let Some((documents, visibility, projection)) = modern_prep {
         let (leaves, lengths) =
             tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
                 match documents.cached_lengths() {
                     Some(lengths) => Ok(lengths),
-                    None => documents.lengths_with_io_stats(io_stats).await,
+                    None => documents.lengths_with_io_stats(io_stats.clone()).await,
                 }
             })?;
-        let projection = documents.resident_address_projection();
+        let projection = projection.or_else(|| documents.resident_address_projection());
         (
             leaves,
             LoadedDocuments::Modern {
@@ -4230,12 +4590,45 @@ async fn load_compound_partition(
         (leaves, LoadedDocuments::Legacy(docs))
     };
 
+    let stable_row_id = if let Some(stable) = stable_order {
+        if leaves.iter().all(|leaf| leaf.postings.is_empty()) {
+            return Ok(None);
+        }
+        let fragments = if stable.resolver.needs_fragment_scope() {
+            match &documents {
+                LoadedDocuments::Modern {
+                    projection: Some(projection),
+                    visibility,
+                    ..
+                } => projection.candidate_fragment_scope(visibility).await?,
+                LoadedDocuments::Legacy(docs) => {
+                    let mut fragments = roaring::RoaringBitmap::new();
+                    AddressKeyedDocuments::from_docset(docs.clone())
+                        .extend_candidate_fragments(mask.as_ref(), &mut fragments);
+                    fragments
+                }
+                LoadedDocuments::Modern {
+                    projection: None, ..
+                } => {
+                    return Err(Error::internal(
+                        "compound FTS lacks an address projection for stable row ordering",
+                    ));
+                }
+            }
+        } else {
+            roaring::RoaringBitmap::new()
+        };
+        Some(stable.resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
     Ok(Some(LoadedPartition {
         segment_ordinal,
         partition_ordinal,
         partition,
         documents,
         leaves,
+        stable_row_id,
     }))
 }
 
@@ -4257,7 +4650,7 @@ fn collect_partition_with_documents<D, K>(
     plan: &CompoundScorerPlan,
     metrics: &dyn MetricsCollector,
     collector: &mut TopKCollector<K>,
-    mut map_document: impl FnMut(u64) -> Result<K>,
+    map_document: impl FnMut(u64) -> Result<Option<K>>,
 ) -> Result<CollectionStatus>
 where
     D: WandDocuments + Sync,
@@ -4287,11 +4680,12 @@ where
             "compound FTS scorer did not consume every prepared leaf",
         ));
     }
-    collector.collect_mapped(scorer.as_mut(), &mut map_document)
+    collector.collect_filter_map(scorer.as_mut(), map_document)
 }
 
 enum SinglePartitionOutcome {
     Direct(Vec<ScoredRow<u64>>),
+    Stable(Vec<ScoredRow<(u64, u64)>>),
     Deferred(DeferredCompoundRows),
     Overflow(OverflowedCompoundPartition),
 }
@@ -4310,6 +4704,7 @@ fn collect_single_partition(
         partition: source,
         documents,
         leaves,
+        stable_row_id: _,
     } = partition;
     match documents {
         LoadedDocuments::Legacy(docs) => {
@@ -4322,7 +4717,7 @@ fn collect_single_partition(
                 plan,
                 metrics,
                 &mut local_collector,
-                Ok,
+                |key| Ok(Some(key)),
             )?;
             debug_assert_eq!(status, CollectionStatus::Complete);
             Ok(SinglePartitionOutcome::Direct(
@@ -4357,7 +4752,7 @@ fn collect_single_partition(
                                 doc_id.get()
                             ))
                         })?;
-                        Ok(row_id)
+                        Ok(Some(row_id))
                     },
                 )?;
                 debug_assert_eq!(status, CollectionStatus::Complete);
@@ -4375,11 +4770,12 @@ fn collect_single_partition(
                     metrics,
                     &mut local_collector,
                     |doc_id| {
-                        Ok(DocId::new(u32::try_from(doc_id).map_err(|_| {
+                        let doc_id = u32::try_from(doc_id).map_err(|_| {
                             Error::index(format!(
                                 "FTS DocId {doc_id} exceeds the modern u32 domain"
                             ))
-                        })?))
+                        })?;
+                        Ok(Some(DocId::new(doc_id)))
                     },
                 )?;
                 match status {
@@ -4401,6 +4797,59 @@ fn collect_single_partition(
             }
         }
     }
+}
+
+fn collect_stable_partition(
+    partition: LoadedPartition,
+    plan: &CompoundScorerPlan,
+    mask: &RowAddrMask,
+    metrics: &dyn MetricsCollector,
+    limit: usize,
+    competitive_score: Arc<CompetitiveScore>,
+) -> Result<SinglePartitionOutcome> {
+    let stable_row_id = partition
+        .stable_row_id
+        .ok_or_else(|| Error::internal("compound FTS is missing its scoped stable row lookup"))?;
+    let mut collector = TopKCollector::with_competitive_score(limit, competitive_score);
+    let rank = |stored| Ok(stable_row_id(stored)?.map(|id| (id, stored)));
+    let status = match partition.documents {
+        LoadedDocuments::Legacy(docs) => collect_partition_with_documents(
+            &LegacyWandDocuments::new(docs.as_ref(), mask),
+            partition.leaves,
+            plan,
+            metrics,
+            &mut collector,
+            rank,
+        )?,
+        LoadedDocuments::Modern {
+            lengths,
+            visibility,
+            projection,
+            ..
+        } => {
+            let projection = projection.ok_or_else(|| {
+                Error::internal("compound FTS stable row ordering requires an address projection")
+            })?;
+            collect_partition_with_documents(
+                &ModernWandDocuments::filtered(lengths.as_ref(), &visibility),
+                partition.leaves,
+                plan,
+                metrics,
+                &mut collector,
+                |key| {
+                    let doc_id = u32::try_from(key).map(DocId::new).map_err(|_| {
+                        Error::index(format!("FTS DocId {key} exceeds the modern u32 domain"))
+                    })?;
+                    let stored = projection.address(doc_id).ok_or_else(|| {
+                        Error::internal(format!("compound FTS DocId {key} has no stored address"))
+                    })?;
+                    rank(stored)
+                },
+            )?
+        }
+    };
+    debug_assert_eq!(status, CollectionStatus::Complete);
+    Ok(SinglePartitionOutcome::Stable(collector.into_candidates()))
 }
 
 async fn resolve_deferred_compound_rows(
@@ -4449,6 +4898,7 @@ async fn reload_compound_partition_with_projection(
         leaves,
         mask,
         metrics,
+        None,
     )
     .await?
     .ok_or_else(|| {
@@ -4486,7 +4936,10 @@ pub async fn compound_search(
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
-    compound_search_impl(indices, query, params, prefilter, metrics, None, None, None).await
+    compound_search_impl(
+        indices, query, params, prefilter, metrics, None, None, None, None,
+    )
+    .await
 }
 
 /// Search one-column compound FTS with caller-supplied corpus-wide BM25 statistics.
@@ -4509,6 +4962,7 @@ pub async fn compound_search_with_base_scorer(
         prefilter,
         metrics,
         Some(base_scorer),
+        None,
         None,
         None,
     )
@@ -4537,6 +4991,7 @@ pub async fn compound_search_with_base_scorer_and_score_floor(
         metrics,
         Some(base_scorer),
         Some(score_floor),
+        None,
         None,
     )
     .await
@@ -4618,6 +5073,7 @@ pub async fn compound_search_prepared_leaves(
         None,
         None,
         Some(prepared_leaves),
+        None,
     )
     .await
 }
@@ -4642,6 +5098,38 @@ pub async fn compound_search_prepared_leaves_with_score_floor(
         None,
         Some(score_floor),
         Some(prepared_leaves),
+        None,
+    )
+    .await
+}
+
+/// Select a bounded compound result using stable row IDs only as ranking keys.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn compound_search_with_stable_row_ids(
+    indices: &[Arc<InvertedIndex>],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+    prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+    stable_row_id: FtsStableRowIdResolver,
+    memory_pool: Arc<dyn MemoryPool>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    compound_search_impl(
+        indices,
+        query,
+        params,
+        prefilter,
+        metrics,
+        base_scorer,
+        None,
+        prepared_leaves,
+        Some(StableCompoundSearch {
+            resolver: stable_row_id,
+            pool: memory_pool,
+        }),
     )
     .await
 }
@@ -4659,7 +5147,75 @@ async fn compound_search_impl(
     base_scorer: Option<Arc<MemBM25Scorer>>,
     initial_score_floor: Option<f32>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+    stable_order: Option<StableCompoundSearch>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
+    let limit = params.limit.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    match folded_match::try_fold_compound_query(
+        indices,
+        query,
+        params,
+        metrics.as_ref(),
+        base_scorer.clone(),
+        prepared_leaves,
+    )
+    .await?
+    {
+        folded_match::FoldedMatchOutcome::Empty => {
+            if let Some(score_floor) = initial_score_floor {
+                checked_score(score_floor, "initial compound score floor")?;
+            }
+            prefilter.wait_for_ready().await?;
+            #[cfg(test)]
+            folded_match::mark_folded_wand_dispatch();
+            return Ok((Vec::new(), Vec::new()));
+        }
+        folded_match::FoldedMatchOutcome::Folded(folded) => {
+            prefilter.wait_for_ready().await?;
+            #[cfg(test)]
+            folded_match::mark_folded_wand_dispatch();
+            return folded_match::execute_folded_match_search(
+                indices,
+                folded,
+                prefilter,
+                metrics,
+                initial_score_floor,
+                stable_order,
+            )
+            .await;
+        }
+        folded_match::FoldedMatchOutcome::NotFoldable => {}
+    }
+    compound_search_with_scorer_plan(
+        indices,
+        query,
+        params,
+        prefilter,
+        metrics,
+        base_scorer,
+        initial_score_floor,
+        prepared_leaves,
+        stable_order,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compound_search_with_scorer_plan(
+    indices: &[Arc<InvertedIndex>],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+    initial_score_floor: Option<f32>,
+    prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+    stable_order: Option<StableCompoundSearch>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     let limit = params.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -4679,7 +5235,11 @@ async fn compound_search_impl(
     if let Some(score_floor) = initial_score_floor {
         competitive_score.raise(checked_score(score_floor, "initial compound score floor")?);
     }
-    let mut collector = TopKCollector::with_competitive_score(limit, competitive_score);
+    let mut stable_collector = stable_order
+        .as_ref()
+        .map(|_| TopKCollector::with_competitive_score(limit, competitive_score.clone()));
+    let stored_limit = if stable_collector.is_some() { 0 } else { limit };
+    let mut collector = TopKCollector::with_competitive_score(stored_limit, competitive_score);
 
     for (segment_ordinal, index) in indices.iter().enumerate() {
         let mask = index.restrict_mask(mask.clone());
@@ -4697,6 +5257,7 @@ async fn compound_search_impl(
                         &leaves,
                         mask.clone(),
                         metrics.clone(),
+                        stable_order.as_ref(),
                     )
                 });
         let mut partitions = stream::iter(loads)
@@ -4711,38 +5272,41 @@ async fn compound_search_impl(
             let cpu_mask = mask.clone();
             let cpu_metrics = metrics.clone();
             let shared_score = collector.competitive_score.clone();
-            let cpu_limit = collector.limit;
+            let cpu_limit = limit;
             // Score all loaded partitions in parallel across CPU cores while
             // sharing one atomic `CompetitiveScore` floor so later blocks prune
             // against the global top-k threshold.
             let outcomes: Vec<SinglePartitionOutcome> = spawn_cpu(move || {
+                let collect = |partition: LoadedPartition| {
+                    if partition.stable_row_id.is_some() {
+                        collect_stable_partition(
+                            partition,
+                            &cpu_plan,
+                            cpu_mask.as_ref(),
+                            cpu_metrics.as_ref(),
+                            cpu_limit,
+                            shared_score.clone(),
+                        )
+                    } else {
+                        collect_single_partition(
+                            partition,
+                            &cpu_plan,
+                            cpu_mask.as_ref(),
+                            cpu_metrics.as_ref(),
+                            cpu_limit,
+                            shared_score.clone(),
+                        )
+                    }
+                };
                 if partitions.len() > 1 {
                     partitions
                         .into_par_iter()
-                        .map(|partition| {
-                            collect_single_partition(
-                                partition,
-                                &cpu_plan,
-                                cpu_mask.as_ref(),
-                                cpu_metrics.as_ref(),
-                                cpu_limit,
-                                shared_score.clone(),
-                            )
-                        })
+                        .map(collect)
                         .collect::<Result<Vec<_>>>()
                 } else {
                     partitions
                         .into_iter()
-                        .map(|partition| {
-                            collect_single_partition(
-                                partition,
-                                &cpu_plan,
-                                cpu_mask.as_ref(),
-                                cpu_metrics.as_ref(),
-                                cpu_limit,
-                                shared_score.clone(),
-                            )
-                        })
+                        .map(collect)
                         .collect::<Result<Vec<_>>>()
                 }
             })
@@ -4753,6 +5317,17 @@ async fn compound_search_impl(
             for outcome in outcomes {
                 match outcome {
                     SinglePartitionOutcome::Direct(rows) => {
+                        for row in rows {
+                            let status = collector.insert(row);
+                            debug_assert_eq!(status, CollectionStatus::Complete);
+                        }
+                    }
+                    SinglePartitionOutcome::Stable(rows) => {
+                        let collector = stable_collector.as_mut().ok_or_else(|| {
+                            Error::internal(
+                                "compound FTS stable partition has no matching collector",
+                            )
+                        })?;
                         for row in rows {
                             let status = collector.insert(row);
                             debug_assert_eq!(status, CollectionStatus::Complete);
@@ -4799,6 +5374,13 @@ async fn compound_search_impl(
         }
     }
 
+    if let Some(collector) = stable_collector {
+        return Ok(collector
+            .into_rows()
+            .into_iter()
+            .map(|row| (row.row_id.1, row.score))
+            .unzip());
+    }
     let rows = collector.into_rows();
     Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
 }
@@ -4814,8 +5396,13 @@ mod tests {
     use super::super::documents::{
         ordered_row_address_projection_for_test, resident_row_address_projection_for_test,
     };
-    use super::super::index::{PlainPostingList, PostingList};
+    use super::super::encoding::compress_posting_list;
+    use super::super::index::{
+        CompressedPostingList, PlainPostingList, PostingList, PostingTailCodec,
+    };
     use super::super::scorer::Scorer;
+    use super::super::tokenizer::LEGACY_BLOCK_SIZE;
+    use super::super::wand::score_sum_upper_bound;
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
     use crate::scalar::inverted::query::MultiMatchQuery;
@@ -4839,15 +5426,16 @@ mod tests {
                 MatchQuery::new("alpha".to_string()).with_column(Some("text".to_string())),
             ],
         });
-        let (row_ids, scores) = materialized_compound_top_k(
-            &query,
-            vec![vec![(7, 1.0), (3, 2.0)], vec![(7, 3.0), (5, 3.0)]],
-            2,
-        )
-        .unwrap();
-
+        let leaves = vec![vec![(7, 1.0), (3, 2.0)], vec![(7, 3.0), (5, 3.0)]];
+        let (row_ids, scores) = materialized_compound_top_k(&query, leaves.clone(), 2).unwrap();
         assert_eq!(row_ids, vec![5, 7]);
         assert_eq!(scores, vec![3.0, 3.0]);
+
+        let (row_ids, scores) =
+            materialized_compound_top_k_with_tiebreak(&query, leaves, 1, |addr| Ok(7 - addr))
+                .unwrap();
+        assert_eq!(row_ids, vec![7]);
+        assert_eq!(scores, vec![3.0]);
     }
 
     fn zero_weight_wand<'a>(
@@ -7390,5 +7978,536 @@ mod tests {
                 rows(&[(0, large_score), (1, large_score), (2, large_score)])
             );
         }
+    }
+
+    #[test]
+    fn residual_competitive_score_floor_preserves_ties_and_rounding_bounds() {
+        assert_eq!(residual_competitive_score_floor(0.0, 1.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(-1.0, 0.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(f32::NAN, 0.0, 2), None);
+        assert_eq!(
+            residual_competitive_score_floor(f32::INFINITY, 0.0, 2),
+            None
+        );
+        assert_eq!(residual_competitive_score_floor(5.0, -0.1, 2), None);
+        assert_eq!(residual_competitive_score_floor(5.0, f64::NAN, 2), None);
+        assert_eq!(
+            residual_competitive_score_floor(5.0, f64::INFINITY, 2),
+            None
+        );
+        assert_eq!(residual_competitive_score_floor(5.0, 1.0, 1), None);
+
+        // Zero sibling upper leaves the total floor unchanged, including subnormals.
+        assert_eq!(residual_competitive_score_floor(5.0, 0.0, 2), Some(5.0));
+        let min_subnormal = f32::from_bits(1);
+        assert_eq!(
+            residual_competitive_score_floor(min_subnormal, 0.0, 2),
+            Some(min_subnormal)
+        );
+
+        // Exact tie with a zero child score must not be pruned.
+        assert_eq!(residual_competitive_score_floor(5.0, 5.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(5.0, 5.5, 2), None);
+
+        // Two-term exact boundary: strictly below floor cannot tie, floor itself can.
+        for (total, other) in [
+            (5.0_f32, 2.0_f32),
+            (1.0, 0.3),
+            (16_777_216.0, 1.0),
+            (next_up(1.0), 2.0_f32.powi(-24)),
+            (10.0, next_down(10.0)),
+        ] {
+            let floor = residual_competitive_score_floor(total, f64::from(other), 2)
+                .expect("strictly smaller sibling upper should yield a positive residual floor");
+            assert!(floor > 0.0 && floor <= total);
+            let below = next_down(floor);
+            assert!(
+                below + other < total,
+                "score below residual floor must stay strictly below total: \
+                 below={below} other={other} total={total}"
+            );
+            let exact_at_floor = f64::from(floor) + f64::from(other);
+            let rounded_at_floor = exact_at_floor as f32;
+            let upper_at_floor = if f64::from(rounded_at_floor) < exact_at_floor {
+                next_up(rounded_at_floor)
+            } else {
+                rounded_at_floor
+            };
+            assert!(
+                upper_at_floor >= total,
+                "residual floor should be minimal for the outward sum bound: \
+                 floor={floor} other={other} upper={upper_at_floor} total={total}"
+            );
+        }
+
+        // Multi-term f32 summation order soundness: widened bound refuses to prune
+        // when the gap is smaller than the k-term rounding margin, and when positive
+        // any score strictly below the residual floor stays below `total` in every order.
+        let others = [16_777_216.0_f32, 1.0, 1.0, 1.0];
+        let other_sum =
+            others.iter().map(|&u| f64::from(u)).sum::<f64>() * (1.0 + 5.0 * f64::EPSILON);
+        assert_eq!(
+            residual_competitive_score_floor(16_777_224.0_f32, other_sum, 5),
+            None
+        );
+        let total = 16_777_248.0_f32;
+        let floor = residual_competitive_score_floor(total, other_sum, 5).unwrap();
+        let below = next_down(floor);
+        let sum_left_to_right = others.iter().fold(below, |acc, &u| acc + u);
+        let sum_small_first = others.iter().rev().fold(below, |acc, &u| acc + u);
+        assert!(sum_left_to_right < total);
+        assert!(sum_small_first < total);
+    }
+
+    #[test]
+    fn residual_competitive_score_floor_matches_binary_search() {
+        let check = |total: f32, other: f64, num_terms: usize| {
+            let factor = score_sum_upper_bound_factor(num_terms);
+            let strictly_below = |score| score_sum_upper_bound(score, other, factor) < total;
+            let actual = residual_competitive_score_floor(total, other, num_terms);
+            if let Some(floor) = actual {
+                assert!(
+                    floor > 0.0 && floor <= total,
+                    "out-of-range floor={floor} for total={total} other={other} num_terms={num_terms}"
+                );
+                let predecessor = f32::from_bits(floor.to_bits() - 1);
+                assert!(
+                    strictly_below(predecessor) && !strictly_below(floor),
+                    "boundary must be between predecessor={predecessor} and floor={floor} \
+                     for total={total} other={other} num_terms={num_terms}"
+                );
+            } else {
+                assert!(
+                    !strictly_below(0.0),
+                    "missing floor for total={total} other={other} num_terms={num_terms}"
+                );
+            }
+
+            let expected = if strictly_below(0.0) {
+                let mut low = 1;
+                let mut high = total.to_bits();
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    if strictly_below(f32::from_bits(mid)) {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                Some(low)
+            } else {
+                None
+            };
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected,
+                "total={total} other={other} num_terms={num_terms}"
+            );
+        };
+
+        // The inverse estimate rounds up here and down for other=0.3 below.
+        check(1.0, 0.2, 2);
+
+        // The inverse estimate cancels to zero here. The first competitive
+        // child score is just above half a f64 ULP at the sibling bound.
+        let other = f64::from(next_down(1.0));
+        assert_eq!(
+            residual_competitive_score_floor(1.0, other, 2).map(f32::to_bits),
+            Some(0x2480_0001)
+        );
+
+        for total in [
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            next_up(1.0),
+            f32::MAX,
+        ] {
+            for num_terms in [2, 3, 5, 64, usize::MAX] {
+                let factor = score_sum_upper_bound_factor(num_terms);
+                let previous = f64::from(next_down(total));
+                for other in [0.0, f64::from(total) * 0.3, previous / factor, f64::MAX] {
+                    check(total, other, num_terms);
+                }
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(613);
+        for _ in 0..4096 {
+            let total = f32::from_bits(rng.random_range(1..=f32::MAX.to_bits()));
+            let other = f64::from(total) * rng.random::<f64>();
+            check(total, other, rng.random_range(2..=32));
+        }
+    }
+
+    #[test]
+    fn required_conjunction_skips_blocks_and_prunes_lead_without_losing_ties() {
+        // 256 docs in blocks of 8:
+        // - docs 0..240: dead blocks (lead=1.0, dense=2.0 -> block upper 3.0 < floor 10.0)
+        // - docs 240..247: live block (dense block max = 6.0), lead mostly 1.0 (< lead_floor 4.0)
+        //   except doc 244 (lead=4.0, dense=6.0 -> exact tie 10.0!) and doc 246 (lead=6.0, dense=6.0 -> 12.0)
+        let mut lead_rows = Vec::new();
+        let mut dense_rows = Vec::new();
+        for doc in 0..256_u64 {
+            let dense_score = if (240..248).contains(&doc) { 6.0 } else { 2.0 };
+            dense_rows.push((doc, dense_score));
+            if doc % 2 == 0 {
+                let lead_score = match doc {
+                    244 => 4.0,
+                    246 => 6.0,
+                    _ => 1.0,
+                };
+                lead_rows.push((doc, lead_score));
+            }
+        }
+        let (dense, dense_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&dense_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let (lead, lead_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&lead_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let mut scorer = RequiredConjunctionScorer::try_new(vec![dense, lead]).unwrap();
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(10.0);
+
+        let results = TopKCollector::with_competitive_score(5, competitive_score)
+            .collect(&mut scorer)
+            .unwrap();
+        assert_eq!(results, rows(&[(246, 12.0), (244, 10.0)]));
+
+        let dense_advances = dense_work.advances.load(AtomicOrdering::Relaxed);
+        let lead_advances = lead_work.advances.load(AtomicOrdering::Relaxed);
+        // Dense child must skip both the dead blocks and the lead-pruned docs in [240..248].
+        assert!(
+            dense_advances <= 6,
+            "expected dense child to skip dead blocks and lead-pruned docs, got {dense_advances} advances"
+        );
+        assert!(
+            lead_advances <= 40,
+            "expected lead child to skip dead blocks via residual/block bounds, got {lead_advances} advances"
+        );
+    }
+
+    #[test]
+    fn reqopt_pushes_residual_floor_to_required_and_preserves_ties() {
+        // Required has 256 docs in blocks of 8; optional global max is 2.0.
+        // With floor = 10.0, residual required floor is 8.0, so blocks 0..240
+        // (max 3.0) are skipped directly inside `required`, while exact ties at
+        // doc 242 (req=8.0 + opt=2.0 == 10.0) and doc 245 (req=10.0 == 10.0) survive.
+        let required_rows = (0..256_u64)
+            .map(|doc| {
+                let score = match doc {
+                    242 => 8.0,
+                    245 => 10.0,
+                    250 => 12.0,
+                    _ => 3.0,
+                };
+                (doc, score)
+            })
+            .collect::<Vec<_>>();
+        let optional_rows = vec![(10, 2.0), (242, 2.0)];
+
+        let (required, required_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&required_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let (optional, _) = instrumented(materialized(&optional_rows));
+        let mut scorer = ReqOptScorer::new(required, optional);
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(10.0);
+
+        let results = TopKCollector::with_competitive_score(5, competitive_score)
+            .collect(&mut scorer)
+            .unwrap();
+        assert_eq!(results, rows(&[(250, 12.0), (242, 10.0), (245, 10.0)]));
+
+        let required_advances = required_work.advances.load(AtomicOrdering::Relaxed);
+        assert!(
+            required_advances <= 20,
+            "residual floor pushdown should skip dead required blocks, got {required_advances} advances"
+        );
+    }
+
+    #[test]
+    fn two_clause_should_maxscore_skips_non_essential_clause_and_keeps_ties() {
+        // Dense low-scoring clause spans 1024 docs; sparse high-scoring clause
+        // hits once per 128-doc block so eager DisjunctionScorer cannot skip
+        // blocks via TopKCollector, while 2-clause ShouldMaxScoreScorer turns
+        // the dense clause non-essential after the top-2 heap fills.
+        let dense = (0..1024_u64).map(|doc| (doc, 0.5)).collect::<Vec<_>>();
+        let mut sparse = vec![(0, 5.0), (1, 5.0)];
+        for block in 1..8_u64 {
+            let doc = block * 128 + 64;
+            let score = match block {
+                3 => 4.5, // + 0.5 from dense == exact tie 5.0 under floor 5.0
+                6 => 6.0,
+                _ => 4.0,
+            };
+            sparse.push((doc, score));
+        }
+
+        let two_clauses = vec![materialized(&dense), materialized(&sparse)];
+        assert!(
+            ShouldMaxScoreScorer::global_bounds(&two_clauses).is_some(),
+            "2-clause non-negative SHOULD must qualify for ShouldMaxScoreScorer"
+        );
+
+        let (dense_eager, dense_eager_work) = instrumented(materialized(&dense));
+        let (sparse_eager, _) = instrumented(materialized(&sparse));
+        let mut eager =
+            DisjunctionScorer::try_new(vec![dense_eager, sparse_eager], DisjunctionScore::Sum)
+                .unwrap();
+        let expected = TopKCollector::new(2).collect(&mut eager).unwrap();
+
+        let (dense_opt, dense_opt_work) = instrumented(materialized(&dense));
+        let (sparse_opt, _) = instrumented(materialized(&sparse));
+        let mut optimized =
+            BooleanScorer::try_new(vec![dense_opt, sparse_opt], Vec::new(), Vec::new()).unwrap();
+        let actual = TopKCollector::new(2).collect(&mut optimized).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(actual, rows(&[(832, 6.5), (0, 5.5)]));
+
+        // Exact floor tie preservation: doc 448 scores 4.5 + 0.5 == 5.0.
+        let (dense_tie, _) = instrumented(materialized(&dense));
+        let (sparse_tie, _) = instrumented(materialized(&sparse));
+        let mut tie_scorer =
+            BooleanScorer::try_new(vec![dense_tie, sparse_tie], Vec::new(), Vec::new()).unwrap();
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(5.0);
+        let tie_results = TopKCollector::with_competitive_score(4, competitive_score)
+            .collect(&mut tie_scorer)
+            .unwrap();
+        assert_eq!(
+            tie_results,
+            rows(&[(832, 6.5), (0, 5.5), (1, 5.5), (448, 5.0)])
+        );
+
+        let eager_advances = dense_eager_work.advances.load(AtomicOrdering::Relaxed);
+        let opt_advances = dense_opt_work.advances.load(AtomicOrdering::Relaxed);
+        assert!(
+            opt_advances * 5 < eager_advances,
+            "2-clause ShouldMaxScoreScorer should cut non-essential probes by >80%: \
+             opt={opt_advances} eager={eager_advances}"
+        );
+    }
+
+    #[test]
+    fn required_conjunction_handles_terminal_doc_and_unbounded_children_with_floor() {
+        // Terminal u64::MAX must never overflow when pruned or retained under a floor.
+        let mut pruned = RequiredConjunctionScorer::try_new(vec![
+            materialized(&[(u64::MAX, 1.0)]),
+            materialized(&[(u64::MAX, 1.0)]),
+        ])
+        .unwrap();
+        let high_floor = Arc::new(CompetitiveScore::default());
+        high_floor.raise(5.0);
+        assert!(
+            TopKCollector::with_competitive_score(1, high_floor)
+                .collect(&mut pruned)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut retained = RequiredConjunctionScorer::try_new(vec![
+            materialized(&[(u64::MAX, 3.0)]),
+            materialized(&[(u64::MAX, 2.0)]),
+        ])
+        .unwrap();
+        let tie_floor = Arc::new(CompetitiveScore::default());
+        tie_floor.raise(5.0);
+        assert_eq!(
+            TopKCollector::with_competitive_score(1, tie_floor)
+                .collect(&mut retained)
+                .unwrap(),
+            rows(&[(u64::MAX, 5.0)])
+        );
+
+        // Unbounded child disables global residual pushdown and falls back cleanly.
+        let unbounded = Box::new(UnboundedScorer {
+            inner: MaterializedScorer::try_new(rows(&[(1, 2.0), (2, 8.0)])).unwrap(),
+        });
+        let bounded = materialized(&[(1, 1.0), (2, 4.0)]);
+        let mut mixed = RequiredConjunctionScorer::try_new(vec![unbounded, bounded]).unwrap();
+        let floor = Arc::new(CompetitiveScore::default());
+        floor.raise(10.0);
+        assert_eq!(
+            TopKCollector::with_competitive_score(2, floor)
+                .collect(&mut mixed)
+                .unwrap(),
+            rows(&[(2, 12.0)])
+        );
+    }
+
+    #[test]
+    fn nested_reqopt_in_conjunction_reuses_contained_shallow_bounds() {
+        // Reproduces an outer ReqOpt clipping a nested ReqOpt's cached shallow
+        // range after the inner required scorer advanced and cleared its own
+        // shallow state.
+        let inner = Box::new(
+            BooleanScorer::try_new(
+                vec![materialized(&[(2, 1.0), (3, f32::MAX)])],
+                vec![materialized(&[(0, 1.0), (1, 1.0), (2, 1.0)])],
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let mut outer = BooleanScorer::try_new(
+            vec![materialized(&[(3, 1.0)])],
+            vec![materialized(&[(0, 1.0), (1, 1.0), (2, 1.0)]), inner],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let results = TopKCollector::new(1).collect(&mut outer).unwrap();
+        assert_eq!(results, rows(&[(2, 3.0)]));
+    }
+
+    #[test]
+    fn required_conjunction_with_partially_initialized_children_avoids_phantom_match() {
+        let first = materialized(&[(1, 1.0)]);
+        let mut second = materialized(&[(2, 1.0)]);
+        let third = materialized(&[(2, 1.0)]);
+        assert_eq!(second.next().unwrap(), Some(2));
+
+        let mut scorer = RequiredConjunctionScorer::try_new(vec![first, second, third]).unwrap();
+        scorer.set_min_competitive_score(1.0).unwrap();
+        assert_eq!(scorer.next().unwrap(), None);
+    }
+
+    #[test]
+    fn boolean_singleton_must_and_should_preserve_negative_zero_and_match_cost_validation() {
+        let mut singleton_should = BooleanScorer::try_new(
+            vec![materialized(&[(0, -0.0), (1, 0.0)])],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            TopKCollector::new(1)
+                .collect(&mut singleton_should)
+                .unwrap(),
+            rows(&[(0, 0.0)])
+        );
+
+        let mut singleton_must = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&[(0, -0.0), (1, 0.0)])],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            TopKCollector::new(1).collect(&mut singleton_must).unwrap(),
+            rows(&[(0, 0.0)])
+        );
+
+        let (invalid_must, _, _) = two_phase(&[(0, 1.0)], vec![0], Some(-1.0));
+        let (valid_should, _, _) = two_phase(&[(0, 1.0)], vec![0], Some(1.0));
+        assert!(
+            BooleanScorer::try_new(vec![valid_should], vec![invalid_must], Vec::new()).is_err()
+        );
+    }
+
+    #[test]
+    fn cross_column_must_with_lagging_or_leaf_does_not_fail_shallow_probe() {
+        let mut documents = DocSet::default();
+        for doc_id in 0..600_u64 {
+            documents.append(doc_id, 10);
+        }
+        let mut token_docs = HashMap::new();
+        token_docs.insert("alpha".to_owned(), 257);
+        token_docs.insert("beta".to_owned(), 3);
+        let bm25 = Arc::new(MemBM25Scorer::new(600, 6_000, token_docs));
+
+        // `alpha` sits in `head` at doc 2 with block 0 ending at doc 129 (`2..=129`),
+        // while `beta` produces doc 0 so the OR leaf aligns at doc 0 first.
+        let mut alpha_docs: Vec<u32> = (2..=257).collect();
+        alpha_docs.push(512);
+        let alpha_freqs = vec![1_u32; alpha_docs.len()];
+        let alpha_max = bm25.query_weight("alpha") * 2.2;
+        let alpha_blocks = compress_posting_list(
+            alpha_docs.len(),
+            alpha_docs.iter(),
+            alpha_freqs.iter(),
+            vec![alpha_max; alpha_docs.len()].into_iter(),
+        )
+        .unwrap();
+        let alpha_posting = PostingIterator::with_query_weight(
+            "alpha".to_owned(),
+            0,
+            0,
+            bm25.query_weight("alpha"),
+            PostingList::Compressed(CompressedPostingList::new(
+                alpha_blocks,
+                alpha_max,
+                alpha_docs.len() as u32,
+                PostingTailCodec::VarintDelta,
+                LEGACY_BLOCK_SIZE,
+                None,
+                None,
+            )),
+            alpha_docs.len(),
+        );
+
+        let beta_docs: Vec<u32> = vec![0, 1, 512];
+        let beta_freqs = vec![1_u32; beta_docs.len()];
+        let beta_max = bm25.query_weight("beta") * 2.2;
+        let beta_blocks = compress_posting_list(
+            beta_docs.len(),
+            beta_docs.iter(),
+            beta_freqs.iter(),
+            vec![beta_max; beta_docs.len()].into_iter(),
+        )
+        .unwrap();
+        let beta_posting = PostingIterator::with_query_weight(
+            "beta".to_owned(),
+            1,
+            1,
+            bm25.query_weight("beta"),
+            PostingList::Compressed(CompressedPostingList::new(
+                beta_blocks,
+                beta_max,
+                beta_docs.len() as u32,
+                PostingTailCodec::VarintDelta,
+                LEGACY_BLOCK_SIZE,
+                None,
+                None,
+            )),
+            beta_docs.len(),
+        );
+
+        let params = FtsSearchParams::default();
+        let metrics = NoOpMetricsCollector;
+        let or_cursor = Box::new(WandCursor::new(
+            Operator::Or,
+            vec![alpha_posting, beta_posting],
+            &documents,
+            bm25.clone(),
+            &params,
+            &metrics,
+        ));
+        let mapped_or = Box::new(RowAddressScorer::new(
+            or_cursor,
+            ordered_row_address_projection_for_test((0..600_u64).collect()),
+        ));
+
+        // Cheapest lead matches docs 0 and 1 (propagating a positive top-1 floor
+        // into the conjunction on doc 1), then jumps directly to doc 512 while
+        // `mapped_or` still has `alpha` at head doc 2 whose block ends at 129.
+        let lead = materialized(&[(0, 5.0), (1, 5.0), (512, 6.0)]);
+        let mut conjunction = RequiredConjunctionScorer::try_new(vec![lead, mapped_or]).unwrap();
+
+        let results = TopKCollector::new(1).collect(&mut conjunction).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].row_id, 512);
+        let expected_512: f32 = 6.0
+            + (bm25.query_weight("alpha") * bm25.doc_weight(1, 10)
+                + bm25.query_weight("beta") * bm25.doc_weight(1, 10));
+        assert_eq!(results[0].score.to_bits(), expected_512.to_bits());
     }
 }

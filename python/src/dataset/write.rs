@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
     AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode, WriteParams,
-    progress::WriteFragmentProgress,
+    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
+    WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
@@ -37,7 +37,6 @@ use crate::error::PythonErrorExt;
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
 use crate::session::Session;
-use crate::storage_options::base_store_params_from_options;
 
 use super::Dataset;
 use super::base_path::DatasetBasePath;
@@ -108,21 +107,36 @@ impl PyWriteDest {
     /// its main location). Used to root the namespace manifest store.
     pub fn table_root_uri(&self) -> PyResult<String> {
         match self {
-            Self::Dataset(ds) => Ok(ds.ds.refs.root().infer_error()?.uri),
+            Self::Dataset(ds) => Ok(ds.ds.branch_location().find_main().infer_error()?.uri),
             Self::Uri(uri) => Ok(uri.to_string()),
         }
     }
 }
 
 #[pyfunction(name = "_write_dataset")]
-pub fn write_dataset(
-    reader: &Bound<'_, PyAny>,
+#[pyo3(signature = (reader, dest, options, *, additional_readers = None))]
+pub fn write_dataset<'py>(
+    reader: &Bound<'py, PyAny>,
     dest: PyWriteDest,
-    options: &Bound<'_, PyDict>,
+    options: &Bound<'py, PyDict>,
+    additional_readers: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Dataset> {
     let params = get_write_params(options, &dest.table_root_uri()?)?;
     let py = options.py();
-    let ds = if reader.is_instance_of::<Scanner>() {
+    let result = if let Some(additional_readers) = additional_readers {
+        let first = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let remaining = additional_readers
+            .iter()
+            .map(ArrowArrayStreamReader::from_pyarrow_bound)
+            .collect::<PyResult<Vec<_>>>()?;
+        let params = params.unwrap_or_default();
+        rt().block_on(
+            Some(py),
+            InsertBuilder::new(dest.as_dest())
+                .with_params(&params)
+                .execute_overwrite_partitions(first, remaining),
+        )?
+    } else if reader.is_instance_of::<Scanner>() {
         let scanner: Scanner = reader.extract()?;
         let batches = rt()
             .block_on(Some(py), scanner.to_reader())?
@@ -132,15 +146,14 @@ pub fn write_dataset(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     } else {
         let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
         rt().block_on(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     };
+    let ds = result.map_err(|err| PyIOError::new_err(err.to_string()))?;
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),
@@ -276,6 +289,9 @@ pub fn get_write_params(
         {
             p.enable_stable_row_ids = enable_stable_row_ids;
         }
+        if let Some(enabled) = get_dict_opt::<bool>(options, "enable_table_uuid")? {
+            p.enable_table_uuid = enabled;
+        }
         if let Some(enable_non_reusable_field_ids) =
             get_dict_opt::<bool>(options, "enable_non_reusable_field_ids")?
         {
@@ -364,8 +380,13 @@ pub fn get_write_params(
         if let Some(base_store_params) =
             get_dict_opt::<HashMap<String, HashMap<String, String>>>(options, "base_store_params")?
         {
-            for (prefix, params) in base_store_params_from_options(base_store_params) {
-                p = p.with_base_store_params(prefix, params);
+            for (base_path, opts) in base_store_params {
+                let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
+                let store_params = ObjectStoreParams {
+                    storage_options_accessor: Some(accessor),
+                    ..Default::default()
+                };
+                p = p.with_base_store_params(base_path, store_params);
             }
         }
 

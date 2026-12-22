@@ -11,6 +11,7 @@
 //! `dataset/tests/dataset_scanner_*.rs`.
 
 mod aggregate;
+mod aggregate_split;
 mod builder;
 mod filter_schema;
 pub(crate) mod fts;
@@ -23,8 +24,11 @@ mod ordered;
 pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
+mod pagination_vector;
 mod plan;
+mod sort_view;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -32,6 +36,7 @@ mod vector;
 pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use aggregate_split::AggregateSplitPlan;
 pub use lance_index::scalar::inverted::FtsSearchAfter;
 pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
@@ -41,14 +46,18 @@ pub use metadata::{
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use pagination::{
     CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
-    ScanResumePoint, compute_query_fingerprint, decode_page_token,
-    decode_page_token_snapshot_version, encode_page_token,
+    ScanResumePoint, VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA,
+    VECTOR_FRONTIER_POLICY_VERSION, VectorFrontierCursor, VectorPaginationMode,
+    compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
+    encode_page_token,
 };
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
@@ -158,6 +167,40 @@ impl ColumnOrdering {
             ascending: false,
             nulls_first: false,
             column_name,
+        }
+    }
+}
+
+/// Coverage required from scalar indices for an expression filter.
+///
+/// See [`Scanner::scalar_index_policy`] for the supported scans.
+///
+/// ```
+/// # use lance::dataset::scanner::ScalarIndexPolicy;
+/// assert_eq!("require_full".parse::<ScalarIndexPolicy>()?, ScalarIndexPolicy::RequireFull);
+/// # Ok::<(), lance::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScalarIndexPolicy {
+    /// Allow fallback to evaluating the filter on data, subject to [`Scanner::fast_search`].
+    #[default]
+    Auto,
+    /// Require an exact index result for every selected fragment before execution.
+    RequireFull,
+}
+
+impl FromStr for ScalarIndexPolicy {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("require_full") {
+            Ok(Self::RequireFull)
+        } else {
+            Err(Error::invalid_input(format!(
+                "unknown scalar_index_policy '{value}', expected auto or require_full"
+            )))
         }
     }
 }
@@ -614,6 +657,14 @@ pub struct Scanner {
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
 
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
+
+    /// Optional byte cap on individual input batches handed to `SortExec`
+    /// during value-sorted index training (protects formats without byte-bounded
+    /// decode and wide/dictionary/view columns from exhausting small sort pools).
+    sort_input_batch_bytes: Option<usize>,
+
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
@@ -633,6 +684,7 @@ pub struct Scanner {
     /// scalar indices do not work well (though we should also improve our planning
     /// to handle this better in the future as well)
     use_scalar_index: bool,
+    scalar_index_policy: ScalarIndexPolicy,
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,
@@ -959,7 +1011,13 @@ fn reject_incomplete_segment_contributors(
 // granularity because ListElement queries require an explicit field path.
 async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
-    for index in dataset.load_indices().await?.iter() {
+    let indices = dataset.load_indices().await?;
+    // Tagged reuse hides withdrawn segments from query planning. Their fields
+    // still participate in implicit column selection, just as an explicit
+    // query on the same field can scan it without reading stale postings.
+    let stored = crate::index::loading::load_all_indices(&dataset).await?;
+    let withdrawn = crate::index::scalar::inverted::withdrawn_fts_definitions(&stored);
+    for index in indices.iter().chain(withdrawn) {
         let Some(field_id) = index.fields.first().copied() else {
             continue;
         };
@@ -1006,8 +1064,10 @@ pub struct DatasetRecordBatchStream {
 
 impl DatasetRecordBatchStream {
     pub fn new(exec_node: SendableRecordBatchStream) -> Self {
-        let exec_node = to_logical_stream(exec_node);
+        Self::new_physical(to_logical_stream(exec_node))
+    }
 
+    fn new_physical(exec_node: SendableRecordBatchStream) -> Self {
         let span = info_span!("DatasetRecordBatchStream");
         Self { exec_node, span }
     }
@@ -1191,7 +1251,6 @@ mod tests {
         use arrow_array::types::UInt64Type;
         use arrow_array::{Int32Array, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-        use async_trait::async_trait;
         use datafusion::logical_expr::Expr;
         use datafusion::scalar::ScalarValue;
         use futures::TryStreamExt;
@@ -1199,6 +1258,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+        use lance_derive::async_trait;
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::metrics::NoOpMetricsCollector;
@@ -1228,6 +1288,14 @@ mod tests {
 
             fn provides_exact_answer(&self) -> bool {
                 false
+            }
+
+            fn current_minor_version(
+                &self,
+                _index_version: u32,
+                _index_details: &prost_types::Any,
+            ) -> Option<u32> {
+                Some(0)
             }
 
             fn version(&self) -> u32 {

@@ -9,6 +9,7 @@ import shutil
 import signal
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -19,6 +20,7 @@ import numpy as np
 import psutil
 import pyarrow as pa
 import pytest
+from lance_namespace import DescribeTableResponse, LanceNamespace
 
 torch = pytest.importorskip("torch")
 
@@ -80,6 +82,111 @@ def test_multiprocess_loading(temp_lance_dataset, capsys, num_workers):
 
     # Validate complete dataset loading
     assert total_samples == 96, "Should load all samples"
+
+
+@pytest.mark.parametrize(
+    "num_workers,dataset_options",
+    [
+        pytest.param(0, None, id="in-process"),
+        pytest.param(2, None, id="spawn"),
+        pytest.param(0, {"asof": datetime.max}, id="as-of"),
+    ],
+)
+def test_safe_loader_reads_construction_snapshot(
+    tmp_path, num_workers, dataset_options
+):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": [0, 1, 2, 3]}), uri)
+    dataset = SafeLanceDataset(uri, dataset_options=dataset_options)
+
+    lance.write_dataset(pa.table({"id": [10, 11]}), uri, mode="overwrite")
+
+    loader = get_safe_loader(
+        dataset, batch_size=2, num_workers=num_workers, persistent_workers=False
+    )
+    assert len(dataset) == 4
+    assert [value for batch in loader for value in batch["id"].tolist()] == [0, 1, 2, 3]
+    fresh = SafeLanceDataset(uri)
+    assert len(fresh) == 2
+    assert fresh.__getitems__([0, 1]) == [{"id": 10}, {"id": 11}]
+
+
+class _LocalSnapshotNamespace(LanceNamespace):
+    def __init__(self, location):
+        self.location = str(location)
+
+    def namespace_id(self):
+        return "safe-lance-dataset-snapshot-test"
+
+    def describe_table(self, request):
+        return DescribeTableResponse(
+            location=self.location, storage_options={"test_credential": "vended"}
+        )
+
+
+@pytest.mark.parametrize("via_namespace", [False, True], ids=["uri", "namespace"])
+def test_safe_loader_rejects_recreated_snapshot(tmp_path, via_namespace):
+    uri = tmp_path / "data.lance"
+    original = lance.write_dataset(pa.table({"id": [0, 1]}), uri)
+    version, identity = original.version, original.snapshot_identity
+    options = None
+    if via_namespace:
+        options = {
+            "namespace_client": _LocalSnapshotNamespace(uri),
+            "table_id": ["training"],
+        }
+    reader_uri = None if via_namespace else uri
+    dataset = SafeLanceDataset(reader_uri, dataset_options=options)
+
+    del original
+    shutil.rmtree(uri)
+    replacement = lance.write_dataset(pa.table({"id": [10, 11]}), uri)
+    assert replacement.version == version
+    assert replacement.count_rows() == len(dataset)
+    assert identity is not None and replacement.snapshot_identity != identity
+
+    loader = get_safe_loader(
+        dataset, batch_size=2, num_workers=1, persistent_workers=False
+    )
+    with pytest.raises(RuntimeError, match="snapshot identity changed"):
+        next(iter(loader))
+    assert SafeLanceDataset(reader_uri, dataset_options=options)[0] == {"id": 10}
+
+
+@pytest.mark.parametrize("via_namespace", [False, True], ids=["uri", "namespace"])
+def test_safe_lance_dataset_preserves_tagged_branch_snapshot(tmp_path, via_namespace):
+    uri = tmp_path / "data.lance"
+    main = lance.write_dataset(pa.table({"id": [0]}), uri)
+    branch = main.create_branch("train")
+    branch = lance.write_dataset(pa.table({"id": [1]}), branch, mode="overwrite")
+    main = lance.write_dataset(pa.table({"id": [2]}), main, mode="overwrite")
+    assert main.version == branch.version
+
+    main.tags.create("training-data", ("train", branch.version))
+    options = {
+        "version": "training-data",
+        "storage_options": {"scheduler_error_mode": "fail_fast"},
+    }
+    if via_namespace:
+        options.update(
+            namespace_client=_LocalSnapshotNamespace(uri), table_id=["training"]
+        )
+        uri = None
+    dataset = SafeLanceDataset(uri, dataset_options=options)
+    main.tags.update("training-data", ("main", main.version))
+
+    assert dataset[0] == {"id": 1}
+    assert dataset._ds.initial_storage_options["scheduler_error_mode"] == "fail_fast"
+    if via_namespace:
+        assert dataset._ds.storage_options_accessor.has_provider()
+    assert options["version"] == "training-data"
+    assert SafeLanceDataset(uri, dataset_options=options)[0] == {"id": 2}
+
+    # Even if the parent already read from the dataset, spawned workers
+    # must open their own handle to the original snapshot.
+    restored = pickle.loads(pickle.dumps(dataset))
+    assert restored._ds is None
+    assert restored[0] == {"id": 1}
 
 
 def _creator_failure():
@@ -213,6 +320,9 @@ class _CleanupDataset(torch.utils.data.IterableDataset):
 
 def _async_lifecycle_scenario(scenario, start_method):
     multiprocessing.set_start_method(start_method, force=True)
+    # Initial worker readiness uses the supervisor's deadline: fresh interpreters
+    # must import PyTorch before entering the worker. Keep the operation-specific
+    # deadlines below once the worker is running.
     # Shorten only the grace period to exercise escalation. Keep production reap
     # waits: the OS may need more time to report process exit on a loaded runner.
     shutdown_timeout = (
@@ -341,7 +451,7 @@ def _async_lifecycle_scenario(scenario, start_method):
             with async_dataset(creator, queue_size=1, **options) as dataset:
                 dataset._start()
                 try:
-                    assert ready.wait(5), "Worker never began the read"
+                    assert ready.wait(), "Worker never began the read"
                     assert cache_path.is_dir()
                     native_join = dataset.worker.join
                     exit_codes = []
@@ -410,7 +520,9 @@ def _async_lifecycle_scenario(scenario, start_method):
             if scenario == "partial_transfer":
                 dataset._start()
                 # With no reader draining it, this frame cannot fit in the pipe.
-                assert dataset.queue._reader.poll(5), "Worker never began the transfer"
+                assert dataset.queue._reader.poll(None), (
+                    "Worker never began the transfer"
+                )
                 dataset.worker.kill()
                 dataset.worker.join(timeout=5)
                 assert not dataset.worker.is_alive()
@@ -438,7 +550,7 @@ def _async_lifecycle_scenario(scenario, start_method):
         dataset = AsyncDataset(creator, queue_size=1, shutdown_timeout=shutdown_timeout)
         try:
             dataset._start()
-            assert ready.wait(5), "Worker never reached the blocking operation"
+            assert ready.wait(), "Worker never reached the blocking operation"
             if scenario == "blocked_producer":
                 # Prove cancellation while cleanup is deliberately held open.
                 # Process teardown may exceed close()'s grace period under load.

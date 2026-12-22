@@ -99,7 +99,7 @@ impl CoveringFile {
             FileReaderOptions::default(),
         )
         .await?;
-        Ok(Arc::new(CurrentIndexReader(reader)))
+        Ok(Arc::new(CurrentIndexReader(reader, 0)))
     }
 
     /// Collect only the encoded buffers of this field, independent of compression
@@ -217,6 +217,10 @@ struct ColumnIo {
 }
 
 impl EncodingsIo for ColumnIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
+        self.io_stats.clone()
+    }
+
     fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             io_stats: Some(stats),

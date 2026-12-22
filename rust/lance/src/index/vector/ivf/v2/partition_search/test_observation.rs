@@ -71,13 +71,13 @@ pub(in crate::index::vector::ivf::v2) fn current() -> Option<Arc<SearchTrace>> {
     SEARCH_TRACE.try_with(Arc::clone).ok()
 }
 
-pub(super) fn record_chunk(chunk: &[Box<dyn PreparedPartition>], ranges: &[Range<usize>]) {
+pub(super) fn record_chunk<'a>(
+    chunk: impl Iterator<Item = &'a dyn PreparedPartition>,
+    ranges: &[Range<usize>],
+) {
     if let Some(trace) = current() {
         trace.chunks.lock().unwrap().push(ChunkTrace {
-            probes: chunk
-                .iter()
-                .map(|probe| probe.observation().unwrap())
-                .collect(),
+            probes: chunk.map(|probe| probe.observation().unwrap()).collect(),
             ranges: ranges.to_vec(),
         });
     }

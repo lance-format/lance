@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, Union
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -49,6 +50,12 @@ class Index:
     metadata: Dict[str, str] = dataclasses.field(default_factory=dict)
     """Generic metadata attached to this segment. Preserved verbatim, including
     keys this library does not understand."""
+    local_fragment_aliases: Dict[int, int] = dataclasses.field(default_factory=dict)
+    """Fragment ids stored in the index files, mapped to the committed ids.
+    Empty when the files already store committed ids."""
+    minor_version: int = 0
+    """The minor version of the segment's layout within ``index_version``.
+    Recorded only on tables that track index minor versions."""
 
 
 class IndexInformation(TypedDict):
@@ -68,7 +75,8 @@ class VectorIndexReader:
     """
     This class allows you to initialize a reader for a specific vector index,
     retrieve the number of partitions,
-    and read specific partitions of the index.
+    and read specific partitions of the index. The reader keeps the dataset
+    version it was opened on. Open a new reader to inspect a later version.
 
     Parameters
     ----------
@@ -95,6 +103,10 @@ class VectorIndexReader:
         assert reader.num_partitions() == 4
         partition = reader.read_partition(0)
         assert "_rowid" in partition.column_names
+        # The identity column is the first one, named for what the index
+        # stores; translate it before using it as a row id.
+        row_ids = reader.to_row_ids(partition.column(0))
+        assert len(row_ids) == partition.num_rows
 
     Exceptions
     ----------
@@ -103,6 +115,7 @@ class VectorIndexReader:
     """
 
     def __init__(self, dataset: LanceDataset, index_name: str):
+        dataset = copy.copy(dataset)
         stats = dataset.stats.index_stats(index_name)
         self.dataset = dataset
         self.index_name = index_name
@@ -124,6 +137,69 @@ class VectorIndexReader:
 
         return self.stats["indices"][0]["num_partitions"]
 
+    @property
+    def results_are_row_addrs(self) -> bool:
+        """
+        Whether this index stores row addresses rather than row IDs.
+
+        An index in the row-address domain stores each vector's physical row
+        address, ``(fragment_id << 32) | offset``, and :meth:`read_partition`
+        returns it as ``_rowaddr``. Any other index stores row IDs, returned
+        as ``_rowid``. Every segment of one index agrees on this.
+
+        On a dataset with stable row IDs, new vector indices are currently
+        built in the row-id domain. Without stable row IDs the two domains
+        coincide.
+
+        Returns
+        -------
+        bool
+            True when the index stores row addresses.
+        """
+
+        formats = self.stats.get("segment_formats") or []
+        return any(segment.get("results_are_row_addrs") for segment in formats)
+
+    def to_row_ids(
+        self, identifiers: Union[pa.Array, pa.ChunkedArray]
+    ) -> pa.UInt64Array:
+        """
+        Translate the identity column from :meth:`read_partition` into row IDs.
+
+        Row IDs are what the rest of the API speaks: they are what a search
+        reports and what :meth:`LanceDataset.take_row_ids` accepts. This is a
+        no-op for an index that stores row IDs already, so a caller does not
+        have to branch on :attr:`results_are_row_addrs` itself.
+
+        Identifiers are translated exactly as a search's hits are, so the two
+        agree on the reader's snapshot: an identifier whose row was deleted
+        by that version comes back as
+        null, because no search reports a deleted row either, and so does one
+        whose fragment the dataset no longer has.
+
+        Parameters
+        ----------
+        identifiers : pyarrow.Array or pyarrow.ChunkedArray
+            The ``_rowaddr`` or ``_rowid`` column of a partition, as this
+            index stores it.
+
+        Returns
+        -------
+        pyarrow.UInt64Array
+            Row IDs in input order, null where an identifier names no live row.
+        """
+
+        import pyarrow as pa
+
+        if isinstance(identifiers, pa.ChunkedArray):
+            identifiers = identifiers.combine_chunks()
+        identifiers = identifiers.cast(pa.uint64())
+        return pa.array(
+            self.dataset._ds.vector_index_row_addrs_to_row_ids(
+                self.index_name, identifiers
+            )
+        )
+
     def read_partition(
         self, partition_id: int, *, with_vector: bool = False
     ) -> pa.Table:
@@ -141,8 +217,24 @@ class VectorIndexReader:
         Returns
         -------
         pa.Table
-            A pyarrow table for the given partition,
-            containing the row IDs, and quantized vectors (if with_vector is True).
+            A pyarrow table for the given partition: the identifier column
+            first, then quantized vectors (if with_vector is True).
+
+        Notes
+        -----
+        This reports what the partition physically holds, under a column named
+        for it: ``_rowaddr`` holding row addresses when
+        :attr:`results_are_row_addrs` is true, and ``_rowid`` holding row IDs
+        otherwise. Translating here would deny callers that want the physical
+        identifiers -- a remap, a storage audit -- the ones they came for.
+
+        So a caller that wants row IDs, or that means to feed the identifiers
+        to :meth:`LanceDataset.take_row_ids`, must translate them first with
+        :meth:`to_row_ids`, which is a no-op on an index that stores row IDs::
+
+            partition = reader.read_partition(0)
+            row_ids = reader.to_row_ids(partition.column(0))
+            rows = reader.dataset.take_row_ids(row_ids.drop_null().to_pylist())
         """
 
         if partition_id < 0 or partition_id >= self.num_partitions():

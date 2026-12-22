@@ -32,6 +32,7 @@ use crate::compression::{
 use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
+use crate::decoder::byte_views::ByteViewTask;
 use crate::decoder::{
     ColumnInfo, DecodePageTask, DecodedArray, DecodedPage, DrainLimit, FilterExpression,
     IO_REQUEST_BATCH_BYTES, ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo,
@@ -60,36 +61,31 @@ use fullzip_prefetch::FullZipIndexBlock;
 #[derive(Debug)]
 struct StructuralPrimitiveFieldSchedulingJob<'a> {
     scheduler: &'a StructuralPrimitiveFieldScheduler,
-    mappings: std::vec::IntoIter<PageRangeMapping>,
+    mappings: Arc<[PageRangeMapping]>,
+    next_page: usize,
     tile_fill_budget: Arc<AtomicU64>,
-}
-
-impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
-    pub fn try_new(
-        scheduler: &'a StructuralPrimitiveFieldScheduler,
-        ranges: Vec<Range<u64>>,
-    ) -> Result<Self> {
-        let mappings = map_ranges_to_pages(scheduler.page_row_ends_slice(), &ranges)?.into_iter();
-        Ok(Self {
-            scheduler,
-            mappings,
-            tile_fill_budget: Arc::new(AtomicU64::new(MAX_TILE_FILL_BYTES_PER_READ)),
-        })
-    }
 }
 
 impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
     fn schedule_next(&mut self, context: &mut SchedulerContext) -> Result<Vec<ScheduledScanLine>> {
-        let Some(first_mapping) = self.mappings.next() else {
+        let Some(first_mapping) = self.mappings.get(self.next_page) else {
             return Ok(Vec::new());
         };
         let cur_path = context.current_path();
+        // Only struct schedulers push child indices, including the synthetic root.
+        let page_context = super::PageSchedulingContext {
+            struct_depth: cur_path.len().saturating_sub(1),
+            fsl_depth: context.fsl_depth(),
+            row_group_size: context.row_group_size(),
+            tile_fill_budget: Some(&self.tile_fill_budget),
+        };
 
         // Fast path: when only a single page is touched (the common case for
         // point takes and single-page reads), schedule directly into
         // `context.io()` (which is already a `RequestBatch`) without allocating
         // an extra per-column nested `RequestBatch`.
-        if self.mappings.len() == 0 {
+        self.next_page += 1;
+        if self.next_page == self.mappings.len() {
             let cur_page = self.scheduler.built_page(first_mapping.page_idx)?;
             trace!(
                 "Scheduling {} rows across {} ranges from page with {} rows (column_index={}, page_index={})",
@@ -103,10 +99,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &first_mapping.ranges_in_page,
                 context.io(),
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
@@ -168,10 +164,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &cur_mapping.ranges_in_page,
                 &batch_io,
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
@@ -192,7 +188,8 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
             }));
 
             if batch.pending_bytes() < IO_REQUEST_BATCH_BYTES {
-                mapping = self.mappings.next();
+                mapping = self.mappings.get(self.next_page);
+                self.next_page += usize::from(mapping.is_some());
             }
         }
         batch.flush();
@@ -410,25 +407,14 @@ impl SharedColumnPages {
                 true
             }
             Some(ranges) => {
-                let mut all_ready = true;
-                let mut last_page_idx = None;
-                let ok = for_each_page_range(&self.page_row_ends, ranges, |page_idx, _| {
-                    if !all_ready || last_page_idx == Some(page_idx) {
-                        return;
-                    }
-                    last_page_idx = Some(page_idx);
-                    if let Some(page) = self.upgrade_page(page_idx) {
-                        pinned.push(page as Arc<dyn Any + Send + Sync>);
-                    } else {
-                        all_ready = false;
-                    }
-                });
-                if ok.is_ok() && all_ready {
-                    true
-                } else {
-                    pinned.truncate(start_len);
-                    false
+                for (idx, _, _) in page_slices(&self.page_row_ends, ranges) {
+                    let Some(page) = self.upgrade_page(idx) else {
+                        pinned.truncate(start_len);
+                        return false;
+                    };
+                    pinned.push(page as Arc<dyn Any + Send + Sync>);
                 }
+                true
             }
         }
     }
@@ -440,7 +426,7 @@ impl SharedColumnPages {
     ) -> Result<crate::decoder::PinnedPages> {
         let page_indices = match requested_ranges {
             None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
-            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
+            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges),
         };
         let mut pinned = crate::decoder::PinnedPages::with_capacity(page_indices.len());
         let mut all_ready = true;
@@ -507,6 +493,7 @@ impl SharedColumnPages {
         )
         .await?;
         if self.page_source.cache_repetition_index
+            && !context.io().has_payload_read_budget()
             && !*did_prefetch
             && !misses.is_empty()
             && page_indices.len() < self.pages.len()
@@ -913,6 +900,24 @@ impl StructuralPrimitiveFieldScheduler {
         Ok(page_row_ends)
     }
 
+    #[cfg(test)]
+    pub(super) fn from_test_pages<P: StructuralPageScheduler + 'static>(
+        pages: impl IntoIterator<Item = (Range<u64>, P)>,
+    ) -> Self {
+        let pages = pages
+            .into_iter()
+            .enumerate()
+            .map(
+                |(page_index, (row_range, scheduler))| PageInfoAndScheduler {
+                    page_index,
+                    row_range,
+                    scheduler: Box::new(scheduler),
+                },
+            )
+            .collect();
+        Self::from_page_schedulers(pages, 0, Arc::from("test"))
+    }
+
     /// Wraps already-built page schedulers; nothing is built lazily.
     #[cfg(test)]
     fn from_page_schedulers(
@@ -1037,6 +1042,9 @@ impl StructuralPrimitiveFieldScheduler {
                     mini_block,
                     decompressors,
                 )?;
+                if allow_simple_sharding && list_read_mode.is_none() {
+                    scheduler.enable_sharding_for(&target_field.data_type());
+                }
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),
@@ -1240,97 +1248,113 @@ struct PageRangeMapping {
     ranges_in_page: Vec<Range<u64>>,
 }
 
-/// Visits every intersection between ordered row ranges and ordered pages.
-///
-/// `page_row_ends` holds the exclusive end row of each page (see
-/// [`StructuralPrimitiveFieldScheduler::page_row_ends`]). Each range
-/// binary-searches its first overlapping page and then visits only the pages
-/// it touches. For `R` ranges, `P` pages, and `T` intersections this takes
-/// `O(R log P + T)` time without scanning sparse gaps.
-fn for_each_page_range(
-    page_row_ends: &[u64],
-    ranges: &[Range<u64>],
-    mut visit: impl FnMut(usize, Range<u64>),
-) -> Result<()> {
-    for (range_idx, range) in ranges.iter().enumerate() {
-        if range.start > range.end {
-            return Err(Error::invalid_input_source(
-                format!(
+/// A single struct read can have many columns with the same page boundaries.
+/// Borrow the boundaries only while building jobs. Each job retains its own
+/// cursor into the shared immutable page splits.
+#[doc(hidden)]
+pub struct StructuralSelection<'r, 's> {
+    pub(crate) ranges: &'r [Range<u64>],
+    mappings: HashMap<&'s [u64], Arc<[PageRangeMapping]>>,
+}
+
+impl<'r, 's> StructuralSelection<'r, 's> {
+    pub(crate) fn try_new(ranges: &'r [Range<u64>]) -> Result<Self> {
+        Self::validate(ranges)?;
+        Ok(Self {
+            ranges,
+            mappings: HashMap::new(),
+        })
+    }
+
+    fn pages(&mut self, ends: &'s [u64]) -> Arc<[PageRangeMapping]> {
+        // Avoid hashing a large page directory for point lookups and scans.
+        if self.ranges.len() <= ends.len() {
+            return map_ranges_to_pages(ends, self.ranges).into();
+        }
+        self.mappings
+            .entry(ends)
+            .or_insert_with(|| map_ranges_to_pages(ends, self.ranges).into())
+            .clone()
+    }
+
+    pub(crate) fn validate(ranges: &[Range<u64>]) -> Result<()> {
+        for (range_idx, range) in ranges.iter().enumerate() {
+            if range.start > range.end {
+                return Err(Error::invalid_input(format!(
                     "Requested row range {range_idx} is reversed: {}..{}",
                     range.start, range.end
-                )
-                .into(),
-            ));
-        }
-        if range_idx > 0 {
-            let previous = &ranges[range_idx - 1];
-            if previous.start >= range.start || previous.end > range.start {
-                return Err(Error::invalid_input_source(
-                    format!(
+                )));
+            }
+            if range_idx > 0 {
+                let previous = &ranges[range_idx - 1];
+                if previous.start >= range.start || previous.end > range.start {
+                    return Err(Error::invalid_input(format!(
                         "Requested row ranges overlap or are not strictly ordered at index {range_idx}: {previous:?}, then {range:?}"
-                    )
-                    .into(),
-                ));
+                    )));
+                }
             }
         }
-    }
 
-    for range in ranges {
-        let mut page_idx = page_row_ends.partition_point(|page_end| *page_end <= range.start);
-        let mut page_start = match page_idx.checked_sub(1) {
-            Some(previous) => page_row_ends[previous],
-            None => 0,
-        };
-        while let Some(&page_end) = page_row_ends.get(page_idx) {
-            if page_start >= range.end {
-                break;
-            }
-            let start_in_page = range.start.max(page_start) - page_start;
-            let end_in_page = range.end.min(page_end) - page_start;
-            if start_in_page < end_in_page {
-                visit(page_idx, start_in_page..end_in_page);
-            }
-            page_idx += 1;
-            page_start = page_end;
-        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Maps global row `ranges` onto a column's pages, yielding the page-local
-/// sub-ranges for every page any range touches.
-///
-/// `ranges` must be ascending and non-overlapping (the precondition
-/// `schedule_ranges` relies on).
-fn map_ranges_to_pages(
-    page_row_ends: &[u64],
-    ranges: &[Range<u64>],
-) -> Result<Vec<PageRangeMapping>> {
-    let mut result: Vec<PageRangeMapping> =
-        Vec::with_capacity(ranges.len().min(page_row_ends.len()));
-    for_each_page_range(page_row_ends, ranges, |page_idx, range_in_page| {
-        if let Some(mapping) = result.last_mut()
-            && mapping.page_idx == page_idx
-        {
-            mapping.ranges_in_page.push(range_in_page);
+/// Jump over gaps in either sorted sequence. A range spanning several pages
+/// stays at the front until its last page. Metadata lookups need only the page
+/// indices and can skip all the intervening ranges without materializing them.
+fn page_slices<'a>(
+    ends: &'a [u64],
+    mut ranges: &'a [Range<u64>],
+) -> impl Iterator<Item = (usize, Range<u64>, &'a [Range<u64>])> {
+    let mut idx = 0;
+    std::iter::from_fn(move || {
+        while ranges.first().is_some_and(Range::is_empty) {
+            ranges = &ranges[1..];
+        }
+        let first = ranges.first()?;
+        let next_row = if idx == 0 {
+            first.start
         } else {
-            result.push(PageRangeMapping {
-                page_idx,
-                ranges_in_page: vec![range_in_page],
-            });
+            first.start.max(ends[idx - 1])
+        };
+        if *ends.get(idx)? <= next_row {
+            idx += ends[idx..].partition_point(|&end| end <= next_row);
         }
-    })?;
-    Ok(result)
+        let end = *ends.get(idx)?;
+        let start = if idx == 0 { 0 } else { ends[idx - 1] };
+        let count = if first.end >= end {
+            1
+        } else if ranges.last().is_some_and(|range| range.start < end) {
+            ranges.len()
+        } else {
+            1 + ranges[1..].partition_point(|range| range.start < end)
+        };
+        let page = &ranges[..count];
+        ranges = &ranges[count - usize::from(page[count - 1].end > end)..];
+        idx += 1;
+        Some((idx - 1, start..end, page))
+    })
 }
 
-fn pages_overlapping_ranges(page_row_ends: &[u64], ranges: &[Range<u64>]) -> Result<Vec<usize>> {
-    let mut result = Vec::with_capacity(ranges.len().min(page_row_ends.len()));
-    for_each_page_range(page_row_ends, ranges, |page_idx, _| {
-        if result.last().copied() != Some(page_idx) {
-            result.push(page_idx);
-        }
-    })?;
-    Ok(result)
+fn map_ranges_to_pages(ends: &[u64], ranges: &[Range<u64>]) -> Vec<PageRangeMapping> {
+    page_slices(ends, ranges)
+        .map(|(page_idx, page, ranges)| {
+            let mut ranges_in_page = Vec::with_capacity(ranges.len());
+            for range in ranges.iter().filter(|range| !range.is_empty()) {
+                let start = range.start.max(page.start) - page.start;
+                let end = range.end.min(page.end) - page.start;
+                ranges_in_page.push(start..end);
+            }
+            PageRangeMapping {
+                page_idx,
+                ranges_in_page,
+            }
+        })
+        .collect()
+}
+
+fn pages_overlapping_ranges(ends: &[u64], ranges: &[Range<u64>]) -> Vec<usize> {
+    page_slices(ends, ranges).map(|(idx, _, _)| idx).collect()
 }
 
 #[derive(Debug)]
@@ -1567,7 +1591,7 @@ impl StructuralPrimitiveFieldScheduler {
         let cache = context.cache().clone();
         let page_indices = match requested_ranges {
             None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
-            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
+            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges),
         };
         let positions = self.build_pages(&page_indices)?;
         let misses = find_cache_misses_in_slice(
@@ -1607,18 +1631,43 @@ impl StructuralFieldScheduler for StructuralPrimitiveFieldScheduler {
         _filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
+        if let Some(ranges) = requested_ranges
+            && let Err(err) = StructuralSelection::validate(ranges)
+        {
+            return futures::future::ready(Err(err)).boxed();
+        }
         self.initialize_pages(requested_ranges, context).boxed()
+    }
+
+    fn initialize_selection<'a>(
+        &'a mut self,
+        selection: &StructuralSelection<'a, '_>,
+        _filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.initialize_pages(Some(selection.ranges), context)
+            .boxed()
     }
 
     fn schedule_ranges<'a>(
         &'a self,
         ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        self.schedule_selection(&mut StructuralSelection::try_new(ranges)?, filter)
+    }
+
+    fn schedule_selection<'a>(
+        &'a self,
+        selection: &mut StructuralSelection<'_, 'a>,
         _filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
-        let ranges = ranges.to_vec();
-        Ok(Box::new(StructuralPrimitiveFieldSchedulingJob::try_new(
-            self, ranges,
-        )?))
+        Ok(Box::new(StructuralPrimitiveFieldSchedulingJob {
+            scheduler: self,
+            mappings: selection.pages(self.page_row_ends_slice()),
+            next_page: 0,
+            tile_fill_budget: Arc::new(AtomicU64::new(MAX_TILE_FILL_BYTES_PER_READ)),
+        }))
     }
 }
 
@@ -1858,6 +1907,47 @@ impl StructuralCompositeDecodeArrayTask {
         unraveler: &mut CompositeRepDefUnraveler,
     ) -> Result<Arc<dyn Array>> {
         let validity = unraveler.unravel_validity(array.len())?;
+        if let Some(validity) = &validity
+            && validity.len() != array.len()
+        {
+            return Err(Error::invalid_input_source(
+                format!(
+                    "Structural validity has {} entries for an array with {} values",
+                    validity.len(),
+                    array.len()
+                )
+                .into(),
+            ));
+        }
+        // A sparse page masked entirely by an ancestor contributes null keys and
+        // no entries. Only now can we reuse a merged value without consuming an
+        // extra dictionary key. Null key bytes from concat need not be in bounds.
+        if let DataType::Dictionary(key_type, _) = array.data_type()
+            && let Some(keys) = array.nulls()
+            && keys.null_count() != 0
+            && unraveler.has_sparse()
+            && !validity
+                .as_ref()
+                .is_some_and(|validity| validity.contains(keys))
+        {
+            let data = array.to_data();
+            let width = key_type.byte_width();
+            let mut indices = arrow_buffer::MutableBuffer::from_len_zeroed(array.len() * width);
+            let source = &data.buffers()[0].as_slice()[data.offset() * width..];
+            for (start, end) in keys.valid_slices() {
+                let range = start * width..end * width;
+                indices.as_slice_mut()[range.clone()].copy_from_slice(&source[range]);
+            }
+            let mut builder = data.into_builder().offset(0).buffers(vec![indices.into()]);
+            if array.as_any_dictionary().values().is_empty() {
+                let value = super::structure::valid_placeholder(arrow_data::ArrayData::new_null(
+                    array.as_any_dictionary().values().data_type(),
+                    1,
+                ))?;
+                builder = builder.child_data(vec![value]);
+            }
+            return Ok(make_array(builder.nulls(validity).build()?));
+        }
         let Some(validity) = validity else {
             if matches!(array.data_type(), DataType::Struct(fields) if fields.is_empty()) {
                 return Ok(Arc::new(arrow_array::StructArray::new_empty_fields(
@@ -1870,16 +1960,6 @@ impl StructuralCompositeDecodeArrayTask {
         if array.data_type() == &DataType::Null {
             // We unravel from a null array but we don't add the null buffer because arrow-rs doesn't like it
             return Ok(array);
-        }
-        if validity.len() != array.len() {
-            return Err(Error::invalid_input_source(
-                format!(
-                    "Structural validity has {} entries for an array with {} values",
-                    validity.len(),
-                    array.len()
-                )
-                .into(),
-            ));
         }
         // SAFETY: The array buffers have already been validated and the null buffer length
         // matches the array. We are only attaching the null buffer here.
@@ -2123,6 +2203,112 @@ fn has_view_type(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether the schema contains a retained Arrow Dictionary at any depth.
+pub fn has_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(..) => true,
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_dictionary(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| has_dictionary(field.data_type())),
+        _ => false,
+    }
+}
+
+/// Bounds Arrow null materialization, including empty dictionary value arrays.
+/// Only call this after the page proves that no selected values are materialized.
+fn all_null_decoded_bytes(data_type: &DataType, rows: u64) -> Result<u64> {
+    empty_materialization_bytes(data_type, rows, EmptyMaterialization::Null)
+}
+
+/// How an empty value array reaches the page output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmptyMaterialization {
+    Null,
+    Projected,
+    Rewrapped,
+}
+
+/// Buffers for zero-valued placeholders or null arrays, including restoration
+/// bitmaps. Projected dictionary keys need one valid value when nonempty.
+pub(super) fn empty_materialization_bytes(
+    data_type: &DataType,
+    rows: u64,
+    mode: EmptyMaterialization,
+) -> Result<u64> {
+    let overflow = || {
+        Error::not_supported(format!(
+            "All-null buffers overflowed u64 for {rows} rows of {data_type}"
+        ))
+    };
+    let buffer = |bytes: u64| bytes.checked_add(64).ok_or_else(overflow);
+    let offsets = |width: u64| {
+        rows.checked_add(1)
+            .and_then(|count| count.checked_mul(width))
+            .ok_or_else(overflow)
+            .and_then(buffer)
+    };
+    let bytes = match data_type {
+        DataType::Null => return Ok(0),
+        DataType::Boolean => buffer(rows.div_ceil(8))?,
+        DataType::Utf8 | DataType::Binary => offsets(4)?,
+        DataType::LargeUtf8 | DataType::LargeBinary => offsets(8)?,
+        DataType::Dictionary(keys, values) => {
+            let width = keys.byte_width_opt().ok_or_else(|| {
+                Error::not_supported(format!("Cannot size Dictionary key type {keys}"))
+            })? as u64;
+            buffer(rows.checked_mul(width).ok_or_else(overflow)?)?
+                .checked_add(empty_materialization_bytes(
+                    values,
+                    u64::from(mode == EmptyMaterialization::Projected && rows != 0),
+                    mode,
+                )?)
+                .ok_or_else(overflow)?
+        }
+        DataType::Struct(fields) => fields.iter().try_fold(0_u64, |bytes, field| {
+            // Arrow restores null children even when their schema is non-nullable.
+            bytes
+                .checked_add(empty_materialization_bytes(field.data_type(), rows, mode)?)
+                .ok_or_else(overflow)
+        })?,
+        DataType::FixedSizeList(child, dimension) => {
+            let dimension = u64::try_from(*dimension)
+                .ok()
+                .filter(|dimension| *dimension > 0)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FixedSizeList dimension must be positive, got {dimension}"
+                    ))
+                })?;
+            empty_materialization_bytes(
+                child.data_type(),
+                rows.checked_mul(dimension).ok_or_else(overflow)?,
+                mode,
+            )?
+        }
+        DataType::List(child) | DataType::LargeList(child) | DataType::Map(child, _) => {
+            let width = if matches!(data_type, DataType::LargeList(_)) {
+                8
+            } else {
+                4
+            };
+            offsets(width)?
+                .checked_add(empty_materialization_bytes(child.data_type(), 0, mode)?)
+                .ok_or_else(overflow)?
+        }
+        _ => {
+            let width = data_type.byte_width_opt().ok_or_else(|| {
+                Error::not_supported(format!("Cannot size all-null values of {data_type}"))
+            })? as u64;
+            buffer(rows.checked_mul(width).ok_or_else(overflow)?)?
+        }
+    };
+    bytes
+        .checked_add(buffer(rows.div_ceil(8))?)
+        .ok_or_else(overflow)
+}
+
 // Dictionary concatenation may introduce validity for values that were all-valid
 // on their original page, including children of fixed-size lists.
 fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Result<u64> {
@@ -2153,6 +2339,7 @@ fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Re
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
     has_nullable_ancestor: bool,
+    byte_views: bool,
     page_decoders: VecDeque<Box<dyn StructuralPageDecoder>>,
     should_validate: bool,
     rows_drained_in_current: u64,
@@ -2163,10 +2350,16 @@ impl StructuralPrimitiveFieldDecoder {
         Self {
             field: field.clone(),
             has_nullable_ancestor: false,
+            byte_views: false,
             page_decoders: VecDeque::new(),
             should_validate,
             rows_drained_in_current: 0,
         }
+    }
+
+    pub(crate) fn with_byte_views(mut self) -> Self {
+        self.byte_views = true;
+        self
     }
 
     pub(crate) fn with_nullable_ancestor(mut self, has_nullable_ancestor: bool) -> Self {
@@ -2184,15 +2377,7 @@ impl StructuralPrimitiveFieldDecoder {
                 self.field.data_type()
             )));
         }
-        // Variable-width list payloads do not bound all materialized child
-        // buffers, including offsets on all-null pages.
-        if rows != 0 && matches!(self.field.data_type(), DataType::FixedSizeList(..)) {
-            return Err(Error::not_supported(format!(
-                "Cannot bound materialized buffers for {rows} rows of field '{}' ({})",
-                self.field.name(),
-                self.field.data_type()
-            )));
-        }
+        let has_dictionary = has_dictionary(self.field.data_type());
         let mut remaining = rows;
         let mut total = 0u64;
         let offset_width = match self.field.data_type() {
@@ -2222,7 +2407,17 @@ impl StructuralPrimitiveFieldDecoder {
             // Retained dictionary pages bound both keys and shared values.
             // Other layouts, including all-null pages, may materialize buffers
             // that their page estimate omits. Only inspect selected pages.
-            let page_bytes = if let Some(value_type) = dictionary_value_type {
+            let null_items = page.all_null_size(take)?;
+            let page_bytes = if let Some(projected) = page.decoded_projection_size(take)? {
+                projected.bytes
+            } else if let Some(items) = null_items {
+                if dictionary_value_type.is_some() {
+                    dictionary_pages += 1;
+                }
+                all_null_decoded_bytes(self.field.data_type(), items.max_items)?
+                    .checked_add(items.bytes)
+                    .ok_or_else(|| Error::not_supported("All-null field buffers overflowed u64"))?
+            } else if let Some(value_type) = dictionary_value_type {
                 let estimate = page.decoded_dictionary_bytes(take).map_err(|error| match error {
                     Error::NotSupported { .. } => Error::not_supported(format!(
                         "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num}: {error}",
@@ -2240,6 +2435,14 @@ impl StructuralPrimitiveFieldDecoder {
                     })?;
                 dictionary_pages += 1;
                 estimate.bytes
+            } else if has_dictionary
+                || matches!(self.field.data_type(), DataType::FixedSizeList(..))
+            {
+                return Err(Error::not_supported(format!(
+                    "Cannot bound materialized buffers for composite field '{}' ({})",
+                    self.field.name(),
+                    self.field.data_type()
+                )));
             } else if let Some(offset_width) = offset_width {
                 let page_bytes = page.decoded_expanded_bytes(take)?;
                 let offset_bytes = take
@@ -2266,7 +2469,9 @@ impl StructuralPrimitiveFieldDecoder {
         }
         if remaining > 0 {
             return Err(lance_core::Error::not_supported(format!(
-                "plan_decoded_bytes: queued pages cover only {} of {} requested rows",
+                "Cannot bound materialized buffers for field '{}' ({}): queued pages cover only {} of {} requested rows",
+                self.field.name(),
+                self.field.data_type(),
                 rows - remaining,
                 rows,
             )));
@@ -2334,6 +2539,14 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
 
             remaining -= to_take;
         }
+        if self.byte_views {
+            return Ok(Box::new(ByteViewTask {
+                tasks,
+                data_type: self.field.data_type().clone(),
+                should_validate: self.should_validate,
+                num_rows,
+            }));
+        }
         Ok(Box::new(StructuralCompositeDecodeArrayTask {
             tasks,
             should_validate: self.should_validate,
@@ -2361,22 +2574,23 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
             _ => None,
         };
+        let requires_all_null = dictionary_value_type.is_some_and(|value_type| {
+            matches!(value_type, DataType::FixedSizeList(..))
+                || value_type.byte_width_opt().is_none()
+                    && !matches!(
+                        value_type,
+                        DataType::Boolean
+                            | DataType::Utf8
+                            | DataType::Binary
+                            | DataType::LargeUtf8
+                            | DataType::LargeBinary
+                    )
+        });
         if has_view_type(data_type)
-            || is_packed_struct && (!self.field.is_packed_struct() || self.field.is_blob())
-            || dictionary_value_type.is_some_and(|value_type| {
-                matches!(value_type, DataType::FixedSizeList(..))
-                    || value_type.byte_width_opt().is_none()
-                        && !matches!(
-                            value_type,
-                            DataType::Boolean
-                                | DataType::Utf8
-                                | DataType::Binary
-                                | DataType::LargeUtf8
-                                | DataType::LargeBinary
-                        )
-            })
-            || ((is_fixed_size_list || is_packed_struct)
-                && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none())
+            || is_packed_struct
+                && !self.field.is_packed_struct()
+                && !self.field.is_blob()
+                && !matches!(data_type, DataType::Struct(fields) if fields.is_empty())
         {
             return Err(Error::not_supported(format!(
                 "Repeated byte planning is unavailable for {data_type:?}"
@@ -2387,7 +2601,9 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             DataType::Null => Some(0),
             // The page supplies stored allocations and a bound on composite slots.
             // Account for all child values and validity below using that bound.
-            DataType::FixedSizeList(..) | DataType::Struct(..) => Some(0),
+            DataType::FixedSizeList(..) | DataType::Struct(..) => {
+                fixed_width_decoded_bytes(data_type, 0, is_nullable)?.map(|_| 0)
+            }
             data_type => data_type
                 .byte_width_opt()
                 .map(|width| {
@@ -2397,6 +2613,8 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 })
                 .transpose()?,
         };
+        let mut materialized_items = 0_u64;
+        let mut has_value_pages = false;
         let mut remaining = num_rows;
         let mut dictionary_pages = 0_usize;
         let mut dictionary_validity_bytes = 0_u64;
@@ -2410,14 +2628,46 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if take == 0 {
+                continue;
+            }
+            if let Some(projected) = page.decoded_projection_size(take)? {
+                estimate.bytes = estimate
+                    .bytes
+                    .checked_add(projected.bytes)
+                    .ok_or_else(|| Error::not_supported("Projected field bytes overflowed u64"))?;
+                estimate.max_items = estimate
+                    .max_items
+                    .checked_add(projected.max_items)
+                    .ok_or_else(|| Error::not_supported("Projected item count overflowed u64"))?;
+                remaining -= take;
+                continue;
+            }
+            let null_items = page.all_null_size(take)?;
+            has_value_pages = true;
+            if requires_all_null && null_items.is_none() {
+                return Err(Error::not_supported(format!(
+                    "Repeated byte planning is unavailable for {data_type:?}: no all-null materialization bound"
+                )));
+            }
             if take != 0 && is_packed_struct && page.dictionary_len().is_some() {
                 return Err(Error::not_supported(
                     "Repeated packed Struct dictionary estimates are unavailable",
                 ));
             }
-            let page = if take != 0
-                && let Some(value_type) = dictionary_value_type
-            {
+            let page = if let Some(items) = null_items {
+                if dictionary_value_type.is_some() {
+                    dictionary_pages += 1;
+                }
+                crate::decoder::RepeatedSizeEstimate {
+                    bytes: all_null_decoded_bytes(data_type, items.max_items)?
+                        .checked_add(items.bytes)
+                        .ok_or_else(|| {
+                            Error::not_supported("All-null field buffers overflowed u64")
+                        })?,
+                    max_items: items.max_items,
+                }
+            } else if let Some(value_type) = dictionary_value_type {
                 let page = page.decoded_repeated_dictionary_size(take).map_err(|error| match error {
                     Error::NotSupported { .. } => Error::not_supported(format!(
                         "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num}: {error}",
@@ -2440,6 +2690,9 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             } else {
                 page.decoded_repeated_bytes(take, bits_per_value)?
             };
+            materialized_items = materialized_items
+                .checked_add(page.max_items)
+                .ok_or_else(|| Error::not_supported("Materialized item count overflowed u64"))?;
             estimate.bytes = estimate
                 .bytes
                 .checked_add(page.bytes)
@@ -2452,7 +2705,7 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         }
         if remaining > 0 {
             return Err(Error::not_supported(format!(
-                "Repeated byte planning: queued pages cover only {} of {num_rows} requested rows",
+                "Repeated byte planning is unavailable for {data_type:?}: queued pages cover only {} of {num_rows} requested rows",
                 num_rows - remaining,
             )));
         }
@@ -2464,16 +2717,24 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                     Error::not_supported("Repeated concatenated dictionary bytes overflowed u64")
                 })?;
         }
-        let materialized_bytes = if is_fixed_size_list || is_packed_struct {
+        let materialized_bytes = if requires_all_null || !has_value_pages {
+            // Null-only schemas and projection pages already sized their output.
+            0
+        } else if is_fixed_size_list || is_packed_struct {
             // Structural levels count composite slots, including null placeholders,
             // rather than scalar children. Keep max_items in that coordinate
             // system for enclosing lists and scale only the materialized buffers.
-            let mut bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
-                .ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "Repeated materialized buffers are unavailable for {data_type:?}"
-                    ))
-                })?;
+            let fixed_bytes =
+                fixed_width_decoded_bytes(data_type, materialized_items, is_nullable)?;
+            let mut bytes = if let Some(bytes) = fixed_bytes {
+                bytes
+            } else {
+                empty_materialization_bytes(
+                    data_type,
+                    materialized_items,
+                    EmptyMaterialization::Null,
+                )?
+            };
             if is_packed_struct {
                 // Packed builders divide their reservation evenly among children.
                 // Unequal widths can grow beyond their shares. Adaptive codecs
@@ -2503,15 +2764,19 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             // for a tiny selection. The page's 8-byte stored-buffer alignment
             // does not cover this repeated allocation slack.
             bytes
-                .checked_add(fixed_width_allocation_padding(
-                    data_type,
-                    is_nullable,
-                    if is_packed_struct {
-                        FixedWidthPadding::AllBuffers
-                    } else {
-                        FixedWidthPadding::Bitmaps
-                    },
-                )?)
+                .checked_add(if fixed_bytes.is_none() {
+                    0
+                } else {
+                    fixed_width_allocation_padding(
+                        data_type,
+                        is_nullable,
+                        if is_packed_struct {
+                            FixedWidthPadding::AllBuffers
+                        } else {
+                            FixedWidthPadding::Bitmaps
+                        },
+                    )?
+                })
                 .ok_or_else(|| Error::not_supported("Repeated composite buffers overflowed u64"))?
         } else if let Some(value_type) = dictionary_value_type {
             // Concatenation can create key and value validity, and Boolean
@@ -2547,6 +2812,10 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             return Ok(bytes);
         }
         let mut bytes = self.decoded_bytes_for_rows(num_rows)?;
+        if self.byte_views {
+            // Page offsets remain live while the view descriptors are built.
+            bytes = bytes.saturating_add(num_rows.saturating_mul(16));
+        }
         if is_nullable {
             let validity_bytes = num_rows.div_ceil(8);
             bytes = bytes.checked_add(validity_bytes).ok_or_else(|| {
@@ -2601,12 +2870,90 @@ mod tests {
     use crate::testing::SimulatedScheduler;
 
     use super::{
-        PageInfoAndScheduler, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
-        StructuralPrimitiveFieldScheduler, map_ranges_to_pages, pages_overlapping_ranges,
+        ByteViewTask, PageInfoAndScheduler, StructuralCompositeDecodeArrayTask,
+        StructuralPrimitiveFieldDecoder, StructuralPrimitiveFieldScheduler, StructuralSelection,
+        pages_overlapping_ranges,
     };
 
     #[derive(Debug)]
     struct CacheMarker(u8);
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::int64(DataType::Int64)]
+    #[case::float64(DataType::Float64)]
+    #[case::decimal(DataType::Decimal128(20, 3))]
+    #[case::fixed_binary(DataType::FixedSizeBinary(9))]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::null(DataType::Null)]
+    fn test_all_null_dictionary_materialization(
+        #[case] values: DataType,
+        #[values(
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64
+        )]
+        keys: DataType,
+        #[values(0, 1, 3, 65)] rows: usize,
+    ) {
+        let data_type = DataType::Dictionary(Box::new(keys), Box::new(values));
+        let array = arrow_array::new_null_array(&data_type, rows);
+        let bound = super::all_null_decoded_bytes(&data_type, rows as u64).unwrap();
+        assert!(bound >= array.get_buffer_memory_size() as u64);
+        assert_eq!(array.to_data().child_data()[0].len(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::keys(
+        DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+        u64::MAX
+    )]
+    #[case::offset_count(DataType::Utf8, u64::MAX)]
+    #[case::offset_bytes(DataType::LargeBinary, u64::MAX / 8)]
+    #[case::children(DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int64, false)), 3), u64::MAX / 2)]
+    fn test_all_null_dictionary_materialization_overflow(
+        #[case] data_type: DataType,
+        #[case] rows: u64,
+    ) {
+        let error = super::all_null_decoded_bytes(&data_type, rows).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"));
+    }
+
+    #[test]
+    fn test_all_null_dictionary_non_nullable_children() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8));
+        let data_type = DataType::Struct(
+            vec![
+                ArrowField::new("dictionary", dictionary.clone(), false),
+                ArrowField::new(
+                    "vectors",
+                    DataType::FixedSizeList(
+                        Arc::new(ArrowField::new("item", dictionary, false)),
+                        3,
+                    ),
+                    false,
+                ),
+            ]
+            .into(),
+        );
+        let array = arrow_array::new_null_array(&data_type, 7);
+        let bound = super::all_null_decoded_bytes(&data_type, 7).unwrap();
+        assert!(bound >= array.get_buffer_memory_size() as u64);
+        assert_eq!(array.to_data().child_data()[0].null_count(), 7);
+        assert_eq!(
+            array.to_data().child_data()[1].child_data()[0].null_count(),
+            21
+        );
+    }
 
     #[derive(Debug)]
     struct MockVariablePageTask {
@@ -2665,6 +3012,47 @@ mod tests {
             should_validate: true,
             data_type,
         }
+    }
+
+    #[test]
+    fn fullzip_byte_views_retain_both_page_payloads() {
+        let first = b"first long string".to_vec();
+        let second = b"second long string".to_vec();
+        let pointers = [first.as_ptr(), second.as_ptr()];
+        let tasks = [first, second]
+            .into_iter()
+            .map(|bytes| {
+                let end = bytes.len() as u32;
+                variable_bridge_raw_task(
+                    Arc::new(VariableDecoder::default()),
+                    bytes,
+                    LanceBuffer::reinterpret_vec(vec![0_u32, end, end]),
+                    32,
+                    2,
+                    vec![0, 1],
+                )
+            })
+            .collect();
+        let decoded = Box::new(ByteViewTask {
+            tasks,
+            data_type: DataType::Utf8,
+            should_validate: true,
+            num_rows: 4,
+        })
+        .decode()
+        .unwrap();
+        let views = decoded.array.as_string_view();
+        assert_eq!(
+            views.iter().collect::<Vec<_>>(),
+            [
+                Some("first long string"),
+                None,
+                Some("second long string"),
+                None
+            ]
+        );
+        assert_eq!(views.data_buffers().len(), 2);
+        assert_eq!([views.value(0).as_ptr(), views.value(2).as_ptr()], pointers);
     }
 
     #[derive(Debug)]
@@ -3408,7 +3796,17 @@ mod tests {
                 DataType::FixedSizeList(Arc::new(ArrowField::new("item", data_type, true)), 3);
         }
         let field = Arc::new(ArrowField::new("value", data_type.clone(), true));
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         // The writer does not support this layout; exercise the decoder directly.
         assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
         assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
@@ -3573,7 +3971,7 @@ mod tests {
     ))]
     #[case::nested_variable_struct(DataType::Struct(vec![ArrowField::new("item", DataType::Utf8, true)].into()))]
     #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)))]
-    fn test_repeated_packed_struct_unsupported(#[case] child_type: DataType) {
+    fn test_repeated_packed_struct_dictionary_unsupported(#[case] child_type: DataType) {
         let field = Arc::new(
             ArrowField::new(
                 "packed",
@@ -3585,13 +3983,23 @@ mod tests {
                 "true".to_owned(),
             )])),
         );
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         let error = decoder.decoded_repeated_bytes(1).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
         assert!(
             error
                 .to_string()
-                .contains("Repeated byte planning is unavailable")
+                .contains("Repeated packed Struct dictionary estimates are unavailable")
         );
     }
 
@@ -3680,7 +4088,17 @@ mod tests {
     fn test_decoded_repeated_bytes_retained_dictionary_unsupported(#[case] value_type: DataType) {
         let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type));
         let field = Arc::new(ArrowField::new("items", data_type.clone(), true));
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         assert_eq!(
             decoder.decoded_repeated_bytes(0).unwrap(),
             RepeatedSizeEstimate::default()
@@ -3961,10 +4379,7 @@ mod tests {
         decoder.page_decoders.push_back(page);
         let err = decoder.decoded_bytes(num_rows).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Variable-width offsets overflowed u64")
-        );
+        assert!(err.to_string().contains("All-null buffers overflowed u64"));
     }
 
     #[test]
@@ -4926,7 +5341,9 @@ mod tests {
         // Exclusive end rows of three ten-row pages.
         let pages = [10_u64, 20, 30];
 
-        let mappings = map_ranges_to_pages(&pages, &[8..22]).unwrap();
+        let mappings = StructuralSelection::try_new(&[8..22])
+            .unwrap()
+            .pages(&pages);
         assert_eq!(mappings.len(), 3);
         assert_eq!(mappings[0].page_idx, 0);
         assert_eq!(mappings[0].ranges_in_page, [8..10]);
@@ -4935,14 +5352,34 @@ mod tests {
         assert_eq!(mappings[2].page_idx, 2);
         assert_eq!(mappings[2].ranges_in_page, [0..2]);
 
-        let sparse_mappings = map_ranges_to_pages(&pages, &[1..2, 3..4, 28..29]).unwrap();
+        // An empty page inside a spanning range and empty selections must
+        // neither pin pages nor create zero-length decoder tasks.
+        let with_empty = [0, 10, 10, 20, 30];
+        let spans = [0..0, 8..12, 15..15, 20..20];
+        assert_eq!(pages_overlapping_ranges(&with_empty, &spans), [1, 3]);
+        let split = StructuralSelection::try_new(&spans)
+            .unwrap()
+            .pages(&with_empty);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].ranges_in_page, [8..10]);
+        assert_eq!(split[1].ranges_in_page, [0..2]);
+
+        let ranges = [1..2, 3..4, 5..6, 28..29];
+        let mut selection = StructuralSelection::try_new(&ranges).unwrap();
+        let sparse_mappings = selection.pages(&pages);
+        assert!(Arc::ptr_eq(
+            &sparse_mappings,
+            &selection.pages(&[10, 20, 30])
+        ));
+        let other = selection.pages(&[4, 30]);
+        assert_eq!(other[1].ranges_in_page, [1..2, 24..25]);
         assert_eq!(sparse_mappings.len(), 2);
         assert_eq!(sparse_mappings[0].page_idx, 0);
-        assert_eq!(sparse_mappings[0].ranges_in_page, [1..2, 3..4]);
+        assert_eq!(sparse_mappings[0].ranges_in_page, [1..2, 3..4, 5..6]);
         assert_eq!(sparse_mappings[1].page_idx, 2);
         assert_eq!(sparse_mappings[1].ranges_in_page, [8..9]);
         assert_eq!(
-            pages_overlapping_ranges(&pages, &[1..2, 3..4, 28..29]).unwrap(),
+            pages_overlapping_ranges(&pages, &[1..2, 3..4, 28..29]),
             [0, 2]
         );
 
@@ -4952,7 +5389,7 @@ mod tests {
             (vec![5..15, 10..20], "overlap"),
             (vec![5..5, 5..6], "not strictly ordered"),
         ] {
-            let error = map_ranges_to_pages(&pages, &ranges).unwrap_err();
+            let error = StructuralSelection::try_new(&ranges).err().unwrap();
             assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected_message));
         }

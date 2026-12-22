@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use std::sync::Arc;
+
+use lance_core::Result;
+use lance_core::cache::{CacheKey, CacheTier, WeakLanceCache};
+use lance_core::deepsize::DeepSizeOf;
+use lance_io::read_budget::{BudgetReader, Reservation};
 
 /// Coarse ANN stage timings. Durations are cumulative wall times, including waits.
 /// Nested stages and concurrent partitions overlap; these are not additive query latency.
@@ -208,6 +216,207 @@ pub trait MetricsCollector: Send + Sync {
     fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
         None
     }
+
+    /// A reader of the query's read memory budget for loading index data;
+    /// `None` (the default) when index loads are not budgeted.
+    fn read_budget(&self) -> Option<BudgetReader> {
+        None
+    }
+}
+
+/// Waits for the query's read memory budget to admit an index load of the
+/// bytes `estimate` gives (0, or a failed estimate, reserves nothing), and
+/// returns the reservation to hold until the load finishes. Never call this
+/// inside a cache's single-flight loader: other queries waiting on that
+/// loader could hold the memory this one waits for.
+pub async fn reserve_index_load<F, Fut>(
+    metrics: &dyn MetricsCollector,
+    estimate: F,
+) -> Option<Reservation>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<u64>>,
+{
+    reserve_with(metrics.read_budget(), estimate).await
+}
+
+/// [`reserve_index_load`] from `budget`, for a load that outlives the call.
+pub async fn reserve_with<F, Fut>(budget: Option<BudgetReader>, estimate: F) -> Option<Reservation>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<u64>>,
+{
+    let reader = budget?;
+    match estimate().await {
+        Ok(0) => None,
+        Ok(bytes) => Some(reader.admission().reserve(bytes).await),
+        // Sizing is advisory: the load itself reports a real failure.
+        Err(_) => None,
+    }
+}
+
+/// The entry for `key` if the cache has it. Under a read budget only an entry
+/// in RAM counts: one below RAM would be read back into memory unreserved,
+/// so the caller loads it through [`get_or_load`] or its own reserved read.
+pub async fn get_cached<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+    metrics: &dyn MetricsCollector,
+) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if metrics.read_budget().is_some() {
+        cache.get_resident_with_key(key).await
+    } else {
+        cache.get_with_key(key).await
+    }
+}
+
+/// An entry [`get_cached`] passed over because it is below RAM, taken from
+/// the cache once its load is reserved rather than read from the source.
+/// `None` without a budget, where `get_cached` already looked.
+pub async fn get_reserved<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+    metrics: &dyn MetricsCollector,
+) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if metrics.read_budget().is_some() {
+        cache.get_with_key(key).await
+    } else {
+        None
+    }
+}
+
+/// [`get_or_load`] with the load's reservation before the residency rule.
+async fn get_or_load_with_reservation<K, E, EFut, L, LFut>(
+    cache: &WeakLanceCache,
+    key: K,
+    metrics: &dyn MetricsCollector,
+    estimate: E,
+    load: L,
+) -> Result<(Arc<K::ValueType>, bool, Option<Reservation>)>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    E: FnOnce() -> EFut,
+    EFut: Future<Output = Result<u64>>,
+    L: FnOnce() -> LFut + Send,
+    LFut: Future<Output = Result<K::ValueType>> + Send,
+{
+    if metrics.read_budget().is_some()
+        && let Some(entry) = cache.get_resident_with_key(&key).await
+    {
+        return Ok((entry, true, None));
+    }
+    let reservation = reserve_index_load(metrics, estimate).await;
+    let (entry, hit) = cache.get_or_insert_with_key_hit(key, load).await?;
+    Ok((entry, hit, reservation))
+}
+
+/// `reservation`, unless `cache` keeps `key` in RAM: the caller then holds
+/// the only RAM copy, so it keeps the charge with it. A copy kept below RAM
+/// does not account for the one the caller decoded.
+pub async fn unless_resident<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+    reservation: Option<Reservation>,
+) -> Option<Reservation>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    let reservation = reservation?;
+    (!is_resident(cache, key).await).then_some(reservation)
+}
+
+/// Whether `cache` keeps `key` in RAM, so reading it allocates nothing.
+pub async fn is_resident<K>(cache: &WeakLanceCache, key: &K) -> bool
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    cache.peek_tier_with_key(key).await == CacheTier::Resident
+}
+
+/// A loaded entry with the charge for its bytes while no cache keeps them in
+/// RAM; dropping it releases the charge.
+pub struct Held<V> {
+    value: Arc<V>,
+    reservation: Option<Reservation>,
+}
+
+impl<V> Held<V> {
+    /// An entry whose bytes are accounted elsewhere.
+    pub fn unheld(value: Arc<V>) -> Self {
+        Self {
+            value,
+            reservation: None,
+        }
+    }
+
+    /// The value and its charge, for a caller that keeps the charge with
+    /// something else derived from the value.
+    pub fn into_parts(self) -> (Arc<V>, Option<Reservation>) {
+        (self.value, self.reservation)
+    }
+}
+
+impl<V: Clone> Held<V> {
+    /// The value, moved out of the entry or copied if the cache shares it,
+    /// for a caller that hands it on as its output.
+    pub fn into_owned(self) -> V {
+        Arc::unwrap_or_clone(self.value)
+    }
+}
+
+impl<V> AsRef<V> for Held<V> {
+    fn as_ref(&self) -> &V {
+        &self.value
+    }
+}
+
+impl<V> std::ops::Deref for Held<V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        &self.value
+    }
+}
+
+/// Reads `key` through `cache`, loading it with `load` on a miss after
+/// reserving `estimate` ([`reserve_index_load`]). Under a budget an entry in
+/// RAM is taken first, which also keeps it from being evicted. Returns the
+/// entry, which keeps the load's charge unless the cache keeps it in RAM, and
+/// whether the cache served it.
+pub async fn get_or_load<K, E, EFut, L, LFut>(
+    cache: &WeakLanceCache,
+    key: K,
+    metrics: &dyn MetricsCollector,
+    estimate: E,
+    load: L,
+) -> Result<(Held<K::ValueType>, bool)>
+where
+    K: CacheKey + Clone,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    E: FnOnce() -> EFut,
+    EFut: Future<Output = Result<u64>>,
+    L: FnOnce() -> LFut + Send,
+    LFut: Future<Output = Result<K::ValueType>> + Send,
+{
+    let peek_key = key.clone();
+    let (value, hit, reservation) =
+        get_or_load_with_reservation(cache, key, metrics, estimate, load).await?;
+    let held = Held {
+        value,
+        reservation: unless_resident(cache, &peek_key, reservation).await,
+    };
+    Ok((held, hit))
 }
 
 /// A no-op metrics collector that does nothing
@@ -336,6 +545,8 @@ impl MetricsCollector for LocalMetricsCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::cache::LanceCache;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
     struct SumSink {
         parts: AtomicUsize,
@@ -405,6 +616,69 @@ mod tests {
         assert_eq!(sink.misses.load(Ordering::Relaxed), 3);
         assert_eq!(sink.batch_reads.load(Ordering::Relaxed), 3);
         assert_eq!(sink.single_page_reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[derive(Clone)]
+    struct BytesKey;
+
+    impl CacheKey for BytesKey {
+        type ValueType = Vec<u8>;
+
+        fn key(&self) -> std::borrow::Cow<'_, str> {
+            "bytes".into()
+        }
+
+        fn type_name() -> &'static str {
+            "TestBytes"
+        }
+    }
+
+    struct Budgeted(BudgetReader);
+
+    impl MetricsCollector for Budgeted {
+        fn record_parts_loaded(&self, _: usize) {}
+        fn record_index_loads(&self, _: usize) {}
+        fn record_comparisons(&self, _: usize) {}
+        fn read_budget(&self) -> Option<BudgetReader> {
+            Some(self.0.sibling())
+        }
+    }
+
+    /// A held load keeps its exact charge until dropped unless the cache
+    /// keeps the entry in RAM, and a later hit on a resident entry is free.
+    /// Loaders' tests cover entries kept below RAM.
+    #[tokio::test]
+    async fn held_load_keeps_its_charge_unless_resident() {
+        const ESTIMATE: u64 = 4096;
+        for (cache, held) in [
+            (LanceCache::with_capacity(1 << 20), false),
+            (LanceCache::no_cache(), true),
+        ] {
+            let budget = Arc::new(ReadMemoryBudget::new(1 << 20));
+            let metrics = Budgeted(budget.reader(QueryId::unique()));
+            let cache = WeakLanceCache::from(&cache);
+            let load = || {
+                get_or_load(
+                    &cache,
+                    BytesKey,
+                    &metrics,
+                    || async { Ok(ESTIMATE) },
+                    || async { Ok(vec![7; 16]) },
+                )
+            };
+            let (value, _) = load().await.unwrap();
+            assert_eq!(*value, vec![7; 16]);
+            let expected = if held { ESTIMATE } else { 0 };
+            assert_eq!(budget.reserved_bytes(), expected, "held {held}");
+            drop(value);
+            assert_eq!(budget.reserved_bytes(), 0);
+            if !held {
+                budget.reset_peak();
+                let (_value, hit) = load().await.unwrap();
+                assert!(hit);
+                assert_eq!(budget.stats().peak_reserved_bytes, 0);
+            }
+        }
     }
 
     #[test]

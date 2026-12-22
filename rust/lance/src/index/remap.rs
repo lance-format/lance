@@ -17,7 +17,6 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -31,6 +30,7 @@ use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::frag_reuse;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::local_fragment_aliases::prepend_fragment_aliases;
 use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
 };
@@ -304,27 +304,39 @@ pub(crate) async fn remap_index(
                             training_data,
                             &new_store,
                             inverted_index.params().clone(),
-                            None,
                             Arc::new(NoopIndexBuildProgress),
                             index_version,
                         )
                         .await?
                     } else {
+                        let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
                         inverted_index
                             .remap_with_columns(
-                                row_id_map.as_ref(),
+                                row_id_map.as_ref().as_ref(),
                                 &new_store,
                                 &matched.covering_fields,
                             )
                             .await?
                     }
                 }
-                _ => scalar_index.remap_streaming(row_id_map, &new_store).await?,
+                // BitmapIndex::remap_index_map (also used by LabelList) reads
+                // postings via `load_bitmap` / `null_map`, which already apply
+                // the remapper installed at open (including local_fragment_aliases).
+                // Wrapping `row_id_map` again would apply aliases twice.
+                IndexType::Bitmap | IndexType::LabelList => {
+                    scalar_index.remap_streaming(row_id_map, &new_store).await?
+                }
+                _ => {
+                    let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
+                    scalar_index
+                        .remap_streaming(row_id_map.as_ref(), &new_store)
+                        .await?
+                }
             };
             (
                 created.index_details,
                 created.index_version,
-                index_files_to_table(created.files),
+                new_store.enrich_table_index_files(created.files),
             )
         }
         it if it.is_vector() => {
@@ -372,6 +384,7 @@ pub(crate) async fn remap_index(
         index_details,
         index_version,
         files: Some(files),
+        minor_version: super::segment::merged_minor_version([matched]),
     }))
 }
 

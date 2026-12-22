@@ -10,7 +10,6 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
-from tqdm.auto import tqdm
 
 from . import write_dataset
 from .dependencies import (
@@ -34,7 +33,7 @@ def _normalize_vectors(vectors, ndim):
             ndim = vectors.shape[1]
         else:
             ndim = len(next(iter(vectors)))
-    values = np.array(vectors, dtype="float32").ravel()
+    values = np.array(vectors, dtype="float32", order="C").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
 
@@ -343,6 +342,8 @@ def compute_pq_codes(
     Tuple[Union[str, Path], List[str]]
         The absolute path of the pq codes dataset and shuffle buffers
     """
+    from tqdm.auto import tqdm
+
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -474,6 +475,8 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
@@ -671,6 +674,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
@@ -842,12 +847,13 @@ def find_duplicate_pairs(
     hamming    number of differing bits
     =========  ==========================================================
 
-    Quantized cosine renormalizes the reconstructions, as exact or refined
-    search does. Unrefined ANN search over a quantized cosine index reports the
-    squared L2 of normalized vectors instead, roughly twice this value. A pair
-    qualifies when its finite distance is ``<= distance_threshold``. Distances
-    are bit-identical regardless of ``memory_limit``, ``max_concurrency`` and
-    whether this function or :func:`find_duplicate_pairs_in_partition` is used.
+    Pairwise cosine renormalizes both reconstructed vectors. Dense scanner
+    results for IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ use the
+    same cosine distance units. Quantization and reconstruction may lead to
+    different scores. A pair qualifies when its finite distance is
+    ``<= distance_threshold``. Distances are bit-identical regardless of
+    ``memory_limit``, ``max_concurrency`` and whether this function or
+    :func:`find_duplicate_pairs_in_partition` is used.
 
     Returns a reader with non-null ``row_id_a: uint64``, ``row_id_b: uint64``
     and ``distance: float32`` columns, containing every qualifying unordered

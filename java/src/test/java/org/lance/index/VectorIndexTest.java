@@ -19,12 +19,15 @@ import org.lance.FragmentOperation;
 import org.lance.TestVectorDataset;
 import org.lance.index.vector.HnswBuildParams;
 import org.lance.index.vector.IvfBuildParams;
+import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.PQBuildParams;
 import org.lance.index.vector.RQBuildParams;
 import org.lance.index.vector.RQModel;
 import org.lance.index.vector.RQRotationType;
+import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.SQBuildParams;
 import org.lance.index.vector.SQModel;
+import org.lance.index.vector.VectorIndexCandidates;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.index.vector.VectorTrainer;
 import org.lance.ipc.AsyncScanner;
@@ -47,6 +50,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -60,6 +64,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -67,6 +72,143 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VectorIndexTest {
+
+  @Test
+  public void testSearchVectorIndexPartitionsByQuery(@TempDir Path tempDir) throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("partitions"), 0, 2);
+        Dataset dataset = fixture.create(true)) {
+      String column = TestVectorDataset.vectorColumnName;
+      IndexParams params =
+          IndexParams.builder()
+              .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
+              .build();
+      Index index =
+          dataset.createIndex(
+              IndexOptions.builder(List.of(column), IndexType.IVF_FLAT, params).build());
+      long version = dataset.version();
+      float[][] queries = {{0, 1}, {2, 3}, {4, 5}};
+      IvfPartitionAssignments plan =
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 2);
+      assertEquals(version, plan.getVersion());
+      assertEquals(index.uuid(), plan.getSegmentId());
+      assertEquals(queries.length, plan.getPartitionIds().length);
+      assertEquals(queries.length, plan.getCentroidDistances().length);
+      for (int query = 0; query < queries.length; query++) {
+        assertEquals(2, plan.getPartitionIds()[query].length);
+        assertEquals(2, plan.getCentroidDistances()[query].length);
+      }
+      assertEquals(
+          1,
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 1)
+              .getPartitionIds()[0]
+              .length);
+
+      VectorIndexCandidates all = dataset.searchVectorIndexPartitions(column, queries, plan, 1);
+      assertArrayEquals(new long[] {1}, all.getRowIds()[1]);
+      assertArrayEquals(new float[] {0.0f}, all.getDistances()[1]);
+
+      int[][] partitions = {plan.getPartitionIds()[0], {}, plan.getPartitionIds()[2]};
+      float[][] distances = {plan.getCentroidDistances()[0], {}, plan.getCentroidDistances()[2]};
+      IvfPartitionAssignments assignments =
+          new IvfPartitionAssignments(version, index.uuid(), partitions, distances);
+
+      VectorIndexCandidates candidates =
+          dataset.searchVectorIndexPartitions(column, queries, assignments, 1);
+      assertEquals(DistanceType.L2, candidates.getMetric());
+      assertEquals(1.0f, candidates.getDistanceScale());
+      assertEquals(3, candidates.getRowIds().length);
+      assertEquals(3, candidates.getDistances().length);
+      assertArrayEquals(new long[] {0}, candidates.getRowIds()[0]);
+      assertArrayEquals(new long[0], candidates.getRowIds()[1]);
+      assertArrayEquals(new long[] {2}, candidates.getRowIds()[2]);
+      assertArrayEquals(new float[] {0.0f}, candidates.getDistances()[0]);
+      assertArrayEquals(new float[0], candidates.getDistances()[1]);
+      assertArrayEquals(new float[] {0.0f}, candidates.getDistances()[2]);
+
+      IllegalArgumentException staleSnapshot =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  dataset.searchVectorIndexPartitions(
+                      column,
+                      queries,
+                      new IvfPartitionAssignments(version - 1, index.uuid(), partitions, distances),
+                      1));
+      assertTrue(staleSnapshot.getMessage().contains("assignments target snapshot"));
+
+      IllegalArgumentException invalidDistances =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  dataset.searchVectorIndexPartitions(
+                      column,
+                      queries,
+                      new IvfPartitionAssignments(
+                          version, index.uuid(), partitions, new float[][] {{1}, {}, {3, 4}}),
+                      1));
+      assertTrue(invalidDistances.getMessage().contains("equal lengths for query 0"));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRefineVectorCandidatesAcrossFragments(boolean stableRowIds, @TempDir Path tempDir)
+      throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("refine"), 0, 2);
+        Dataset dataset = fixture.create(stableRowIds)) {
+      assertEquals(stableRowIds, dataset.hasStableRowIds());
+      List<Fragment> fragments = dataset.getFragments();
+      long first = stableRowIds ? 0 : ((long) fragments.get(0).getId()) << 32;
+      long second = stableRowIds ? 80 : ((long) fragments.get(1).getId()) << 32;
+      long deleted = stableRowIds ? 160 : ((long) fragments.get(2).getId()) << 32;
+      dataset.delete("i = 160");
+      String column = TestVectorDataset.vectorColumnName;
+
+      RefinedVectorCandidate[][] refined =
+          dataset.refineVectorCandidates(
+              column,
+              DistanceType.L2,
+              new float[][] {{0, 1}, {2, 3}, {4, 5}, {0, 1}},
+              new long[][] {
+                {second, first + 1, first, first},
+                {first, first + 1},
+                {},
+                stableRowIds ? new long[] {deleted, Long.MAX_VALUE} : new long[] {deleted}
+              },
+              2);
+
+      assertEquals(4, refined.length);
+      assertEquals(2, refined[0].length);
+      assertEquals(first, refined[0][0].getRowId());
+      assertEquals(second, refined[0][1].getRowId());
+      assertEquals(0.0f, refined[0][0].getDistance());
+      assertEquals(0.0f, refined[0][1].getDistance());
+      assertEquals(2, refined[1].length);
+      assertEquals(first + 1, refined[1][0].getRowId());
+      assertEquals(first, refined[1][1].getRowId());
+      assertEquals(0.0f, refined[1][0].getDistance());
+      assertEquals(8.0f, refined[1][1].getDistance());
+      assertEquals(0, refined[2].length);
+      assertEquals(0, refined[3].length);
+    }
+  }
+
+  @Test
+  public void testRefineVectorCandidatesRejectsMismatchedVectorWidth(@TempDir Path tempDir)
+      throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("refine"), 0, 2);
+        Dataset dataset = fixture.create()) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.refineVectorCandidates(
+                  TestVectorDataset.vectorColumnName,
+                  DistanceType.L2,
+                  new float[][] {{0, 1, 2, 3}},
+                  new long[][] {{0}},
+                  1));
+    }
+  }
 
   @ParameterizedTest
   @EnumSource(

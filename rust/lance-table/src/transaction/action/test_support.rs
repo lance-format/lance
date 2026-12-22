@@ -320,6 +320,8 @@ pub(super) mod frag_reuse {
                     .then(|| RowIdMeta::Inline(write_row_ids(&row_ids.as_slice().into()).into())),
                 last_updated_at_version_meta: stable_row_ids.then(versions),
                 created_at_version_meta: stable_row_ids.then(versions),
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: false,
             },
         )));
@@ -376,6 +378,26 @@ pub(super) mod frag_reuse {
         }
     }
 
+    pub fn vector_details() -> Option<Arc<prost_types::Any>> {
+        details("type.googleapis.com/lance.index.pb.VectorIndexDetails")
+    }
+
+    pub fn btree_details() -> Option<Arc<prost_types::Any>> {
+        details("type.googleapis.com/lance.table.BTreeIndexDetails")
+    }
+
+    fn details(type_url: &str) -> Option<Arc<prost_types::Any>> {
+        Some(Arc::new(prost_types::Any {
+            type_url: type_url.to_string(),
+            value: vec![],
+        }))
+    }
+
+    /// A tagged history recording one move, from fragment 7 into 8.
+    pub fn tagged_history() -> IndexMetadata {
+        history(1, Vec::new(), vec![recorded(&[7], &[8])])
+    }
+
     /// A history entry carrying `legacy_versions` and `transitions` inline.
     pub fn history(
         index_version: i32,
@@ -416,6 +438,8 @@ pub(super) mod frag_reuse {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

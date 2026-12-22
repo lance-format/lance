@@ -895,7 +895,6 @@ fn rescore_folds_positions_in_term_index_order() {
             grouped_expansions: Vec::new(),
             candidates: vec![DocCandidate {
                 document: 42u64,
-                posting_doc_id: 42,
                 freqs,
                 doc_length,
             }],

@@ -198,7 +198,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
         metadata: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Stamping {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             let mut plan = self.inner.plan(dataset).await?;
@@ -536,10 +536,7 @@ async fn grouped_compaction_writes_to_registered_bases(
     })
     .unwrap();
     let metrics = if distributed {
-        let worker = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let worker = Dataset::open(primary_uri.as_str()).await.unwrap();
         let task = plan.compaction_tasks().next().unwrap();
         let mut invalid_task = serde_json::to_value(task).unwrap();
         invalid_task["compaction_task"]["task"]["kind"] = repack_kind;
@@ -590,10 +587,7 @@ async fn grouped_compaction_writes_to_registered_bases(
     assert_eq!(metrics.fragments_removed, 4);
     assert_eq!(metrics.fragments_added, 2);
     assert_eq!(initial.count_rows(None).await.unwrap(), 8);
-    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let reopened = Dataset::open(primary_uri.as_str()).await.unwrap();
     let second_dir = if second_base_id.is_some() {
         format!("{us}/data")
     } else {
@@ -703,7 +697,7 @@ async fn grouped_compaction_rejects_blob_v2_for_a_target_base() {
 async fn grouped_compaction_replaces_only_the_selected_fragments() {
     struct Groups(Vec<CompactionGroup>, CompactionOptions);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Groups {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             DefaultCompactionPlanner::new(self.1.clone())?
@@ -1140,6 +1134,8 @@ async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     dataset
         .apply_commit(

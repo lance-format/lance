@@ -78,7 +78,7 @@ pub struct MemTableFlusher {
     object_store: Arc<ObjectStore>,
     base_path: Path,
     base_uri: String,
-    /// The original base dataset, when opened through `Dataset::mem_wal_writer`.
+    /// The original base dataset, when opened through `Dataset::mem_wal_writer_builder`.
     /// Detached writers resolve their supplied URI instead.
     base_dataset: Option<Dataset>,
     /// The MemWAL's `dir_id`; generations are written under its directory.
@@ -107,6 +107,8 @@ struct FlushedSize {
     in_memory_bytes: Option<u64>,
     physical_rows: Option<u64>,
     primary_key_bytes: Option<u64>,
+    oldest_write_millis: Option<i64>,
+    blob_bytes: Option<u64>,
 }
 
 impl FlushedSize {
@@ -114,7 +116,7 @@ impl FlushedSize {
     /// gets here, so a flushed generation always holds rows and a zero can only
     /// mean the accounting failed.
     fn of(memtable: &MemTable) -> Result<Self> {
-        // Blob payloads in packed and dedicated sidecars sit outside the
+        // Blob payloads in managed objects or legacy sidecars sit outside the
         // batches, but a reader of this generation reads them back too.
         let mut sidecar_bytes = 0u64;
         for stored in memtable.batch_store().iter() {
@@ -131,6 +133,8 @@ impl FlushedSize {
             // Zero means the table has no primary key, which is not a
             // measurement of one.
             primary_key_bytes: Some(memtable.pk_bytes() as u64).filter(|b| *b > 0),
+            oldest_write_millis: memtable.oldest_write_millis(),
+            blob_bytes: Some(sidecar_bytes).filter(|b| *b > 0),
         })
     }
 
@@ -141,6 +145,8 @@ impl FlushedSize {
             in_memory_bytes: self.in_memory_bytes,
             physical_rows: self.physical_rows,
             primary_key_bytes: self.primary_key_bytes,
+            oldest_write_millis: self.oldest_write_millis,
+            blob_bytes: self.blob_bytes,
         }
     }
 }
@@ -179,7 +185,7 @@ impl MemTableFlusher {
     }
 
     /// Set the store params + session used for derived-URI opens. Injected by
-    /// `mem_wal_writer` from the base `Dataset`.
+    /// the writer builder from the base `Dataset`.
     pub fn with_storage_context(
         mut self,
         store_params: Option<ObjectStoreParams>,
@@ -572,6 +578,8 @@ impl MemTableFlusher {
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
             data_storage_version: Some(storage_version.to_selector()),
+            // MemWAL already validated external blob refs (including base_id=0) on WAL put.
+            allow_external_blob_outside_bases: true,
             // Write the generation through the base's store params + session so it
             // uses the same store the base was opened with. Adapted for the
             // generation URI: a path-bound store binding would send this write at
@@ -1466,6 +1474,8 @@ mod tests {
             in_memory_bytes: Some(4),
             physical_rows: Some(1),
             primary_key_bytes: None,
+            oldest_write_millis: None,
+            blob_bytes: None,
         };
         let error = fixture
             .flusher
@@ -1606,13 +1616,24 @@ mod tests {
             vec![Arc::new(Int32Array::from(vec![1, 2, 3])), blobs],
         )
         .unwrap();
-        let mut memtable = MemTable::new(schema, 1, vec![]).unwrap();
+        let target = MemTableDataTarget::new(1, fixture.epoch, 8);
+        let mut memtable = MemTable::with_capacity_at_target(
+            schema,
+            1,
+            vec![],
+            crate::dataset::mem_wal::memtable::CacheConfig::default(),
+            8,
+            0,
+            Some(target),
+        )
+        .unwrap();
         let frag_id = memtable.insert(batch).await.unwrap();
         let rows = memtable.batch_store().row_bytes() as u64;
 
         let entry = fixture.flush_and_read_back(&memtable, frag_id + 1).await;
 
         assert_eq!(entry.in_memory_bytes, Some(rows + 20 + 1000));
+        assert_eq!(entry.blob_bytes, Some(20 + 1000));
     }
 
     /// With a primary key, its size is recorded too -- the term neither of the
@@ -1645,6 +1666,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn flushed_sstable_records_oldest_write_millis() {
+        use mock_instant::thread_local::MockClock;
+
+        let t1 = std::time::Duration::from_secs(1_700_000_000);
+        let t2 = t1 + std::time::Duration::from_secs(3_600);
+        MockClock::set_system_time(t1);
+
+        let fixture = FlushFixture::new().await;
+        let schema = create_test_schema();
+        let mut memtable = MemTable::new(schema.clone(), 1, vec![]).unwrap();
+        memtable
+            .insert(create_test_batch(&schema, 2))
+            .await
+            .unwrap();
+
+        MockClock::set_system_time(t2);
+        let last_pos = memtable
+            .insert(create_test_batch(&schema, 2))
+            .await
+            .unwrap();
+
+        let entry = fixture.flush_and_read_back(&memtable, last_pos + 1).await;
+        assert_eq!(entry.oldest_write_millis, Some(t1.as_millis() as i64));
+    }
+
     /// A `SsTableWarmer` that counts calls and optionally fails.
     #[derive(Debug)]
     struct CountingWarmer {
@@ -1652,7 +1699,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl SsTableWarmer for CountingWarmer {
         async fn warm(&self, _path: &str) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2331,7 +2378,7 @@ mod tests {
         crate::utils::test::assert_plan_node_equals(
             plan,
             "LanceRead: ...full_filter=id = Int32(5)...
-  ScalarIndexQuery: query=[id = 5]@id_btree(BTree)",
+  ScalarIndexQuery: query=[id = 5]@id_btree(BTree), indexed_rows=10/10",
         )
         .await
         .unwrap();
@@ -2621,11 +2668,11 @@ mod tests {
             .filter(|id| nearest.contains(id))
             .count();
         assert!(found >= 9, "recall@10 was {found}/10");
-        // Lance's SQ index reports cosine as L2 over normalized vectors.
+        // The scanner converts SQ scores to public cosine distance units.
         for (id, distance) in ids.values().iter().zip(distances.values()) {
-            let expected = 2.0 * cosine_distance(*id as usize);
+            let expected = cosine_distance(*id as usize);
             assert!(
-                (distance - expected).abs() < 0.05,
+                (distance - expected).abs() < 0.025,
                 "id={id} reported {distance}, expected {expected}"
             );
         }

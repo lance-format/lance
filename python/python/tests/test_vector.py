@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import subprocess
+import sys
+
 import lance
 import numpy as np
 import pyarrow as pa
@@ -558,6 +561,19 @@ def test_duplicate_pairs_partition_scope(tmp_path):
     )
 
 
+def test_vec_to_table_without_tqdm():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['tqdm'] = None; "
+            "from lance.vector import vec_to_table; "
+            "assert vec_to_table([[1, 2]])['vector'].to_pylist() == [[1., 2.]]",
+        ],
+        check=True,
+    )
+
+
 def test_dict():
     ids, vectors = _create_data()
     dd = dict(zip(ids, vectors))
@@ -598,8 +614,10 @@ def test_ndarray():
 
 def test_ndarray_explicit_width():
     vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    expected = vectors.tolist()
     table = vec_to_table(vectors, ndim=3)
-    assert table["vector"].to_pylist() == vectors.tolist()
+    vectors[:] = -1
+    assert table["vector"].to_pylist() == expected
     with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):
         vec_to_table(vectors, ndim=2)
 

@@ -48,7 +48,7 @@ pub(in crate::index) async fn merge_segments(
         new_uuid,
         merge.dataset_version(),
         fragment_bitmap,
-        created_index,
+        super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
 }
 
@@ -880,7 +880,7 @@ mod tests {
             .collect();
         // For a shallow clone the data files are read through the base store.
         let data_store = dataset
-            .object_store_for_data_file(&dataset.fragments()[0].files[0])
+            .object_store(dataset.fragments()[0].files[0].base_id)
             .await
             .unwrap();
         data_store.io_stats_incremental();

@@ -321,6 +321,10 @@ impl IvfSubIndex for FlatIndex {
     type QueryParams = FlatQueryParams;
     type BuildParams = ();
 
+    fn clone_for_query(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
     fn query_params(query: &Query, _query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         Self::QueryParams::from_query(query, dist_q_c)
     }
@@ -697,7 +701,7 @@ pub struct FlatMetadata {
     pub dim: usize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerMetadata for FlatMetadata {
     async fn load(_: &V1FileReader) -> Result<Self> {
         unimplemented!("Flat will be used in new index builder which doesn't require this")
@@ -883,8 +887,8 @@ mod tests {
     use super::*;
 
     use arrow_array::{FixedSizeListArray, UInt32Array};
-    use async_trait::async_trait;
     use lance_arrow::FixedSizeListArrayExt;
+    use lance_derive::async_trait;
     use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 

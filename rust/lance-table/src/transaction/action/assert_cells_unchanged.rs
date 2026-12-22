@@ -3,7 +3,7 @@
 
 //! Assert that the cells an operation read are unchanged.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{FieldRef, Footprint, Ref, RowSelection};
 use crate::format::pb_actions;
@@ -74,7 +74,7 @@ impl AssertCellsUnchanged {
     /// compared. What it names is still checked against the version it lands
     /// on, so an assertion over something that is not there fails rather than
     /// silently guarding nothing.
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         for field in &self.fields {
             let field_id = state.resolve_schema_field(*field, "AssertCellsUnchanged")?;
             let field = state.schema().field_by_id(field_id).ok_or_else(|| {
@@ -87,7 +87,13 @@ impl AssertCellsUnchanged {
         for selection in &self.rows {
             let fragment_id =
                 state.resolve_fragment(Ref::Committed(u64::from(selection.fragment_id)))?;
-            state.fragment_mut(fragment_id, "AssertCellsUnchanged")?;
+            // A read-only lookup, so an assertion neither copies the fragment
+            // nor marks it as written by the step.
+            if !state.has_live_fragment(fragment_id) {
+                return Err(ApplyError::rejected(format!(
+                    "AssertCellsUnchanged targets fragment {fragment_id}, which does not exist"
+                )));
+            }
         }
         Ok(())
     }
@@ -114,6 +120,12 @@ impl AssertCellsUnchanged {
     }
 }
 
+/// Returns whether `field` can be named in cell/key assertions (top-level leaf or packed struct).
+pub fn is_assertable_field(field: &Field) -> bool {
+    let has_own_values = field.children.is_empty() || field.is_packed_struct();
+    field.parent_id < 0 && has_own_values
+}
+
 /// Footprints match the fields an assertion names to the field ids a write
 /// records, exactly and without a schema. A write to a nested value is
 /// recorded under its descendants' ids -- a V2.1 list overlay under its item's,
@@ -121,8 +133,7 @@ impl AssertCellsUnchanged {
 /// children, or over a child, would not see it. Only a top-level leaf column,
 /// or a packed struct, whose values live under its own id, can be asserted.
 pub(super) fn check_assertable(field: &Field, action: &str) -> ApplyResult<()> {
-    let has_own_values = field.children.is_empty() || field.is_packed_struct();
-    if field.parent_id < 0 && has_own_values {
+    if is_assertable_field(field) {
         return Ok(());
     }
     Err(ApplyError::rejected(format!(

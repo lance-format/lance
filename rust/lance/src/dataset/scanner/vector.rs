@@ -21,6 +21,7 @@ use datafusion::logical_expr::{Expr, Operator, col, lit};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -35,6 +36,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -58,9 +60,9 @@ use crate::index::vector::utils::{
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
-    BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
-    knn_empty_result_schema, new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache,
-    scale_distance,
+    ANNIvfBatchExec, BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
+    QuantizedBatchOptions, knn_empty_result_schema, new_knn_batch_exec, new_knn_exec,
+    new_knn_exec_with_refinement_cache, scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
 use crate::io::exec::{
@@ -434,10 +436,46 @@ impl Scanner {
                     self.is_batch_nearest,
                 ))));
             }
+            // Coverage determines whether to scan appended vectors. That scan
+            // can be shared even when the index must search each key separately.
+            let fallback_fragments = if self.fast_search {
+                Vec::new()
+            } else {
+                self.fragments_missing_from_index_segments(&index_name, &index_segments)
+                    .await?
+            };
+            // Mask data overlay files: compute which row addresses within each segment have
+            // been updated by a newer overlay so their ANN entries may be stale.
+            // These stale rows are blocked from ANN results via the prefilter and re-scored
+            // on the targeted flat path below — only the specific stale rows, not the whole
+            // fragment, so sparse overlays incur near-zero overhead.
+            let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
             if self.is_batch_nearest {
-                return self
-                    .batch_indexed_vector_search(filter_plan, &q, &index_name, &index_segments)
-                    .await;
+                let mixed = !fallback_fragments.is_empty();
+                if self
+                    .batch_index_search_supported(
+                        &q,
+                        &index_name,
+                        &index_segments,
+                        &stale_rows,
+                        mixed,
+                    )
+                    .await?
+                {
+                    return self
+                        .batch_indexed_vector_search(
+                            filter_plan,
+                            &q,
+                            &index_segments,
+                            fallback_fragments,
+                            &stale_rows,
+                        )
+                        .await;
+                }
+                if !mixed {
+                    return self.batch_per_query_vector_search(filter_plan, &q).await;
+                }
+                // Only the ANN side needs per-key plans. The flat side can still share I/O.
             }
 
             let (native_distance_scale, ann_score_scale) =
@@ -448,20 +486,8 @@ impl Scanner {
                 };
 
             log::trace!("index found for vector search");
-            // Mask data overlay files: compute which row addresses within each segment have
-            // been updated by a newer overlay so their ANN entries may be stale.
-            // These stale rows are blocked from ANN results via the prefilter and re-scored
-            // on the targeted flat path below — only the specific stale rows, not the whole
-            // fragment, so sparse overlays incur near-zero overhead.
-            let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
             // Build a prefilter block mask for stale rows (empty = no-op fast path).
             let overlay_block = stale_rows.block_mask().await?;
-            let fallback_fragments = if self.fast_search {
-                Vec::new()
-            } else {
-                self.fragments_missing_from_index_segments(&index_name, &index_segments)
-                    .await?
-            };
             // Refine, or merging unindexed and stale rows into the result,
             // re-scores the index's candidates exactly and applies the range
             // to those distances. Retained quantized scores are not re-scored.
@@ -525,7 +551,8 @@ impl Scanner {
                 _ => unreachable!(),
             };
 
-            let mut knn_node = if q.refine_factor.is_some() {
+            // Mixed batches refine by query index in knn_combined.
+            let mut knn_node = if q.refine_factor.is_some() && !self.is_batch_nearest {
                 let vector_projection = self
                     .dataset
                     .empty_projection()
@@ -669,117 +696,130 @@ impl Scanner {
         self.flat_knn(candidates, &final_query).await
     }
 
-    /// Whether a batch (multi-query) vector search can use the shared-scan
-    /// indexed fast path ([`new_knn_batch_exec`]) instead of running one indexed
-    /// search per query vector.
-    ///
-    /// Requires all of:
-    /// - no quantized refinement step; adaptive exact refinement uses factor one;
-    /// - a positive `minimum_nprobes`;
-    /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW);
-    /// - every target fragment covered by the *selected* `index_segments` (or
-    ///   `fast_search`, which searches only the selected segments anyway).
-    ///
-    /// Both fixed and adaptive nprobes are supported: the batch node applies the
-    /// same initial probe budget and sequential late-search cut. Across deltas
-    /// it consumes results round-robin, while single-query search follows their
-    /// nondeterministic completion order. Explicit parallel adaptive probing
-    /// falls back because it can search beyond the sequential cut. Adaptive RQ
-    /// also falls back until its scalar and batch scoring paths agree.
+    /// Decide whether one ANN scan can serve all keys, independently of
+    /// whether the query also needs to scan unindexed fragments.
     async fn batch_index_search_supported(
         &self,
-        index_name: &str,
-        index_segments: &[IndexMetadata],
         q: &Query,
+        index_name: &str,
+        segments: &[IndexMetadata],
+        stale_rows: &IndexVisibility,
+        mixed: bool,
     ) -> Result<bool> {
-        // Quantized refinement uses the per-query candidate/scoring path.
-        if self.quantized_refine_factor.is_some() {
+        // The batch node cannot apply caller-supplied or overlay block masks,
+        // even when fast search skips re-scoring the updated rows.
+        if self.external_row_mask.is_some() || !stale_rows.is_empty() {
             return Ok(false);
         }
-        // `minimum_nprobes(0)` is not rejected by the query builder. The
-        // single-query path then probes nothing up front and leaves every probe
-        // to its late search; fall back so the per-query loop keeps defining
-        // those semantics rather than reproducing them in the batch node.
+
+        let adaptive = q.maximum_nprobes != Some(q.minimum_nprobes);
+        let sequential = matches!(q.query_parallelism, 0 | 1);
+        let quantized = self.quantized_refine_factor.is_some();
+
         if q.minimum_nprobes == 0 {
             return Ok(false);
         }
-        // Parallel late search can admit more partitions before observing the
-        // shared stop count. Preserve that behavior for callers that requested it.
-        if q.maximum_nprobes != Some(q.minimum_nprobes)
-            && (q.query_parallelism == -1 || q.query_parallelism > 1)
+        // The batch late-probe stop budget can differ from single-key search
+        // with parallelism or overfetch. Mixed search additionally re-scores
+        // only ANN survivors, so visiting partitions in a different order can
+        // change the cutoff before filtering.
+        let would_fall_back = (adaptive
+            && (!sequential || q.refine_factor.is_some_and(|factor| factor > 1)))
+            || (mixed && (adaptive || q.minimum_nprobes != 1));
+        if would_fall_back {
+            // Exhaustive IVF_FLAT Hamming searches score all rows in their
+            // initial probe phase. With a prefilter (or no filter) they can
+            // safely merge the indexed and flat candidates by exact distance.
+            // An omitted maximum also covers the common default one-partition
+            // case, once the search-visible segments confirm that geometry.
+            if quantized
+                || q.metric_type != Some(MetricType::Hamming)
+                || (!self.prefilter && !self.filter.is_none())
+            {
+                return Ok(false);
+            }
+            let fixed_floor = q
+                .minimum_nprobes
+                .min(q.maximum_nprobes.unwrap_or(usize::MAX));
+            for segment in segments
+                .iter()
+                .filter(|segment| !is_definition_only_segment(segment))
+            {
+                if !segment.index_details.as_ref().is_some_and(|details| {
+                    crate::index::vector::details::derive_vector_index_type(details) == "IVF_FLAT"
+                }) {
+                    return Ok(false);
+                }
+                let index = self
+                    .dataset
+                    .open_vector_index_from_metadata_for_query(
+                        &q.column,
+                        segment,
+                        &NoOpMetricsCollector,
+                    )
+                    .await?;
+                if index.index_type() != IndexType::IvfFlat
+                    || index.total_partitions() > fixed_floor
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        // Shared quantized refinement requires a complete, fixed-probe search.
+        if quantized
+            && (mixed
+                || adaptive
+                || q.query_parallelism != 0
+                || self.fragments.is_some()
+                || self.index_segments.is_some()
+                || self.physical_row_addr_prefilter.is_some()
+                || segments
+                    .iter()
+                    .any(|segment| segment.fragment_bitmap.is_none()))
         {
             return Ok(false);
         }
-        // The batch plan exposes the candidate count as query.k to consumers.
-        // Adaptive refinement with overfetch needs both that count and the
-        // original k to stop probing. A factor of one uses k for both.
-        if q.refine_factor.is_some_and(|factor| factor > 1)
-            && q.maximum_nprobes != Some(q.minimum_nprobes)
+
+        // PQ and SQ use the same accumulator as sequential scalar search.
+        // RQ can select different candidates even within a single partition.
+        let supports = |ty| match ty {
+            IndexType::IvfFlat => !quantized,
+            IndexType::IvfPq => !quantized && (!mixed || sequential),
+            IndexType::IvfSq => !mixed || sequential,
+            IndexType::IvfRq => !mixed && !adaptive,
+            _ => false,
+        };
+        // Reject unsupported manifests before opening any files.
+        if !segments.iter().all(|segment| {
+            segment.index_details.as_ref().is_some_and(|details| {
+                let name = crate::index::vector::details::derive_vector_index_type(details);
+                IndexType::try_from(name.as_str()).is_ok_and(supports)
+            })
+        }) {
+            return Ok(false);
+        }
+        // Fast search skips the flat scan, but cannot assume complete coverage.
+        if quantized
+            && self.fast_search
+            && !self
+                .fragments_missing_from_index_segments(index_name, segments)
+                .await?
+                .is_empty()
         {
             return Ok(false);
         }
-        // The per-query path threads a caller-supplied external row-address mask
-        // (`with_row_id_prefilter`) into each query's prefilter via
-        // `with_external_mask`; the shared batch path builds one prefilter across
-        // the batch and does not carry that mask. Rather than silently returning
-        // masked-out rows, fall back to the per-query loop whenever a mask is set.
-        if self.external_row_mask.is_some() {
-            return Ok(false);
+        // Legacy or raw-committed segments can differ from their manifest.
+        // Mixed cutoffs and cosine distance conversion depend on physical types.
+        if mixed || q.metric_type == Some(MetricType::Cosine) {
+            let capabilities = self
+                .dataset
+                .vector_index_capabilities_for_segments(&q.column, segments)
+                .await?;
+            return Ok(capabilities
+                .into_iter()
+                .all(|(ty, supported)| supported && supports(ty)));
         }
-        // Decide from the index metadata (no I/O) rather than opening the index
-        // to call `supports_batch_partition_search()`: this is a planning-time
-        // gate and the single-query path likewise avoids opening the index here.
-        // An IVF index with a flat-style sub-index (i.e. not HNSW) is exactly the
-        // set for which `supports_batch_partition_search()` is true; adaptive RQ
-        // compatibility further restricts eligibility below. The exec re-checks
-        // the trait as a defensive invariant. Legacy segments without details fall back.
-        let all_support_batch_search = index_segments.iter().all(|index| {
-            index
-                .index_details
-                .as_ref()
-                .filter(|details| !details.value.is_empty())
-                .map(|details| {
-                    let index_type =
-                        crate::index::vector::details::derive_vector_index_type(details);
-                    // RQ's filtered batch accumulator can differ from scalar
-                    // single-query scoring. Preserve the per-query adaptive path.
-                    let is_adaptive_rq =
-                        index_type == "IVF_RQ" && q.maximum_nprobes != Some(q.minimum_nprobes);
-                    index_type.starts_with("IVF_")
-                        && !index_type.contains("HNSW")
-                        && !is_adaptive_rq
-                })
-                .unwrap_or(false)
-        });
-        if !all_support_batch_search {
-            return Ok(false);
-        }
-        // The batch node searches only the index's own entries; unlike the
-        // single-query path it does not reconcile data overlays (which block
-        // overlay-stale rows from the ANN result and re-score them on a flat
-        // take path — see `overlay_stale_vector_rows` in `vector_search`). If any
-        // indexed row was updated by a newer overlay, the batch path would return
-        // that row's stale index entry, so fall back to the per-query loop. This
-        // must precede the `fast_search` shortcut below because the single-query
-        // path applies the overlay block even in fast-search mode. Cheap in the
-        // common case: returns an empty map when no target fragment has overlays.
-        if !self.overlay_stale_vector_rows(index_segments)?.is_empty() {
-            return Ok(false);
-        }
-        if self.fast_search {
-            return Ok(true);
-        }
-        // The batch node only searches the selected `index_segments`, so any
-        // target fragment those segments do not cover would silently drop rows
-        // (the single-query path re-scores such fragments on a flat fallback in
-        // `knn_combined`). Measure coverage against the selected segments -- not
-        // the whole logical index -- so a subset selected via
-        // `with_index_segments` cannot hide a fragment that an unselected
-        // segment happens to cover; fall back whenever any remain.
-        let uncovered_fragments = self
-            .fragments_missing_from_index_segments(index_name, index_segments)
-            .await?;
-        Ok(uncovered_fragments.is_empty())
+        Ok(true)
     }
 
     /// Target fragments the given `index_segments` do not cover.
@@ -791,7 +831,7 @@ impl Scanner {
     /// `Dataset::unindexed_fragments` would do): a caller may select a subset
     /// via [`with_index_segments`](Self::with_index_segments) while another,
     /// unselected segment covers one of the requested fragments.
-    async fn fragments_missing_from_index_segments(
+    pub(super) async fn fragments_missing_from_index_segments(
         &self,
         index_name: &str,
         index_segments: &[IndexMetadata],
@@ -813,7 +853,7 @@ impl Scanner {
     }
 
     /// The ANN node's input scale and the factor to apply to its output.
-    async fn indexed_distance_scales(
+    pub(super) async fn indexed_distance_scales(
         &self,
         query: &Query,
         segments: &[IndexMetadata],
@@ -828,67 +868,183 @@ impl Scanner {
         Ok(vector_index_distance_scales(metric, types, segments))
     }
 
+    // The batch ANN node cuts each query at its own k. Expand only its
+    // candidate budget, keeping the original k for the exact scoring stage.
+    fn batch_ann_query(q: &Query) -> Result<Query> {
+        let k =
+            q.k.checked_mul(q.refine_factor.unwrap_or(1) as usize)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Candidate count overflows usize: k={}, refine_factor={:?}",
+                        q.k, q.refine_factor
+                    ))
+                })?;
+        Ok(Query {
+            k,
+            refine_factor: None,
+            ..q.clone()
+        })
+    }
+
     async fn batch_indexed_vector_search(
         &self,
         filter_plan: &ExprFilterPlan,
         q: &Query,
-        index_name: &str,
         index_segments: &[IndexMetadata],
+        fallback_fragments: Vec<Fragment>,
+        stale_rows: &IndexVisibility,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Fast path: when every index segment is an IVF index with a flat-style
-        // sub-index (IVF_FLAT/PQ/SQ/RQ), search all query vectors in a single
-        // pass that reads each partition's storage once and shares the prefilter
-        // across the batch. HNSW and mixed indexed/unindexed scans fall
-        // back to the per-query loop below, which never regresses behavior.
-        if q.refine_factor == Some(0) {
-            return Err(Error::invalid_input("Refine factor cannot be zero"));
+        let (native_distance_scale, ann_score_scale) =
+            self.indexed_distance_scales(q, index_segments).await?;
+        let mut batch_query = Self::batch_ann_query(q)?;
+        if !fallback_fragments.is_empty() || q.refine_factor.is_some() || ann_score_scale != 1.0 {
+            // The ANN scan uses native bounds. BatchRefineExec receives
+            // the original query for exact rescoring.
+            batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
+            batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
         }
-        if self
-            .batch_index_search_supported(index_name, index_segments, q)
-            .await?
-        {
-            let (native_distance_scale, ann_score_scale) =
-                self.indexed_distance_scales(q, index_segments).await?;
-            let mut batch_query = q.clone();
-            batch_query.k =
-                q.k.checked_mul(q.refine_factor.unwrap_or(1) as usize)
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "Candidate count overflows usize: k={}, refine_factor={:?}",
-                            q.k, q.refine_factor
-                        ))
-                    })?;
-            if q.refine_factor.is_some() || ann_score_scale != 1.0 {
-                // The ANN scan uses native bounds. BatchRefineExec receives
-                // the original query for exact rescoring.
-                batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
-                batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
-            }
-            batch_query.refine_factor = None;
-            let prefilter_source = self
-                .ann_prefilter_source(filter_plan, index_segments)
-                .await?;
-            let input = new_knn_batch_exec(
+        let prefilter_source = self
+            .ann_prefilter_source(filter_plan, index_segments)
+            .await?;
+        let retain_vector = self.quantized_refine_factor.is_some()
+            && q.refine_factor.is_some()
+            && self.projects_vector(&q.column)?;
+        let quantized = if let Some(factor) = self.quantized_refine_factor {
+            let cache = if matches!(prefilter_source, PreFilterSource::None) {
+                self.quantized_refinement_cache_options(index_segments, filter_plan)
+            } else {
+                None
+            };
+            let retained_bytes = if retain_vector {
+                let Some(bytes) =
+                    BatchRefineExec::retained_bytes_per_query(self.dataset.schema(), q)?
+                else {
+                    return self.batch_per_query_vector_search(filter_plan, q).await;
+                };
+                bytes
+            } else {
+                0
+            };
+            let Some(options) = QuantizedBatchOptions::for_query(
+                &batch_query,
+                self.nearest_query_count,
+                factor,
+                cache,
+                retained_bytes,
+            ) else {
+                return self.batch_per_query_vector_search(filter_plan, q).await;
+            };
+            let adaptive_exact = q.refine_factor.is_some()
+                && index_segments.len() == 1
+                && batch_query.minimum_nprobes == 1
+                && q.metric_type == Some(MetricType::L2)
+                && q.lower_bound.is_none()
+                && q.upper_bound.is_none()
+                && index_segments[0]
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| {
+                        let index_type =
+                            crate::index::vector::details::derive_vector_index_type(details);
+                        index_type == "IVF_RQ" || (index_type == "IVF_SQ" && retain_vector)
+                    });
+            Some(options.with_adaptive_exact(adaptive_exact))
+        } else {
+            None
+        };
+        let input: Arc<dyn ExecutionPlan> = if let Some(options) = quantized {
+            Arc::new(
+                ANNIvfBatchExec::try_new(
+                    self.dataset.clone(),
+                    index_segments.to_vec(),
+                    batch_query,
+                    self.nearest_query_count,
+                    prefilter_source,
+                )?
+                .with_quantized_refinement(options),
+            )
+        } else {
+            new_knn_batch_exec(
                 self.dataset.clone(),
                 index_segments,
                 &batch_query,
                 self.nearest_query_count,
                 prefilter_source,
-            )?;
-            let input = scale_distance(input, ann_score_scale)?;
-            return if q.refine_factor.is_some() {
-                Ok(Arc::new(BatchRefineExec::try_new(
-                    self.dataset.clone(),
+            )?
+        };
+        if !fallback_fragments.is_empty() {
+            // The mixed merge re-scores indexed candidates against the
+            // original keys and bounds before ranking them with flat hits.
+            return self
+                .knn_combined(
+                    q,
+                    fallback_fragments,
+                    native_distance_scale * ann_score_scale,
+                    stale_rows,
                     input,
-                    q.clone(),
-                    self.nearest_query_count,
-                )?))
+                    filter_plan,
+                )
+                .await;
+        }
+        let input = if quantized.is_some() && q.refine_factor.is_some() {
+            input
+        } else {
+            scale_distance(input, ann_score_scale)?
+        };
+        if q.refine_factor.is_some() {
+            let refine = BatchRefineExec::try_new(
+                self.dataset.clone(),
+                input,
+                q.clone(),
+                self.nearest_query_count,
+            )?;
+            let refine = if quantized.is_some() {
+                refine.with_query_chunks(retain_vector)?
             } else {
-                Ok(input)
+                refine
             };
+            Ok(Arc::new(refine))
+        } else {
+            Ok(input)
+        }
+    }
+
+    /// Search each key separately, retaining query indices for the shared merge.
+    async fn ann(
+        &self,
+        q: &Query,
+        index_segments: &[IndexMetadata],
+        filter_plan: &ExprFilterPlan,
+        overlay_block: Option<RowAddrMask>,
+        score_scale: f32,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.is_batch_nearest {
+            return self
+                .single_ann(q, index_segments, filter_plan, overlay_block, score_scale)
+                .await;
         }
 
-        self.batch_per_query_vector_search(filter_plan, q).await
+        let dim = q.key.len() / self.nearest_query_count;
+        let mut plans = Vec::with_capacity(self.nearest_query_count);
+        for i in 0..self.nearest_query_count {
+            let query = Query {
+                key: q.key.slice(i * dim, dim),
+                ..q.clone()
+            };
+            let ann = self
+                .single_ann(
+                    &query,
+                    index_segments,
+                    filter_plan,
+                    overlay_block.clone(),
+                    score_scale,
+                )
+                .await?;
+            plans.push(Self::add_query_index_column(ann, i as i32)?);
+        }
+        Ok(Arc::new(CoalescePartitionsExec::new(UnionExec::try_new(
+            plans,
+        )?)))
     }
 
     async fn batch_per_query_vector_search(
@@ -929,32 +1085,25 @@ impl Scanner {
             Partitioning::RoundRobinBatch(1),
         )?) as Arc<dyn ExecutionPlan>;
 
-        let query_index_sort = PhysicalSortExpr {
-            expr: expressions::col(QUERY_INDEX_COL, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
-        let distance_sort = PhysicalSortExpr {
-            expr: expressions::col(DIST_COL, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
-        let row_id_sort = PhysicalSortExpr {
-            expr: expressions::col(ROW_ID, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
+        let ordering = Self::batch_knn_ordering(unioned.as_ref())?;
+        Ok(Arc::new(SortExec::new(ordering, unioned)))
+    }
 
-        Ok(Arc::new(SortExec::new(
-            [query_index_sort, distance_sort, row_id_sort].into(),
-            unioned,
-        )))
+    fn batch_knn_ordering(plan: &dyn ExecutionPlan) -> Result<LexOrdering> {
+        let schema = plan.schema();
+        let ascending = |name| -> Result<PhysicalSortExpr> {
+            Ok(
+                PhysicalSortExpr::new_default(expressions::col(name, &schema)?)
+                    .asc()
+                    .nulls_last(),
+            )
+        };
+        Ok([
+            ascending(QUERY_INDEX_COL)?,
+            ascending(DIST_COL)?,
+            ascending(ROW_ID)?,
+        ]
+        .into())
     }
 
     fn add_query_index_column(
@@ -1000,7 +1149,7 @@ impl Scanner {
             self.quantized_refine_factor.is_some() && q.refine_factor.is_none();
 
         // Retained ANN scores and flat scores must use one scale before merging.
-        // The IVF_RQ cosine plan already reports on the exact metric's scale.
+        // Normalized cosine plans already report on the exact metric's scale.
         let flat_distance_scale = if keep_quantized_distances {
             ann_distance_scale
         } else {
@@ -1012,8 +1161,18 @@ impl Scanner {
             ..q.clone()
         };
 
-        // Ensure the vector column is present for distance computation.
-        if !keep_quantized_distances && knn_node.schema().column_with_name(&q.column).is_none() {
+        // Batch candidates already carry a query index. Score each against
+        // its own key, not against every key as a flat batch scan would.
+        if self.is_batch_nearest && !keep_quantized_distances {
+            knn_node = Arc::new(BatchRefineExec::try_new(
+                self.dataset.clone(),
+                knn_node,
+                q.clone(),
+                self.nearest_query_count,
+            )?);
+        } else if !keep_quantized_distances
+            && knn_node.schema().column_with_name(&q.column).is_none()
+        {
             let vector_projection = self
                 .dataset
                 .empty_projection()
@@ -1021,62 +1180,26 @@ impl Scanner {
             knn_node = self.take(knn_node, vector_projection)?;
         }
 
+        // The batch merge needs only row IDs and scores. Keep vectors out
+        // of the flat heaps even if the output requests them.
+        let mut batch;
+        let flat_scan = if self.is_batch_nearest {
+            batch = self.clone();
+            batch.project(&[ROW_ID])?;
+            &batch
+        } else {
+            self
+        };
+
         // Collect flat-path plans; union order matches original (flat before ANN) so test snapshots
         // and downstream plan analyses remain stable.
         let mut flat_inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
 
         // Flat KNN for unindexed (new-data) fragments.
         if has_fallback {
-            let fragments = Arc::new(fallback_fragments);
-            let scan_node = if self
-                .use_scalar_index_for_residual(filter_plan, &fragments)
-                .await?
-            {
-                let projection = self
-                    .dataset
-                    .empty_projection()
-                    .with_row_id()
-                    .union_column(&q.column, OnMissing::Error)?;
-                self.filtered_read(
-                    filter_plan,
-                    projection,
-                    false,
-                    Some(fragments),
-                    None,
-                    true,
-                    None,
-                )
-                .await?
-                .plan
-            } else {
-                let mut columns = vec![q.column.clone()];
-                if let Some(expr) = &filter_plan.full_expr {
-                    columns.extend(Planner::column_names_in_expr(expr));
-                }
-                let scan = self.scan_fragments(
-                    ScanOptions {
-                        with_row_id: true,
-                        ordered: false,
-                        ..Default::default()
-                    },
-                    Arc::new(self.dataset.schema().project(&columns)?),
-                    fragments,
-                    None,
-                );
-                if let Some(expr) = &filter_plan.full_expr {
-                    Arc::new(LanceFilterExec::try_new(expr.clone(), scan)?)
-                        as Arc<dyn ExecutionPlan>
-                } else {
-                    scan
-                }
-            };
-            // Appended fragments are not covered by the index, so the external
-            // row-address mask must be applied to them here.
-            let scan_node = match self.external_row_mask.clone() {
-                Some(mask) => Arc::new(RowAddrMaskFilterExec::new(scan_node, mask)) as _,
-                None => scan_node,
-            };
-            let topk_fallback = self.flat_knn(scan_node, &flat_query).await?;
+            let topk_fallback = flat_scan
+                .unindexed_knn(&flat_query, fallback_fragments, filter_plan)
+                .await?;
             let topk_fallback: Arc<dyn ExecutionPlan> =
                 Arc::new(project(topk_fallback, knn_node.schema().as_ref())?);
             flat_inputs.push(topk_fallback);
@@ -1103,7 +1226,7 @@ impl Scanner {
             if let Some(expr) = filter_plan.full_expr.as_ref() {
                 stale_node = Arc::new(LanceFilterExec::try_new(expr.clone(), stale_node)?);
             }
-            let topk_stale = self.flat_knn(stale_node, &flat_query).await?;
+            let topk_stale = flat_scan.flat_knn(stale_node, &flat_query).await?;
             let topk_stale: Arc<dyn ExecutionPlan> =
                 Arc::new(project(topk_stale, knn_node.schema().as_ref())?);
             flat_inputs.push(topk_stale);
@@ -1120,13 +1243,79 @@ impl Scanner {
         let unioned = UnionExec::try_new(flat_inputs)?;
         // Exact refinement has already scored the indexed candidates. Each flat
         // input was scored by flat_knn with the same query before the union.
-        let exact_inputs = q.refine_factor.is_some() && !self.is_batch_nearest;
-        if keep_quantized_distances || exact_inputs {
+        if self.is_batch_nearest {
+            let candidates = Arc::new(CoalescePartitionsExec::new(unioned));
+            let ordering = Self::batch_knn_ordering(candidates.as_ref())?;
+            Ok(Arc::new(PartitionedTopKExec::try_new(
+                candidates,
+                ordering,
+                1,
+                q.k,
+                WindowFnKind::RowNumber,
+            )?))
+        } else if keep_quantized_distances || q.refine_factor.is_some() {
             let parallel = unioned.properties().partitioning.partition_count() > 1;
             Self::sorted_top_k(unioned, q.k, parallel)
         } else {
             self.flat_knn(unioned, &q).await
         }
+    }
+
+    async fn unindexed_knn(
+        &self,
+        q: &Query,
+        fragments: Vec<Fragment>,
+        filter_plan: &ExprFilterPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let fragments = Arc::new(fragments);
+        let scan_node = if self
+            .use_scalar_index_for_residual(filter_plan, &fragments)
+            .await?
+        {
+            let projection = self
+                .dataset
+                .empty_projection()
+                .with_row_id()
+                .union_column(&q.column, OnMissing::Error)?;
+            self.filtered_read(
+                filter_plan,
+                projection,
+                false,
+                Some(fragments),
+                None,
+                true,
+                None,
+            )
+            .await?
+            .plan
+        } else {
+            let mut columns = vec![q.column.clone()];
+            if let Some(expr) = &filter_plan.full_expr {
+                columns.extend(Planner::column_names_in_expr(expr));
+            }
+            let scan = self.scan_fragments(
+                ScanOptions {
+                    with_row_id: true,
+                    ordered: false,
+                    ..Default::default()
+                },
+                Arc::new(self.dataset.schema().project(&columns)?),
+                fragments,
+                None,
+            );
+            if let Some(expr) = &filter_plan.full_expr {
+                Arc::new(LanceFilterExec::try_new(expr.clone(), scan)?) as Arc<dyn ExecutionPlan>
+            } else {
+                scan
+            }
+        };
+        // Appended fragments are not covered by the index, so the external
+        // row-address mask must be applied to them here.
+        let scan_node = match self.external_row_mask.clone() {
+            Some(mask) => Arc::new(RowAddrMaskFilterExec::new(scan_node, mask)) as _,
+            None => scan_node,
+        };
+        self.flat_knn(scan_node, q).await
     }
 
     async fn use_scalar_index_for_residual(
@@ -1261,14 +1450,7 @@ impl Scanner {
         } else {
             input
         };
-        let retain_vector = if self.is_batch_nearest {
-            let vector_field_id = self.dataset.schema().field_id(q.column.as_str())?;
-            self.projection_plan
-                .physical_projection
-                .contains_field_id(vector_field_id)
-        } else {
-            false
-        };
+        let retain_vector = self.is_batch_nearest && self.projects_vector(&q.column)?;
         let flat_dist = Arc::new(KNNVectorDistanceExec::try_new_batch(
             input,
             &q.column,
@@ -1392,6 +1574,14 @@ impl Scanner {
         Self::flat_knn_not_null_filter(sorted)
     }
 
+    fn projects_vector(&self, column: &str) -> Result<bool> {
+        let field_id = self.dataset.schema().field_id(column)?;
+        Ok(self
+            .projection_plan
+            .physical_projection
+            .contains_field_id(field_id))
+    }
+
     fn flat_knn_not_null_filter(
         knn_plan: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1479,7 +1669,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn retain_relevant_index_segments(
+    pub(super) fn retain_relevant_index_segments(
         &self,
         index_segments: Vec<IndexMetadata>,
     ) -> Vec<IndexMetadata> {
@@ -1560,8 +1750,30 @@ impl Scanner {
             .await
     }
 
+    fn quantized_refinement_cache_options(
+        &self,
+        index: &[IndexMetadata],
+        filter_plan: &ExprFilterPlan,
+    ) -> Option<QuantizedRefinementOptions> {
+        self.nearest
+            .as_ref()
+            .filter(|_| {
+                self.quantized_refine_factor.is_some()
+                    && self.filter.is_none()
+                    && filter_plan.is_empty()
+                    && self.fragments.is_none()
+                    && self.index_segments.is_none()
+                    && self.physical_row_addr_prefilter.is_none()
+                    && self.get_indexed_frags(index) == *self.dataset.table_state.fragment_bitmap
+            })
+            .map(|query| QuantizedRefinementOptions {
+                result_count: query.k,
+                exact_factor: query.refine_factor,
+            })
+    }
+
     /// Create an Execution plan to do indexed ANN search
-    async fn ann(
+    async fn single_ann(
         &self,
         q: &Query,
         index: &[IndexMetadata],
@@ -1578,22 +1790,7 @@ impl Scanner {
             overlay_block,
             self.external_row_mask.clone(),
             self.quantized_refine_factor,
-            self.nearest
-                .as_ref()
-                .filter(|_| {
-                    self.quantized_refine_factor.is_some()
-                        && self.filter.is_none()
-                        && filter_plan.is_empty()
-                        && self.fragments.is_none()
-                        && self.index_segments.is_none()
-                        && self.physical_row_addr_prefilter.is_none()
-                        && self.get_indexed_frags(index)
-                            == *self.dataset.table_state.fragment_bitmap
-                })
-                .map(|query| QuantizedRefinementOptions {
-                    result_count: query.k,
-                    exact_factor: query.refine_factor,
-                }),
+            self.quantized_refinement_cache_options(index, filter_plan),
         )?;
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
@@ -1670,6 +1867,7 @@ impl Scanner {
 
         let over_fetch_factor = *DEFAULT_XTR_OVERFETCH;
 
+        let (_, ann_score_scale) = self.indexed_distance_scales(q, index).await?;
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
 
@@ -1683,6 +1881,9 @@ impl Scanner {
                 // but here we really need to over-fetch the candidates to reach good enough recall.
                 // TODO: improve the recall with WARP, expose this parameter to the users.
                 new_query.refine_factor = Some(over_fetch_factor);
+                // distance_range applies to the combined document distance, not per-token searches.
+                new_query.lower_bound = None;
+                new_query.upper_bound = None;
                 new_query
             });
         let mut ann_nodes = Vec::with_capacity(new_queries.len());
@@ -1715,7 +1916,8 @@ impl Scanner {
                 SortExec::new([sort_expr, sort_expr_row_id].into(), ann_node)
                     .with_fetch(Some(q.k * over_fetch_factor as usize)),
             );
-            ann_nodes.push(ann_node as Arc<dyn ExecutionPlan>);
+            let ann_node = scale_distance(ann_node, ann_score_scale)?;
+            ann_nodes.push(ann_node);
         }
 
         let ann_node = Arc::new(MultivectorScoringExec::try_new(ann_nodes, q.clone())?);

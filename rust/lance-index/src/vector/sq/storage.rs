@@ -11,10 +11,10 @@ use arrow_array::{
     types::{Float32Type, UInt8Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use lance_arrow::ArrowFloatType;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::object_store::ObjectStore;
 use lance_linalg::distance::{DistanceType, L2, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
@@ -863,28 +863,42 @@ impl DistCalculator for SQDistCalculator<'_> {
         scores
     }
 
-    #[allow(unused_variables)]
     fn prefetch(&self, id: u32) {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
         {
             const CACHE_LINE_SIZE: usize = 64;
 
+            if id as usize >= self.storage.len() {
+                return;
+            }
             let (offset, chunk) = self.storage.chunk(id);
             let dim = chunk.dim();
             let base_ptr = chunk.sq_code_slice(id - offset).as_ptr();
 
-            // SAFETY: sq_code_slice returns dim readable bytes; each offset is
-            // below dim, and x86_64 provides the SSE prefetch instruction.
+            // SAFETY: sq_code_slice returns dim readable bytes; each byte offset
+            // stays within dim. x86/x86_64 provide SSE _mm_prefetch, and
+            // aarch64 provides the PRFM PLDL1KEEP hint instruction.
             unsafe {
-                // Loop over the sq_code to prefetch each cache line
-                for offset in (0..dim).step_by(CACHE_LINE_SIZE) {
+                for byte_offset in (0..dim).step_by(CACHE_LINE_SIZE) {
+                    let ptr = base_ptr.add(byte_offset);
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     {
                         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                        _mm_prefetch(base_ptr.add(offset) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(ptr as *const i8, _MM_HINT_T0);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        core::arch::asm!(
+                            "prfm pldl1keep, [{ptr}]",
+                            ptr = in(reg) ptr,
+                            options(nostack, preserves_flags, readonly),
+                        );
                     }
                 }
             }
         }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = id;
     }
 }
 
@@ -1425,5 +1439,52 @@ mod tests {
             optimized.row_ids().copied().collect::<Vec<_>>(),
             (0..1025).collect::<Vec<_>>()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::sub_cache_line(16)]
+    #[case::exact_cache_line(64)]
+    #[case::two_cache_lines(128)]
+    #[case::four_cache_lines(256)]
+    #[case::sixteen_cache_lines(1024)]
+    fn test_sq_prefetch_valid_and_oob(#[case] dim: usize) {
+        let storage = ScalarQuantizationStorage::try_new(
+            8,
+            DistanceType::L2,
+            0.0..1.0,
+            [
+                create_record_batch_with_sq_codes(vec![0, 1], vec![7; 2 * dim], dim),
+                create_record_batch_with_sq_codes(vec![], vec![], dim),
+                create_record_batch_with_sq_codes(vec![2], vec![9; dim], dim),
+            ],
+            None,
+        )
+        .unwrap();
+        let query = Arc::new(Float32Array::from(vec![0.5; dim]));
+        let calc = storage.dist_calculator(query, 0.0);
+
+        for id in 0..3 {
+            calc.prefetch(id);
+            let _ = calc.distance(id);
+        }
+        // Out-of-bounds IDs must be ignored without panicking.
+        calc.prefetch(3);
+        calc.prefetch(u32::MAX);
+    }
+
+    #[test]
+    fn test_sq_prefetch_empty_storage() {
+        let storage = ScalarQuantizationStorage::try_new(
+            8,
+            DistanceType::L2,
+            0.0..1.0,
+            [create_record_batch_with_sq_codes(vec![], vec![], 64)],
+            None,
+        )
+        .unwrap();
+        let query = Arc::new(Float32Array::from(vec![0.5; 64]));
+        let calc = storage.dist_calculator(query, 0.0);
+        calc.prefetch(0);
+        calc.prefetch(1);
     }
 }

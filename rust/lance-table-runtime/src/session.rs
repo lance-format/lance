@@ -11,6 +11,7 @@ use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
+use crate::manifest::loads::ManifestLoads;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///
@@ -18,7 +19,7 @@ use crate::caches::GlobalMetadataCache;
 /// references and gives controlled services an error without local opt-in advice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnregisteredExternalBlobPolicy {
-    /// Permit callers to opt into reading unregistered External blobs.
+    /// Resolve absolute URIs using this session's providers and credentials.
     #[default]
     Allow,
     /// Reject `base_id == 0` before parsing its URI or accessing storage.
@@ -42,6 +43,7 @@ struct RecentManifestVersions {
 /// metadata and store providers across opened snapshots.
 #[derive(Clone)]
 pub struct TableSession {
+    pub(crate) manifest_loads: ManifestLoads,
     metadata_cache: GlobalMetadataCache,
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
@@ -68,6 +70,7 @@ impl TableSession {
     ) -> Self {
         let initial_epoch = metadata_cache.clear_epoch();
         Self {
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             metadata_cache_is_shared: true,
             recent_manifest_versions: Arc::new(Mutex::new(RecentManifestVersions {
@@ -88,6 +91,7 @@ impl TableSession {
     /// (not externally supplied or shared across independent sessions).
     #[doc(hidden)]
     pub fn with_private_metadata_cache(mut self) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.metadata_cache_is_shared = false;
         self
     }
@@ -198,6 +202,7 @@ impl TableSession {
                 clear_epoch: initial_epoch,
                 ..Default::default()
             })),
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
             ..self.clone()
@@ -211,6 +216,7 @@ impl TableSession {
         mut self,
         observer: fn(&Manifest, &[IndexMetadata]),
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.index_metadata_observer = Some(observer);
         self
     }
@@ -260,6 +266,7 @@ impl TableSession {
     /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
     /// ```
     pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.manifest_loads = ManifestLoads::default();
         self.spill_store = store;
     }
 
@@ -273,12 +280,14 @@ impl TableSession {
         mut self,
         policy: UnregisteredExternalBlobPolicy,
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.unregistered_external_blob_policy = policy;
         self
     }
 
     /// Bounds the memory that reads of this session's tables hold.
     pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.read_budget = Some(budget);
         self
     }

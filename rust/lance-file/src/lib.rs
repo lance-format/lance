@@ -3,10 +3,12 @@
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod blob_ref_summary;
 pub mod concat;
 pub mod datatypes;
 pub mod format;
 pub(crate) mod io;
+pub mod raw_section;
 pub mod reader;
 pub mod testing;
 pub mod version;

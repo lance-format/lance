@@ -97,10 +97,10 @@ impl TableState {
 }
 
 impl TableView<'_> {
-    /// Validate the registration before serving index metadata for this snapshot.
+    /// Validate the branch registration before serving this snapshot's index metadata.
     #[doc(hidden)]
     pub async fn ensure_branch_exists_for_index_read(&self) -> Result<()> {
-        match self.ensure_branch_exists_for_read().await {
+        match self.ensure_branch_exists().await {
             Err(Error::RefNotFound { message })
                 if self.state.selected_manifest(self.manifest).is_some() =>
             {
@@ -133,9 +133,13 @@ impl Table {
                 Ok(indices)
             };
             return if let Some(cache) = self.index_listing_cache() {
-                cache
-                    .get_or_insert_with_key(self.index_metadata_key(), load)
-                    .await
+                let (indices, loader_skipped) = cache
+                    .get_or_insert_with_key_hit(self.index_metadata_key(), load)
+                    .await?;
+                if loader_skipped && self.manifest.branch.is_some() {
+                    self.view().ensure_branch_exists().await?;
+                }
+                Ok(indices)
             } else {
                 Ok(Arc::new(load().await?))
             };
@@ -175,13 +179,15 @@ impl Table {
         };
 
         if let Some(indices) = retained {
-            if let Some(cache) = &listing_cache
+            let indices = if let Some(cache) = &listing_cache
                 && let Some(cached) = cache.get_with_key(&key).await
             {
-                return Ok(cached);
-            }
+                cached
+            } else {
+                indices
+            };
             if self.manifest.branch.is_some() {
-                self.view().ensure_branch_exists_for_read().await?;
+                self.view().ensure_branch_exists().await?;
             }
             return Ok(indices);
         }
@@ -193,7 +199,7 @@ impl Table {
                     .state
                     .read_index_metadata_generation_verified(&self.manifest)
                     .await?;
-                self.view().ensure_branch_exists_for_read().await?;
+                self.view().ensure_branch_exists().await?;
                 self.state
                     .session
                     .observe_index_metadata(&self.manifest, &indices);
@@ -211,16 +217,20 @@ impl Table {
                 // The section is read from the manifest path, which a recreated
                 // branch reuses at the same version. Check after the read so a
                 // listing from another incarnation is never published or cached.
-                self.view().ensure_branch_exists_for_read().await?;
+                self.view().ensure_branch_exists().await?;
                 self.state
                     .session
                     .observe_index_metadata(&self.manifest, &indices);
                 Ok(indices)
             };
-            cache.get_or_insert_with_key(key, load).await
+            let (indices, loader_skipped) = cache.get_or_insert_with_key_hit(key, load).await?;
+            if loader_skipped && self.manifest.branch.is_some() {
+                self.view().ensure_branch_exists().await?;
+            }
+            Ok(indices)
         } else {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
-            self.view().ensure_branch_exists_for_read().await?;
+            self.view().ensure_branch_exists().await?;
             self.state
                 .session
                 .observe_index_metadata(&self.manifest, &indices);

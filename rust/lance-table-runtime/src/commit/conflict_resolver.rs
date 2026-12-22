@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Table;
+use crate::commit::lineage::overlay_group_has_rows;
 use crate::commit::{CommitIndexHook, load_all_indices};
 use crate::frag_reuse::{
     SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP, TaggedTrimOutcome,
@@ -401,7 +402,7 @@ impl<'a> TransactionRebase<'a> {
 /// The physical offsets a group's overlays cover, unioned across every overlay
 /// and every field. This is the set of cells whose values the overlay supplies,
 /// used to test whether a concurrent row-moving Update actually invalidates the
-/// overlay.
+/// overlay, and whether a concurrent Delete removes a row the overlay changed.
 fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
     let mut union = RoaringBitmap::new();
     for overlay in &group.overlays {
@@ -415,6 +416,11 @@ fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
         }
     }
     union
+}
+
+fn is_deletion_only_post_image(staged: &Fragment, read: &Fragment) -> bool {
+    staged_update::same_row_layout(read, staged)
+        && staged.last_updated_at_version_meta == read.last_updated_at_version_meta
 }
 
 /// Refuse a concurrent transaction that could hand one of an allocating

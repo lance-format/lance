@@ -3,12 +3,12 @@
 
 //! Restamp the row-version metadata of rows rewritten in place.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{Footprint, Ref, RowSelection, SelectedRows};
 use crate::format::pb_actions;
 use crate::rowids::version::{
-    refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
+    DEFAULT_ROW_VERSION, refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
     refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
 };
 use lance_core::deepsize::DeepSizeOf;
@@ -74,7 +74,7 @@ impl RefreshRowVersionMetadata {
         &self.rows
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         if !self.rows.is_empty() && !state.uses_stable_row_ids() {
             return Err(ApplyError::rejected(
                 "RefreshRowVersionMetadata restamps the per-row version sequences, which only \
@@ -123,9 +123,8 @@ impl RefreshRowVersionMetadata {
                         fragment,
                         &offsets,
                         new_version,
-                        // The version scans read for a row with no sequence.
-                        1,
-                        spilled,
+                        DEFAULT_ROW_VERSION,
+                        &spilled,
                     )
                     // Fails only when the kept lineage is stored outside the
                     // manifest and not loaded; apply does no IO.

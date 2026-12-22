@@ -1581,10 +1581,7 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
     use std::collections::BTreeSet;
 
     use crate::dataset::index::LanceIndexStoreExt;
-    use crate::index::scalar::inverted::{
-        finalize_segment_files_if_needed, read_fts_partition_ids,
-    };
-    use lance_index::scalar::IndexStore;
+    use crate::index::scalar::inverted::read_fts_partition_ids;
     use lance_index::scalar::lance_format::LanceIndexStore;
 
     let state = Box::pin(joined_state(Kind::Fts, true, &[])).await;
@@ -1598,84 +1595,16 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         .with_position(true)
         .num_workers(1)
         .memory_limit_mb(1);
-    let mut direct =
-        CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &d_params)
-            .name(format!("{TEXT}_sibling"))
-            .fragments(vec![DESTINATIONS[0]])
-            .execute_uncommitted()
-            .await
-            .expect("fixture: D builds over destination 10");
-    finalize_segment_files_if_needed(&dataset, &direct)
+    let direct = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &d_params)
+        .name(format!("{TEXT}_sibling"))
+        .fragments(vec![DESTINATIONS[0]])
+        .execute_uncommitted()
         .await
-        .expect("fixture: finalize staged FTS segment D");
+        .expect("fixture: D builds over destination 10");
 
-    // Duplicate D's single partition file set into a second partition ID and
-    // rewrite D's `metadata.lance` so D is genuinely multi-partition on disk.
-    let d_dir = dataset.indices_dir().join(direct.uuid.to_string());
-    let d_store = LanceIndexStore::from_dataset_for_existing(&dataset, &direct)
+    let mut direct = crate::utils::test::two_partition_fts_segment(&dataset, &direct, &direct)
         .await
         .unwrap();
-    let orig_parts = read_fts_partition_ids(&d_store)
-        .await
-        .unwrap()
-        .expect("modern FTS segment D should have metadata.lance");
-    assert_eq!(orig_parts.len(), 1);
-    let p0 = orig_parts[0];
-    let p1 = p0 + 1;
-    for suffix in ["tokens.lance", "invert.lance", "docs.lance"] {
-        d_store
-            .copy_index_file_to(
-                &format!("part_{p0}_{suffix}"),
-                &format!("part_{p1}_{suffix}"),
-                &d_store,
-            )
-            .await
-            .unwrap();
-    }
-    let meta_reader = d_store
-        .open_index_file(lance_index::scalar::inverted::METADATA_FILE)
-        .await
-        .unwrap();
-    let mut meta = meta_reader.schema().metadata.clone();
-    meta.insert(
-        "partitions".to_string(),
-        serde_json::to_string(&vec![p0, p1]).unwrap(),
-    );
-    let meta_batch = if meta_reader.num_rows() > 0 {
-        Some(
-            meta_reader
-                .read_range(0..meta_reader.num_rows(), None)
-                .await
-                .unwrap(),
-        )
-    } else {
-        None
-    };
-    let meta_schema = Arc::new(arrow_schema::Schema::new(
-        meta_reader
-            .schema()
-            .fields
-            .iter()
-            .map(arrow_schema::Field::from)
-            .collect::<Vec<_>>(),
-    ));
-    drop(meta_reader);
-    dataset
-        .table_state
-        .object_store
-        .delete(&d_dir.join(lance_index::scalar::inverted::METADATA_FILE))
-        .await
-        .unwrap();
-    let mut meta_writer = d_store
-        .new_index_file(lance_index::scalar::inverted::METADATA_FILE, meta_schema)
-        .await
-        .unwrap();
-    if let Some(batch) = meta_batch {
-        meta_writer.write_record_batch(batch).await.unwrap();
-    }
-    meta_writer.finish_with_metadata(meta).await.unwrap();
-    dataset.table_state.metadata_cache.clear().await;
-
     let d_store_reloaded = LanceIndexStore::from_dataset_for_existing(&dataset, &direct)
         .await
         .unwrap();
@@ -1685,7 +1614,7 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         .unwrap();
     assert_eq!(
         verified_parts,
-        vec![p0, p1],
+        vec![0, 1],
         "fixture: D must have 2 physical partitions on disk"
     );
 

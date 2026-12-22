@@ -51,12 +51,15 @@ pub(super) use doc_source::{AllModernDocuments, ModernVisibility};
 pub(super) use doc_source::{
     FlatDocuments, LegacyWandDocuments, ModernWandDocuments, WandDocuments,
 };
+#[cfg(test)]
+pub(super) use posting::MemberSplit;
 pub use posting::PostingIterator;
 pub(super) use posting::{
     GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
+use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
 
@@ -246,6 +249,28 @@ struct AndWindowStats {
     pairwise_intersections: usize,
     windows_sliced: usize,
     windows_frequency_pruned: usize,
+    windows_with_non_essential_members: usize,
+    per_document_rejections: usize,
+    // Candidates on which split groups brought their non-essential members up.
+    member_catch_ups: usize,
+    // Groups whose members a window read for a split, past the zero-bound test.
+    groups_read_for_a_split: usize,
+    // Bulk windows a group's split skipped for want of an essential document.
+    group_windows_without_essential: usize,
+    // Members a group window moved to the shared documents instead of reading.
+    group_members_probed: usize,
+    // Members a group window's split left unread, summed over the windows.
+    group_members_non_essential: usize,
+    // Documents a group window's pass B took up.
+    group_window_documents: usize,
+    // Group windows under a floor that skipped the split test, and how many
+    // had when the first window split.
+    group_windows_split_test_skipped: usize,
+    split_tests_skipped_before_a_split: Option<usize>,
+    // Bulk windows a group's union ended early at one block's worth.
+    group_union_cuts: usize,
+    // Bulk windows under a floor merged without the frequency prune.
+    windows_floor_unpruned: usize,
 }
 
 impl Eq for TailPosting {}
@@ -277,6 +302,11 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     requested_floor_mode: CompetitiveFloorMode,
     operator: Operator,
     num_terms: usize,
+    // Whether a clause of this search can report more than one (term,
+    // frequency) pair per candidate (`PostingIterator::current_term_freqs`).
+    // Fixed when the search is built, so a search without such a clause
+    // collects one pair per clause with no per-clause test.
+    has_grouped_terms: bool,
     // Posting iterators whose current doc id is >= the next target doc.
     // The heap top gives the smallest current doc id.
     head: BinaryHeap<HeadPosting>,
@@ -314,6 +344,13 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     score_first_and_enabled: bool,
     #[cfg(test)]
     disable_score_first_and: bool,
+    // Whether a group is split in the current conjunction window.
+    is_member_split_active: bool,
+    // Whether some group may be split in this search, decided in `new`.
+    has_splittable_groups: bool,
+    // The clauses' block bounds in the current window, one slot per clause,
+    // for the split; empty when no group may be split.
+    and_clause_bounds: Box<[f32]>,
     // Suffix sums of clause bounds for the current conjunction window. Entry
     // `i` bounds clauses `[i, num_terms)`, without subtracting prior bounds.
     score_first_and_suffix_bounds: SmallVec<[f64; 8]>,
@@ -361,6 +398,7 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     shared_threshold: Option<Arc<AtomicU32>>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
+    tiebreak_coordinates: &'a [arrow_array::UInt32Array],
     memory: Option<&'a FtsSearchMemory>,
     candidate_memory: Option<&'a MemoryReservation>,
     scratch: Option<MemoryReservation>,
@@ -390,10 +428,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     ) -> Self {
         let mut head = BinaryHeap::new();
         let mut lead = Vec::new();
+        let mut has_grouped_terms = false;
         for posting in postings {
             if posting.current_doc_id().is_none() {
                 continue;
             }
+            has_grouped_terms |= posting.has_grouped_terms();
             let posting = Box::new(posting);
             if operator == Operator::And {
                 lead.push(posting);
@@ -404,6 +444,23 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if operator == Operator::And {
             lead.sort_unstable_by_key(|posting| posting.cost());
         }
+        // `lead` keeps this order for the search, so the shortest clause (a
+        // group counted whole) is known here and each group's split decided once.
+        let mut has_splittable_groups = false;
+        if operator == Operator::And && has_grouped_terms && lead.len() >= 2 {
+            let shortest_clause_cost = lead.first().map_or(0, |posting| posting.cost());
+            for posting in &mut lead {
+                has_splittable_groups |= posting.allow_member_split(|least_member_cost| {
+                    conjunction::member_split_may_shorten(least_member_cost, shortest_clause_cost)
+                });
+            }
+        }
+        // Allocated once, so no window allocates, and charged in `with_memory`.
+        let and_clause_bounds = if has_splittable_groups {
+            vec![0.0; lead.len()].into_boxed_slice()
+        } else {
+            Box::default()
+        };
 
         let score_first_and_enabled = operator == Operator::And
             && matches!(lead.len(), 4 | 5)
@@ -441,6 +498,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             } else {
                 head.len()
             },
+            has_grouped_terms,
             head,
             lead,
             tail: BinaryHeap::new(),
@@ -453,6 +511,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             score_first_and_enabled,
             #[cfg(test)]
             disable_score_first_and: false,
+            is_member_split_active: false,
+            has_splittable_groups,
+            and_clause_bounds,
             score_first_and_suffix_bounds: SmallVec::new(),
             score_first_and_bounds_up_to: None,
             score_first_and_dense_range: None,
@@ -482,6 +543,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             shared_threshold: None,
             shared_norm_addends: None,
             search_after: None,
+            tiebreak_coordinates: &[],
             memory: None,
             candidate_memory: None,
             scratch: None,
@@ -499,7 +561,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 Some(&scratch),
                 self.head.capacity() * size_of::<HeadPosting>()
                     + self.lead.capacity() * size_of::<Box<PostingIterator>>()
-                    + self.num_terms * size_of::<PostingIterator>(),
+                    + self.num_terms * size_of::<PostingIterator>()
+                    + self.and_clause_bounds.len() * size_of::<f32>(),
             )?;
             self.scratch = Some(scratch);
         }
@@ -588,6 +651,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self.search_after = Some(config);
         self.floor_mode = CompetitiveFloorMode::Inclusive;
         self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self
+    }
+
+    pub(crate) fn with_tiebreak_coordinates(
+        mut self,
+        coordinates: &'a [arrow_array::UInt32Array],
+    ) -> Self {
+        self.tiebreak_coordinates = coordinates;
         self
     }
 
@@ -718,13 +789,41 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Top-k conjunctions (AND and phrase) over compressed lists use the
         // bulk path: the same block-max window pruning, but candidates come
         // from a slice-level merge over decompressed blocks instead of per-doc
-        // `next()` leapfrogging through boxed iterators.
+        // `next()` leapfrogging through boxed iterators. An AND or a phrase
+        // may hold one same-position group of two members beside other clauses
+        // (an identifier and its subword under `preserve_original`, or a fuzzy
+        // term with two expansions), which the bulk path reads through its
+        // members.
+        // An AND of same-position groups only, such as fuzzy terms or
+        // identifiers under `preserve_original`, streams each group's members
+        // into a window accumulator instead. Its window skip rejects only
+        // documents the per-document rule rejects when no member weighs below
+        // zero (an idf from drifted statistics can).
+        let is_group_window = self.operator == Operator::And
+            && params.phrase_slop.is_none()
+            && self.lead.len() >= 2
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (2..=MAX_WINDOW_GROUP_MEMBERS).contains(&posting.group_members().len())
+                    && (posting.group_members().iter()).all(|member| member.query_weight >= 0.0)
+            });
         if self.operator == Operator::And
             && !self.lead.is_empty()
-            && self
-                .lead
-                .iter()
-                .all(|posting| posting.is_compressed() && !posting.has_grouped_terms())
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (!posting.has_grouped_terms()
+                        || posting.group_members().len() == 2
+                        || is_group_window)
+            })
+            && (!self.has_grouped_terms
+                || is_group_window
+                || (self.lead.len() >= 2
+                    && self
+                        .lead
+                        .iter()
+                        .filter(|posting| posting.has_grouped_terms())
+                        .count()
+                        == 1))
             && {
                 let mode = self
                     .bulk_and_mode_override
@@ -739,6 +838,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             {
                 self.bulk_and_searches += 1;
             }
+            if is_group_window {
+                return self.and_group_window_search(params, metrics);
+            }
             return self.and_bulk_search(params, metrics);
         }
 
@@ -747,6 +849,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             std::cmp::min(limit, BLOCK_SIZE * 10),
             self.search_after,
+            self.tiebreak_coordinates,
             self.memory,
             self.candidate_memory,
         );
@@ -783,7 +886,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.push_back_leads(doc.doc_id() + 1);
                         continue;
                     }
-                    if !self.check_positions(slop as i32)? {
+                    if !self.check_positions(slop)? {
                         self.push_back_leads(doc.doc_id() + 1);
                         continue;
                     }
@@ -810,7 +913,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     {
                         continue;
                     }
-                    if !self.check_positions(slop as i32)? {
+                    if !self.check_positions(slop)? {
                         continue;
                     }
                     early_score.unwrap_or_else(|| {
@@ -827,11 +930,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             };
 
-            if candidates.insert(
+            if self.insert_candidate(
+                &mut candidates,
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 posting_doc_id,
-                self.iter_term_freqs(),
             )? && let Some(kth) = candidates.kth_score_if_full()
             {
                 self.update_threshold(kth, params.wand_factor);
@@ -887,6 +990,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             0,
             self.search_after,
+            self.tiebreak_coordinates,
             self.memory,
             self.candidate_memory,
         );
@@ -935,18 +1039,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     self.advance_lead_to_head(doc_id + 1);
                     continue;
                 }
-                if !self.check_positions(slop as i32)? {
+                if !self.check_positions(slop)? {
                     self.advance_lead_to_head(doc_id + 1);
                     continue;
                 }
             }
             let score = early_score.unwrap_or_else(|| self.score_in_query_order(doc_length));
 
-            if candidates.insert(
+            if self.insert_candidate(
+                &mut candidates,
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 doc_id,
-                self.iter_term_freqs(),
             )? && let Some(kth) = candidates.kth_score_if_full()
             {
                 self.update_threshold(kth, params.wand_factor);
@@ -1001,6 +1105,26 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             })
             .collect::<SmallVec<[ScoreContribution; 8]>>();
         score_contributions_in_query_order(contributions)
+    }
+
+    // Only a grouped clause reports more than one pair, so a search without one
+    // keeps the single-pair iterator and its smaller top-k insert.
+    fn insert_candidate(
+        &self,
+        candidates: &mut TopKCollector<'_>,
+        doc: ScoredDoc,
+        doc_length: u32,
+        posting_doc_id: u64,
+    ) -> Result<bool> {
+        if self.has_grouped_terms {
+            let pairs = self
+                .lead
+                .iter()
+                .flat_map(|posting| posting.current_term_freqs());
+            candidates.insert(doc, doc_length, posting_doc_id, pairs)
+        } else {
+            candidates.insert(doc, doc_length, posting_doc_id, self.iter_term_freqs())
+        }
     }
 
     // iterate over all the preceding terms and collect the term index and frequency

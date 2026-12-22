@@ -37,7 +37,6 @@ use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::{BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{Future, FutureExt, Stream, StreamExt, TryStreamExt, stream};
@@ -53,7 +52,9 @@ use lance_core::utils::tempfile::TempDir;
 use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_compute_concurrency};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
+use lance_io::scheduler::SchedulerConfig;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
@@ -115,6 +116,11 @@ const POSTING_LIST_READ_BATCH_ROWS: usize = 1024;
 
 /// Input batches decoded ahead of the consumer.
 const POSTING_LIST_READ_BATCH_READAHEAD: u32 = 2;
+
+/// Target 4 MiB of decoded postings per batch on local spills. This uses
+/// V2.0's deferred payload reads so posting bytes are scheduled when the
+/// decoder needs them.
+const SPILL_READ_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 use std::sync::LazyLock;
 
@@ -526,9 +532,9 @@ impl NGramIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Self> {
-        let tokens = store.open_index_file(POSTINGS_FILENAME).await?;
-        let tokens = tokens
-            .read_range(0..tokens.num_rows(), Some(&[TOKENS_COL]))
+        let reader = store.open_index_file(POSTINGS_FILENAME).await?;
+        let tokens = reader
+            .read_range(0..reader.num_rows(), Some(&[TOKENS_COL]))
             .await?;
 
         let tokens_map = HashMap::from_iter(
@@ -543,7 +549,7 @@ impl NGramIndex {
         );
 
         let posting_reader = Arc::new(NGramPostingListReader {
-            reader: store.open_index_file(POSTINGS_FILENAME).await?,
+            reader,
             frag_reuse_index,
             batch_remapper: None,
             index_cache: WeakLanceCache::from(index_cache),
@@ -667,24 +673,26 @@ impl NGramIndex {
     ) -> Result<CreatedIndex> {
         let frag_reuse_index = frag_reuse_index
             .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
-        Self::merge_segments_with_remapper(
+        let remappers = vec![frag_reuse_index; segment_stores.len()];
+        Self::merge_segments_with_remappers(
             segment_stores,
             new_data,
             dest_store,
             old_data_filters,
-            frag_reuse_index,
+            &remappers,
             results_are_row_addresses,
         )
         .await
     }
 
-    #[doc(hidden)]
-    pub async fn merge_segments_with_remapper(
+    /// Like [`Self::merge_segments`], but with one remapper per entry in
+    /// `segment_stores`, so each source translates its own stored addresses.
+    pub async fn merge_segments_with_remappers(
         segment_stores: &[Arc<dyn IndexStore>],
         new_data: Option<SendableRecordBatchStream>,
         dest_store: &dyn IndexStore,
         old_data_filters: &[Option<super::OldIndexDataFilter>],
-        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        remappers: &[Option<Arc<dyn RowIdRemapper>>],
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
@@ -699,7 +707,7 @@ impl NGramIndex {
                 new_data_spills,
                 segment_stores,
                 old_data_filters,
-                frag_reuse_index,
+                remappers,
                 dest_store,
             )
             .await?;
@@ -857,6 +865,8 @@ impl ScalarIndex for NGramIndex {
                 if row_offsets.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
+                row_offsets.sort_unstable();
+                row_offsets.dedup();
                 let posting_lists = futures::stream::iter(
                     row_offsets
                         .into_iter()
@@ -1372,11 +1382,14 @@ impl NGramIndexBuilder {
         let tokenizer = NGRAM_TOKENIZER.clone();
 
         let tmpdir = Arc::new(TempDir::default());
-        let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
-            tmpdir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
+        let spill_store = Arc::new(
+            LanceIndexStore::new(
+                Arc::new(ObjectStore::local()),
+                tmpdir.obj_path(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_read_batch_size_bytes(SPILL_READ_BATCH_BYTES),
+        );
 
         Ok(Self {
             tokenizer,
@@ -1509,8 +1522,7 @@ impl NGramIndexBuilder {
             .column_by_name(ROW_ADDR)
             .expect_ok()?
             .as_primitive::<UInt64Type>();
-        // Guessing 1000 tokens per row to at least avoid some of the earlier allocations
-        let mut partitions = vec![Vec::with_capacity(batch.num_rows() * 1000); num_workers];
+        let mut partitions = vec![Vec::new(); num_workers];
         let divisor = (MAX_TOKEN - MIN_TOKEN) / num_workers;
         for (text, row_id) in text_iter.zip(row_id_col.values()) {
             if let Some(text) = text {
@@ -1826,8 +1838,8 @@ impl NGramIndexBuilder {
         index_of_left: usize,
         index_of_right: usize,
         output_index: usize,
+        read_buffer_bytes: u64,
     ) -> Result<()> {
-        // We fully load the small file into memory and then stream the large file
         info!(
             "Merge spill files {} and {} into {}",
             index_of_left, index_of_right, output_index
@@ -1837,9 +1849,14 @@ impl NGramIndexBuilder {
             .new_index_file(&Self::spill_filename(output_index), POSTINGS_SCHEMA.clone())
             .await?;
 
+        // Each input can await another input while holding prefetched bytes.
+        // A shared scheduler can fill with those unconsumed buffers and block
+        // the read needed to resume the merge, even with idle I/O slots.
+        let left_store = spill_store.with_io_buffer_size(read_buffer_bytes);
+        let right_store = spill_store.with_io_buffer_size(read_buffer_bytes);
         let (left_stream, right_stream) = futures::try_join!(
-            Self::stream_spill(spill_store.clone(), index_of_left),
-            Self::stream_spill(spill_store.clone(), index_of_right)
+            Self::stream_spill(left_store, index_of_left),
+            Self::stream_spill(right_store, index_of_right)
         )?;
 
         Self::merge_spill_streams(left_stream, right_stream, writer.as_mut()).await?;
@@ -1893,7 +1910,11 @@ impl NGramIndexBuilder {
 
         let mut spill_counter = spill_files.iter().max().expect_ok()? + 1;
         while spill_files.len() > 1 {
-            let mut new_spills = Vec::with_capacity(spill_files.len() / 2);
+            let pairs = spill_files.len() / 2;
+            let readers = 2 * limit_compute_concurrency(pairs);
+            let read_buffer_bytes =
+                (SchedulerConfig::default_io_buffer_bytes() / readers as u64).max(1);
+            let mut new_spills = Vec::with_capacity(pairs);
             while spill_files.len() >= 2 {
                 let left = spill_files.pop().expect_ok()?;
                 let right = spill_files.pop().expect_ok()?;
@@ -1902,6 +1923,7 @@ impl NGramIndexBuilder {
                     left,
                     right,
                     spill_counter + new_spills.len(),
+                    read_buffer_bytes,
                 ));
             }
             for i in 0..new_spills.len() {
@@ -2020,7 +2042,7 @@ impl NGramIndexBuilder {
         new_data_spills: Vec<usize>,
         segment_stores: &[Arc<dyn IndexStore>],
         old_data_filters: &[Option<super::OldIndexDataFilter>],
-        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        remappers: &[Option<Arc<dyn RowIdRemapper>>],
         dest_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
         if old_data_filters.len() != segment_stores.len() {
@@ -2029,6 +2051,14 @@ impl NGramIndexBuilder {
                  ({} segments) but got {}",
                 segment_stores.len(),
                 old_data_filters.len()
+            )));
+        }
+        if remappers.len() != segment_stores.len() {
+            return Err(Error::invalid_input(format!(
+                "NGram merge: expected one remapper per source segment \
+                 ({} segments) but got {}",
+                segment_stores.len(),
+                remappers.len()
             )));
         }
 
@@ -2045,7 +2075,7 @@ impl NGramIndexBuilder {
         if segment_stores.len() == 1 {
             let seg_stream = Self::open_segment_stream(
                 segment_stores[0].clone(),
-                frag_reuse_index,
+                remappers[0].clone(),
                 old_data_filters[0].clone(),
             )
             .await?;
@@ -2057,26 +2087,33 @@ impl NGramIndexBuilder {
         let mut spills = new_data_spills;
         let next_spill = spills.iter().copied().max().map_or(0, |id| id + 1);
         let mut tasks = Vec::new();
-        for (offset, (stores, filters)) in segment_stores
+        for (offset, ((stores, filters), seg_remappers)) in segment_stores
             .chunks(2)
             .zip(old_data_filters.chunks(2))
+            .zip(remappers.chunks(2))
             .enumerate()
         {
             let out = next_spill + offset;
             spills.push(out);
             let spill_store = self.spill_store.clone();
-            let fri = frag_reuse_index.clone();
             let s0 = stores[0].clone();
             let f0 = filters[0].clone();
-            let second = (stores.len() == 2).then(|| (stores[1].clone(), filters[1].clone()));
+            let r0 = seg_remappers[0].clone();
+            let second = (stores.len() == 2).then(|| {
+                (
+                    stores[1].clone(),
+                    filters[1].clone(),
+                    seg_remappers[1].clone(),
+                )
+            });
             tasks.push(async move {
                 let mut writer = spill_store
                     .new_index_file(&Self::spill_filename(out), POSTINGS_SCHEMA.clone())
                     .await?;
-                let mut left = Self::open_segment_stream(s0, fri.clone(), f0).await?;
+                let mut left = Self::open_segment_stream(s0, r0, f0).await?;
                 match second {
-                    Some((s1, f1)) => {
-                        let right = Self::open_segment_stream(s1, fri, f1).await?;
+                    Some((s1, f1, r1)) => {
+                        let right = Self::open_segment_stream(s1, r1, f1).await?;
                         // `merge_spill_streams` finishes the writer itself.
                         Self::merge_spill_streams(left, right, writer.as_mut()).await?;
                     }
@@ -2311,6 +2348,14 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         NGRAM_INDEX_VERSION
     }
@@ -2354,6 +2399,26 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(NGRAM_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        false
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -2392,7 +2457,6 @@ mod tests {
     use arrow::datatypes::{UInt32Type, UInt64Type};
     use arrow_array::{Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use datafusion_common::DataFusionError;
     use datafusion_execution::SendableRecordBatchStream;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -2401,6 +2465,7 @@ mod tests {
     use lance_core::cache::{CacheDecode, CacheEntry, CacheKey};
     use lance_core::{Error, ROW_ADDR, Result, cache::LanceCache, utils::tempfile::TempDir};
     use lance_datagen::{BatchCount, ByteCount, RowCount};
+    use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_io::stream::{
@@ -2681,16 +2746,15 @@ mod tests {
 
         assert_eq!(expected, res);
 
-        // Whitespace in query
+        // The same trigram on both sides of the space needs only one cold load.
+        let loads = PartLoads::default();
         let res = index
-            .search(
-                &TextQuery::StringContains("nos nos".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(&TextQuery::StringContains("nos nos".to_string()), &loads)
             .await
             .unwrap();
         let expected = SearchResult::at_most(RowAddrTreeMap::from_iter([8]));
         assert_eq!(expected, res);
+        assert_eq!(loads.0.load(Ordering::Relaxed), 1);
 
         // No matches
         let res = index
@@ -3206,7 +3270,7 @@ mod tests {
         struct Recording {
             calls: Mutex<Vec<usize>>,
         }
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl BatchRowIdRemapper for Recording {
             async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 self.calls.lock().unwrap().push(row_ids.len());
@@ -3633,6 +3697,56 @@ mod tests {
             merging_flushes > 0,
             "expected repeat spills to merge into existing spill files, got none"
         );
+    }
+
+    #[tokio::test]
+    async fn spill_merge_preserves_postings_with_a_tight_read_budget() {
+        let builder = NGramIndexBuilder::try_new(Default::default()).unwrap();
+        let store = builder.spill_store.clone();
+        for (id, tokens, row_addresses) in [(1, vec![1, 3], [2, 4]), (2, vec![2, 3], [2, 6])] {
+            let mut writer = store
+                .new_index_file(
+                    &NGramIndexBuilder::spill_filename(id),
+                    POSTINGS_SCHEMA.clone(),
+                )
+                .await
+                .unwrap();
+            let state = NGramIndexSpillState {
+                tokens: UInt32Array::from(tokens),
+                bitmaps: row_addresses
+                    .into_iter()
+                    .map(|row| [row].into_iter().collect())
+                    .collect(),
+            };
+            NGramIndexBuilder::write_state(writer.as_mut(), state)
+                .await
+                .unwrap();
+            writer.finish().await.unwrap();
+        }
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            NGramIndexBuilder::merge_spill_files(store.clone(), 1, 2, 3, 1),
+        )
+        .await
+        .expect("spill inputs must make progress with idle I/O slots")
+        .unwrap();
+
+        let states = NGramIndexBuilder::stream_spill(store, 3).await.unwrap();
+        let states = states.try_collect::<Vec<_>>().await.unwrap();
+        let postings: Vec<_> = states
+            .into_iter()
+            .flat_map(|state| {
+                state
+                    .tokens
+                    .values()
+                    .to_vec()
+                    .into_iter()
+                    .zip(state.bitmaps)
+            })
+            .map(|(token, bitmap)| (token, bitmap.iter().collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(postings, vec![(1, vec![2]), (2, vec![2]), (3, vec![4, 6])]);
     }
 
     #[test]

@@ -2828,8 +2828,8 @@ async fn legacy_row_id_segment(
     use crate::index::DatasetIndexInternalExt;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_index::metrics::NoOpMetricsCollector;
-    use lance_index::scalar::index_files_to_table;
     use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::{IndexStore, index_files_to_table};
 
     let meta = ds.load_index_by_name(index_name).await.unwrap().unwrap();
     let index = ds
@@ -2848,23 +2848,15 @@ async fn legacy_row_id_segment(
     crate::utils::test::rewrite_fts_docs_to_row_id_column(ds, &uuid)
         .await
         .unwrap();
-    let segment = lance_table::format::IndexMetadata {
+    // The rewrite changed the files, so refresh their recorded sizes.
+    lance_table::format::IndexMetadata {
         uuid,
         index_version: 3,
         index_details: Some(Arc::new(created.index_details)),
-        files: Some(index_files_to_table(created.files)),
+        files: Some(index_files_to_table(
+            store.list_files_with_sizes().await.unwrap(),
+        )),
         ..meta
-    };
-    // The rewrite changed the files, so the recorded sizes have to follow.
-    match crate::index::scalar::inverted::finalize_segment_files_if_needed(ds, &segment)
-        .await
-        .unwrap()
-    {
-        Some(files) => lance_table::format::IndexMetadata {
-            files: Some(index_files_to_table(files)),
-            ..segment
-        },
-        None => segment,
     }
 }
 
@@ -3811,7 +3803,7 @@ async fn test_fts_docs_identity_column_matches_index_version(
 
 /// Without stable row ids a logical row id *is* a physical row address, so a
 /// whole-fragment (`Full`) allow or block mask is a legitimate shape rather
-/// than the mislabelled one `translate_treemap_to_row_addr_domain` reports.
+/// than the mislabelled one `translate_row_id_treemap_to_row_addrs` reports.
 /// Forcing it through translation regressed these queries, which pass on the
 /// base commit.
 #[rstest]
@@ -3942,7 +3934,7 @@ async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
 
     #[derive(Debug)]
     struct IdentityRemapper;
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BatchRowIdRemapper for IdentityRemapper {
         async fn remap_row_ids(&self, ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
             Ok(ids.iter().copied().map(Some).collect())

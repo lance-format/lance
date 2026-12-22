@@ -58,7 +58,7 @@ async fn concat_chunks(chunks: Vec<Bytes>) -> lance_core::Result<Bytes> {
     Ok(combined.freeze())
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct LanceEncodingsIo {
     scheduler: FileScheduler,
     /// Optional explicit chunk-size override for splitting large ranges.
@@ -66,6 +66,18 @@ pub struct LanceEncodingsIo {
     /// so buffered stores do not split ranges that `FileScheduler` immediately
     /// re-coalesces and `concat_chunks` then copies.
     read_chunk_size: Option<u64>,
+    decode_reservation: Option<Arc<dyn Send + Sync>>,
+    _metadata_reservation: Option<Arc<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for LanceEncodingsIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanceEncodingsIo")
+            .field("scheduler", &self.scheduler)
+            .field("read_chunk_size", &self.read_chunk_size)
+            .field("has_decode_reservation", &self.decode_reservation.is_some())
+            .finish()
+    }
 }
 
 impl LanceEncodingsIo {
@@ -73,11 +85,21 @@ impl LanceEncodingsIo {
         Self {
             scheduler,
             read_chunk_size: None,
+            decode_reservation: None,
+            _metadata_reservation: None,
         }
     }
 
     pub fn with_read_chunk_size(mut self, read_chunk_size: u64) -> Self {
         self.read_chunk_size = Some(read_chunk_size);
+        self
+    }
+
+    pub(crate) fn with_metadata_reservation(
+        mut self,
+        reservation: Option<Arc<dyn Send + Sync>>,
+    ) -> Self {
+        self._metadata_reservation = reservation;
         self
     }
 
@@ -91,6 +113,31 @@ impl LanceEncodingsIo {
 }
 
 impl EncodingsIo for LanceEncodingsIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.scheduler.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.decode_reservation.clone()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
+        let reservation = self.scheduler.reserve_payload_workspace(bytes)?;
+        Ok(reservation.map(|reservation| {
+            // A detached decoder may still hold page metadata after the reader
+            // is gone. Keep the file's metadata charge with the decode lease.
+            let reservation = Arc::new((reservation, self._metadata_reservation.clone()));
+            Arc::new(Self {
+                decode_reservation: Some(reservation),
+                ..self.clone()
+            }) as Arc<dyn EncodingsIo>
+        }))
+    }
+
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.scheduler.scoped_io_stats()
+    }
+
     fn io_buffer_size(&self) -> Option<u64> {
         Some(self.scheduler.io_buffer_size())
     }
@@ -108,7 +155,7 @@ impl EncodingsIo for LanceEncodingsIo {
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_bypass_backpressure(),
-            read_chunk_size: self.read_chunk_size,
+            ..self.clone()
         }))
     }
 
@@ -118,21 +165,28 @@ impl EncodingsIo for LanceEncodingsIo {
     ) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_io_stats(stats),
-            read_chunk_size: self.read_chunk_size,
+            ..self.clone()
         }))
     }
 
     fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_block_size(gap),
-            read_chunk_size: self.read_chunk_size,
+            ..self.clone()
         }))
     }
 
     fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_request_planner(planner),
-            read_chunk_size: self.read_chunk_size,
+            ..self.clone()
+        }))
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            scheduler: self.scheduler.clone().with_cloud_burst_coalescing(),
+            ..self.clone()
         }))
     }
 
@@ -177,6 +231,12 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
+        if self.scheduler.has_payload_read_budget() {
+            // Let the scheduler split and reassemble large requests within its
+            // reservation. A second reassembly here would copy the leased bytes
+            // into an uncharged allocation.
+            return self.scheduler.submit_request(ranges, priority).boxed();
+        }
         if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
             return futures::future::ready(Err(lance_core::Error::invalid_input(format!(
                 "Invalid read range {}..{}: start is after end",
@@ -629,5 +689,75 @@ mod tests {
             }
             _ => panic!("expected full-budget sync hit after releasing all guards"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_lance_encodings_io_enables_cloud_burst_coalescing() {
+        use lance_io::object_store::{ObjectStore, uri_to_url};
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use object_store::path::Path;
+        use std::ops::Range;
+
+        let num_ranges = 24usize;
+        let range_len = 32 * 1024u64;
+        let gap = 96 * 1024u64;
+        let stride = range_len + gap;
+        let file_len = (num_ranges as u64) * stride;
+        let payload: Vec<u8> = (0..file_len).map(|i| (i % 251) as u8).collect();
+        let ranges: Vec<Range<u64>> = (0..num_ranges as u64)
+            .map(|i| i * stride..i * stride + range_len)
+            .collect();
+        let path = Path::from("encodings_burst_test.bin");
+
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let cloud_store = Arc::new(
+            ObjectStore::new(
+                mem,
+                uri_to_url("s3://test-bucket/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4,
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        cloud_store.put(&path, &payload).await.unwrap();
+
+        let scheduler = ScanScheduler::new(
+            cloud_store,
+            SchedulerConfig {
+                io_buffer_size_bytes: 256 << 20,
+                use_lite_scheduler: Some(false),
+            },
+        );
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(file);
+
+        // Plain LanceEncodingsIo (used for page metadata initialization and
+        // PreparedBinaryValue::read_slices) keeps baseline coalescing so cached
+        // or caller-retained Bytes::slice buffers never pin bridged gap bytes.
+        let baseline_bytes = (num_ranges as u64) * range_len;
+        let baseline_out = io.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(baseline_out.len(), ranges.len());
+        assert_eq!(scheduler.stats().iops, num_ranges as u64);
+        assert_eq!(scheduler.stats().bytes_read, baseline_bytes);
+
+        // Opting in via EncodingsIo::with_cloud_burst_coalescing (used by
+        // structural data scheduling) enables guarded burst coalescing.
+        let burst_io = io.with_cloud_burst_coalescing().unwrap();
+        let iops_before = scheduler.stats().iops;
+        let out = burst_io.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (r, b) in ranges.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+        }
+        assert_eq!(scheduler.stats().iops - iops_before, 16);
     }
 }

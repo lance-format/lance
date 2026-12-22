@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import os
+import random
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 
@@ -41,6 +42,98 @@ def test_delta_get_inserted_rows():
         total_rows += batch.num_rows
 
     assert total_rows == 2
+
+
+@pytest.mark.parametrize(
+    "method,expected_ids,expected_created",
+    [
+        pytest.param("get_inserted_rows", [3], [2], id="inserted"),
+        pytest.param("get_updated_rows", [1], [1], id="updated"),
+        pytest.param("get_upserted_rows", [1, 3], [1, 2], id="upserted"),
+    ],
+)
+def test_delta_rows_projection(tmp_path, method, expected_ids, expected_created):
+    payload_size = 2 * 1024 * 1024
+    random_bytes = random.Random(42)
+    ds = write_dataset(
+        pa.table(
+            {
+                "id": [1, 2],
+                "*": ["first", "second"],
+                "`*`": ["quoted first", "quoted second"],
+                "val": ["a", "b"],
+                "details": [{"label": 10, "other": 1}, {"label": 20, "other": 2}],
+                "payload": [random_bytes.randbytes(payload_size), b"b"],
+            }
+        ),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.insert(
+        pa.table(
+            {
+                "id": [3],
+                "*": ["third"],
+                "`*`": ["quoted third"],
+                "val": ["c"],
+                "details": [{"label": 30, "other": 3}],
+                "payload": [random_bytes.randbytes(payload_size)],
+            }
+        )
+    )
+    ds.update({"val": "'updated'"}, where="id IN (1, 3)")
+    delta = ds.delta(begin_version=1, end_version=3)
+    read_rows = getattr(delta, method)
+    system = ["_rowid", "_row_created_at_version", "_row_last_updated_at_version"]
+
+    ds.io_stats_incremental()
+    projected = read_rows(columns=["*"]).read_all()
+    projected_bytes = ds.io_stats_incremental().read_bytes
+    full = read_rows().read_all()
+    full_bytes = ds.io_stats_incremental().read_bytes
+    assert projected_bytes < payload_size // 2, projected_bytes
+    assert full_bytes >= payload_size * len(expected_ids), full_bytes
+
+    full = full.sort_by("_rowid")
+    assert full.column_names == ["id", "*", "`*`", "val", "details", "payload", *system]
+    assert full["id"].to_pylist() == expected_ids
+    assert full["val"].to_pylist() == ["updated"] * len(expected_ids)
+    assert full["_row_created_at_version"].to_pylist() == expected_created
+    assert full["_row_last_updated_at_version"].to_pylist() == [3] * len(expected_ids)
+    projected = projected.sort_by("_rowid")
+    assert projected["*"].to_pylist() == [
+        ["first", "second", "third"][row_id - 1] for row_id in expected_ids
+    ]
+    assert projected.equals(full.select(["*", *system]))
+
+    reordered = read_rows(columns=["`*`", "*", "id"]).read_all().sort_by("_rowid")
+    assert reordered.equals(full.select(["`*`", "*", "id", *system]))
+    nested = read_rows(columns=["details.label"]).read_all().sort_by("_rowid")
+    assert nested.column_names == ["details.label", *system]
+    assert nested["details.label"].to_pylist() == [
+        row_id * 10 for row_id in expected_ids
+    ]
+    assert (
+        read_rows(columns=[]).read_all().sort_by("_rowid").equals(full.select(system))
+    )
+    assert read_rows(columns=None).read_all().sort_by("_rowid").equals(full)
+
+    # Resolve projected columns against the end snapshot even after a schema change.
+    ds.drop_columns(["val"])
+    historical = ds.delta(begin_version=1, end_version=3)
+    actual = getattr(historical, method)(columns=["val"]).read_all().sort_by("_rowid")
+    assert actual.equals(full.select(["val", *system]))
+
+    empty = ds.delta(begin_version=3, end_version=4)
+    read_empty = getattr(empty, method)
+    reader = read_empty(columns=["id"])
+    assert reader.schema == full.select(["id", *system]).schema
+    assert reader.read_all().num_rows == 0
+    with pytest.raises(
+        ValueError, match=r"Column 'val' not found in dataset version 4"
+    ):
+        read_empty(columns=["val"])
 
 
 def test_delta_get_updated_rows():

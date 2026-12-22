@@ -849,8 +849,8 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use futures::Future;
+    use lance_derive::async_trait;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     use super::*;

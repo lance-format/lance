@@ -11,17 +11,15 @@
 //! being committed on top of carries, never from a copy the writer read, which
 //! is what makes a retry merge onto whatever a concurrent writer recorded.
 
-use super::{ApplyError, ApplyResult, ApplyState, RemovedFragment};
+use super::{ApplyError, ApplyResult, RemovedFragment, WorkingManifest};
 use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX};
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::format::{Fragment, IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use crate::system_index::frag_reuse::history::{FragReuseHistory, HistoryFormat, RetentionContext};
 use crate::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping, content_field};
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
 use crate::system_index::frag_reuse::metadata::is_tagged;
-use crate::system_index::frag_reuse::retention::{
-    TrimRecord, compute_tagged_retention, split_trim_elements, stable_v0_trimmable_versions,
-};
 use crate::system_index::is_system_index;
 use crate::transaction::Transaction;
 use crate::transaction::action::FragReuseMapping;
@@ -40,7 +38,7 @@ const MAX_STABLE_PARTITION_DESTINATIONS: usize = 1 << 16;
 const DETAILS_TYPE_URL: &str = "/lance.table.FragmentReuseIndexDetails";
 
 /// A transition as an action staged it, with its fragments resolved.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StagedTransition {
     sources: Vec<u64>,
     destinations: Vec<u64>,
@@ -48,7 +46,7 @@ struct StagedTransition {
 }
 
 /// What an operation asks of the fragment reuse history.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FragReuseChanges {
     transitions: Vec<StagedTransition>,
     trim: bool,
@@ -81,7 +79,7 @@ pub(super) fn set_feature_flags(manifest: &mut Manifest, indices: &[IndexMetadat
     manifest.writer_feature_flags |= flags;
 }
 
-impl ApplyState<'_> {
+impl WorkingManifest {
     pub(in crate::transaction::action) fn stage_frag_reuse_transition(
         &mut self,
         sources: Vec<u64>,
@@ -104,12 +102,42 @@ impl ApplyState<'_> {
         self.indices.iter().any(is_tagged)
     }
 
+    /// A tagged history translates row addresses, so on a table with stable
+    /// row ids it cannot coexist with an index that stores stable row ids.
+    /// [`Self::check_transitions`] enforces the rule from the history's side.
+    pub(in crate::transaction::action) fn check_index_beside_tagged_history(
+        &self,
+        action: &str,
+        index: &IndexMetadata,
+    ) -> ApplyResult<()> {
+        if self.uses_stable_row_ids()
+            && self.carries_tagged_history()
+            && stores_stable_row_ids(index)
+        {
+            return Err(ApplyError::rejected(format!(
+                "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
+                 stable row ids rather than row addresses, and the table carries a tagged \
+                 fragment reuse history, which translates row addresses",
+                index.name, index.uuid
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether finishing reads the stored history. These are the two cases
+    /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
+    /// judge such an operation from the fragments a step touched.
+    pub(super) fn has_frag_reuse_history_work(&self) -> bool {
+        !self.frag_reuse.is_empty()
+            || (!self.rebound_fields.is_empty() && self.carries_tagged_history())
+    }
+
     /// Append the staged transitions to the current history, trim it if
     /// asked, and withdraw coverage an in-place rewrite invalidated along the
     /// lineage. Whether the operation published a changed history.
     pub(super) fn finish_frag_reuse_history(&mut self) -> ApplyResult<bool> {
         let changes = std::mem::take(&mut self.frag_reuse);
-        let rebound_fields = std::mem::take(&mut self.rebound_fields);
+        let rebound_fields = Arc::unwrap_or_clone(std::mem::take(&mut self.rebound_fields));
         let position = self
             .indices
             .iter()
@@ -171,54 +199,30 @@ impl ApplyState<'_> {
         }
 
         if changes.trim && current.is_some() {
-            let elements = split_trim_elements(&content).map_err(ApplyError::Internal)?;
-            let retained = if index_version == 0
-                && self.current_manifest.uses_stable_row_ids()
-                && elements
-                    .iter()
-                    .all(|element| matches!(element.record, TrimRecord::LegacyVersion(_)))
-            {
-                // Stable-row-id v0 history retains a complete suffix starting at
-                // the first version any index still needs, matching commit
-                // validation and `trimmable_versions`.
-                let trimmed = stable_v0_trimmable_versions(
-                    elements.iter().map(|element| match &element.record {
-                        TrimRecord::LegacyVersion(version) => version,
-                        TrimRecord::Transition(_) => unreachable!(),
-                    }),
-                    &self.indices,
-                );
-                (0..elements.len()).map(|idx| idx >= trimmed).collect()
-            } else {
-                // The fragments this operation publishes, so the verdict matches
-                // the manifest the trimmed history lands in.
-                let live: RoaringBitmap = self
-                    .fragments
-                    .iter()
-                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
-                    .collect();
-                compute_tagged_retention(
-                    &elements,
-                    &self.indices,
-                    &live,
-                    self.frag_reuse_inputs.index_is_usable,
-                )
-            };
-            if retained.iter().any(|kept| !kept) {
-                content = elements
-                    .iter()
-                    .zip(retained)
-                    .filter(|(_, kept)| *kept)
-                    .flat_map(|(element, _)| element.raw.iter().copied())
-                    .collect();
-            } else if changes.transitions.is_empty() {
+            let format =
+                HistoryFormat::of(index_version, self.current_manifest.uses_stable_row_ids())
+                    .map_err(ApplyError::Unsupported)?;
+            let history = FragReuseHistory::decode(format, Bytes::from(content))
+                .map_err(ApplyError::Internal)?;
+            // The fragments this operation publishes, so the verdict matches
+            // the manifest the trimmed history lands in.
+            let live: RoaringBitmap = self
+                .fragments
+                .live_ids()
+                .filter_map(|id| u32::try_from(id).ok())
+                .collect();
+            let is_usable = self.frag_reuse_inputs.index_is_usable;
+            let context = RetentionContext::new(&self.indices, &live).with_usability(&is_usable);
+            match history.trim(&context).map_err(ApplyError::Internal)? {
+                Some(trimmed) => content = trimmed.content().to_vec(),
                 // Nothing to trim and nothing appended: the entry stands.
-                return Ok(false);
+                None if changes.transitions.is_empty() => return Ok(false),
+                None => content = history.content().to_vec(),
             }
         }
 
         if let Some(position) = position {
-            self.indices.remove(position);
+            Arc::make_mut(&mut self.indices).remove(position);
         }
         if content.is_empty() {
             // Trimmed to nothing. The capability flags are sticky, so the table
@@ -258,11 +262,13 @@ impl ApplyState<'_> {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         if is_tagged(&entry) && !rebound_fields.is_empty() {
             self.withdraw_along_lineage(&entry, ledger, rebound_fields);
         }
-        self.indices.push(entry);
+        Arc::make_mut(&mut self.indices).push(entry);
         Ok(true)
     }
 
@@ -275,14 +281,15 @@ impl ApplyState<'_> {
             .iter()
             .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
             .collect();
-        for index in &self.indices {
+        for index in self.indices.iter() {
+            let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
+                continue;
+            };
+            self.check_index_beside_tagged_history("AdjustIndexCoverage", index)?;
             if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
                 continue;
             }
-            if let (Some(added), Some(coverage)) = (
-                self.adjusted_index_coverage.get(&index.uuid),
-                index.fragment_bitmap.as_ref(),
-            ) {
+            if let Some(coverage) = index.fragment_bitmap.as_ref() {
                 let added = added & coverage;
                 if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
                     return Err(ApplyError::rejected(format!(
@@ -331,9 +338,9 @@ impl ApplyState<'_> {
             .map_err(ApplyError::Internal)
     }
 
-    /// Withdraw coverage that segments translating into a fragment rewritten
-    /// in place reach through `ledger`. The rewritten fragment itself was
-    /// already pruned as the tombstone applied.
+    /// Withdraw retired coverage that segments translating into a fragment
+    /// rewritten in place reach through `ledger`. Live coverage was already
+    /// pruned when `rebind_fields` ran.
     fn withdraw_along_lineage(
         &mut self,
         entry: &IndexMetadata,
@@ -342,16 +349,15 @@ impl ApplyState<'_> {
     ) {
         let lineage = TaggedLineage::new(entry, Some(ledger));
         let live: RoaringBitmap = self
-            .fragments
-            .iter()
-            .filter_map(|fragment| u32::try_from(fragment.id).ok())
+            .live_fragment_ids()
+            .filter_map(|id| u32::try_from(id).ok())
             .collect();
-        Transaction::withdraw_in_place_rewrites(
-            &mut self.indices,
+        Transaction::withdraw_retired_in_place_rewrites(
+            Arc::make_mut(&mut self.indices),
             rebound_fields,
             &self.schema,
             &live,
-            Some(&lineage),
+            &lineage,
         );
     }
 
@@ -370,7 +376,7 @@ impl ApplyState<'_> {
             && let Some(index) = self
                 .indices
                 .iter()
-                .find(|index| !is_system_index(index) && !index.results_are_row_addrs())
+                .find(|index| stores_stable_row_ids(index))
         {
             return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition cannot record row moves on this table: index '{}' \
@@ -470,17 +476,12 @@ impl ApplyState<'_> {
             .sources
             .iter()
             .map(|&id| {
-                let fragment = self
-                    .current_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id)
-                    .ok_or_else(|| {
-                        ApplyError::rejected(format!(
-                            "AppendFragReuseTransition consumes fragment {id}, which the version \
-                             being committed on top of does not have"
-                        ))
-                    })?;
+                let fragment = self.base_fragment(id).ok_or_else(|| {
+                    ApplyError::rejected(format!(
+                        "AppendFragReuseTransition consumes fragment {id}, which the version \
+                         being committed on top of does not have"
+                    ))
+                })?;
                 source_digest(fragment)
             })
             .collect::<ApplyResult<Vec<_>>>()?;
@@ -488,17 +489,13 @@ impl ApplyState<'_> {
             .destinations
             .iter()
             .map(|&id| {
-                let fragment = self
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id)
-                    .ok_or_else(|| {
-                        ApplyError::rejected(format!(
-                            "AppendFragReuseTransition produces fragment {id}, which the \
-                             operation removes again"
-                        ))
-                    })?;
-                destination_digest(fragment)
+                let fragment = self.live_fragment(id)?.ok_or_else(|| {
+                    ApplyError::rejected(format!(
+                        "AppendFragReuseTransition produces fragment {id}, which the \
+                         operation removes again"
+                    ))
+                })?;
+                destination_digest(&fragment)
             })
             .collect::<ApplyResult<Vec<_>>>()?;
 
@@ -524,6 +521,12 @@ impl ApplyState<'_> {
             mapping: Some(staged.mapping.clone()),
         })
     }
+}
+
+/// Whether `index`, on a table with stable row ids, answers with stable row
+/// ids rather than row addresses. A system index answers no row queries.
+fn stores_stable_row_ids(index: &IndexMetadata) -> bool {
+    !is_system_index(index) && !index.results_are_row_addrs()
 }
 
 fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {

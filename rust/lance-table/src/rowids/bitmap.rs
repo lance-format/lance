@@ -20,6 +20,94 @@ pub(super) fn count_ones(data: &[u8]) -> usize {
     full + tail
 }
 
+/// Set bits in bit range `[start..end)` of LSB-first `data`.
+#[inline]
+pub(super) fn count_ones_range(data: &[u8], start: usize, end: usize) -> usize {
+    debug_assert!(start <= end);
+    if start == end {
+        return 0;
+    }
+    if end == start + 1 {
+        return usize::from((data[start >> 3] >> (start & 7)) & 1);
+    }
+    let first_byte = start >> 3;
+    let last_byte = (end - 1) >> 3;
+    let head_mask = 0xFFu8 << (start & 7);
+    let tail_mask = 0xFFu8 >> (7 - ((end - 1) & 7));
+    if first_byte == last_byte {
+        return (data[first_byte] & head_mask & tail_mask).count_ones() as usize;
+    }
+    let mut count = (data[first_byte] & head_mask).count_ones() as usize
+        + (data[last_byte] & tail_mask).count_ones() as usize;
+    if first_byte + 1 < last_byte {
+        count += count_ones(&data[first_byte + 1..last_byte]);
+    }
+    count
+}
+
+/// Bit index of the first set bit in LSB-first `data` at or after `from_bit`
+/// (below `len`), or `len` if none exists.
+#[inline]
+pub(super) fn next_set_bit(data: &[u8], len: usize, from_bit: usize) -> usize {
+    if from_bit >= len {
+        return len;
+    }
+    let byte_idx = from_bit >> 3;
+    let first_masked = data[byte_idx] & (0xFFu8 << (from_bit & 7));
+    if first_masked != 0 {
+        return ((byte_idx << 3) + first_masked.trailing_zeros() as usize).min(len);
+    }
+    let mut b = byte_idx + 1;
+    let end_byte = len.div_ceil(8).min(data.len());
+    let (words, tail) = data[b..end_byte].as_chunks::<8>();
+    for chunk in words {
+        let word = u64::from_le_bytes(*chunk);
+        if word != 0 {
+            return ((b << 3) + word.trailing_zeros() as usize).min(len);
+        }
+        b += 8;
+    }
+    for &byte in tail {
+        if byte != 0 {
+            return ((b << 3) + byte.trailing_zeros() as usize).min(len);
+        }
+        b += 1;
+    }
+    len
+}
+
+/// Bit index of the first cleared bit in LSB-first `data` at or after
+/// `from_bit` (below `len`), or `len` if none exists.
+#[inline]
+pub(super) fn next_zero_bit(data: &[u8], len: usize, from_bit: usize) -> usize {
+    if from_bit >= len {
+        return len;
+    }
+    let byte_idx = from_bit >> 3;
+    let first_masked = (!data[byte_idx]) & (0xFFu8 << (from_bit & 7));
+    if first_masked != 0 {
+        return ((byte_idx << 3) + first_masked.trailing_zeros() as usize).min(len);
+    }
+    let mut b = byte_idx + 1;
+    let end_byte = len.div_ceil(8).min(data.len());
+    let (words, tail) = data[b..end_byte].as_chunks::<8>();
+    for chunk in words {
+        let word = !u64::from_le_bytes(*chunk);
+        if word != 0 {
+            return ((b << 3) + word.trailing_zeros() as usize).min(len);
+        }
+        b += 8;
+    }
+    for &byte in tail {
+        let inverted = !byte;
+        if inverted != 0 {
+            return ((b << 3) + inverted.trailing_zeros() as usize).min(len);
+        }
+        b += 1;
+    }
+    len
+}
+
 impl std::fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Bitmap {{ data: ")?;
@@ -91,7 +179,62 @@ impl Bitmap {
         self.data[last] &= !tail;
     }
 
+    /// Returns whether `data` has the exact byte length for `len` and zero
+    /// padding bits past `len`.
+    pub(super) fn has_valid_padding(&self) -> bool {
+        let expected_len = self.len.div_ceil(8);
+        if self.data.len() != expected_len {
+            return false;
+        }
+        let remainder = self.len % 8;
+        if remainder != 0 {
+            let padding_mask = !((1_u8 << remainder) - 1);
+            if self.data[expected_len - 1] & padding_mask != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Copy bits `[start, start + len)` into a new LSB-first bitmap with zero
+    /// padding past `len`.
+    pub(super) fn copy_window(&self, start: usize, len: usize) -> Self {
+        let end = start
+            .checked_add(len)
+            .expect("bitmap window end overflows usize");
+        assert!(end <= self.len, "bitmap window exceeds source bitmap len");
+        let out_bytes = len.div_ceil(8);
+        if out_bytes == 0 {
+            return Self::from_parts(Vec::new(), 0);
+        }
+        let first_byte = start / 8;
+        let shift = start % 8;
+        let mut out = if shift == 0 {
+            self.data[first_byte..first_byte + out_bytes].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(out_bytes);
+            for j in 0..out_bytes {
+                let i = first_byte + j;
+                let lo = u16::from(self.data[i]);
+                let hi = self.data.get(i + 1).copied().unwrap_or(0);
+                let combined = lo | (u16::from(hi) << 8);
+                out.push((combined >> shift) as u8);
+            }
+            out
+        };
+        let remainder = len % 8;
+        if remainder != 0 {
+            let tail_mask = (1_u8 << remainder) - 1;
+            if let Some(last) = out.last_mut() {
+                *last &= tail_mask;
+            }
+        }
+        Self::from_parts(out, len)
+    }
+
     pub fn get(&self, i: usize) -> bool {
+        #[cfg(test)]
+        work_counter::record_get();
         self.data[i / 8] & (1 << (i % 8)) != 0
     }
 
@@ -112,6 +255,8 @@ impl Bitmap {
     }
 
     pub fn count_zeros(&self) -> usize {
+        #[cfg(test)]
+        work_counter::record_count_zeros();
         self.len - self.count_ones()
     }
 
@@ -144,43 +289,12 @@ pub struct BitmapSlice<'a> {
 
 impl BitmapSlice<'_> {
     pub fn count_ones(&self) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let first_byte = self.start / 8;
-        let last_byte = (self.start + self.len - 1) / 8;
-        if first_byte == last_byte {
-            let byte = self.bitmap.data[first_byte];
-            let mut count = 0;
-            for i in self.start % 8..((self.start + self.len - 1) % 8 + 1) {
-                if byte & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-            count
-        } else {
-            let mut count = 0;
-            // Handle first byte
-            for i in self.start % 8..8 {
-                if self.bitmap.data[first_byte] & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-
-            // Handle last bytes
-            for i in 0..((self.start + self.len - 1) % 8 + 1) {
-                if self.bitmap.data[last_byte] & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-
-            // Middle bytes can just use count_ones
-            count += count_ones(&self.bitmap.data[first_byte + 1..last_byte]);
-            count
-        }
+        count_ones_range(&self.bitmap.data, self.start, self.start + self.len)
     }
 
     pub fn count_zeros(&self) -> usize {
+        #[cfg(test)]
+        work_counter::record_count_zeros();
         self.len - self.count_ones()
     }
 }
@@ -194,6 +308,89 @@ impl From<BitmapSlice<'_>> for Bitmap {
             }
         }
         bitmap
+    }
+}
+
+#[cfg(test)]
+pub(in crate::rowids) mod work_counter {
+    use std::cell::Cell;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(in crate::rowids) struct BitmapWorkCounts {
+        pub count_zeros_calls: usize,
+        pub get_calls: usize,
+        pub select_byte_visits: usize,
+    }
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static COUNTS: Cell<BitmapWorkCounts> = const {
+            Cell::new(BitmapWorkCounts {
+                count_zeros_calls: 0,
+                get_calls: 0,
+                select_byte_visits: 0,
+            })
+        };
+    }
+
+    pub(in crate::rowids) struct Guard {
+        prev_enabled: bool,
+        prev_counts: BitmapWorkCounts,
+    }
+
+    impl Guard {
+        pub(in crate::rowids) fn counts(&self) -> BitmapWorkCounts {
+            COUNTS.with(Cell::get)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ENABLED.with(|e| e.set(self.prev_enabled));
+            COUNTS.with(|c| c.set(self.prev_counts));
+        }
+    }
+
+    pub(in crate::rowids) fn scope() -> Guard {
+        let prev_enabled = ENABLED.with(|e| e.replace(true));
+        let prev_counts = COUNTS.with(|c| c.replace(BitmapWorkCounts::default()));
+        Guard {
+            prev_enabled,
+            prev_counts,
+        }
+    }
+
+    #[inline]
+    pub(in crate::rowids) fn record_count_zeros() {
+        if ENABLED.with(Cell::get) {
+            COUNTS.with(|c| {
+                let mut counts = c.get();
+                counts.count_zeros_calls += 1;
+                c.set(counts);
+            });
+        }
+    }
+
+    #[inline]
+    pub(in crate::rowids) fn record_get() {
+        if ENABLED.with(Cell::get) {
+            COUNTS.with(|c| {
+                let mut counts = c.get();
+                counts.get_calls += 1;
+                c.set(counts);
+            });
+        }
+    }
+
+    #[inline]
+    pub(in crate::rowids) fn record_select_byte_visit() {
+        if ENABLED.with(Cell::get) {
+            COUNTS.with(|c| {
+                let mut counts = c.get();
+                counts.select_byte_visits += 1;
+                c.set(counts);
+            });
+        }
     }
 }
 
@@ -373,5 +570,78 @@ mod tests {
             let iter_values: Vec<bool> = bitmap.iter().collect();
             assert_eq!(iter_values, values);
         }
+    }
+
+    #[test]
+    fn test_next_set_bit() {
+        assert_eq!(next_set_bit(&[], 0, 0), 0);
+
+        let empty = Bitmap::new_empty(140);
+        for from in [0, 1, 7, 8, 63, 64, 65, 139, 140, 200] {
+            assert_eq!(next_set_bit(empty.bytes(), empty.len(), from), 140);
+        }
+
+        // Single set bits spanning first byte, 8-byte word boundary, and tail.
+        let mut bm = Bitmap::new_empty(141);
+        let bits = [0usize, 7, 8, 63, 64, 65, 127, 128, 140];
+        for &b in &bits {
+            bm.set(b);
+        }
+        for from in 0..=145 {
+            let expected = bits.iter().copied().find(|&b| b >= from).unwrap_or(141);
+            assert_eq!(
+                next_set_bit(bm.bytes(), bm.len(), from),
+                expected,
+                "from={from}"
+            );
+        }
+
+        // Trailing padding bits beyond `len` must be clamped to `len`.
+        let mut padded = Bitmap::new_empty(13);
+        padded.data[1] = 0b1110_0000; // only padding bits 13..16 set
+        assert_eq!(next_set_bit(padded.bytes(), padded.len(), 0), 13);
+        assert_eq!(next_set_bit(padded.bytes(), padded.len(), 12), 13);
+    }
+
+    #[test]
+    fn test_rechunk_bitmap_work_bounds() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::{RowIdSequence, rechunk_sequences};
+
+        let mut seq = RowIdSequence::from(0..4_096);
+        let masked: Vec<u32> = (0..4_096_u32).step_by(4).collect();
+        seq.mask(masked).unwrap();
+        assert!(matches!(
+            seq.segments(),
+            [U64Segment::RangeWithBitmap { range, bitmap }]
+                if *range == (1..4_096) && bitmap.len() == 4_095
+        ));
+
+        let chunk_sizes = vec![48_u64; 64];
+        let guard = work_counter::scope();
+        let chunks = rechunk_sequences([seq.clone()], chunk_sizes.clone(), false).unwrap();
+        let counts = guard.counts();
+        drop(guard);
+
+        assert_eq!(
+            counts.count_zeros_calls, 1,
+            "expected one length count, got {counts:?}"
+        );
+        assert!(
+            counts.get_calls <= 4_095,
+            "expected at most one span of bit probes, got {counts:?}"
+        );
+        assert!(
+            counts.select_byte_visits < 512 + 128,
+            "expected bounded bitmap select byte visits, got {counts:?}"
+        );
+
+        assert_eq!(
+            chunks.iter().map(RowIdSequence::len).collect::<Vec<_>>(),
+            chunk_sizes
+        );
+        let flat: Vec<u64> = chunks.iter().flat_map(|c| c.iter()).collect();
+        assert_eq!(flat.len(), 3_072);
+        assert_eq!(flat, seq.iter().collect::<Vec<_>>());
     }
 }

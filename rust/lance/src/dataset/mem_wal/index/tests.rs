@@ -68,7 +68,7 @@ impl StubMemIndex {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for StubMemIndex {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -137,7 +137,7 @@ impl MemIndex for StubMemIndex {
 #[derive(Debug)]
 struct StubPlugin(&'static str);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for StubPlugin {
     fn name(&self) -> &str {
         "Stub"
@@ -441,6 +441,8 @@ fn fts_index_metadata_with_details(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -1032,7 +1034,7 @@ fn vector_schema() -> Arc<ArrowSchema> {
 #[case::hnsw_ok(MemIndexSpec::hnsw("idx", 2, "vector", DistanceType::L2), None)]
 #[case::hnsw_not_a_vector(
     MemIndexSpec::hnsw("idx", 0, "id", DistanceType::L2),
-    Some("requires a FixedSizeList<Float32> column")
+    Some("requires a FixedSizeList<Float16> or FixedSizeList<Float32> column")
 )]
 #[case::hnsw_wrong_item_type(
     MemIndexSpec::hnsw("idx", 3, "f64_vector", DistanceType::L2),
@@ -1504,7 +1506,7 @@ struct ApplyCounter {
     batches: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for ApplyCounter {
     fn columns(&self) -> &[String] {
         &self.columns

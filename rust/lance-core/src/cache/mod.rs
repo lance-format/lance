@@ -645,6 +645,13 @@ impl LanceCache {
         Self::with_backend(Arc::new(MokaCacheBackend::no_cache()))
     }
 
+    /// Return the canonical namespace used to build keys for this handle.
+    /// Independent backends can use the same namespace.
+    #[doc(hidden)]
+    pub fn namespace(&self) -> CacheNamespace {
+        self.namespace
+    }
+
     /// Derive a child namespace for all keys in the returned cache handle.
     ///
     /// Each call adds one framed hierarchy segment. Consequently,
@@ -1692,6 +1699,21 @@ impl WeakLanceCache {
         }
     }
 
+    /// Return whether this weak handle refers to the same cache state or backend
+    /// as `other`.
+    ///
+    /// Callers caching objects that retain a strong reference to `other` can use
+    /// this check to avoid forming an `Arc` reference cycle.
+    pub fn shares_backend_with(&self, other: &LanceCache) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            Arc::ptr_eq(&state, &other.state)
+                || std::ptr::eq(
+                    Arc::as_ptr(&state.backend) as *const (),
+                    Arc::as_ptr(&other.state.backend) as *const (),
+                )
+        })
+    }
+
     /// Return a weak handle that attributes its operations to `origin`.
     ///
     /// ```
@@ -2221,7 +2243,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for AccountingBackend {
         async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
             self.inner.get_resident(key).await
@@ -2370,7 +2392,7 @@ mod tests {
         lookup_contexts: tokio::sync::Mutex<Vec<CacheOperationContext>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for HashMapBackend {
         async fn get_with_context(
             &self,
@@ -2439,7 +2461,7 @@ mod tests {
     #[derive(Debug)]
     struct WrongTypeBackend;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for WrongTypeBackend {
         async fn get(
             &self,

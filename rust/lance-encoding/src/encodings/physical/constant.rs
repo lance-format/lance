@@ -191,6 +191,17 @@ impl BlockDecompressor for ConstantDecompressor {
 }
 
 impl FixedPerValueDecompressor for ConstantDecompressor {
+    fn is_all_null(&self) -> bool {
+        self.scalar.is_none()
+    }
+
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        match &self.scalar {
+            None => Some(0),
+            Some(scalar) => num_values.checked_mul(scalar.len() as u64),
+        }
+    }
+
     fn decompress(&self, _data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock> {
         if let Some(scalar) = self.scalar.clone() {
             Ok(DataBlock::Constant(ConstantDataBlock {

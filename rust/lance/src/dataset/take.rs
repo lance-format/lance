@@ -23,7 +23,9 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
-use lance_table_runtime::{MissingRowPolicy, Table, TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::{
+    MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
+};
 use tracing::Span;
 
 use super::{
@@ -294,26 +296,26 @@ async fn execute_take(
             })
         })
         .transpose()?;
-    let table = dataset.table_view().to_table();
+    let view = dataset.table_view();
+    let io_stats = io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>);
     match projection {
         ProjectionRequest::Schema(schema) => {
-            let projection = TakeProjection::try_new(Arc::new(table.clone()), &schema)?;
-            table
-                .take_with_options_with_io_stats(
-                    TakeSelection::Indices(offsets),
-                    &projection,
-                    TakeOptions {
-                        io_parallelism,
-                        ..Default::default()
-                    },
-                    io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
-                )
-                .await
+            let projection = TakeProjection::try_new(dataset.manifest.clone(), &schema)?;
+            view.take_with_options_with_io_stats(
+                TakeSelection::Indices(offsets),
+                &projection,
+                TakeOptions {
+                    io_parallelism,
+                    ..Default::default()
+                },
+                io_stats,
+            )
+            .await
         }
         projection @ ProjectionRequest::Sql(_) => {
-            let projection = projection.into_projection_plan(Arc::new(dataset.clone()))?;
+            let projection = projection.into_projection_plan_for(dataset.manifest.clone())?;
             take_expressions(
-                &table,
+                &view,
                 TakeSelection::Indices(offsets),
                 Arc::new(projection),
                 TakeOptions {
@@ -327,20 +329,37 @@ async fn execute_take(
     }
 }
 
+pub async fn take_rows(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    projection: ProjectionRequest,
+) -> Result<RecordBatch> {
+    let output = build_take_output(dataset.manifest.clone(), projection)?;
+    execute_rows_take(
+        dataset,
+        TakeRowsRef::Ids(row_ids),
+        output,
+        TakeOptions::default(),
+        MissingRowPolicy::Ignore,
+        None,
+    )
+    .await
+}
+
 async fn take_expressions(
-    table: &Table,
+    view: &TableView<'_>,
     selection: TakeSelection<'_>,
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
-    io_stats: Option<Arc<TakeIoStats>>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<RecordBatch> {
-    let batch = table
+    let batch = view
         .take_physical_with_io_stats(
             selection,
             &projection.physical_projection,
             projection.must_add_row_offset,
             options,
-            io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
+            io_stats,
         )
         .await?;
     let Some(batch) = batch else {
@@ -416,16 +435,111 @@ pub fn take_scan(
     )))
 }
 
+enum TakeRowsRef<'a> {
+    Ids(&'a [u64]),
+    Addresses(&'a [u64]),
+}
+
 #[derive(Clone, Debug)]
 enum TakeRows {
     Ids(Vec<u64>),
     Addresses(Vec<u64>),
 }
 
+impl TakeRows {
+    fn as_ref(&self) -> TakeRowsRef<'_> {
+        match self {
+            Self::Ids(rows) => TakeRowsRef::Ids(rows),
+            Self::Addresses(rows) => TakeRowsRef::Addresses(rows),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum TakeOutput {
     Schema(TakeProjection),
     Expressions(Arc<ProjectionPlan>),
+}
+
+fn build_take_output(
+    manifest: Arc<lance_table::format::Manifest>,
+    projection: ProjectionRequest,
+) -> Result<TakeOutput> {
+    match projection {
+        ProjectionRequest::Schema(schema) => Ok(TakeOutput::Schema(TakeProjection::try_new(
+            manifest, &schema,
+        )?)),
+        projection @ ProjectionRequest::Sql(_) => Ok(TakeOutput::Expressions(Arc::new(
+            projection.into_projection_plan_for(manifest)?,
+        ))),
+    }
+}
+
+async fn execute_rows_take(
+    dataset: &Dataset,
+    rows: TakeRowsRef<'_>,
+    output: TakeOutput,
+    options: TakeOptions,
+    missing_row_policy: MissingRowPolicy,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<RecordBatch> {
+    let strict = missing_row_policy == MissingRowPolicy::Error;
+    let resolved_addrs: Vec<u64>;
+    let selection = match rows {
+        TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
+        TakeRowsRef::Ids(ids) => {
+            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
+                dataset,
+                ids,
+                !options.ignore_deletions,
+            )
+            .await?
+            {
+                if strict {
+                    let missing = ids
+                        .iter()
+                        .zip(&resolved)
+                        .filter(|(_, address)| address.is_none())
+                        .map(|(&id, _)| id)
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        return Err(Error::invalid_input(format!(
+                            "{} of {} requested row IDs are deleted or unknown; first missing: {:?}",
+                            missing.len(),
+                            ids.len(),
+                            &missing[..missing.len().min(10)]
+                        )));
+                    }
+                }
+                resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
+                TakeSelection::RowAddresses(&resolved_addrs)
+            } else {
+                TakeSelection::RowAddresses(ids)
+            }
+        }
+        TakeRowsRef::Addresses(addrs) => TakeSelection::RowAddresses(addrs),
+    };
+    let requested = match rows {
+        TakeRowsRef::Ids(rows) | TakeRowsRef::Addresses(rows) => rows.len(),
+    };
+    let view = dataset.table_view();
+    let batch = match output {
+        TakeOutput::Schema(projection) => {
+            view.take_with_options_with_io_stats(selection, &projection, options, io_stats)
+                .await?
+        }
+        TakeOutput::Expressions(projection) => {
+            take_expressions(&view, selection, projection, options, io_stats).await?
+        }
+    };
+    // A physical-address take omits deleted rows without naming them.
+    if strict && batch.num_rows() != requested {
+        return Err(Error::invalid_input(format!(
+            "take returned {} of {requested} requested rows; the others are deleted",
+            batch.num_rows()
+        )));
+    }
+    Ok(batch)
 }
 
 /// Builder for the `take` operation.
@@ -447,14 +561,7 @@ impl TakeBuilder {
         row_ids: Vec<u64>,
         projection: ProjectionRequest,
     ) -> Result<Self> {
-        let output = match projection {
-            ProjectionRequest::Schema(schema) => {
-                TakeOutput::Schema(TakeProjection::try_new(dataset.clone(), &schema)?)
-            }
-            projection @ ProjectionRequest::Sql(_) => {
-                TakeOutput::Expressions(Arc::new(projection.into_projection_plan(dataset.clone())?))
-            }
-        };
+        let output = build_take_output(dataset.manifest.clone(), projection)?;
         Ok(Self {
             dataset,
             rows: TakeRows::Ids(row_ids),
@@ -476,6 +583,24 @@ impl TakeBuilder {
             dataset,
             rows: TakeRows::Addresses(addresses),
             output: TakeOutput::Expressions(projection),
+            with_row_address: false,
+            ignore_deletions: false,
+            missing_row_policy: MissingRowPolicy::Ignore,
+            io_parallelism: None,
+        })
+    }
+
+    /// Create a new `TakeBuilder` for taking by physical row address with a projection request.
+    pub fn try_new_from_address_projection(
+        dataset: Arc<Dataset>,
+        addresses: Vec<u64>,
+        projection: ProjectionRequest,
+    ) -> Result<Self> {
+        let output = build_take_output(dataset.manifest.clone(), projection)?;
+        Ok(Self {
+            dataset,
+            rows: TakeRows::Addresses(addresses),
+            output,
             with_row_address: false,
             ignore_deletions: false,
             missing_row_policy: MissingRowPolicy::Ignore,
@@ -580,6 +705,13 @@ impl TakeBuilder {
 
     /// Execute the take operation and return a single batch
     pub async fn execute(self) -> Result<RecordBatch> {
+        self.execute_with_io_stats(None).await
+    }
+
+    pub(crate) async fn execute_with_io_stats(
+        self,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
         let strict = self.missing_row_policy == MissingRowPolicy::Error;
         if strict && self.ignore_deletions {
             return Err(Error::invalid_input(
@@ -601,63 +733,15 @@ impl TakeBuilder {
             io_parallelism,
             ..Default::default()
         };
-        let table = self.dataset.table_view().to_table();
-        let resolved_addrs: Vec<u64>;
-        let selection = match &self.rows {
-            TakeRows::Ids(ids) if ids.is_empty() => TakeSelection::RowAddresses(&[]),
-            TakeRows::Ids(ids) => {
-                if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
-                    &self.dataset,
-                    ids,
-                    !self.ignore_deletions,
-                )
-                .await?
-                {
-                    if strict {
-                        let missing = ids
-                            .iter()
-                            .zip(&resolved)
-                            .filter(|(_, address)| address.is_none())
-                            .map(|(&id, _)| id)
-                            .collect::<Vec<_>>();
-                        if !missing.is_empty() {
-                            return Err(Error::invalid_input(format!(
-                                "{} of {} requested row IDs are deleted or unknown; first missing: {:?}",
-                                missing.len(),
-                                ids.len(),
-                                &missing[..missing.len().min(10)]
-                            )));
-                        }
-                    }
-                    resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
-                    TakeSelection::RowAddresses(&resolved_addrs)
-                } else {
-                    TakeSelection::RowAddresses(ids)
-                }
-            }
-            TakeRows::Addresses(addrs) => TakeSelection::RowAddresses(addrs),
-        };
-        let requested = match &self.rows {
-            TakeRows::Ids(rows) | TakeRows::Addresses(rows) => rows.len(),
-        };
-        let batch = match self.output {
-            TakeOutput::Schema(projection) => {
-                table
-                    .take_with_options(selection, &projection, options)
-                    .await?
-            }
-            TakeOutput::Expressions(projection) => {
-                take_expressions(&table, selection, projection, options, None).await?
-            }
-        };
-        // A physical-address take omits deleted rows without naming them.
-        if strict && batch.num_rows() != requested {
-            return Err(Error::invalid_input(format!(
-                "take returned {} of {requested} requested rows; the others are deleted",
-                batch.num_rows()
-            )));
-        }
-        Ok(batch)
+        execute_rows_take(
+            &self.dataset,
+            self.rows.as_ref(),
+            self.output,
+            options,
+            self.missing_row_policy,
+            io_stats,
+        )
+        .await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1789,7 +1873,7 @@ mod test {
             ..Default::default()
         };
         let batches = RecordBatchIterator::new([Ok(data.clone())], data.schema());
-        let dataset = Dataset::write(batches, "memory://", Some(write_params))
+        let mut dataset = Dataset::write(batches, "memory://", Some(write_params))
             .await
             .unwrap();
 
@@ -1819,8 +1903,22 @@ mod test {
             values
         );
 
-        let values2 = dataset.take_rows(&[10, 50, 100], projection).await.unwrap();
+        let values2 = dataset
+            .take_rows(&[10, 50, 100], projection.clone())
+            .await
+            .unwrap();
         assert_eq!(values, values2);
+
+        let empty = RecordBatch::new_empty(values.schema());
+        assert_eq!(dataset.take(&[], projection.clone()).await.unwrap(), empty);
+        assert_eq!(
+            dataset.take_rows(&[], projection.clone()).await.unwrap(),
+            empty
+        );
+        if enable_stable_row_ids {
+            dataset.delete("i = 10").await.unwrap();
+            assert_eq!(dataset.take_rows(&[10], projection).await.unwrap(), empty);
+        }
     }
 
     #[tokio::test]
@@ -3101,5 +3199,74 @@ mod test {
         assert_eq!(i_values(&default), [5, 0, 2, 5, 3]);
         assert_eq!(strict, default);
         assert_eq!(strict_reads, default_reads);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_take_by_addresses_builder(#[values(false, true)] enable_stable_row_ids: bool) {
+        let dataset = deleted_row_dataset(enable_stable_row_ids).await;
+        let addrs: Vec<u64> = [5u64, 0, 2, 5, 3]
+            .into_iter()
+            .map(|i| u64::from(RowAddress::new_from_parts((i / 3) as u32, (i % 3) as u32)))
+            .collect();
+
+        // Schema projection preserves request order and duplicates.
+        let batch = dataset
+            .take_by_addresses_builder(&addrs, dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(i_values(&batch), [5, 0, 2, 5, 3]);
+
+        // SQL expression projection also works via take_by_addresses_builder.
+        let expr_batch = dataset
+            .take_by_addresses_builder(&addrs, ProjectionRequest::from_sql([("doubled", "i * 2")]))
+            .unwrap()
+            .with_missing_row_policy(MissingRowPolicy::Error)
+            .execute()
+            .await
+            .unwrap();
+        let doubled = expr_batch
+            .column_by_name("doubled")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(doubled, [10, 0, 4, 10, 6]);
+
+        // Empty selection returns an empty batch with the projected schema.
+        let empty = dataset
+            .take_by_addresses_builder(&[], dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!(empty.schema().fields().len(), batch.schema().fields().len());
+
+        // Deleted physical address (fragment 0, offset 1 -> i = 1) is omitted under Ignore
+        // and rejected under Error.
+        let deleted_addr = u64::from(RowAddress::new_from_parts(0, 1));
+        let with_deleted = [addrs[1], deleted_addr, addrs[2]];
+        let ignored = dataset
+            .take_by_addresses_builder(&with_deleted, dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(i_values(&ignored), [0, 2]);
+
+        let strict_err = dataset
+            .take_by_addresses_builder(&with_deleted, dataset.schema().clone())
+            .unwrap()
+            .with_missing_row_policy(MissingRowPolicy::Error)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(strict_err, Error::InvalidInput { .. }),
+            "{strict_err}"
+        );
     }
 }

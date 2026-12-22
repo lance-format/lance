@@ -25,6 +25,7 @@ arrow-schema.workspace = true
 arrow-select.workspace = true
 async-recursion.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -34,6 +35,7 @@ object_store.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 serde.workspace = true
+snafu.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
@@ -59,6 +61,10 @@ harness = false
 
 [[bench]]
 name = "per_value_zstd"
+harness = false
+
+[[bench]]
+name = "page_compression"
 harness = false
 
 [[bench]]

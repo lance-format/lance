@@ -20,7 +20,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, FenceReason, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -37,6 +37,17 @@ use super::util::{
 
 use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
+
+mod prefetch;
+pub(super) use prefetch::WalReplayReader;
+
+pub(super) mod pipeline;
+
+#[cfg(test)]
+mod lost_ack_tests;
+
+#[cfg(test)]
+mod pipeline_tests;
 
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
@@ -73,7 +84,7 @@ fn is_fence_error(error: &Error) -> bool {
 
 /// True if `error` is terminal for the writer (either fence kind): the WAL will
 /// never advance, so durability waiters must be woken and later writes rejected.
-fn is_terminal_failure(error: &Error) -> bool {
+pub(super) fn is_terminal_failure(error: &Error) -> bool {
     error.fence_reason().is_some()
 }
 
@@ -540,14 +551,17 @@ pub struct WalOnlyState {
 
 #[derive(Debug, Default)]
 pub struct PendingWalBatches {
-    /// Batches accumulated since the last successful flush. Each entry
-    /// pairs the `RecordBatch` with its memory footprint so we can keep
-    /// `estimated_bytes` accurate when the front of the queue is committed
-    /// after a successful append.
-    batches: Vec<(RecordBatch, usize)>,
+    /// Batches accumulated since the last successful flush. Each entry pairs
+    /// the `RecordBatch` with its memory footprint and whether it terminates
+    /// an atomic `push` write group (`end_of_write`) so WAL slicing never tears
+    /// a multi-batch write across two WAL entries.
+    batches: Vec<(RecordBatch, usize, bool)>,
     /// Sum of memory footprints of batches currently in `batches`. Drives
-    /// the size-based flush trigger.
+    /// backpressure accounting (`queue_bytes`).
     estimated_bytes: usize,
+    /// Monotonic cumulative bytes pushed since the writer was opened. Drives
+    /// size-based flush triggers without drain/push aliasing.
+    total_pushed_bytes: usize,
     /// Cumulative count of batches pushed since the writer was opened.
     /// Drives the monotonic batch positions returned in `WriteResult`.
     next_batch_position: usize,
@@ -564,6 +578,15 @@ pub struct WalOnlySnapshot {
     pub count: usize,
 }
 
+/// A contiguous write-group-aligned slice snapshotted from [`WalOnlyState`]
+/// starting at an arbitrary writer-global batch position (allowing Stage 1
+/// encode-ahead / Stage 2 pipelining ahead of `commit_flushed`).
+#[derive(Debug)]
+pub(super) struct WalOnlySlice {
+    pub(super) batches: Vec<RecordBatch>,
+    pub(super) global_end: usize,
+}
+
 impl WalOnlyState {
     /// Push batches and return the assigned `[start, end)` position range.
     /// Holds the lock for the entire push so position assignment is atomic.
@@ -574,10 +597,12 @@ impl WalOnlyState {
             .expect("WalOnlyState pending mutex poisoned");
         let start = pending.next_batch_position;
         let count = batches.len();
-        for batch in batches.into_iter() {
+        for (i, batch) in batches.into_iter().enumerate() {
             let bytes = batch.get_array_memory_size();
+            let end_of_write = i + 1 == count;
             pending.estimated_bytes += bytes;
-            pending.batches.push((batch, bytes));
+            pending.total_pushed_bytes = pending.total_pushed_bytes.saturating_add(bytes);
+            pending.batches.push((batch, bytes, end_of_write));
         }
         pending.next_batch_position += count;
         start..pending.next_batch_position
@@ -593,9 +618,87 @@ impl WalOnlyState {
             .pending
             .lock()
             .expect("WalOnlyState pending mutex poisoned");
-        let batches: Vec<RecordBatch> = pending.batches.iter().map(|(b, _)| b.clone()).collect();
+        let batches: Vec<RecordBatch> = pending.batches.iter().map(|(b, _, _)| b.clone()).collect();
         let count = batches.len();
         WalOnlySnapshot { batches, count }
+    }
+
+    /// Snapshot a contiguous, write-group-aligned slice starting at writer-global
+    /// position `from_global` up to `target_global_end` (exclusive) and soft byte
+    /// cap `max_bytes`. Always includes at least one complete write group when
+    /// any batch in `[from_global, target_global_end)` is present.
+    pub(super) fn snapshot_from(
+        &self,
+        from_global: usize,
+        target_global_end: usize,
+        max_bytes: usize,
+    ) -> Option<WalOnlySlice> {
+        let pending = self
+            .pending
+            .lock()
+            .expect("WalOnlyState pending mutex poisoned");
+        let head = pending
+            .next_batch_position
+            .saturating_sub(pending.batches.len());
+        let start_global = from_global.max(head);
+        let end_global_limit = target_global_end.min(pending.next_batch_position);
+        if start_global >= end_global_limit {
+            return None;
+        }
+        let start_idx = start_global - head;
+        let end_idx_limit = end_global_limit - head;
+
+        let first_schema = pending.batches[start_idx].0.schema();
+        let mut batches = Vec::new();
+        let mut estimated_bytes = 0usize;
+        let mut idx = start_idx;
+        let mut groups_taken = 0usize;
+        while idx < end_idx_limit {
+            // Arrow IPC emits one Schema message per WAL entry, so stop before
+            // a write group whose Arrow schema/metadata differs from the first
+            // group in this slice (preserving every caller's custom metadata).
+            if groups_taken > 0 {
+                let group_schema = pending.batches[idx].0.schema_ref();
+                if !Arc::ptr_eq(&first_schema, group_schema)
+                    && first_schema.as_ref() != group_schema.as_ref()
+                {
+                    break;
+                }
+            }
+            // Find the end of the complete write group starting at `idx`.
+            let mut group_end = idx;
+            let mut group_bytes = 0usize;
+            while group_end < pending.batches.len() {
+                let (_, bytes, end_of_write) = &pending.batches[group_end];
+                group_bytes = group_bytes.saturating_add(*bytes);
+                group_end += 1;
+                if *end_of_write {
+                    break;
+                }
+            }
+            if groups_taken > 0
+                && max_bytes > 0
+                && estimated_bytes.saturating_add(group_bytes) > max_bytes
+            {
+                break;
+            }
+            for (batch, _, _) in &pending.batches[idx..group_end] {
+                batches.push(batch.clone());
+            }
+            estimated_bytes = estimated_bytes.saturating_add(group_bytes);
+            idx = group_end;
+            groups_taken += 1;
+            if max_bytes > 0 && estimated_bytes >= max_bytes {
+                break;
+            }
+        }
+        if batches.is_empty() {
+            return None;
+        }
+        Some(WalOnlySlice {
+            batches,
+            global_end: head + idx,
+        })
     }
 
     /// Remove the first `count` batches from the pending queue and decrement
@@ -610,7 +713,11 @@ impl WalOnlyState {
             .lock()
             .expect("WalOnlyState pending mutex poisoned");
         let take = count.min(pending.batches.len());
-        let bytes_removed: usize = pending.batches.drain(0..take).map(|(_, bytes)| bytes).sum();
+        let bytes_removed: usize = pending
+            .batches
+            .drain(0..take)
+            .map(|(_, bytes, _)| bytes)
+            .sum();
         pending.estimated_bytes = pending.estimated_bytes.saturating_sub(bytes_removed);
     }
 
@@ -623,12 +730,21 @@ impl WalOnlyState {
             .unwrap_or(0)
     }
 
-    /// Pending bytes (for size-based flush trigger).
+    /// Pending bytes (for backpressure).
     pub fn queue_bytes(&self) -> usize {
         self.pending
             .lock()
             .ok()
             .map(|p| p.estimated_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Monotonic cumulative bytes pushed since writer open (for size-based flush triggers).
+    pub(crate) fn total_pushed_bytes(&self) -> usize {
+        self.pending
+            .lock()
+            .ok()
+            .map(|p| p.total_pushed_bytes)
             .unwrap_or(0)
     }
 
@@ -666,6 +782,10 @@ pub struct WalFlusher {
     /// Created at construction and recreated after each flush.
     /// Used by backpressure to wait for WAL flushes.
     wal_flush_cell: std::sync::Mutex<Option<WatchableOnceCell<super::write::DurabilityResult>>>,
+    /// Highest durable WAL entry position committed by this writer (`0` if none).
+    /// Updated via `fetch_max(..., Release)` before `advance_durable` so
+    /// `rotate_memtable` reads it lock-free without contending on `WriterState`.
+    last_flushed_wal_entry_position: AtomicU64,
 }
 
 impl WalFlusher {
@@ -689,6 +809,7 @@ impl WalFlusher {
             shard_id,
             flush_tx: None,
             wal_flush_cell: std::sync::Mutex::new(Some(wal_flush_cell)),
+            last_flushed_wal_entry_position: AtomicU64::new(0),
         }
     }
 
@@ -745,10 +866,27 @@ impl WalFlusher {
         self.cursors.advance_durable(global_count);
     }
 
+    /// Seed the highest committed WAL entry position on writer open (post-replay).
+    pub(crate) fn seed_last_flushed_wal_entry_position(&self, position: u64) {
+        self.last_flushed_wal_entry_position
+            .fetch_max(position, Ordering::Release);
+    }
+
+    /// Record a durable WAL entry position. Monotonic (`fetch_max` with Release).
+    pub(crate) fn record_flushed_wal_entry_position(&self, position: u64) {
+        self.last_flushed_wal_entry_position
+            .fetch_max(position, Ordering::Release);
+    }
+
+    /// Highest durable WAL entry position recorded by this flusher.
+    pub(crate) fn last_flushed_wal_entry_position(&self) -> u64 {
+        self.last_flushed_wal_entry_position.load(Ordering::Acquire)
+    }
+
     /// Latch a terminal flush failure and wake every waiter (no cursor will
     /// advance again, so they must observe the error rather than block).
     /// Idempotent: only the first failure is retained.
-    fn mark_terminal_failure(&self, error: &Error) {
+    pub(crate) fn mark_terminal_failure(&self, error: &Error) {
         self.cursors.mark_terminal_failure(error);
     }
 
@@ -770,7 +908,7 @@ impl WalFlusher {
     /// Signal that a WAL flush has completed and create a new cell for the next flush.
     ///
     /// Called after each successful WAL flush to notify backpressure waiters.
-    fn signal_wal_flush_complete(&self) {
+    pub(crate) fn signal_wal_flush_complete(&self) {
         let mut guard = self.wal_flush_cell.lock().unwrap();
         // Signal the current cell
         if let Some(cell) = guard.take() {
@@ -914,6 +1052,10 @@ impl WalFlusher {
         // lifted into the writer's coordinate space before it is published —
         // otherwise a fresh memtable's small local end would be compared against a
         // cursor carrying a previous memtable's larger one.
+        //
+        // Direct `WalFlusher::flush` intentionally leaves writer-state WAL entry
+        // position bookkeeping to the flush pipeline (`WalFlushLoop`), matching
+        // `append_active_without_state_update` in replay tests.
         self.advance_durable(batch_store.global_offset() + end_batch_position);
         self.signal_wal_flush_complete();
 
@@ -941,13 +1083,9 @@ impl WalFlusher {
         let append_result = self.wal_appender.append(snapshot.batches).await?;
         let wal_io_duration = start.elapsed();
 
-        // Append succeeded — remove the flushed batches from the front of the
-        // queue, then advance the writer-global durability cursor so durable
-        // `put_wal_only` callers waiting on their `BatchDurableWatcher` wake.
-        // The queue is strict FIFO with contiguous positions and its front
-        // always sits at the current watermark, so the newly-durable suffix
-        // ends at `durable + count`. Flushes are serialized on the single
-        // handler task, so this read-then-advance cannot race another flush.
+        // Append succeeded — record durable position, remove flushed batches
+        // from the front of the queue, then advance the durability cursor.
+        self.record_flushed_wal_entry_position(append_result.entry_position);
         state.commit_flushed(snapshot.count);
         self.advance_durable(self.durable() + snapshot.count);
 
@@ -1081,7 +1219,38 @@ impl WalEntryData {
 /// "no flush has ever stamped the cursor" — replay then starts at position 1
 /// without needing to consult `sstables`, which an external
 /// compactor may legitimately drain back to empty.
-const FIRST_WAL_ENTRY_POSITION: u64 = 1;
+/// First valid WAL entry position (1-based).
+pub(super) const FIRST_WAL_ENTRY_POSITION: u64 = 1;
+
+/// Protocol ceiling for bounded concurrent in-flight conditional WAL PUTs per
+/// shard (`ENT-5633`).
+///
+/// Any future increase to this ceiling requires widening Zone-1 serial warm-up
+/// and post-gap orphan window inspection before raising writer concurrency.
+pub(super) const MAX_IN_FLIGHT_WAL_PUTS: usize = 4;
+
+/// Result of writing a writer's startup fence sentinel(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FenceSentinelResult {
+    /// Position of the primary fence sentinel placed at the first gap. Replay
+    /// stops here so unacknowledged post-gap orphans are never replayed.
+    pub(super) fence_position: u64,
+    /// Highest sentinel position written during startup fencing. Equals
+    /// `fence_position` on the normal path (zero extra PUTs); strictly greater
+    /// than `fence_position` only when pre-existing post-gap orphans existed in
+    /// `(fence_position, fence_position + MAX_IN_FLIGHT_WAL_PUTS)` and were
+    /// bridged + sealed with a closing sentinel.
+    pub(super) tail_position: u64,
+}
+
+/// Epoch anchor discovered when the exact `replay_after_wal_entry_position`
+/// entry is missing (e.g., pruned by external GC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundaryEpochAnchor {
+    Found(u64),
+    EmptyPostGc,
+    MissingAnchorWithHigherEntries,
+}
 const MAX_APPEND_CREATE_CONFLICTS: usize = 1024;
 const APPEND_CONFLICT_REFRESH_INTERVAL: usize = 16;
 const MAX_CURSOR_PROBE: u64 = 4096;
@@ -1140,16 +1309,32 @@ pub struct WalReadEntry {
     /// Writer epoch recorded in the WAL entry's IPC schema metadata.
     /// Replay logic uses this to fence-check against the current epoch.
     pub writer_epoch: u64,
+    /// True if this entry was written by a pipelined (`max_in_flight_puts > 1`)
+    /// writer and may therefore appear as an unacknowledged lower-epoch
+    /// post-gap orphan after a predecessor crash.
+    pub(crate) pipelined: bool,
     pub(crate) target: Option<MemTableDataTarget>,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
+    /// WAL entry object modification time in UTC millis.
+    pub(crate) last_modified_millis: i64,
     pub batches: Vec<RecordBatch>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WalAppendPosition {
+    Undiscovered,
+    Next(u64),
+    /// Set before issuing a PUT so dropping the future cannot let another
+    /// append mistake that PUT for its own, even with identical bytes.
+    Unconfirmed(u64),
 }
 
 /// WAL appender for a single MemWAL shard with epoch fencing.
 ///
-/// Writes Arrow IPC entries atomically using put-if-not-exists. On conflict,
-/// retries with the next position. Checks fencing on conflict or PUT failure.
+/// Writes Arrow IPC entries atomically using put-if-not-exists. A failed PUT
+/// is retried at the same position. A first-attempt conflict tries the next
+/// position after checking for a fence.
 #[derive(Debug)]
 pub struct WalAppender {
     object_store: Arc<ObjectStore>,
@@ -1157,7 +1342,7 @@ pub struct WalAppender {
     manifest_store: Arc<ShardManifestStore>,
     shard_id: Uuid,
     writer_epoch: u64,
-    next_entry_position: Mutex<Option<u64>>,
+    next_entry_position: Mutex<WalAppendPosition>,
     /// Mirrors `next_entry_position` for cheap sync observability (stats).
     /// Seeded at construction from `manifest.wal_entry_position_last_seen + 1`
     /// so reopened shards report the post-recovery cursor immediately;
@@ -1228,7 +1413,7 @@ impl WalAppender {
             manifest_store,
             shard_id,
             writer_epoch,
-            next_entry_position: Mutex::new(None),
+            next_entry_position: Mutex::new(WalAppendPosition::Undiscovered),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
         }
@@ -1259,18 +1444,29 @@ impl WalAppender {
         self.next_entry_position_hint.load(Ordering::SeqCst)
     }
 
+    /// Monotonically advance the best-effort next-entry-position hint. Called
+    /// by the pipelined WAL flusher only when contiguous committed entries
+    /// advance `next_commit_pos`.
+    pub(crate) fn update_next_entry_position_hint(&self, next_position: u64) {
+        self.next_entry_position_hint
+            .fetch_max(next_position, Ordering::SeqCst);
+    }
+
     /// Seed the appender's next-position counter from a known value
     /// (e.g. one past the highest WAL entry observed during MemTable
     /// replay on `ShardWriter::open`). Skips the first-append lazy
     /// discovery probe.
     pub(crate) async fn seed_next_position(&self, position: u64) {
         let mut guard = self.next_entry_position.lock().await;
-        *guard = Some(position);
+        *guard = WalAppendPosition::Next(position);
         self.next_entry_position_hint
             .store(position, Ordering::SeqCst);
     }
 
     /// Append batches as one durable WAL entry.
+    ///
+    /// If an in-flight PUT remains unconfirmed, including when the append is
+    /// cancelled, reopen the appender before attempting another append.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> Result<WalAppendResult> {
         self.append_for_target(batches, None, None).await
     }
@@ -1288,14 +1484,123 @@ impl WalAppender {
             target,
             generation,
         )?);
-        let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+        self.append_encoded(wal_data, num_batches, num_rows).await
+    }
 
-        let mut next_pos = self.next_entry_position.lock().await;
-        if next_pos.is_none() {
-            *next_pos = Some(self.discover_next_position().await?);
+    /// Persist a pre-serialized Arrow IPC WAL payload at an explicit
+    /// pre-allocated WAL position without holding `next_entry_position` across
+    /// the network round-trip (enabling bounded concurrent in-flight PUTs).
+    ///
+    /// - When `allow_conflict_advance == true` (Zone-1 serial warm-up, single
+    ///   in-flight slot), a first-touch `AlreadyExists` after `check_fenced()`
+    ///   passes advances past a predecessor's late orphan slot and returns the
+    ///   actual landed `entry_position`.
+    /// - When `allow_conflict_advance == false` (Zone-2 pipelined slots), any
+    ///   first-touch `AlreadyExists` checks fencing and self-poisons the writer
+    ///   so no out-of-order slot can silently skip or collide.
+    /// - Lost-ack recovery (`AlreadyExists` after a retryable `Other` error)
+    ///   verifies exact byte equality + `verify_writer_epoch` before succeeding.
+    pub(crate) async fn put_encoded_at_position(
+        &self,
+        mut pos: u64,
+        wal_data: Bytes,
+        num_batches: usize,
+        num_rows: usize,
+        allow_conflict_advance: bool,
+    ) -> Result<WalAppendResult> {
+        let wal_bytes = wal_data.len();
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+
+        let mut conflicts = 0;
+        let mut io_attempts = 0;
+        loop {
+            let path = self.wal_entry_path(pos);
+            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+                Ok(()) => break,
+                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
+                    let matches = self.wal_entry_matches(&path, &wal_data).await;
+                    self.manifest_store
+                        .verify_writer_epoch(self.writer_epoch)
+                        .await?;
+                    let detail = match matches {
+                        Ok(true) => break,
+                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
+                        Err(error) => format!("could not read the stored WAL entry: {error}"),
+                    };
+                    return Err(Error::writer_poisoned(format!(
+                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
+                         {detail}; reopen to replay",
+                        self.shard_id
+                    )));
+                }
+                Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
+                    if !allow_conflict_advance {
+                        return Err(Error::writer_poisoned(format!(
+                            "unexpected WAL slot conflict at pipelined position {pos} for shard {}; \
+                             reopen to replay",
+                            self.shard_id
+                        )));
+                    }
+                    conflicts += 1;
+                    if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
+                        return Err(Error::writer_poisoned(format!(
+                            "WAL append for shard {} failed after {} Zone-1 conflicts; reopen to replay",
+                            self.shard_id, conflicts
+                        )));
+                    }
+                    pos = pos.checked_add(1).ok_or_else(position_overflow)?;
+                }
+                Err(AtomicPutError::Other(error)) => {
+                    // Transient manifest read failure after an unconfirmed PUT
+                    // must not exit with a non-terminal error (which would drop
+                    // `io_attempts` and let a fresh retry misclassify our own
+                    // landed entry as a first-touch conflict). Stay in-loop and
+                    // either retry with the same bytes or poison on exhaustion.
+                    if let Err(fence_err) = self.check_fenced().await
+                        && is_terminal_failure(&fence_err)
+                    {
+                        return Err(fence_err);
+                    }
+                    if io_attempts >= self.retry.max_retries {
+                        return Err(Error::writer_poisoned(format!(
+                            "WAL persistence failed for shard {} at position {} after {} retries; \
+                             in-memory state may diverge from the durable WAL, reopen to replay: {}",
+                            self.shard_id, pos, self.retry.max_retries, error
+                        )));
+                    }
+                    io_attempts += 1;
+                    tokio::time::sleep(self.retry.backoff(io_attempts)).await;
+                }
+            }
         }
+
+        Ok(WalAppendResult {
+            shard_id: self.shard_id,
+            entry_position: pos,
+            num_batches,
+            num_rows,
+            wal_bytes,
+        })
+    }
+
+    /// Persist a pre-serialized Arrow IPC WAL payload at the next available
+    /// WAL position (with conflict resolution, retry, and lost-ack recovery).
+    pub(crate) async fn append_encoded(
+        &self,
+        wal_data: Bytes,
+        num_batches: usize,
+        num_rows: usize,
+    ) -> Result<WalAppendResult> {
+        let wal_bytes = wal_data.len();
+
+        let mut position = self.next_entry_position.lock().await;
+        let mut pos = self.resolve_append_position(*position).await?;
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
 
         // `conflicts` counts position races across the append; `io_attempts` is
         // the per-position retry budget for transient PUT failures. The latter
@@ -1304,49 +1609,35 @@ impl WalAppender {
         let mut conflicts = 0;
         let mut io_attempts = 0;
         loop {
-            let pos = next_pos.ok_or_else(|| {
-                Error::internal(format!(
-                    "missing cached WAL position for shard {}",
-                    self.shard_id
-                ))
-            })?;
-            match atomic_put(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                &wal_entry_filename(pos),
-                wal_data.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    let next = pos.checked_add(1).ok_or_else(|| {
-                        Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                    })?;
-                    *next_pos = Some(next);
-                    self.next_entry_position_hint.store(next, Ordering::SeqCst);
-                    return Ok(WalAppendResult {
-                        shard_id: self.shard_id,
-                        entry_position: pos,
-                        num_batches,
-                        num_rows,
-                        wal_bytes,
-                    });
+            let path = self.wal_entry_path(pos);
+            *position = WalAppendPosition::Unconfirmed(pos);
+            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+                Ok(()) => break,
+                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
+                    // The key supplies the sequence. The exact IPC bytes include
+                    // the epoch, batches, and any generation or target metadata.
+                    let matches = self.wal_entry_matches(&path, &wal_data).await;
+                    // A successor can claim the epoch while the object is read.
+                    self.manifest_store
+                        .verify_writer_epoch(self.writer_epoch)
+                        .await?;
+                    let detail = match matches {
+                        Ok(true) => break,
+                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
+                        Err(error) => format!("could not read the stored WAL entry: {error}"),
+                    };
+                    return Err(Error::writer_poisoned(format!(
+                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
+                         {detail}; reopen to replay",
+                        self.shard_id
+                    )));
                 }
                 Err(AtomicPutError::AlreadyExists) => {
-                    self.check_fenced().await?; // surfaces a peer takeover as a typed fence
-                    // A slot we already failed to PUT is now occupied — ambiguous
-                    // (our lost-ack, or a peer). We can't advance-and-rewrite (would
-                    // duplicate) nor blindly accept it, so poison and let replay
-                    // reconcile on reopen.
-                    if io_attempts > 0 {
-                        return Err(Error::writer_poisoned(format!(
-                            "WAL position {} for shard {} was taken after a failed PUT; \
-                             in-memory state may diverge from the durable WAL, reopen to replay",
-                            pos, self.shard_id
-                        )));
-                    }
                     // First touch of this slot: an ordinary position conflict
-                    // (stale cursor, our own earlier entries, or contention).
+                    // (stale cursor, our own earlier entries, or contention). Keep
+                    // the slot retryable if the fence check cannot complete.
+                    *position = WalAppendPosition::Next(pos);
+                    self.check_fenced().await?;
                     conflicts += 1;
                     if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
                         return Err(Error::io(format!(
@@ -1354,12 +1645,12 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
+                    pos = pos.checked_add(1).ok_or_else(position_overflow)?;
+                    *position = WalAppendPosition::Next(pos);
                     if conflicts % APPEND_CONFLICT_REFRESH_INTERVAL == 0 {
-                        *next_pos = Some(self.discover_next_position().await?);
-                    } else {
-                        *next_pos = Some(pos.checked_add(1).ok_or_else(|| {
-                            Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                        })?);
+                        // Discovery can start from a lagging hint. Do not revisit
+                        // a position that might hold an earlier append's bytes.
+                        pos = pos.max(self.discover_next_position().await?);
                     }
                 }
                 Err(AtomicPutError::Other(error)) => {
@@ -1374,10 +1665,55 @@ impl WalAppender {
                     }
                     io_attempts += 1;
                     tokio::time::sleep(self.retry.backoff(io_attempts)).await;
-                    // Retry the same position (next_pos unchanged).
+                    // Retry the same position with the same bytes.
                 }
             }
         }
+        let next = pos.checked_add(1).ok_or_else(position_overflow)?;
+        *position = WalAppendPosition::Next(next);
+        self.next_entry_position_hint.store(next, Ordering::SeqCst);
+        Ok(WalAppendResult {
+            shard_id: self.shard_id,
+            entry_position: pos,
+            num_batches,
+            num_rows,
+            wal_bytes,
+        })
+    }
+
+    async fn resolve_append_position(&self, position: WalAppendPosition) -> Result<u64> {
+        match position {
+            WalAppendPosition::Undiscovered => self.discover_next_position().await,
+            WalAppendPosition::Next(pos) => Ok(pos),
+            WalAppendPosition::Unconfirmed(pos) => {
+                self.manifest_store
+                    .verify_writer_epoch(self.writer_epoch)
+                    .await?;
+                Err(Error::writer_poisoned(format!(
+                    "previous WAL PUT at position {pos} for shard {} was not confirmed; reopen to replay",
+                    self.shard_id
+                )))
+            }
+        }
+    }
+
+    async fn wal_entry_matches(
+        &self,
+        path: &Path,
+        mut expected: &[u8],
+    ) -> object_store::Result<bool> {
+        let data = self.object_store.read_object(path).await?;
+        if data.meta.size != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut chunks = data.into_stream();
+        while let Some(chunk) = chunks.try_next().await? {
+            let Some(remaining) = expected.strip_prefix(chunk.as_ref()) else {
+                return Ok(false);
+            };
+            expected = remaining;
+        }
+        Ok(expected.is_empty())
     }
 
     /// Check that this writer's epoch has not been fenced.
@@ -1385,38 +1721,52 @@ impl WalAppender {
         self.manifest_store.check_fenced(self.writer_epoch).await
     }
 
-    /// Drop a data-less sentinel at the WAL tip so the predecessor's next
-    /// `append` collides on PUT-IF-NOT-EXISTS and learns it is fenced, rather
-    /// than succeeding into the empty next slot. Call *before* replay: any
-    /// predecessor entry below the sentinel is then recovered, not orphaned.
-    /// On a lost slot race, re-probes one past the winner. Seeds next position
-    /// past the sentinel; returns the sentinel position.
+    /// Drop a data-less sentinel at the first empty WAL gap so the
+    /// predecessor's next `append` collides on PUT-IF-NOT-EXISTS and learns it
+    /// is fenced. Returns only the primary fence sentinel position (see
+    /// [`Self::write_fence_sentinel_with_tail`] for post-gap orphan bridging).
     pub(crate) async fn write_fence_sentinel(&self) -> Result<u64> {
+        Ok(self.write_fence_sentinel_with_tail().await?.fence_position)
+    }
+
+    /// Drop a data-less primary sentinel at the first empty WAL gap `p_fence`
+    /// (verifying fencing via uncached manifest refresh before every PUT), and
+    /// if any pre-existing post-gap orphans already sit in
+    /// `(p_fence, p_fence + MAX_IN_FLIGHT_WAL_PUTS)`, bridge every empty slot
+    /// in `(p_fence + 1 ..= p_tail)` and seal with a closing sentinel `p_tail`
+    /// past the highest existing entry. On the normal path with no post-gap
+    /// orphans, performs zero extra PUTs (`tail_position == fence_position`).
+    pub(super) async fn write_fence_sentinel_with_tail(&self) -> Result<FenceSentinelResult> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
-        let mut pos = match *next_pos {
-            Some(p) => p,
-            None => self.discover_next_position().await?,
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+
+        let (mut pos, mut existing_positions) = match *next_pos {
+            WalAppendPosition::Undiscovered => self.discover_fence_position().await?,
+            WalAppendPosition::Next(p) => (p, None),
+            WalAppendPosition::Unconfirmed(p) => {
+                self.manifest_store
+                    .verify_writer_epoch(self.writer_epoch)
+                    .await?;
+                return Err(Error::writer_poisoned(format!(
+                    "previous WAL PUT at position {p} for shard {} was not confirmed; reopen to replay",
+                    self.shard_id
+                )));
+            }
         };
+
         let mut conflicts = 0;
-        loop {
-            match atomic_put(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                &wal_entry_filename(pos),
-                sentinel.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    let next = pos.checked_add(1).ok_or_else(|| {
-                        Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                    })?;
-                    *next_pos = Some(next);
-                    self.next_entry_position_hint.store(next, Ordering::SeqCst);
-                    return Ok(pos);
-                }
+        let p_fence = loop {
+            // Linearizable post-discovery fence check right before PUT: any
+            // successor whose WAL entries were visible during discovery already
+            // committed its higher epoch in the manifest.
+            self.check_fenced().await?;
+            let path = self.wal_entry_path(pos);
+            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
+                Ok(()) => break pos,
                 Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
                     conflicts += 1;
                     if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
                         return Err(Error::io(format!(
@@ -1424,34 +1774,194 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
-                    pos = self.discover_next_position().await?;
+                    let (discovered, listed) = self.discover_fence_position().await?;
+                    pos = discovered;
+                    existing_positions = listed;
+                }
+                Err(AtomicPutError::Other(error)) => return Err(error),
+            }
+        };
+
+        // Check for any pre-existing post-gap orphans left by a crashed
+        // pipelined predecessor. When we already have the directory listing
+        // from `scan_first_gap_from`, check the full set past `p_fence`; when
+        // probing from a manifest hint, inspect the bounded `K - 1` window
+        // `(p_fence + 1 .. p_fence + MAX_IN_FLIGHT_WAL_PUTS)`.
+        let highest_existing = self
+            .find_highest_post_gap_entry(p_fence, existing_positions.as_ref())
+            .await?;
+
+        // Normal path: zero post-gap orphans -> zero extra PUTs.
+        let Some(highest) = highest_existing else {
+            let next = p_fence.checked_add(1).ok_or_else(position_overflow)?;
+            *next_pos = WalAppendPosition::Next(next);
+            self.next_entry_position_hint.store(next, Ordering::SeqCst);
+            return Ok(FenceSentinelResult {
+                fence_position: p_fence,
+                tail_position: p_fence,
+            });
+        };
+
+        // Post-gap orphan recovery: walk sequentially from `p_fence + 1`,
+        // bridging every intermediate empty slot and landing a closing sentinel
+        // at `p_tail > highest` so replay has no remaining holes and
+        // `replay_after` advances past every orphaned slot on close/flush.
+        let p_tail = self
+            .bridge_post_gap_sentinels(
+                p_fence.checked_add(1).ok_or_else(position_overflow)?,
+                highest,
+                &sentinel,
+            )
+            .await?;
+
+        let next = p_tail.checked_add(1).ok_or_else(position_overflow)?;
+        *next_pos = WalAppendPosition::Next(next);
+        self.next_entry_position_hint.store(next, Ordering::SeqCst);
+        Ok(FenceSentinelResult {
+            fence_position: p_fence,
+            tail_position: p_tail,
+        })
+    }
+
+    async fn find_highest_post_gap_entry(
+        &self,
+        gap_pos: u64,
+        existing_positions: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Option<u64>> {
+        if let Some(existing) = existing_positions {
+            return Ok(existing.iter().copied().filter(|&p| p > gap_pos).max());
+        }
+        let window_end = gap_pos.saturating_add(MAX_IN_FLIGHT_WAL_PUTS as u64);
+        let mut highest_existing: Option<u64> = None;
+        for p in (gap_pos + 1)..window_end {
+            let path = self.wal_entry_path(p);
+            match self.object_store.stat(&path).await {
+                Ok(_) => highest_existing = Some(p),
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    return Err(Error::io(format!(
+                        "failed to inspect post-gap WAL slot {p} for shard {}: {e}",
+                        self.shard_id
+                    )));
+                }
+            }
+        }
+        Ok(highest_existing)
+    }
+
+    async fn bridge_post_gap_sentinels(
+        &self,
+        start_pos: u64,
+        mut highest: u64,
+        sentinel: &Bytes,
+    ) -> Result<u64> {
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+        let mut p = start_pos;
+        let mut bridge_conflicts = 0usize;
+        loop {
+            self.check_fenced().await?;
+            let path = self.wal_entry_path(p);
+            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
+                Ok(()) => {
+                    if p > highest {
+                        return Ok(p);
+                    }
+                    p = p.checked_add(1).ok_or_else(position_overflow)?;
+                }
+                Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
+                    highest = highest.max(p);
+                    bridge_conflicts += 1;
+                    if bridge_conflicts >= MAX_APPEND_CREATE_CONFLICTS {
+                        return Err(Error::io(format!(
+                            "post-gap closing sentinel write for shard {} failed after {} conflicts",
+                            self.shard_id, bridge_conflicts
+                        )));
+                    }
+                    p = p.checked_add(1).ok_or_else(position_overflow)?;
                 }
                 Err(AtomicPutError::Other(error)) => return Err(error),
             }
         }
     }
 
-    /// Find the next free WAL position: probe forward from the manifest's
-    /// hint, falling back to a full listing.
-    async fn discover_next_position(&self) -> Result<u64> {
-        if let Ok(Some(manifest)) = self.manifest_store.latest().await {
-            // `last_seen` can lag `replay_after`, below which entries may be
-            // GC'd; probing from such a hole would fence below the real tip.
-            let hint = manifest
-                .wal_entry_position_last_seen
-                .max(manifest.replay_after_wal_entry_position);
-            if let Some(tip) = probe_forward_from(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                self.shard_id,
-                hint,
-            )
-            .await?
-            {
-                return Ok(tip);
+    /// Discover the first empty WAL slot `>= replay_after + 1` for startup
+    /// fence sentinel placement, refreshing the manifest from storage and
+    /// aborting immediately if a higher epoch already claimed the shard.
+    async fn discover_fence_position(
+        &self,
+    ) -> Result<(u64, Option<std::collections::HashSet<u64>>)> {
+        let manifest = self.manifest_store.refresh_latest().await?;
+        let start_position = if let Some(m) = manifest.as_ref() {
+            if m.writer_epoch > self.writer_epoch {
+                return Err(Error::fenced_by_peer(format!(
+                    "WAL fence discovery aborted: manifest writer_epoch {} > our epoch {} for shard {}",
+                    m.writer_epoch, self.writer_epoch, self.shard_id
+                )));
             }
-        }
-        scan_next_position(self.object_store.as_ref(), &self.wal_dir, self.shard_id).await
+            let hint = m
+                .wal_entry_position_last_seen
+                .max(m.replay_after_wal_entry_position);
+            if hint > 0
+                && let Some(first_gap) = probe_forward_from(
+                    self.object_store.as_ref(),
+                    &self.wal_dir,
+                    self.shard_id,
+                    hint,
+                )
+                .await?
+            {
+                return Ok((first_gap, None));
+            }
+            m.replay_after_wal_entry_position
+                .saturating_add(1)
+                .max(FIRST_WAL_ENTRY_POSITION)
+        } else {
+            FIRST_WAL_ENTRY_POSITION
+        };
+
+        let (first_gap, existing) = scan_first_gap_from(
+            self.object_store.as_ref(),
+            &self.wal_dir,
+            self.shard_id,
+            start_position,
+        )
+        .await?;
+        Ok((first_gap, Some(existing)))
+    }
+
+    /// Find the next free WAL position: refresh manifest from storage, verify
+    /// epoch ownership, and find the first gap from the manifest's boundary.
+    ///
+    /// If a crashed pipelined writer left a gap with higher-position orphan(s)
+    /// beyond it, bridge every empty slot through `p_tail > highest` with our
+    /// epoch sentinel before returning `p_tail + 1` so standalone `WalAppender`
+    /// appends never leave an unbridged hole below an acknowledged entry (which
+    /// a subsequent `ShardWriter` takeover would otherwise truncate at the hole).
+    /// On a normal gap-free WAL, performs zero extra PUTs.
+    async fn discover_next_position(&self) -> Result<u64> {
+        let (first_gap, existing) = self.discover_fence_position().await?;
+        let Some(highest) = self
+            .find_highest_post_gap_entry(first_gap, existing.as_ref())
+            .await?
+        else {
+            // Linearizable post-discovery fence check: if a successor claimed a
+            // higher epoch and wrote a sentinel/entry that caused discovery to
+            // advance `first_gap` past it, our uncached manifest refresh is
+            // guaranteed to see the higher epoch and abort before we write an
+            // acknowledged lower-epoch entry beyond it (which epoch-monotonic
+            // replay would drop).
+            self.check_fenced().await?;
+            return Ok(first_gap);
+        };
+        let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
+        let p_tail = self
+            .bridge_post_gap_sentinels(first_gap, highest, &sentinel)
+            .await?;
+        p_tail
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", self.shard_id)))
     }
 }
 
@@ -1535,6 +2045,16 @@ impl WalTailer {
     /// Read a WAL entry at the given position. Returns `None` if no entry exists.
     /// On success, records the position as this tailer's cursor.
     pub async fn read_entry(&self, entry_position: u64) -> Result<Option<WalReadEntry>> {
+        Ok(self
+            .read_entry_with_size(entry_position)
+            .await?
+            .map(|(entry, _)| entry))
+    }
+
+    async fn read_entry_with_size(
+        &self,
+        entry_position: u64,
+    ) -> Result<Option<(WalReadEntry, u64)>> {
         let path = self
             .wal_dir
             .clone()
@@ -1549,30 +2069,45 @@ impl WalTailer {
                 )));
             }
         };
+        let last_modified_millis = data.meta.last_modified.timestamp_millis();
         let bytes = data.bytes().await.map_err(|e| {
             Error::io(format!(
                 "failed to read WAL entry bytes at {} for shard {}: {}",
                 path, self.shard_id, e
             ))
         })?;
+        let len = bytes.len() as u64;
+        self.decode_entry(entry_position, last_modified_millis, Cursor::new(bytes))
+            .map(|entry| Some((entry, len)))
+    }
+
+    fn decode_entry(
+        &self,
+        entry_position: u64,
+        last_modified_millis: i64,
+        reader: impl std::io::Read,
+    ) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
+            pipelined,
             target,
             generation,
             batches,
-        } = deserialize_appender_batches(bytes)?;
+        } = deserialize_appender_batches(reader)?;
 
         self.highest_read
             .fetch_max(entry_position, Ordering::Relaxed);
 
-        Ok(Some(WalReadEntry {
+        Ok(WalReadEntry {
             shard_id: self.shard_id,
             entry_position,
             writer_epoch,
+            pipelined,
             target,
             generation,
+            last_modified_millis,
             batches,
-        }))
+        })
     }
 
     /// Find the next append position (one past the latest entry).
@@ -1602,6 +2137,57 @@ impl WalTailer {
         }
     }
 
+    /// Fallback boundary-epoch lookup used when the exact entry at
+    /// `replay_after` is missing (e.g., pruned by custom/external GC). Scans
+    /// all surviving entries `<= replay_after` and returns the **maximum**
+    /// surviving `writer_epoch` (not merely the highest surviving position,
+    /// which could be a lower-epoch orphan sitting above an earlier higher-epoch
+    /// fence sentinel).
+    pub(super) async fn find_highest_epoch_at_or_below(
+        &self,
+        replay_after: u64,
+        fence_position: Option<u64>,
+    ) -> Result<BoundaryEpochAnchor> {
+        let mut at_or_below = Vec::new();
+        let mut has_higher_excluding_fence = false;
+        let mut stream = self.object_store.list_objects(Some(&self.wal_dir));
+        while let Some(item) = stream.next().await {
+            let meta = item.map_err(|e| {
+                Error::io(format!(
+                    "failed to list WAL directory for boundary epoch anchor on shard {}: {}",
+                    self.shard_id, e
+                ))
+            })?;
+            if let Some(filename) = meta.location.filename()
+                && let Some(pos) = parse_bit_reversed_filename(filename)
+            {
+                if pos <= replay_after {
+                    at_or_below.push(pos);
+                } else if fence_position != Some(pos) {
+                    has_higher_excluding_fence = true;
+                }
+            }
+        }
+
+        at_or_below.sort_unstable_by(|a, b| b.cmp(a));
+        let mut max_epoch: Option<u64> = None;
+        for pos in at_or_below {
+            if let Some(entry) = self.read_entry(pos).await? {
+                max_epoch =
+                    Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
+            }
+        }
+        if let Some(epoch) = max_epoch {
+            return Ok(BoundaryEpochAnchor::Found(epoch));
+        }
+
+        if has_higher_excluding_fence {
+            Ok(BoundaryEpochAnchor::MissingAnchorWithHigherEntries)
+        } else {
+            Ok(BoundaryEpochAnchor::EmptyPostGc)
+        }
+    }
+
     async fn probe_forward(&self, hint: u64) -> Result<Option<u64>> {
         probe_forward_from(
             self.object_store.as_ref(),
@@ -1615,7 +2201,7 @@ impl WalTailer {
 
 // --- helpers ---
 
-fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
+pub(super) fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
     if batches.is_empty() {
         return Err(Error::invalid_input(
             "cannot append an empty batch list to WAL",
@@ -1639,19 +2225,190 @@ fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
     Ok(())
 }
 
-fn serialize_appender_batches(
+/// Count recursive Arrow IPC `FieldNode`s, body buffers, and dictionary
+/// columns (each of which may emit a `DictionaryBatch` message on replacement)
+/// for one array node.
+fn count_ipc_nodes_and_buffers(data: &arrow::array::ArrayData) -> (usize, usize, usize) {
+    let mut nodes = 1usize;
+    let mut buffers = data
+        .buffers()
+        .len()
+        .saturating_add(usize::from(data.nulls().is_some()));
+    let mut dict_messages = usize::from(matches!(
+        data.data_type(),
+        arrow_schema::DataType::Dictionary(_, _)
+    ));
+    for child in data.child_data() {
+        let (child_nodes, child_buffers, child_dicts) = count_ipc_nodes_and_buffers(child);
+        nodes = nodes.saturating_add(child_nodes);
+        buffers = buffers.saturating_add(child_buffers);
+        dict_messages = dict_messages.saturating_add(child_dicts);
+    }
+    (nodes, buffers, dict_messages)
+}
+
+/// Upper bound on upfront `Vec::with_capacity` pre-allocation for IPC encoding
+/// so an oversized write never causes an unnecessary upfront allocation spike.
+pub(super) const MAX_IPC_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+fn estimate_kv_metadata_bytes(meta: &std::collections::HashMap<String, String>) -> usize {
+    meta.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(64)
+    })
+}
+
+fn estimate_field_ipc_bytes(field: &arrow_schema::Field) -> usize {
+    const IPC_SCHEMA_PER_FIELD_BYTES: usize = 256;
+    let mut bytes = IPC_SCHEMA_PER_FIELD_BYTES
+        .saturating_add(field.name().len())
+        .saturating_add(estimate_kv_metadata_bytes(field.metadata()));
+    match field.data_type() {
+        arrow_schema::DataType::List(child)
+        | arrow_schema::DataType::LargeList(child)
+        | arrow_schema::DataType::ListView(child)
+        | arrow_schema::DataType::LargeListView(child)
+        | arrow_schema::DataType::FixedSizeList(child, _)
+        | arrow_schema::DataType::Map(child, _) => {
+            bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+        }
+        arrow_schema::DataType::Struct(fields) => {
+            for child in fields {
+                bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+            }
+        }
+        arrow_schema::DataType::Union(fields, _) => {
+            for (_, child) in fields.iter() {
+                bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+            }
+        }
+        arrow_schema::DataType::RunEndEncoded(run_ends, values) => {
+            bytes = bytes
+                .saturating_add(estimate_field_ipc_bytes(run_ends))
+                .saturating_add(estimate_field_ipc_bytes(values));
+        }
+        _ => {}
+    }
+    bytes
+}
+
+fn estimate_schema_ipc_bytes(schema: &arrow_schema::Schema) -> usize {
+    const IPC_SCHEMA_BASE_OVERHEAD_BYTES: usize = 16 * 1024;
+    let mut bytes = IPC_SCHEMA_BASE_OVERHEAD_BYTES
+        .saturating_add(estimate_kv_metadata_bytes(schema.metadata()));
+    for field in schema.fields() {
+        bytes = bytes.saturating_add(estimate_field_ipc_bytes(field));
+    }
+    bytes
+}
+
+/// Conservative wire-size estimate for uncompressed Arrow IPC serialization.
+///
+/// Combines:
+/// 1. Schema FlatBuffers header including table-level schema metadata and
+///    recursive field names/metadata.
+/// 2. Slice-aware payload bytes via [`StoredBatch::estimate_batch_size`] (so
+///    zero-copy slices sharing a large parent buffer do not double-count it).
+/// 3. Worst-case 64-byte Arrow IPC buffer alignment padding per buffer
+///    (`arrow_ipc::writer` pads every emitted body buffer to 64 bytes).
+/// 4. Per-batch FlatBuffers `RecordBatch` and `DictionaryBatch` metadata
+///    (`FieldNode` + `Buffer` descriptors, including empty validity descriptors
+///    per field node).
+pub(super) fn estimate_ipc_bytes(batches: &[RecordBatch]) -> usize {
+    const IPC_ALIGNMENT_BYTES: usize = 64;
+    const IPC_BATCH_MSG_OVERHEAD_BYTES: usize = 256;
+    // FlatBuffers metadata per FieldNode (16 B FieldNode + up to 16 B validity
+    // Buffer descriptor + vtable/alignment headroom) and per emitted Buffer (16 B
+    // Buffer descriptor + headroom).
+    const IPC_METADATA_PER_NODE_BYTES: usize = 40;
+    const IPC_METADATA_PER_BUFFER_BYTES: usize = 24;
+
+    let mut total = batches.first().map_or(16 * 1024, |b| {
+        estimate_schema_ipc_bytes(b.schema_ref().as_ref())
+    });
+
+    for batch in batches {
+        let payload = StoredBatch::estimate_batch_size(batch);
+        let mut nodes = 0usize;
+        let mut buffers = 0usize;
+        let mut dict_messages = 0usize;
+        for col in batch.columns() {
+            let (col_nodes, col_buffers, col_dicts) = count_ipc_nodes_and_buffers(&col.to_data());
+            nodes = nodes.saturating_add(col_nodes);
+            buffers = buffers.saturating_add(col_buffers);
+            dict_messages = dict_messages.saturating_add(col_dicts);
+        }
+        let alignment_padding = buffers.saturating_mul(IPC_ALIGNMENT_BYTES);
+        let metadata_bytes = IPC_BATCH_MSG_OVERHEAD_BYTES
+            .saturating_mul(1usize.saturating_add(dict_messages))
+            .saturating_add(nodes.saturating_mul(IPC_METADATA_PER_NODE_BYTES))
+            .saturating_add(buffers.saturating_mul(IPC_METADATA_PER_BUFFER_BYTES));
+        total = total
+            .saturating_add(payload)
+            .saturating_add(alignment_padding)
+            .saturating_add(metadata_bytes);
+    }
+
+    total
+}
+
+pub(super) fn serialize_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
     target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
 ) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
+    serialize_appender_batches_into(
+        &mut buffer,
+        batches,
+        writer_epoch,
+        target,
+        generation,
+        false,
+    )?;
+    Ok(buffer)
+}
+
+#[cfg(test)]
+pub(super) fn serialize_pipelined_appender_batches(
+    batches: &[RecordBatch],
+    writer_epoch: u64,
+    target: Option<&MemTableDataTarget>,
+    generation: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
+    serialize_appender_batches_into(&mut buffer, batches, writer_epoch, target, generation, true)?;
+    Ok(buffer)
+}
+
+pub(super) fn serialize_appender_batches_into(
+    buffer: &mut Vec<u8>,
+    batches: &[RecordBatch],
+    writer_epoch: u64,
+    target: Option<&MemTableDataTarget>,
+    generation: Option<u64>,
+    pipelined: bool,
+) -> Result<()> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
     // Only the writer sets these keys. Drop any the caller's schema carries.
     for reserved in RESERVED_ENTRY_KEYS {
         metadata.remove(*reserved);
     }
-    metadata.insert(WRITER_EPOCH_KEY.to_string(), writer_epoch.to_string());
+    // Encode pipelined (`max_in_flight_puts > 1`) provenance directly into the
+    // writer-owned `WRITER_EPOCH_KEY` as a leading-zero decimal (`"0{epoch}"`).
+    // Every legacy writer unconditionally overwrites `WRITER_EPOCH_KEY` with
+    // canonical `u64::to_string()` (never a leading `'0'` with length > 1), so
+    // no pre-upgrade caller metadata can ever forge or collide with this
+    // marker, while all readers parse `"0{epoch}"` cleanly as `u64`.
+    let encoded_epoch = if pipelined {
+        format!("0{writer_epoch}")
+    } else {
+        writer_epoch.to_string()
+    };
+    metadata.insert(WRITER_EPOCH_KEY.to_string(), encoded_epoch);
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
     }
@@ -1681,9 +2438,15 @@ fn serialize_appender_batches(
         schema.fields().to_vec(),
         metadata,
     ));
-    let mut buffer = Vec::new();
+    buffer.clear();
+    let target_cap = estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES);
+    if buffer.capacity() < target_cap {
+        // Use `reserve_exact` rather than amortized `reserve` so growing a
+        // slightly smaller buffer never doubles capacity past per-shard caps.
+        buffer.reserve_exact(target_cap - buffer.len());
+    }
     {
-        let mut writer = StreamWriter::try_new(&mut buffer, &ipc_schema)
+        let mut writer = StreamWriter::try_new(&mut *buffer, &ipc_schema)
             .map_err(|e| Error::io(format!("failed to create Arrow IPC stream writer: {}", e)))?;
         for batch in batches {
             writer.write(batch).map_err(|e| {
@@ -1694,7 +2457,7 @@ fn serialize_appender_batches(
             .finish()
             .map_err(|e| Error::io(format!("failed to finish WAL IPC stream: {}", e)))?;
     }
-    Ok(buffer)
+    Ok(())
 }
 
 /// Data-less sentinel: an empty-schema Arrow IPC stream with the writer epoch
@@ -1721,27 +2484,27 @@ fn serialize_fence_sentinel(writer_epoch: u64) -> Result<Vec<u8>> {
 
 struct DecodedEntry {
     writer_epoch: u64,
+    pipelined: bool,
     target: Option<MemTableDataTarget>,
     generation: Option<u64>,
     batches: Vec<RecordBatch>,
 }
 
-fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
-    let cursor = Cursor::new(bytes);
-    let reader = StreamReader::try_new(cursor, None)
+fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEntry> {
+    let reader = StreamReader::try_new(reader, None)
         .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
     let schema = reader.schema();
-    let writer_epoch = schema
+    let raw_writer_epoch = schema
         .metadata()
         .get(WRITER_EPOCH_KEY)
-        .ok_or_else(|| Error::io(format!("WAL entry missing {} metadata", WRITER_EPOCH_KEY)))?
-        .parse::<u64>()
-        .map_err(|e| {
-            Error::io(format!(
-                "WAL entry has malformed {} metadata: {}",
-                WRITER_EPOCH_KEY, e
-            ))
-        })?;
+        .ok_or_else(|| Error::io(format!("WAL entry missing {} metadata", WRITER_EPOCH_KEY)))?;
+    let writer_epoch = raw_writer_epoch.parse::<u64>().map_err(|e| {
+        Error::io(format!(
+            "WAL entry has malformed {} metadata: {}",
+            WRITER_EPOCH_KEY, e
+        ))
+    })?;
+    let pipelined = raw_writer_epoch.starts_with('0') && raw_writer_epoch.len() > 1;
     let target = target_from_metadata(schema.metadata())?;
     let generation = schema
         .metadata()
@@ -1777,6 +2540,7 @@ fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
     }
     Ok(DecodedEntry {
         writer_epoch,
+        pipelined,
         target,
         generation,
         batches,
@@ -1831,13 +2595,11 @@ enum AtomicPutError {
 
 async fn atomic_put(
     object_store: &ObjectStore,
-    dir: &Path,
-    filename: &str,
+    path: &Path,
     bytes: Bytes,
 ) -> std::result::Result<(), AtomicPutError> {
-    let path = dir.clone().join(filename);
     object_store
-        .put_if_absent(&path, bytes.into())
+        .put_if_absent(path, bytes.into())
         .await
         .map_err(|error| match error {
             object_store::Error::AlreadyExists { .. }
@@ -1883,6 +2645,39 @@ async fn probe_forward_from(
         }
     }
     Ok(None)
+}
+
+/// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
+/// together with the full set of existing WAL positions observed.
+async fn scan_first_gap_from(
+    object_store: &ObjectStore,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    start_position: u64,
+) -> Result<(u64, std::collections::HashSet<u64>)> {
+    let mut existing = std::collections::HashSet::new();
+    let mut stream = object_store.list_objects(Some(wal_dir));
+    while let Some(item) = stream.next().await {
+        let meta = item.map_err(|e| {
+            Error::io(format!(
+                "failed to list WAL directory for shard {}: {}",
+                shard_id, e
+            ))
+        })?;
+        if let Some(filename) = meta.location.filename()
+            && let Some(position) = parse_bit_reversed_filename(filename)
+        {
+            existing.insert(position);
+        }
+    }
+
+    let mut pos = start_position.max(FIRST_WAL_ENTRY_POSITION);
+    while existing.contains(&pos) {
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", shard_id)))?;
+    }
+    Ok((pos, existing))
 }
 
 async fn scan_next_position(
@@ -2567,7 +3362,7 @@ mod tests {
         );
         // The fencer has found the tip at 2; the live writer's in-flight append
         // lands there before the sentinel's PUT.
-        *fencer.next_entry_position.lock().await = Some(2);
+        *fencer.next_entry_position.lock().await = WalAppendPosition::Next(2);
         live.append(vec![batch.clone()]).await.unwrap();
 
         assert_eq!(fencer.write_fence_sentinel().await.unwrap(), 3);
@@ -2750,43 +3545,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
         assert_eq!(controls.attempts(), 3); // io_attempts 0,1,2 then poison
-    }
-
-    // A lost acknowledgement (PUT errored but landed) poisons the writer without
-    // ever writing a duplicate entry at the next position.
-    #[tokio::test]
-    async fn test_append_lost_ack_poisons_without_duplicate() {
-        let (store, base, controls) = failing_memory_store().await;
-        let shard_id = Uuid::new_v4();
-        controls.set_lost_ack(true);
-        controls.fail_wal_puts(1);
-        let appender = WalAppender::open(store.clone(), base.clone(), "", shard_id, 0)
-            .await
-            .unwrap();
-
-        let schema = create_test_schema();
-        let err = appender
-            .append(vec![create_test_batch(&schema, 1)])
-            .await
-            .unwrap_err();
-        assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
-
-        // The entry landed exactly once; the next slot stays empty.
-        let tailer = WalTailer::new(store, base, "", shard_id);
-        assert!(
-            tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION + 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
 
     /// A failed WAL append must not make rows visible, even when the index apply
@@ -3077,10 +3835,11 @@ mod tests {
     #[test]
     fn an_entry_takes_its_generation_from_the_writer_not_the_batch() {
         // Built from the list so newly reserved keys are covered too.
-        let forged: std::collections::HashMap<String, String> = RESERVED_ENTRY_KEYS
+        let mut forged: std::collections::HashMap<String, String> = RESERVED_ENTRY_KEYS
             .iter()
             .map(|key| (key.to_string(), "0".to_string()))
             .collect();
+        forged.insert(WRITER_EPOCH_KEY.to_string(), "07".to_string());
         let schema = Arc::new(Schema::new_with_metadata(
             create_test_schema().fields().to_vec(),
             forged,
@@ -3089,9 +3848,10 @@ mod tests {
 
         let bytes =
             serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
-        let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
+        assert!(!decoded.pipelined, "nor forge the pipelined marker");
         assert_eq!(decoded.target, None, "nor hand it a blob payload directory");
         assert_eq!(
             decoded.batches.len(),
@@ -3100,7 +3860,7 @@ mod tests {
         );
 
         let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
-        let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, Some(4));
     }
 }

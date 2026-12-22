@@ -134,7 +134,7 @@ pub async fn read_inverted_scan_summary(store: &dyn IndexStore) -> Result<Invert
     // The union keeps one cursor per partition and never builds a vocabulary map.
     let mut union = fst::map::OpBuilder::new();
     for dictionary in &dictionaries {
-        let TokenMap::Fst(map) = &dictionary.tokens else {
+        let TokenMap::Fst(map) = dictionary.token_map() else {
             return Err(Error::index(
                 "FTS scan summary expected a sorted dictionary",
             ));

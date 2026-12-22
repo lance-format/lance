@@ -35,7 +35,7 @@ use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_context};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchAfter, MatchQuery, Operator, normalize_fts_score, uses_fuzzy_expansion,
+    FtsQuery, FtsSearchAfter, MatchQuery, Operator, normalize_fts_score,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_INDEX_VERSION_V2, INVERTED_INDEX_VERSION_V3, SCORE_COL,
@@ -53,7 +53,7 @@ use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 
 use super::Scanner;
-use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details};
+use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
@@ -97,7 +97,14 @@ fn encode_operator(op: Operator, out: &mut Vec<u8>) {
 }
 
 fn encode_match_query(m: &MatchQuery, out: &mut Vec<u8>) {
-    encode_len_bytes(out, b"Match");
+    // A separate tag keeps the encoding of every query without the flag, and
+    // so the fingerprints of cursors issued before it existed, unchanged.
+    let tag: &[u8] = if m.last_as_prefix {
+        b"MatchLastAsPrefix"
+    } else {
+        b"Match"
+    };
+    encode_len_bytes(out, tag);
     encode_opt_str(m.column.as_deref(), out);
     encode_len_bytes(out, m.terms.as_bytes());
     out.extend_from_slice(&normalize_fts_score(m.boost).to_bits().to_le_bytes());
@@ -326,7 +333,13 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
-        let (column, leaf, is_phrase) = match &resolved_fts.query {
+        let was_unwrapped_boolean = !matches!(
+            &resolved_fts.query,
+            FtsQuery::Match(_) | FtsQuery::Phrase(_)
+        );
+        let mut normalized_query = resolved_fts.query.clone();
+        normalize_fts_query(&mut normalized_query);
+        let (column, leaf, is_phrase) = match &normalized_query {
             FtsQuery::Match(m) if m.boost.is_finite() && m.boost > 0.0 => {
                 let Some(col) = m.column.as_deref() else {
                     return Ok(None);
@@ -425,6 +438,14 @@ impl Scanner {
             .await;
         }
 
+        // Preserve BM25 statistics and cursor continuity for a root Boolean
+        // unwrapped to a single leaf on partial index coverage: Path 3A's mixed
+        // arm uses shared indexed+unindexed corpus stats, whereas Boolean
+        // queries stay on Path 3B's per-arm/hybrid stats domain.
+        if was_unwrapped_boolean {
+            return Ok(None);
+        }
+
         let Some(indexed_search) =
             IndexedFtsSearch::open(&self.dataset, column, &segments, context.clone()).await?
         else {
@@ -437,7 +458,7 @@ impl Scanner {
             IndexedFtsLeaf::Match(m) => (
                 (*m).clone(),
                 resolved_fts.params().with_limit(None),
-                uses_fuzzy_expansion(m.fuzziness),
+                m.expands_vocabulary(),
             ),
             IndexedFtsLeaf::Phrase(p) => (
                 MatchQuery::new(p.terms.clone())
@@ -692,6 +713,22 @@ mod tests {
     use crate::index::DatasetIndexExt;
 
     mod memory;
+
+    #[test]
+    fn test_last_as_prefix_changes_the_query_fingerprint() {
+        let encode = |query: MatchQuery| {
+            let mut out = Vec::new();
+            encode_fts_query_canonical(&FtsQuery::Match(query), &mut out);
+            out
+        };
+        let query = MatchQuery::new("lazy wal".to_string()).with_column(Some("text".to_string()));
+        let plain = encode(query.clone());
+        // Queries without the flag keep the encoding cursors were issued with.
+        let mut expected = Vec::new();
+        encode_len_bytes(&mut expected, b"Match");
+        assert!(plain.starts_with(&expected));
+        assert_ne!(plain, encode(query.with_last_as_prefix(true)));
+    }
 
     fn init_mock_clock() {
         mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(

@@ -15,7 +15,6 @@ mod stable_row_ids;
 mod storage;
 mod trim;
 
-pub(crate) use clone::relocate_tagged_entry_from_table;
 pub use clone::{
     CloneBaseRemap, collect_tagged_row_map_paths, collect_tagged_row_map_sources,
     relocate_tagged_entry_for_clone,
@@ -30,8 +29,8 @@ pub use stable_row_ids::{
     validate_stable_row_id_fri_shape, validate_stable_row_id_recording_format,
 };
 pub use storage::{
-    FRAG_REUSE_INLINE_DETAILS_LIMIT, build_frag_reuse_index_metadata, build_new_frag_reuse_index,
-    build_tagged_frag_reuse_entry, decode_frag_reuse_ledger, decode_frag_reuse_ledger_from_content,
+    FRAG_REUSE_INLINE_DETAILS_LIMIT, build_frag_reuse_entry, build_frag_reuse_index_metadata,
+    build_new_frag_reuse_index, decode_frag_reuse_ledger, decode_frag_reuse_ledger_from_content,
     encode_length_delimited_field, extract_raw_frag_reuse_content, frag_reuse_entry_appending,
     load_frag_reuse_index_details, load_frag_reuse_records, load_raw_frag_reuse_content,
     preload_external_frag_reuse_history, spill_frag_reuse_history,

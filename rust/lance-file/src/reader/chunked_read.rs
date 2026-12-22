@@ -84,7 +84,7 @@ fn verify_chunk_len(chunk: &Range<u64>, bytes: &Bytes) -> Result<()> {
 /// futures and propagates the original error (already-submitted scheduler
 /// requests may still complete in the background, bounded by
 /// `PARALLEL_CHUNK_MAX_CONCURRENCY`).
-pub(super) async fn read_range_chunked_scheduler(
+pub async fn read_range_chunked_scheduler(
     scheduler: &FileScheduler,
     range: Range<u64>,
     priority: u64,
@@ -94,7 +94,10 @@ pub(super) async fn read_range_chunked_scheduler(
     if total == 0 {
         return Ok(Bytes::new());
     }
-    if total < PARALLEL_CHUNK_MIN_BYTES || !parallel_tail_read_enabled() {
+    if scheduler.has_payload_read_budget()
+        || total < PARALLEL_CHUNK_MIN_BYTES
+        || !parallel_tail_read_enabled()
+    {
         let bytes = scheduler.submit_single(range.clone(), priority).await?;
         verify_chunk_len(&range, &bytes)?;
         return Ok(bytes);
@@ -129,7 +132,10 @@ pub(super) async fn read_range_chunked_io(
     if total == 0 {
         return Ok(Bytes::new());
     }
-    if total < PARALLEL_CHUNK_MIN_BYTES || !parallel_tail_read_enabled() {
+    if io.has_payload_read_budget()
+        || total < PARALLEL_CHUNK_MIN_BYTES
+        || !parallel_tail_read_enabled()
+    {
         let mut out = io.submit_request(vec![range.clone()], priority).await?;
         let bytes = out
             .pop()

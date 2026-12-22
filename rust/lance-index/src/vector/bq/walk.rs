@@ -146,7 +146,7 @@ impl<'a> OneBitWalk<'a> {
             unsafe { _mm_prefetch::<_MM_HINT_T0>(self.row(id).as_ptr().cast()) };
             return;
         }
-        do_prefetch(self.row(id).as_ptr_range());
+        do_prefetch(self.row(id));
     }
 
     #[inline(always)]

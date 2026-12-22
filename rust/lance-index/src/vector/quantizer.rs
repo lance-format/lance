@@ -10,11 +10,11 @@ use std::sync::Arc;
 use arrow::{array::AsArray, compute::concat_batches, datatypes::UInt64Type};
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
@@ -280,7 +280,7 @@ pub trait QuantizerMetadata:
     async fn load(reader: &V1FileReader) -> Result<Self>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
     type Metadata: QuantizerMetadata;
 

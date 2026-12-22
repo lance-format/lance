@@ -4,7 +4,7 @@
 //! Mint a new base path.
 
 use super::Footprint;
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use crate::format::{BasePath, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
@@ -35,7 +35,7 @@ impl AddBase {
         &self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let id = state.mint_base(self.local)?;
 
         // Two separate uniqueness rules, reported separately: a caller that

@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::InitialHistoryLock;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::transaction::Operation;
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
@@ -19,9 +20,11 @@ use crate::dataset::cleanup::auto_cleanup_hook;
 use crate::dataset::index::frag_reuse::derive_superseded_segments;
 use crate::index::field_dependencies::input_field_ids;
 use crate::index::frag_reuse_reader::segment_supports_batch_remapping;
-use crate::index::frag_reuse_with_stable_row_ids::validate_stable_row_id_user_indices;
+use crate::index::frag_reuse_with_stable_row_ids::{
+    has_frag_reuse_with_stable_row_ids, validate_stable_row_id_user_indices,
+};
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::unverified_coverage_at_commit;
+use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::validate_committed_vector_segments;
@@ -33,6 +36,7 @@ pub struct LanceCommitHook {
     read_dataset: Option<Arc<Dataset>>,
     transaction_read_version: Option<u64>,
     initial_history_lock: Option<InitialHistoryLock>,
+    local_built_indices: Vec<IndexMetadata>,
 }
 
 impl LanceCommitHook {
@@ -42,6 +46,7 @@ impl LanceCommitHook {
             read_dataset: None,
             transaction_read_version: None,
             initial_history_lock: None,
+            local_built_indices: Vec::new(),
         }
     }
 
@@ -57,6 +62,11 @@ impl LanceCommitHook {
 
     pub(crate) fn with_initial_history_lock(mut self, lock: Option<InitialHistoryLock>) -> Self {
         self.initial_history_lock = lock;
+        self
+    }
+
+    pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
+        self.local_built_indices = indices;
         self
     }
 
@@ -124,6 +134,18 @@ impl CommitIndexHook for LanceCommitHook {
     ) -> Result<()> {
         let dataset = self.dataset(table);
         if let Operation::CreateIndex { new_indices, .. } = operation {
+            let registered = if has_frag_reuse_with_stable_row_ids(candidate, indices)
+                && new_indices
+                    .iter()
+                    .any(|index| !lance_table::system_index::is_system_index(index))
+            {
+                Some(table.load_index_metadata().await?)
+            } else {
+                None
+            };
+            let published_v0 = indices
+                .iter()
+                .find(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0);
             let rebased_from = self.transaction_read_version.filter(|version| {
                 !is_detached_version(candidate.version) && *version < table.version_id()
             });
@@ -131,18 +153,52 @@ impl CommitIndexHook for LanceCommitHook {
                 !lance_table::system_index::is_system_index(index)
                     && new_indices.iter().any(|new| new.uuid == index.uuid)
             }) {
+                if let Some(registered) = &registered {
+                    validate_srid_fri_staged_coverage(
+                        &dataset,
+                        index,
+                        registered,
+                        published_v0,
+                        &self.local_built_indices,
+                    )
+                    .await?;
+                }
                 let unverified = unverified_coverage_at_commit(
                     &dataset,
                     index,
                     self.read_dataset.as_deref(),
                     rebased_from,
+                    &self.local_built_indices,
                 )
                 .await?;
                 if !unverified.is_empty() {
-                    return Err(Error::invalid_input(format!(
+                    let message = format!(
                         "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
                         unverified, index.uuid
-                    )));
+                    );
+                    // A segment valid at the writer's read snapshot can lose
+                    // its coverage proof when rebased over concurrent changes.
+                    // That is a commit conflict, rather than invalid input.
+                    if let Some(read_dataset) = self
+                        .read_dataset
+                        .as_deref()
+                        .filter(|read| rebased_from == Some(read.version_id()))
+                        && unverified_coverage_at_commit(
+                            read_dataset,
+                            index,
+                            Some(read_dataset),
+                            None,
+                            &self.local_built_indices,
+                        )
+                        .await?
+                        .is_empty()
+                    {
+                        return Err(Error::retryable_commit_conflict_source(
+                            table.version_id(),
+                            message.into(),
+                        ));
+                    }
+                    return Err(Error::invalid_input(message));
                 }
             }
         }

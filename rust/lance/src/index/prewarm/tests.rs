@@ -414,7 +414,7 @@ async fn scoped_prewarm_retries_when_a_manifest_segment_format_cannot_be_read() 
         .join("marker-backup");
     let store = dataset.object_store_for_index(&translating).await.unwrap();
     store.rename(&marker, &backup).await.unwrap();
-    let listing = dataset.derived_index_listing().await.unwrap();
+    let listing = dataset.derived_index_listing(None).await.unwrap();
     assert!(listing.unverifiable.contains("vector_idx"));
     assert!(
         listing

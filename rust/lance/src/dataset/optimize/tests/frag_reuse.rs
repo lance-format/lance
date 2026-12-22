@@ -225,7 +225,7 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
                 Default::default(),
             )
         };
-        let fresh = crate::utils::test::reopen_with_base_bindings(&clone)
+        let fresh = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri.as_str())
             .with_session(Arc::new(session))
             .load()
             .await
@@ -1888,6 +1888,71 @@ async fn test_reuse_details_cache_holds_what_a_read_decodes() {
             .is_sorted_by_key(|version| version.dataset_version)
     );
 }
+
+/// A v0 cleanup that keeps more than the inline limit writes the kept
+/// versions byte for byte, row mappings included, to a new external file.
+#[tokio::test]
+async fn test_v0_cleanup_keeps_external_details_byte_for_byte() {
+    use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+    use crate::index::frag_reuse::build_frag_reuse_index_metadata;
+    use crate::index::frag_reuse_reader::tests::persist_fixture;
+    use crate::utils::test::{inline_padding_capacity, padding_reuse_versions};
+    let dir = TempStrDir::default();
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset(
+            dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(10),
+        )
+        .await
+        .unwrap();
+    create_scalar_index(&mut dataset, "i", false).await;
+    let versions = padding_reuse_versions(inline_padding_capacity() as u64 + 2);
+    let details = lance_index::frag_reuse::FragReuseIndexDetails {
+        versions: versions.clone(),
+    };
+    let history =
+        build_frag_reuse_index_metadata(&dataset, None, details.clone(), details.new_frag_bitmap())
+            .await
+            .unwrap();
+    assert!(stores_reuse_details_externally(&history));
+
+    // Built no later than every version and covering all but the first's
+    // fragments, the index needs every version except the first.
+    let mut indices = load_all_indices(&dataset).await.unwrap().as_ref().clone();
+    let user_index = indices
+        .iter_mut()
+        .find(|index| index.name == "scalar")
+        .unwrap();
+    user_index.dataset_version = 1;
+    user_index.fragment_bitmap = Some(
+        lance_index::frag_reuse::FragReuseIndexDetails {
+            versions: versions[1..].to_vec(),
+        }
+        .new_frag_bitmap(),
+    );
+    indices.push(history);
+    let manifest = Arc::make_mut(&mut dataset.manifest);
+    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    persist_fixture(&mut dataset, indices).await;
+
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+
+    let entry = dataset
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.index_version, 0);
+    assert!(stores_reuse_details_externally(&entry));
+    let kept = load_frag_reuse_index_details(&dataset, &entry)
+        .await
+        .unwrap();
+    assert_eq!(kept.versions, versions[1..]);
+    assert_eq!(entry.fragment_bitmap, Some(kept.new_frag_bitmap()));
+}
 /// An uncontended commit publishes right after its reservation, so its reuse
 /// details are written once and no provisional copy is left behind. With a
 /// cache, the history check reads nothing back; without one it reads the files
@@ -2974,9 +3039,9 @@ async fn test_defer_index_remap_allows_a_repack_only_plan() {
     );
 }
 /// The mirror image: once an FRI is live, a row-id-domain index cannot be
-/// added, because the FRI would be applied to it on load. Vector indices are
-/// the only kind that still is: every scalar index type, Inverted included,
-/// now trains in row-address domain.
+/// added, because the FRI would be applied to it on load. Only vector builds
+/// that store stable row IDs still are: every scalar index type now trains in
+/// row-address domain.
 #[tokio::test]
 async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
     let mut dataset = zonemap_stable_row_id_dataset("memory://").await;
@@ -3035,71 +3100,6 @@ async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
     assert_id_idx_answers_every_row(&dataset, "id_btree").await;
 }
 
-/// Vector indices still train in row-id domain, so they are still refused
-/// while an FRI is live -- the scalar-only half of the story above.
-#[tokio::test]
-async fn test_create_vector_index_rejected_under_frag_reuse() {
-    const DIM: u32 = 16;
-    let mut dataset = lance_datagen::gen_batch()
-        .col("id", lance_datagen::array::step::<Int32Type>())
-        .col(
-            "vec",
-            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(DIM)),
-        )
-        .into_dataset_with_params(
-            "memory://",
-            FragmentCount::from(3),
-            FragmentRowCount::from(4),
-            Some(WriteParams {
-                enable_stable_row_ids: true,
-                max_rows_per_file: 4,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-    compact_files(
-        &mut dataset,
-        CompactionOptions {
-            target_rows_per_fragment: 512,
-            defer_index_remap: true,
-            ..Default::default()
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        dataset
-            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
-            .await
-            .unwrap()
-            .is_some()
-    );
-
-    let centroids = FixedSizeListArray::try_new_from_values(
-        Float32Array::from_iter_values(std::iter::repeat_n(0.0, DIM as usize)),
-        DIM as i32,
-    )
-    .unwrap();
-    let params = VectorIndexParams::with_ivf_flat_params(
-        DistanceType::L2,
-        IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
-    );
-    let err = dataset
-        .create_index(
-            &["vec"],
-            IndexType::Vector,
-            Some("vec_idx".into()),
-            &params,
-            false,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput { .. }));
-    let msg = err.to_string();
-    assert!(msg.contains("fragment reuse index"), "{msg}");
-}
 /// Index creation and a deferred compaction race, and each one's guard looks
 /// at a snapshot taken before the other committed.
 ///

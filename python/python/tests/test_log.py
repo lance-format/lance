@@ -30,11 +30,27 @@ def teardown_logger():
         ("", "INFO"),
         ("lance-core=debug,WARNING", "WARNING"),
         ("DEBUG,lance-core=WARNING", "DEBUG"),
+        ("trace", "DEBUG"),
+        ("off", logging.CRITICAL + 1),
+        ("lance::dataset,warn", "WARN"),
+        ("lance", "INFO"),
+        ("info/scan", "INFO"),
     ],
 )
 def test_get_log_level(env_value, expected):
     with mock.patch.dict(os.environ, {ENV_NAME_PYLANCE_LOGGING_LEVEL: env_value}):
         assert get_log_level() == expected
+
+
+@pytest.mark.parametrize("env_value", ["off", "lance::dataset,warn", "info/scan"])
+def test_import_with_lance_log_filter(env_value):
+    # Every value env_logger accepts for LANCE_LOG must also let lance import.
+    result = subprocess.run(
+        [sys.executable, "-c", "import lance"],
+        capture_output=True,
+        env={**os.environ, ENV_NAME_PYLANCE_LOGGING_LEVEL: env_value},
+    )
+    assert result.returncode == 0, result.stderr.decode()
 
 
 def test_default_logger_level():

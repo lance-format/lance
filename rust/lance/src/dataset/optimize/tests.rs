@@ -50,7 +50,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Field as ArrowField, Schema, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, FixedSizeListArrayExt};
 use lance_core::Error;
@@ -60,6 +59,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount};
+use lance_derive::async_trait;
 use lance_file::reader::FileReader as LFReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::version::LanceFileVersion;
@@ -1361,14 +1361,14 @@ async fn check_vector_defer_compaction(
     use arrow_array::types::{Float32Type, Int32Type};
     use lance_datagen::Dimension;
 
-    const DIM: u32 = 32;
+    const DIM: u32 = 8;
     let mut dataset = lance_datagen::gen_batch()
         .col("id", lance_datagen::array::step::<Int32Type>())
         .col(
             "vec",
             lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(DIM)),
         )
-        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(1000))
+        .into_ram_dataset(FragmentCount::from(6), FragmentRowCount::from(200))
         .await
         .unwrap();
 

@@ -22,7 +22,7 @@ use lindera::LinderaTokenizerBuilder;
 use crate::pbold;
 use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 use crate::scalar::inverted::tokenizer::document_tokenizer::{
-    JsonTokenizer, LanceTokenizer, TextTokenizer,
+    DocType, JsonTokenizer, LanceTokenizer, TextTokenizer,
 };
 use crate::scalar::inverted::{
     InvertedListFormatVersion, default_fts_format_version_for_block_size,
@@ -30,9 +30,10 @@ use crate::scalar::inverted::{
 };
 pub use lance_tokenizer::Language;
 use lance_tokenizer::{
-    AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
-    RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
-    Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
+    AsciiFoldingFilter, CodeLexTokenizer, ComposeWordMarks, IcuTokenizer, LowerCaser,
+    NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter,
+    TextAnalyzer, TextAnalyzerBuilder, Token, TokenFilter, TokenStream, Tokenizer,
+    WhitespaceTokenizer, WordDelimiterFilter,
 };
 
 /// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
@@ -1205,7 +1206,7 @@ impl InvertedIndexParams {
         }
         // The ngram tokenizer puts every token at position 0, so its positions
         // carry nothing a phrase query could use.
-        if self.with_position && self.base_tokenizer == "ngram" {
+        if self.has_ngram_positions() {
             return Err(Error::invalid_input(
                 "with_position is not supported with base_tokenizer='ngram'; set with_position=false"
                     .to_string(),
@@ -1216,8 +1217,20 @@ impl InvertedIndexParams {
 
     pub fn build(&self) -> Result<Box<dyn LanceTokenizer>> {
         self.validate(None)?;
-        let tokenizer = self.build_text_analyzer()?;
+        self.wrap_text_analyzer(self.build_text_analyzer()?)
+    }
 
+    pub(super) fn build_for_unpartitioned_index(&self) -> Result<Box<dyn LanceTokenizer>> {
+        if self.base_tokenizer != "simple" {
+            return self.build();
+        }
+        self.validate(None)?;
+        // These postings were written with alphanumeric-only word boundaries.
+        let limited = self.limit_token_length(SimpleTokenizer::alphanumeric_only());
+        self.wrap_text_analyzer(self.apply_term_filters(limited)?)
+    }
+
+    fn wrap_text_analyzer(&self, tokenizer: TextAnalyzer) -> Result<Box<dyn LanceTokenizer>> {
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
                 let mut tokenizer = TextTokenizer::new(tokenizer);
@@ -1234,19 +1247,63 @@ impl InvertedIndexParams {
         }
     }
 
-    fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
+    /// Select a special query tokenizer when an index requires one. Otherwise
+    /// the caller can reuse its configured analyzer, including a pooled instance.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    ///
+    /// let params = InvertedIndexParams::code().split_identifiers(true);
+    /// let tokenizer = params.build()?;
+    /// assert!(params.match_query_tokenizer_override(tokenizer.as_ref(), Some(1)).is_none());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn match_query_tokenizer_override(
         &self,
-        base: T,
-    ) -> Result<TextAnalyzer> {
+        tokenizer: &dyn LanceTokenizer,
+        fuzziness: Option<u32>,
+    ) -> Option<Box<dyn LanceTokenizer>> {
+        if !matches!(fuzziness, Some(distance) if distance > 0) {
+            return None;
+        }
+        // Current writers reject n-gram indices with positions. Existing ones
+        // split explicit fuzzy queries into words, even though documents use n-grams.
+        if self.has_ngram_positions() {
+            let analyzer = TextAnalyzer::from(SimpleTokenizer::alphanumeric_only());
+            return Some(match tokenizer.doc_type() {
+                DocType::Text => Box::new(TextTokenizer::new(analyzer)),
+                DocType::Json => Box::new(JsonTokenizer::new(analyzer).with_legacy_query_syntax()),
+            });
+        }
+        tokenizer.explicit_fuzzy_query_tokenizer()
+    }
+
+    fn has_ngram_positions(&self) -> bool {
+        self.with_position && self.base_tokenizer == "ngram"
+    }
+
+    fn limit_token_length<T: Tokenizer>(&self, base: T) -> impl Tokenizer {
+        OptionalFilter(self.max_token_length.map(RemoveLongFilter::limit)).transform(base)
+    }
+
+    fn apply_standard_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
+        let limited = self.limit_token_length(base);
+        // Check the byte limit on the source spelling. Compose words before stemming
+        // and folding so both spellings of an accented word pass through the same filters.
+        if self.ascii_folding && matches!(self.base_tokenizer.as_str(), "simple" | "code") {
+            self.apply_term_filters(ComposeWordMarks.transform(limited))
+        } else {
+            self.apply_term_filters(limited)
+        }
+    }
+
+    fn apply_term_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
         let stop_words = if self.remove_stop_words {
             Some(self.stop_word_filter()?)
         } else {
             None
         };
         Ok(TextAnalyzer::builder(base)
-            .filter(OptionalFilter(
-                self.max_token_length.map(RemoveLongFilter::limit),
-            ))
             .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
             .filter(OptionalFilter(
                 self.stem.then(|| Stemmer::new(self.language)),
@@ -1268,25 +1325,7 @@ impl InvertedIndexParams {
                 let delimiter = self.split_identifiers.then(|| {
                     WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
                 });
-                let stop_words = if self.remove_stop_words {
-                    Some(self.stop_word_filter()?)
-                } else {
-                    None
-                };
-                Ok(TextAnalyzer::builder(base)
-                    .filter(OptionalFilter(delimiter))
-                    .filter(OptionalFilter(
-                        self.max_token_length.map(RemoveLongFilter::limit),
-                    ))
-                    .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
-                    .filter(OptionalFilter(
-                        self.stem.then(|| Stemmer::new(self.language)),
-                    ))
-                    .filter(OptionalFilter(stop_words))
-                    .filter(OptionalFilter(
-                        self.ascii_folding.then_some(AsciiFoldingFilter),
-                    ))
-                    .build())
+                self.apply_standard_filters(OptionalFilter(delimiter).transform(base))
             }
             "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
             "icu/split" => self.apply_standard_filters(
@@ -1425,6 +1464,35 @@ impl InvertedIndexParams {
     }
 }
 
+/// Tokenize a text document with the given FTS tokenizer configuration.
+///
+/// This calls [`InvertedIndexParams::build`], the same code path used to create
+/// a full-text index, so the returned tokens are exactly what indexing `text`
+/// with `params` would store. A `lance_tokenizer="json"` config tokenizes a
+/// JSON document and emits `<path>,<type>,<value>` tokens instead. Malformed
+/// input, such as invalid JSON, is returned as an error.
+///
+/// # Examples
+///
+/// ```
+/// use lance_index::scalar::inverted::{tokenize, InvertedIndexParams};
+///
+/// let params = InvertedIndexParams::default();
+/// let tokens = tokenize(&params, "The running foxes").unwrap();
+/// assert_eq!(tokens, vec!["run".to_string(), "fox".to_string()]);
+/// ```
+pub fn tokenize(params: &InvertedIndexParams, text: &str) -> Result<Vec<String>> {
+    let mut tokenizer = params.build()?;
+    // Collect with `try_next` so deferred stream errors (e.g. JSON parse
+    // failures) are surfaced instead of being dropped.
+    let mut stream = tokenizer.token_stream_for_doc(text);
+    let mut tokens = Vec::new();
+    while let Some(token) = stream.try_next().map_err(Error::invalid_input)? {
+        tokens.push(token.text.clone());
+    }
+    Ok(tokens)
+}
+
 pub const LANCE_LANGUAGE_MODEL_HOME_ENV_KEY: &str = "LANCE_LANGUAGE_MODEL_HOME";
 
 pub const LANCE_LANGUAGE_MODEL_DEFAULT_DIRECTORY: &str = "lance/language_models";
@@ -1441,7 +1509,7 @@ mod tests {
     use crate::pbold;
     use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 
-    use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion};
+    use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion, tokenize};
     use lance_core::Error;
     use lance_tokenizer::{Language, TokenStream};
     use rstest::rstest;
@@ -2229,5 +2297,106 @@ mod tests {
                 "function particle {particle} was retained: {tokens:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_tokenize_default_pipeline() {
+        // Default: simple tokenizer with lower casing, English stemming and
+        // stop word removal.
+        let tokens = tokenize(&InvertedIndexParams::default(), "The running foxes").unwrap();
+        assert_eq!(tokens, vec!["run", "fox"]);
+    }
+
+    #[test]
+    fn test_tokenize_whitespace_tokenizer() {
+        let params = InvertedIndexParams::new("whitespace".to_string(), Language::English)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let tokens = tokenize(&params, "The Running,Foxes").unwrap();
+        assert_eq!(tokens, vec!["The", "Running,Foxes"]);
+    }
+
+    #[test]
+    fn test_tokenize_raw_tokenizer() {
+        let params = InvertedIndexParams::new("raw".to_string(), Language::English)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let tokens = tokenize(&params, "Hello, World").unwrap();
+        assert_eq!(tokens, vec!["Hello, World"]);
+    }
+
+    #[test]
+    fn test_tokenize_code_split_identifiers() {
+        let params = InvertedIndexParams::new("code".to_string(), Language::English)
+            .split_identifiers(true)
+            .preserve_original(false);
+        let tokens = tokenize(&params, "camelCase").unwrap();
+        assert_eq!(tokens, vec!["camel", "case"]);
+    }
+
+    #[test]
+    fn test_tokenize_ngram() {
+        let params = InvertedIndexParams::new("ngram".to_string(), Language::English);
+        let tokens = tokenize(&params, "a b").unwrap();
+        assert_eq!(tokens, vec!["a b"]);
+    }
+
+    #[test]
+    fn test_tokenize_custom_stop_words_replace_builtins() {
+        let params = InvertedIndexParams::default()
+            .custom_stop_words(Some(vec!["brown".to_string()]))
+            .stem(false);
+        let tokens = tokenize(&params, "The quick brown fox").unwrap();
+        // "the" survives because the custom list replaces the built-in list.
+        assert_eq!(tokens, vec!["the", "quick", "fox"]);
+    }
+
+    #[test]
+    fn test_tokenize_json_document() {
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let tokens = tokenize(&params, r#"{"a": "hello"}"#).unwrap();
+        assert_eq!(tokens, vec!["a,str,hello"]);
+    }
+
+    #[test]
+    fn test_tokenize_invalid_json_is_an_error() {
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let error = tokenize(&params, "{").unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("json"), "{error}");
+    }
+
+    #[test]
+    fn test_tokenize_json_without_terms_is_empty() {
+        // Distinguishes a valid document with no indexed terms from the
+        // malformed-input error above.
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let tokens = tokenize(&params, "{}").unwrap();
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_tokenize_unknown_base_tokenizer_is_an_error() {
+        let params = InvertedIndexParams::new("bogus".to_string(), Language::English);
+        let error = tokenize(&params, "hello").unwrap_err();
+        assert!(
+            error.to_string().contains("unknown base tokenizer"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_tokenize_matches_built_tokenizer_stream() {
+        // `tokenize` must return exactly the tokens the index build path emits.
+        let params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false);
+        let text = "the quick brown fox";
+        let mut tokenizer = params.build().unwrap();
+        let mut stream = tokenizer.token_stream_for_doc(text);
+        let expected: Vec<String> =
+            std::iter::from_fn(|| stream.next().map(|token| token.text.clone())).collect();
+        assert_eq!(tokenize(&params, text).unwrap(), expected);
     }
 }

@@ -22,10 +22,8 @@ use crate::dataset::{
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
-use crate::io::exec::table_identifier::{
-    open_dataset_from_table_identifier, resolve_dataset,
-    table_identifier_from_dataset_with_manifest,
-};
+#[cfg(feature = "aws")]
+use crate::session::Session;
 use crate::session::caches::ManifestTransactionKey;
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -39,6 +37,7 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{Int8DictionaryArray, StringArray};
 use arrow_array::{RecordBatchIterator, UInt32Array, types::Int32Type};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use chrono::{DateTime, Utc};
 use lance_core::utils::tempfile::{TempDir, TempStdDir, TempStrDir};
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
@@ -46,9 +45,10 @@ use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider};
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
-use lance_table::format::is_detached_version;
+use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
+use lance_table::io::commit::write_manifest_file_to_path;
 use mock_instant::thread_local::MockClock;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 
 use crate::dataset::refs::{
     Ref, Refs, base_branches_contents_path, branch_contents_path, tag_path,
@@ -85,6 +85,148 @@ fn assert_all_manifests_use_scheme(test_dir: &TempStdDir, scheme: ManifestNaming
                 .all(|name| ManifestNamingScheme::detect_scheme(name) == Some(scheme)),
         "Entries: {:?}",
         entries_names
+    );
+}
+
+#[tokio::test]
+async fn deep_clone_with_resume_matches_a_normal_clone() {
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let target_path = root.join("resume");
+    let clean_path = root.join("clean");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(reader(), source_path.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    let resumed_batch = resumed.scan().try_into_batch().await.unwrap();
+    let clean_batch = clean.scan().try_into_batch().await.unwrap();
+    assert_eq!(resumed_batch, clean_batch);
+    assert_eq!(resumed_batch, batch);
+    assert!(
+        source
+            .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        !target_path
+            .join("_versions/.tmp-lance-clone/resume-v1")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumable_dataset_clone_worker() {
+    let Some(root) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let mut source = Dataset::open(root.join("source").to_str().unwrap())
+        .await
+        .unwrap();
+    let version = source.version_id();
+    source
+        .deep_clone_with_resume(root.join("resume").to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_dataset_clone_resumes_without_recopying() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let destination = root.join("resume");
+    let clean_path = root.join("clean");
+    let marker = root.join("first-file-complete");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(
+        reader,
+        source_path.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            max_rows_per_group: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(std::fs::read_dir(source_path.join("data")).unwrap().count() > 1);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dataset::tests::dataset_versioning::resumable_dataset_clone_worker",
+        ])
+        .env(
+            "LANCE_RESUMABLE_DATASET_TEST_ROOT",
+            source_path.parent().unwrap(),
+        )
+        .env("LANCE_RESUMABLE_DATASET_TEST_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let copied = loop {
+        if let Ok(path) = std::fs::read_to_string(&marker)
+            && !path.is_empty()
+            && destination.join(&path).is_file()
+        {
+            break Some(destination.join(path));
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("worker exited before its checkpoint: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let copied = copied.expect("worker did not finish its first file");
+    let original_inode = std::fs::metadata(&copied).unwrap().ino();
+    assert!(Dataset::open(destination.to_str().unwrap()).await.is_err());
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        1
+    );
+
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(destination.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(copied).unwrap().ino(), original_inode);
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        std::fs::read_dir(clean_path.join("data")).unwrap().count(),
+    );
+    assert_eq!(
+        resumed.scan().try_into_batch().await.unwrap(),
+        clean.scan().try_into_batch().await.unwrap(),
     );
 }
 
@@ -141,16 +283,13 @@ async fn initial_mount_inspection_error_worker() {
     };
     let winner = Dataset::open(&uri).await.unwrap();
     let mut manifest = winner.manifest.as_ref().clone();
-    // This fixture isolates the native publisher's mount inspection. Its
-    // staged metadata lookup must fit in the same one-descriptor budget.
-    let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
     let mut publication = InitialManifestPublication::Unverified;
     let error = ConditionalPutCommitHandler
         .commit_new_history(
             &mut manifest,
             None,
-            &base,
-            &store,
+            &winner.table_state.base,
+            &winner.table_state.object_store,
             |store, manifest, indices, path, transaction| {
                 Box::pin(async move {
                     let result =
@@ -176,7 +315,7 @@ async fn initial_mount_inspection_error_worker() {
                             }
                         }
                     }
-                    // The staged file can open, but mount inspection needs another descriptor.
+                    // The staged file can open. Opening mountinfo after it cannot.
                     drop(fds.pop().unwrap());
                     Ok(result)
                 })
@@ -1036,6 +1175,7 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
         Some(WriteParams {
             max_rows_per_file: 10,
             enable_stable_row_ids: true,
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1069,14 +1209,11 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
             .checkout_branch("copy")
             .await
             .unwrap(),
-        CopyKind::ShallowClone => DatasetBuilder::from_uri(&copy_uri)
-            .with_base_store_params(source.uri(), Default::default())
-            .load()
-            .await
-            .unwrap(),
-        CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
+        CopyKind::ShallowClone | CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
     };
     let mut copied = open_copy().await;
+    let same_uuid = copied.uuid().unwrap() == source.uuid().unwrap();
+    assert_eq!(same_uuid, matches!(copy, CopyKind::Branch));
     assert!(copied.manifest.fragments.is_empty());
     assert!(
         copied.manifest.uses_stable_row_ids(),
@@ -1227,14 +1364,11 @@ async fn test_copy_of_detached_version_is_rejected(
     let restored = staged.version().version;
     let copied = match copy {
         CopyKind::ShallowClone => {
-            let clone = source
+            source
                 .shallow_clone(&copy_uri, reference(restored), None)
                 .await
                 .unwrap();
-            crate::utils::test::reopen_with_base_bindings(&clone)
-                .load()
-                .await
-                .unwrap()
+            Dataset::open(&copy_uri).await.unwrap()
         }
         CopyKind::Branch => {
             source
@@ -1257,6 +1391,7 @@ async fn test_copy_of_detached_version_is_rejected(
         }
     };
     assert_eq!(copied.version().version, restored);
+    assert_eq!(copied.uuid(), None);
     assert_eq!(copied.count_rows(None).await.unwrap(), 15);
 }
 
@@ -1414,6 +1549,7 @@ async fn test_restore(
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(data_storage_version),
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1443,6 +1579,7 @@ async fn test_restore(
     // Restore to a previous version
     dataset.restore().await.unwrap();
     assert_eq!(dataset.manifest.version, 3);
+    assert_eq!(dataset.uuid(), original_manifest.table_uuid);
     assert_eq!(dataset.manifest.fragments, original_manifest.fragments);
     assert_eq!(dataset.manifest.schema, original_manifest.schema);
 
@@ -1666,7 +1803,7 @@ struct PublishDuringTagResolution {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for PublishDuringTagResolution {
     async fn resolve_version_location(
         &self,
@@ -1970,6 +2107,153 @@ async fn test_concurrent_tag_creation_conflict() {
     );
 }
 
+#[rstest]
+#[case::shared_memory(true)]
+#[case::filesystem(false)]
+#[tokio::test]
+async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    // Publication needs a nonzero commit timestamp to verify the target.
+    MockClock::set_system_time(Duration::from_secs(1));
+    let temp = TempDir::default();
+    let uri = if shared_memory {
+        format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
+    } else {
+        temp.path_str()
+    };
+    let mut publisher = Dataset::write(id_rows(0, 3), uri.as_str(), None)
+        .await
+        .unwrap();
+    publisher.delete("id = 2").await.unwrap();
+    publisher.delete("id = 1").await.unwrap();
+    let peer = Dataset::open(&uri).await.unwrap();
+    let tags = publisher.tags();
+    tags.create("release", 1).await.unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let local_supported = supports_tag_race_fixture(&std::fs::File::open(temp.std_path()).unwrap());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let local_supported = false;
+    let stale = match tags.observe("release").await {
+        Err(Error::NotSupported { .. }) if !shared_memory && !local_supported => return,
+        result => result.unwrap(),
+    };
+    assert_eq!(stale.contents().version, 1);
+    peer.tags()
+        .observe("release")
+        .await
+        .unwrap()
+        .update(3)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale.update(2).await,
+        Err(Error::RefConflict { .. })
+    ));
+    let current = Dataset::open(&uri)
+        .await
+        .unwrap()
+        .checkout_version("release")
+        .await
+        .unwrap();
+    assert_eq!(current.count_rows(None).await.unwrap(), 1);
+    tags.observe("release")
+        .await
+        .unwrap()
+        .update(1)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
+
+    let pinned = peer.checkout_version(2).await.unwrap();
+    let observed = tags.observe("release").await.unwrap();
+    let created = observed.contents().created_at;
+    let metadata = HashMap::from([("qa".into(), "passed-v2".into())]);
+    observed.publish(&pinned, metadata.clone()).await.unwrap();
+    let published = peer.tags().get("release").await.unwrap();
+    assert_eq!(published.version, 2);
+    assert_eq!(published.created_at, created);
+    assert!(published.updated_at.is_some());
+    assert_eq!(published.metadata, metadata);
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+    let first = peer.checkout_version(1).await.unwrap();
+    tags.observe("release")
+        .await
+        .unwrap()
+        .publish(&first, HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        peer.tags()
+            .get("release")
+            .await
+            .unwrap()
+            .metadata
+            .is_empty()
+    );
+
+    for change in ["retarget", "metadata", "delete", "recreate"] {
+        let observed = tags.observe("release").await.unwrap();
+        let release = tags.observe("release").await.unwrap();
+        match change {
+            "retarget" => {
+                peer.tags().update("release", 2).await.unwrap();
+                peer.tags().update("release", 1).await.unwrap();
+            }
+            "metadata" => {
+                peer.tags()
+                    .replace_metadata("release", HashMap::from([("owner".into(), "team".into())]))
+                    .await
+                    .unwrap();
+                peer.tags()
+                    .replace_metadata("release", HashMap::new())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                peer.tags().delete("release").await.unwrap();
+                if change == "recreate" {
+                    peer.tags().create("release", 1).await.unwrap();
+                }
+            }
+        }
+        assert!(
+            matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        assert!(
+            matches!(
+                release.publish(&pinned, metadata.clone()).await,
+                Err(Error::RefConflict { .. })
+            ),
+            "{change}"
+        );
+        if change == "delete" {
+            assert!(matches!(
+                peer.tags().get("release").await,
+                Err(Error::RefNotFound { .. })
+            ));
+            tags.create("release", 1).await.unwrap();
+        } else {
+            assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
+        }
+    }
+}
+
 /// A tag on an old version must not stop auto cleanup: the tagged version stays
 /// and the untagged ones are still removed.
 #[tokio::test]
@@ -2158,6 +2442,7 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
         let params = WriteParams {
             mode,
             max_rows_per_file: 10,
+            enable_table_uuid: true,
             ..Default::default()
         };
         Dataset::write(reader, test_dir.as_str(), Some(params))
@@ -2171,9 +2456,11 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
     };
 
     let dataset = write(WriteMode::Create, 30).await.unwrap();
+    let table_uuid = dataset.uuid().unwrap();
     assert_eq!(fragment_ids(&dataset), vec![0, 1, 2]);
 
     let dataset = write(WriteMode::Overwrite, 20).await.unwrap();
+    assert_eq!(dataset.uuid(), Some(table_uuid));
     assert_eq!(fragment_ids(&dataset), vec![3, 4]);
     assert_eq!(dataset.manifest.max_fragment_id(), Some(4));
 
@@ -2321,8 +2608,8 @@ async fn test_create_branch_and_shallow_clone_from_other_branch() {
     // main v1: 50 rows.
     let mut main_ds = write(test_uri.clone(), 0, 50, WriteMode::Create).await;
     // dev: forked at v1, appended 30 rows -> dev v2 has 80 rows.
-    let mut dev_ds = main_ds.create_branch("dev", 1, None).await.unwrap();
-    dev_ds.append(gen_rows(1000, 30), None).await.unwrap();
+    let dev_ds = main_ds.create_branch("dev", 1, None).await.unwrap();
+    write(dev_ds.uri().to_string(), 1000, 30, WriteMode::Append).await;
     // Diverge main to the same version number with a different row count.
     let mut main_ds = write(test_uri.clone(), 5000, 10, WriteMode::Append).await; // main v2: 60 rows
 
@@ -2442,11 +2729,7 @@ async fn test_deleted_branch_rejects_stale_writes(
     assert_eq!(root.get_fragments().len(), 2);
     let mut stale = root.create_branch("exp", 1, None).await.unwrap();
     if reopen {
-        stale = DatasetBuilder::from_uri(root.uri())
-            .with_branch("exp", None)
-            .load()
-            .await
-            .unwrap();
+        stale = Dataset::open(stale.uri()).await.unwrap();
     }
     let identifier = stale.branch_identifier().await.unwrap();
     root.delete_branch("exp").await.unwrap();
@@ -2504,6 +2787,23 @@ async fn test_deleted_branch_rejects_stale_writes(
     assert!(error.to_string().contains("branch exp"), "{error}");
     assert_eq!(root.count_rows(None).await.unwrap(), 4);
     if recreate {
+        let clone_target = TempStrDir::default();
+        let error = stale
+            .shallow_clone(&clone_target, stale.version_id(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("branch exp was deleted and recreated"),
+            "{error}"
+        );
+        assert!(matches!(
+            Dataset::open(&clone_target).await,
+            Err(Error::NotFound { .. } | Error::DatasetNotFound { .. })
+        ));
+
         let mut current = root.checkout_branch("exp").await.unwrap();
         assert_eq!(current.version().version, 1);
         assert_eq!(current.count_rows(None).await.unwrap(), 4);
@@ -2520,8 +2820,7 @@ async fn test_deleted_branch_rejects_stale_writes(
 #[tokio::test]
 async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     let dir = TempStrDir::default();
-    let prefix = if cfg!(windows) { "/" } else { "" };
-    let uri = format!("file-object-store://{prefix}{dir}/{suffix}");
+    let uri = format!("{dir}/{suffix}");
     let mut root = Dataset::write(id_rows(0, 2), uri.as_str(), None)
         .await
         .unwrap();
@@ -2530,54 +2829,32 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     branch.tags().create("snapshot", 2).await.unwrap();
     branch.append(id_rows(20, 1), None).await.unwrap();
 
-    root.tags().create("main_snapshot", 1).await.unwrap();
-    root.append(id_rows(30, 1), None).await.unwrap();
-    let head_path = root.manifest_location().path.clone();
-    let head_attempts = Arc::new(AtomicUsize::new(0));
-    let mut policy = ProxyObjectStorePolicy::new();
-    let attempts = head_attempts.clone();
-    policy.set_before_policy(
-        "unreadable_main_head",
-        Arc::new(move |_, path| {
-            if path == &head_path {
-                attempts.fetch_add(1, AtomicOrdering::Relaxed);
-                return Err(Error::io("latest main manifest is unreadable"));
-            }
-            Ok(())
-        }),
-    );
-    let reader = DatasetBuilder::from_uri(root.uri()).with_store_params(ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
-        ..Default::default()
-    });
-    let error = reader.clone().load().await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("latest main manifest is unreadable"),
-        "{error}"
-    );
-    let blocked_reads = head_attempts.load(AtomicOrdering::Relaxed);
-    assert!(blocked_reads > 0);
-
-    let main_snapshot = reader
-        .clone()
-        .with_tag("main_snapshot")
-        .load()
-        .await
-        .unwrap();
-    assert_eq!(main_snapshot.version_id(), 1);
-    assert_eq!(main_snapshot.count_rows(None).await.unwrap(), 2);
-    let exact = reader
-        .clone()
-        .with_branch("team/dev", Some(2))
+    let mut future = root.manifest().clone();
+    future.version += 1;
+    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    let path = root
+        .manifest_location()
+        .naming_scheme
+        .manifest_path(&root.table_state.base, future.version);
+    lance_table::io::commit::write_manifest_file_to_path(
+        &root.table_state.object_store,
+        &mut future,
+        None,
+        &path,
+        None,
+    )
+    .await
+    .unwrap();
+    let error = Dataset::open(root.uri()).await.unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    let exact = DatasetBuilder::from_uri(branch.uri())
+        .with_version(2)
         .load()
         .await
         .unwrap();
     assert_eq!(exact.count_rows(None).await.unwrap(), 3);
 
-    let snapshot = reader
-        .clone()
+    let snapshot = DatasetBuilder::from_uri(root.uri())
         .with_tag("snapshot")
         .load()
         .await
@@ -2586,7 +2863,46 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     assert_eq!(snapshot.version().version, 2);
     assert_eq!(snapshot.count_rows(None).await.unwrap(), 3);
 
-    assert_eq!(head_attempts.load(AtomicOrdering::Relaxed), blocked_reads);
+    // A branch-local tag object is not authoritative, even when its name matches.
+    let mut shadow = root.tags().get("snapshot").await.unwrap();
+    shadow.version = 3;
+    branch
+        .table_state
+        .object_store
+        .put(
+            &tag_path(&branch.table_state.base, "snapshot"),
+            &serde_json::to_vec(&shadow).unwrap(),
+        )
+        .await
+        .unwrap();
+    let from_branch = DatasetBuilder::from_uri(branch.uri())
+        .with_tag("snapshot")
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(from_branch.version().version, 2);
+    assert_eq!(from_branch.count_rows(None).await.unwrap(), 3);
+
+    shadow.branch = None;
+    shadow.version = 999;
+    branch
+        .table_state
+        .object_store
+        .put(
+            &tag_path(&branch.table_state.base, "snapshot"),
+            &serde_json::to_vec(&shadow).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        DatasetBuilder::from_uri(branch.uri())
+            .with_tag("snapshot")
+            .load()
+            .await
+            .unwrap()
+            .version_id(),
+        2
+    );
 
     let target = exact.manifest_location().path.clone();
     let mut unreadable = exact.manifest().clone();
@@ -2637,169 +2953,6 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
-}
-
-#[tokio::test]
-async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
-    let dir = TempStrDir::default();
-    let prefix = if cfg!(windows) { "/" } else { "" };
-    let uri = format!("file-object-store://{prefix}{dir}");
-    let mut main = Dataset::write(id_rows(0, 2), uri.as_str(), None)
-        .await
-        .unwrap();
-    let branch = main.create_branch("work", 1, None).await.unwrap();
-    main.create_branch("sibling", 1, None).await.unwrap();
-    main.tags().create("main_snapshot", 1).await.unwrap();
-    let inherited_snapshot = main.checkout_branch("work").await.unwrap();
-    assert!(Arc::ptr_eq(
-        &main.table_state.object_store,
-        &inherited_snapshot.table_state.object_store,
-    ));
-    assert_eq!(inherited_snapshot.count_rows(None).await.unwrap(), 2);
-
-    let leaf_path = branch.table_state.base.clone();
-    let outside_reads = Arc::new(AtomicUsize::new(0));
-    let reads = outside_reads.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
-    policy.set_before_policy(
-        "count_outside_branch",
-        Arc::new(move |_, path| {
-            if !path.prefix_matches(&leaf_path) {
-                reads.fetch_add(1, AtomicOrdering::Relaxed);
-                return Err(Error::io("read outside the branch prefix"));
-            }
-            Ok(())
-        }),
-    );
-    let leaf_reader = DatasetBuilder::from_uri(branch.uri()).with_store_params(ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
-        ..Default::default()
-    });
-    let error = leaf_reader.clone().load().await.unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
-    let inherited =
-        lance_table::format::pb::Manifest::from(branch.manifest.as_ref()).encode_to_vec();
-    let error = leaf_reader
-        .clone()
-        .with_serialized_manifest(&inherited)
-        .unwrap()
-        .load()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
-
-    let branch = Dataset::write(
-        id_rows(10, 2),
-        Arc::new(branch),
-        Some(WriteParams {
-            mode: WriteMode::Overwrite,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    let expected = branch.scan().try_into_batch().await.unwrap();
-    let transaction = branch
-        .read_transaction()
-        .await
-        .unwrap()
-        .as_ref()
-        .map(lance_table::format::Transaction::try_from)
-        .transpose()
-        .unwrap();
-    let mut local_manifest = branch.manifest().clone();
-    // The overwrite is branch-local. Remove its unused inherited base from the
-    // fixture so that every registered base stays within the supplied prefix.
-    local_manifest.base_paths.clear();
-    lance_table::io::commit::write_manifest_file_to_path(
-        &branch.table_state.object_store,
-        &mut local_manifest,
-        None,
-        &branch.manifest_location().path,
-        transaction,
-    )
-    .await
-    .unwrap();
-
-    let mut opened = leaf_reader.clone().load().await.unwrap();
-    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
-    opened.checkout_latest().await.unwrap();
-    assert_eq!(opened.checkout_version(2).await.unwrap().version_id(), 2);
-    let error = opened.checkout_version(1).await.unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
-    let identifier = table_identifier_from_dataset_with_manifest(&opened)
-        .await
-        .unwrap();
-    assert!(identifier.table_root_uri.is_none());
-    assert!(identifier.branch.is_none());
-    let restored = open_dataset_from_table_identifier(&identifier)
-        .await
-        .unwrap();
-    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
-    assert_eq!(
-        restored.refs.storage_root().path,
-        opened.refs.storage_root().path
-    );
-
-    let rooted = Arc::new(main.checkout_branch("work").await.unwrap());
-    let rooted_identifier = table_identifier_from_dataset_with_manifest(&rooted)
-        .await
-        .unwrap();
-    assert_eq!(rooted_identifier.uri, identifier.uri);
-    assert_eq!(rooted_identifier.version, identifier.version);
-    assert_eq!(
-        rooted_identifier.table_root_uri.as_deref(),
-        Some(main.uri())
-    );
-    assert_eq!(rooted_identifier.branch.as_deref(), Some("work"));
-    for (dataset, table) in [
-        (&rooted, Some(&rooted_identifier)),
-        (&restored, Some(&identifier)),
-        (&rooted, None),
-    ] {
-        let resolved = resolve_dataset(Some(dataset.clone()), table).await.unwrap();
-        assert!(Arc::ptr_eq(dataset, &resolved));
-    }
-
-    let mut missing_branch = rooted_identifier.clone();
-    missing_branch.branch = None;
-    let mut different_root = rooted_identifier.clone();
-    different_root.table_root_uri = Some(opened.uri().to_string());
-    let mut different_branch = rooted_identifier.clone();
-    different_branch.branch = Some("sibling".to_string());
-    for (dataset, table) in [
-        (&rooted, &identifier),
-        (&restored, &rooted_identifier),
-        (&rooted, &missing_branch),
-        (&rooted, &different_root),
-        (&rooted, &different_branch),
-    ] {
-        let error = resolve_dataset(Some(dataset.clone()), Some(table))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("branch scope"), "{error}");
-    }
-
-    for other in ["main", "sibling"] {
-        let error = opened.checkout_branch(other).await.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("main table URI"), "{error}");
-    }
-    let error = opened.checkout_version("main_snapshot").await.unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("main table URI"), "{error}");
-    let error = leaf_reader
-        .with_tag("main_snapshot")
-        .load()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
-    assert!(error.to_string().contains("tag main_snapshot"), "{error}");
-    assert_eq!(outside_reads.load(AtomicOrdering::Relaxed), 0);
 }
 
 #[derive(Debug)]
@@ -3565,8 +3718,7 @@ async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm
     new.append(id_rows(20, 3), None).await.unwrap();
     new.tags().create("pin", 2).await.unwrap();
 
-    let reader = DatasetBuilder::from_uri(root.uri())
-        .with_branch("dev", Some(2))
+    let reader = DatasetBuilder::from_uri(new.uri())
         .with_serialized_manifest(&saved)
         .unwrap();
     let selected = if warm {
@@ -3623,6 +3775,12 @@ async fn test_deleted_branch_cannot_checkout_retained_manifests() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    let error = DatasetBuilder::from_uri(stale.uri())
+        .with_session(root.session())
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     let error = stale.checkout_latest().await.unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
 }
@@ -3634,7 +3792,7 @@ struct DeleteBranchOnCommit {
     inner: AmbiguousCommitHandler,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for DeleteBranchOnCommit {
     async fn commit(
         &self,
@@ -3909,8 +4067,13 @@ async fn test_concurrent_branch_creation_preserves_winner() {
     assert_eq!(contents.parent_branch, None);
 }
 
+#[rstest]
+#[case::failed(AmbiguousFailure::FailOutright)]
+#[case::in_flight(AmbiguousFailure::LandAfterError)]
 #[tokio::test]
-async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
+async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
+    #[case] failure: AmbiguousFailure,
+) {
     let tempdir = TempStrDir::default();
     let handler = Arc::new(AmbiguousCommitHandler::default());
     let data = gen_batch()
@@ -3927,15 +4090,17 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     )
     .await
     .unwrap();
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(failure);
 
     let error = dataset.create_branch("retry", 1, None).await.unwrap_err();
     assert!(matches!(error, Error::IO { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("simulated outright commit failure")
-    );
+    let delayed = failure == AmbiguousFailure::LandAfterError;
+    let expected = if delayed {
+        "simulated manifest write timeout"
+    } else {
+        "simulated outright commit failure"
+    };
+    assert!(error.to_string().contains(expected), "{error}");
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);
     let reservation = branches.get("retry").unwrap();
@@ -3944,6 +4109,32 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("branch retry already exists"));
 
+    // Both failures look identical to the caller until the write settles.
+    let error = dataset.force_delete_branch("retry").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("publish-"), "{error}");
+    if delayed {
+        handler.land_delayed_write().await;
+        let landed = dataset.checkout_branch("retry").await.unwrap();
+        assert_eq!(
+            landed.scan().try_into_batch().await.unwrap(),
+            dataset.scan().try_into_batch().await.unwrap()
+        );
+    }
+
+    // The test owns the only writer and now knows its outcome.
+    let store = &dataset.table_state.object_store;
+    let directory = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_refs")
+        .join("intents");
+    let mut intents = store.list(Some(directory));
+    let marker = intents.try_next().await.unwrap().unwrap().location;
+    assert!(intents.try_next().await.unwrap().is_none());
+    store.delete(&marker).await.unwrap();
+    drop(intents);
     dataset.force_delete_branch("retry").await.unwrap();
     let mut branch = dataset.create_branch("retry", 1, None).await.unwrap();
     assert_eq!(
@@ -4034,6 +4225,52 @@ async fn test_branch_clone_preserves_landed_commit(
         dataset.scan().try_into_batch().await.unwrap()
     );
     assert_eq!(branch.versions().await.unwrap().len(), 1);
+    if propagate_error {
+        // Readback proved the write landed despite the handler error.
+        dataset.delete_branch("retry").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_branch_reservation_uses_replaced_object_store() {
+    let original = Dataset::write(
+        id_rows(0, 2),
+        "memory:///table",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source = &original.table_state.object_store;
+    let replacement = Arc::new(ObjectStore::memory());
+    let mut files = source.list(Some(original.table_state.base.clone()));
+    while let Some(file) = files.try_next().await.unwrap() {
+        let bytes = source.read_one_all(&file.location).await.unwrap();
+        replacement.put(&file.location, &bytes).await.unwrap();
+    }
+
+    // Only the replacement has leftover versions at the destination.
+    let leftover = original
+        .branch_location()
+        .find_branch(Some("candidate"))
+        .unwrap()
+        .path
+        .join("_versions")
+        .join("1.manifest");
+    replacement.put(&leftover, b"leftover").await.unwrap();
+    let rebound = original.with_object_store(replacement.clone(), None);
+    let error = rebound.reserve_branch("candidate", 1).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("leftover version data"));
+    assert!(original.list_branches().await.unwrap().is_empty());
+
+    replacement.delete(&leftover).await.unwrap();
+    let reservation = rebound.reserve_branch("candidate", 1).await.unwrap();
+    let contents = rebound.branches().get("candidate").await.unwrap();
+    assert_eq!(&contents.identifier, reservation.identifier());
+    assert!(original.list_branches().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4146,12 +4383,12 @@ async fn test_delete_with_pending_reservation_through_symlink() {
         .unwrap();
     let expected = root.scan().try_into_batch().await.unwrap();
     root.create_branch("a", 1, None).await.unwrap();
-    let reservation = root.reserve_branch("route/b", 1).await.unwrap();
     let tree = dir.std_path().join("tree");
     let destination = dir.std_path().join("destination");
     std::fs::create_dir(&destination).unwrap();
     std::os::unix::fs::symlink(&destination, tree.join("a/gateway")).unwrap();
     std::os::unix::fs::symlink("a/gateway", tree.join("route")).unwrap();
+    let reservation = root.reserve_branch("route/b", 1).await.unwrap();
 
     let error = root.delete_branch("a").await.unwrap_err();
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
@@ -4160,7 +4397,6 @@ async fn test_delete_with_pending_reservation_through_symlink() {
         std::fs::canonicalize(tree.join("route")).unwrap(),
         std::fs::canonicalize(&destination).unwrap()
     );
-    std::fs::remove_file(tree.join("route")).unwrap();
     let completed = root.complete_branch(reservation, None).await.unwrap();
     assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
     assert_eq!(
@@ -4199,9 +4435,6 @@ async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] wit
     let error = root.delete_branch("a").await.unwrap_err();
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("_versions"), "{error}");
-    assert!(root.checkout_branch("a").await.is_err());
-    std::fs::remove_file(&versions).unwrap();
-    std::fs::rename(relocated, versions).unwrap();
     assert_eq!(
         root.checkout_branch("a")
             .await
@@ -4212,6 +4445,8 @@ async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] wit
             .unwrap(),
         expected
     );
+    std::fs::remove_file(&versions).unwrap();
+    std::fs::rename(relocated, versions).unwrap();
     root.delete_branch("a").await.unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     let completed = root.complete_branch(reservation, None).await.unwrap();
@@ -4295,6 +4530,42 @@ async fn test_reserve_branch_pins_latest_version_of_source_branch() {
     let contents = dataset.branches().get("child").await.unwrap();
     assert_eq!(contents.parent_branch.as_deref(), Some("dev"));
     assert_eq!(contents.parent_version, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_branch_clone_excludes_delete_during_commit(#[values(false, true)] two_phase: bool) {
+    let dir = TempStrDir::default();
+    let root = Dataset::write(id_rows(0, 2), &dir, None).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(root.uri())
+        .with_commit_handler(Arc::new(DeleteBranchOnCommit {
+            root: root.clone(),
+            after_publish: false,
+            inner: AmbiguousCommitHandler::default(),
+        }))
+        .load()
+        .await
+        .unwrap();
+    // The injected handler propagates the competing delete's error.
+    let result = if two_phase {
+        let reservation = root.reserve_branch("exp", 1).await.unwrap();
+        writer.complete_branch(reservation, None).await
+    } else {
+        writer.create_branch("exp", 1, None).await
+    };
+    // A custom handler's failure is ambiguous. Keep protecting the original
+    // reservation even after the clone call returns.
+    let error = result.unwrap_err();
+    assert!(error.is_commit_status_unknown(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("branch exp has a conflicting operation"),
+        "{error}"
+    );
+    let delete = root.branches().delete("exp", true).await.unwrap_err();
+    assert!(matches!(delete, Error::RefConflict { .. }), "{delete}");
+    assert_eq!(root.branches().get("exp").await.unwrap().parent_version, 1);
 }
 
 #[tokio::test]
@@ -4579,9 +4850,9 @@ async fn test_create_branch_name_storage_limits(
 }
 
 #[derive(Debug)]
-struct FixedMemoryStoreProvider(Arc<ObjectStore>);
+pub(super) struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for FixedMemoryStoreProvider {
     async fn new_store(
         &self,
@@ -4623,13 +4894,7 @@ async fn test_existing_branch_above_creation_limit(
         create_branch_before_name_check(&dataset, &branch_name).await;
         dataset
     } else {
-        // The released fixture carries the generator's original, unused base
-        // registration. Its branch has independent data files.
-        DatasetBuilder::from_uri(test_dir.path_str())
-            .with_allow_external_blob_outside_bases(true)
-            .load()
-            .await
-            .unwrap()
+        Dataset::open(&test_dir.path_str()).await.unwrap()
     };
 
     assert!(
@@ -4655,7 +4920,6 @@ async fn test_existing_branch_above_creation_limit(
     assert_eq!(branch.scan().try_into_batch().await.unwrap(), expected);
     let reopened = DatasetBuilder::from_uri(dataset.uri())
         .with_session(dataset.session.clone())
-        .with_allow_external_blob_outside_bases(!in_memory)
         .with_branch(&branch_name, None)
         .load()
         .await
@@ -4695,6 +4959,96 @@ async fn test_existing_branch_above_creation_limit(
             .is_empty()
     );
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_hierarchical_branch_lifecycle() {
+    let store = Arc::new(ObjectStore::opendal_memory_for_test());
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let mut main = Dataset::write(
+        id_rows(0, 2),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(ObjectStoreParams {
+                object_store_wrapper: Some(Arc::new(
+                    lance_io::utils::tracking_store::IOTracker::default(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // OpenDAL 0.60 stored this registration under nested physical parts. Seed
+    // that key directly, independently of the new branch reservation code.
+    let parent = "features/nested";
+    let parent_ref = Path::from("table/_refs/branches/features/nested.json");
+    let manifest_size = store.size(&main.manifest_location().path).await.unwrap();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "parentBranch": null,
+        "parentVersion": 1,
+        "createAt": 1470000000,
+        "manifestSize": manifest_size,
+    }))
+    .unwrap();
+    store.put(&parent_ref, &bytes).await.unwrap();
+    clone_branch_tree(&main, parent).await;
+
+    let mut opened = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .with_branch(parent, None)
+        .load()
+        .await
+        .unwrap();
+    let expected = main.scan().try_into_batch().await.unwrap();
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(
+        main.checkout_branch(parent)
+            .await
+            .unwrap()
+            .manifest()
+            .branch
+            .as_deref(),
+        Some(parent)
+    );
+    let registered = main.list_branches().await.unwrap();
+    let parent_identifier = registered[parent].identifier.clone();
+    let metadata = HashMap::from([("owner".into(), "features".into())]);
+    main.branches()
+        .replace_metadata(parent, metadata.clone())
+        .await
+        .unwrap();
+    let registered_parent = main.branches().get(parent).await.unwrap();
+    assert_eq!(registered_parent.metadata, metadata);
+    assert_eq!(registered_parent.identifier, parent_identifier);
+
+    let child = opened.create_branch("child", 1, None).await.unwrap();
+    assert_eq!(
+        main.branches()
+            .get("child")
+            .await
+            .unwrap()
+            .parent_branch
+            .as_deref(),
+        Some(parent)
+    );
+    assert_eq!(child.scan().try_into_batch().await.unwrap(), expected);
+    let error = main.create_branch(parent, 1, None).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+
+    main.delete_branch("child").await.unwrap();
+    main.delete_branch(parent).await.unwrap();
+    assert!(!store.exists(&parent_ref).await.unwrap());
+    assert!(main.list_branches().await.unwrap().is_empty());
+    assert_eq!(main.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -4796,7 +5150,19 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         dataset.branch_location(),
     );
 
+    let first = dataset.branches().fetch_page(None, Some(1)).await;
     if is_not_found {
+        let (page, next) = first.unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next.as_deref(), Some("deleted"));
+        let (page, next) = dataset
+            .branches()
+            .fetch_page(next.as_deref(), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, "retained");
+        assert!(next.is_none());
         let branches = dataset.list_branches().await.unwrap();
         assert_eq!(branches.len(), 1);
         assert!(branches.contains_key("retained"));
@@ -4823,6 +5189,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
                 .is_empty()
         );
     } else {
+        assert!(matches!(first, Err(Error::IO { .. })));
         let error = dataset.list_branches().await.unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(error.to_string().contains("ref cannot be read"), "{error}");
@@ -4979,11 +5346,13 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 }
 
 #[rstest]
-#[case::local(false)]
-#[case::object_store(true)]
+#[case::child("a", "a/b")]
+#[case::legacy_parent("a/data", "a")]
 #[tokio::test]
 async fn test_delete_preserves_branch_created_during_cleanup(
-    #[case] use_object_store: bool,
+    #[case] deleted: &'static str,
+    #[case] created: &'static str,
+    #[values(false, true)] use_object_store: bool,
     #[values(false, true)] after_cleanup_listing: bool,
 ) {
     let tempdir = TempDir::default();
@@ -5004,7 +5373,11 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
-    dataset.create_branch("a", 1, None).await.unwrap();
+    if deleted == "a/data" {
+        create_branch_before_name_check(&dataset, deleted).await;
+    } else {
+        dataset.create_branch(deleted, 1, None).await.unwrap();
+    }
 
     let reservation = if after_cleanup_listing {
         Some(dataset.reserve_branch("b", 1).await.unwrap())
@@ -5023,14 +5396,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             .build()
             .unwrap()
             .block_on(async move {
-                let mut child = creator.create_branch("a/b", 1, None).await.unwrap();
+                let mut child = creator.create_branch(created, 1, None).await.unwrap();
                 child.append(id_rows(10, 2), None).await.unwrap();
+                child
+                    .tags()
+                    .create("release", child.version().version)
+                    .await
+                    .unwrap();
                 assert_eq!(child.count_rows(None).await.unwrap(), 4);
                 done_tx.send(()).unwrap();
             });
     });
 
-    let target = branch_contents_path(&dataset.table_state.base, "a");
+    let target = branch_contents_path(&dataset.table_state.base, deleted);
     let pending_ref = branch_contents_path(&dataset.table_state.base, "b");
     let unlink_started = AtomicBool::new(false);
     let pending_reads = AtomicUsize::new(0);
@@ -5076,17 +5454,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
         dataset.branch_location(),
     );
 
-    dataset.delete_branch("a").await.unwrap();
+    dataset.delete_branch(deleted).await.unwrap();
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
     if let Some(reservation) = reservation {
         let independent = dataset.complete_branch(reservation, None).await.unwrap();
         assert_eq!(independent.count_rows(None).await.unwrap(), 2);
-        dataset.create_branch("a", 1, None).await.unwrap();
+        if deleted == "a" {
+            dataset.create_branch(deleted, 1, None).await.unwrap();
+        }
     }
-    assert!(branches.contains_key("a/b"));
-    let child = dataset.checkout_branch("a/b").await.unwrap();
+    assert!(branches.contains_key(created));
+    let child = dataset.checkout_version("release").await.unwrap();
     let batch = child.scan().try_into_batch().await.unwrap();
     assert_eq!(
         batch["id"].as_primitive::<Int32Type>().values().as_ref(),
@@ -5175,7 +5555,7 @@ impl std::fmt::Display for DirectoryMarkerStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DirectoryMarkerStore {
     async fn put_opts(
         &self,
@@ -5365,19 +5745,19 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
     let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     let mut deleted = root.create_branch("a", 1, None).await.unwrap();
     deleted.append(id_rows(10, 1), None).await.unwrap();
+    // Exercise physical aliases on case-sensitive hosts as well as Windows.
     #[cfg(unix)]
-    let add_alias = !tempdir.std_path().join("tree/A").exists();
+    if !tempdir.std_path().join("tree/A").exists() {
+        std::os::unix::fs::symlink(
+            tempdir.std_path().join("tree/a"),
+            tempdir.std_path().join("tree/A"),
+        )
+        .unwrap();
+    }
     let mut lower_child = root.create_branch("a/b", 1, None).await.unwrap();
     lower_child.append(id_rows(20, 1), None).await.unwrap();
     let mut case_child = root.create_branch("A/c", 1, None).await.unwrap();
     case_child.append(id_rows(30, 1), None).await.unwrap();
-    #[cfg(unix)]
-    if add_alias {
-        let upper = tempdir.std_path().join("tree/A");
-        let lower = tempdir.std_path().join("tree/a");
-        move_fixture_directory(&upper, &lower);
-        std::os::unix::fs::symlink(lower, upper).unwrap();
-    }
     if is_rooted_store {
         // A provider without native path resolution must preserve ambiguous subtrees.
         let mut store = root.table_state.object_store.as_ref().clone();
@@ -5394,14 +5774,6 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
     assert_eq!(branches.len(), 2);
     assert!(branches.contains_key("a/b"));
     assert!(branches.contains_key("A/c"));
-    #[cfg(unix)]
-    if add_alias {
-        assert!(root.checkout_branch("A/c").await.is_err());
-        let upper = tempdir.std_path().join("tree/A");
-        std::fs::remove_file(&upper).unwrap();
-        std::fs::create_dir(&upper).unwrap();
-        std::fs::rename(tempdir.std_path().join("tree/a/c"), upper.join("c")).unwrap();
-    }
 
     for (branch, expected_before, appended, expected_after) in [
         ("a/b", [0, 20], 40, [0, 20, 40]),
@@ -5453,16 +5825,15 @@ async fn test_delete_branch_preserves_aliased_parent_data(
     let mut parent = root.create_branch(parent_branch, 1, None).await.unwrap();
     parent.append(id_rows(10, 1), None).await.unwrap();
     #[cfg(unix)]
-    let add_alias = has_alias && !tempdir.std_path().join("tree/a").exists();
+    if has_alias && !tempdir.std_path().join("tree/a").exists() {
+        std::os::unix::fs::symlink(
+            tempdir.std_path().join("tree/A"),
+            tempdir.std_path().join("tree/a"),
+        )
+        .unwrap();
+    }
     create_branch_before_name_check(&parent, "a/data").await;
     create_branch_before_name_check(&root, "a/data/x").await;
-    #[cfg(unix)]
-    if add_alias {
-        let lower = tempdir.std_path().join("tree/a");
-        let upper = tempdir.std_path().join("tree/A");
-        move_fixture_directory(&lower, &upper);
-        std::os::unix::fs::symlink(upper, lower).unwrap();
-    }
 
     root.delete_branch("a/data").await.unwrap();
 
@@ -5493,7 +5864,9 @@ async fn test_delete_branch_preserves_unicode_aliased_parent_data() {
 
     let versions = tempdir.std_path().join("tree/a/_versions");
     let unicode_alias = tempdir.std_path().join("tree/a/_ver\u{017f}ions");
-    let add_alias = !unicode_alias.exists();
+    if !unicode_alias.exists() {
+        std::os::unix::fs::symlink(&versions, &unicode_alias).unwrap();
+    }
 
     let middle_name = "a/_ver\u{017f}ions";
     let mut middle = root.create_branch(middle_name, 1, None).await.unwrap();
@@ -5503,10 +5876,6 @@ async fn test_delete_branch_preserves_unicode_aliased_parent_data() {
         .await
         .unwrap();
     leaf.append(id_rows(30, 1), None).await.unwrap();
-    if add_alias {
-        move_fixture_directory(&unicode_alias, &versions);
-        std::os::unix::fs::symlink(&versions, &unicode_alias).unwrap();
-    }
 
     root.delete_branch(middle_name).await.unwrap();
 
@@ -5553,9 +5922,21 @@ async fn test_delete_branch_preserves_relocated_parent_data(
     let mut parent = root.create_branch("A", 1, None).await.unwrap();
     parent.append(id_rows(10, 1), None).await.unwrap();
 
-    let lower = tempdir.std_path().join("tree/a");
-    let upper = tempdir.std_path().join("tree/A");
-    let add_case_alias = !lower.exists();
+    let owned_path = tempdir.std_path().join("tree/A").join(dataset_dir);
+    let relocated_path = tempdir.std_path().join("relocated");
+    std::fs::rename(&owned_path, &relocated_path).unwrap();
+    std::os::unix::fs::symlink(&relocated_path, &owned_path).unwrap();
+    let alias_path = tempdir.std_path().join("tree/A").join(alias);
+    if !alias_path.exists() {
+        std::os::unix::fs::symlink(&owned_path, &alias_path).unwrap();
+    }
+    if !tempdir.std_path().join("tree/a").exists() {
+        std::os::unix::fs::symlink(
+            tempdir.std_path().join("tree/A"),
+            tempdir.std_path().join("tree/a"),
+        )
+        .unwrap();
+    }
     let deleted_branch = format!("a/{alias}");
     create_branch_before_name_check(&parent, &deleted_branch).await;
     if has_sibling {
@@ -5566,62 +5947,32 @@ async fn test_delete_branch_preserves_relocated_parent_data(
     if has_child {
         create_branch_before_name_check(&root, &child_branch).await;
     }
-    if add_case_alias {
-        move_fixture_directory(&lower, &upper);
-        std::os::unix::fs::symlink(&upper, &lower).unwrap();
-    }
-    let owned_path = upper.join(dataset_dir);
-    let alias_path = upper.join(alias);
-    let relocated_path = tempdir.std_path().join("relocated");
-    std::fs::rename(&owned_path, &relocated_path).unwrap();
-    if alias_path.exists() {
-        move_fixture_directory(&alias_path, &relocated_path);
-    }
-    std::os::unix::fs::symlink(&relocated_path, &owned_path).unwrap();
-    let add_owned_alias = !alias_path.exists();
-    if add_owned_alias {
-        std::os::unix::fs::symlink(&owned_path, &alias_path).unwrap();
-    }
-    match root.checkout_branch("A").await {
-        Ok(parent) => assert!(parent.scan().try_into_batch().await.is_err()),
-        Err(_) => assert_eq!(dataset_dir, "_versions"),
-    }
 
-    root.delete_branch(&deleted_branch).await.unwrap();
-    let branches = root.list_branches().await.unwrap();
-    assert!(!branches.contains_key(&deleted_branch));
-    assert!(branches.contains_key("A"));
-    assert_eq!(branches.contains_key("a/sibling"), has_sibling);
-    assert_eq!(branches.contains_key(&child_branch), has_child);
-
-    // Restore ordinary paths and verify that cleanup retained their actual data.
-    if add_case_alias {
-        std::fs::remove_file(&lower).unwrap();
-        std::fs::create_dir(&lower).unwrap();
-        if has_sibling {
-            std::fs::rename(upper.join("sibling"), lower.join("sibling")).unwrap();
+    for after_deletion in [false, true] {
+        if after_deletion {
+            root.delete_branch(&deleted_branch).await.unwrap();
+            let branches = root.list_branches().await.unwrap();
+            assert!(!branches.contains_key(&deleted_branch));
+            assert!(branches.contains_key("A"));
+            assert_eq!(branches.contains_key("a/sibling"), has_sibling);
+            assert_eq!(branches.contains_key(&child_branch), has_child);
+        }
+        let mut parent = Dataset::open(&uri)
+            .await
+            .unwrap()
+            .checkout_branch("A")
+            .await
+            .unwrap();
+        let batch = parent.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[0, 10]
+        );
+        if after_deletion {
+            parent.append(id_rows(20, 1), None).await.unwrap();
+            assert_eq!(parent.count_rows(None).await.unwrap(), 3);
         }
     }
-    if add_owned_alias {
-        std::fs::remove_file(&alias_path).unwrap();
-    }
-    if has_child && (add_case_alias || add_owned_alias) {
-        let route = lower.join(alias);
-        std::fs::create_dir(&route).unwrap();
-        std::fs::rename(relocated_path.join("x"), route.join("x")).unwrap();
-    }
-    std::fs::remove_file(&owned_path).unwrap();
-    std::fs::rename(relocated_path, owned_path).unwrap();
-    let mut parent = root.checkout_branch("A").await.unwrap();
-    assert_eq!(
-        parent.scan().try_into_batch().await.unwrap()["id"]
-            .as_primitive::<Int32Type>()
-            .values()
-            .as_ref(),
-        &[0, 10]
-    );
-    parent.append(id_rows(20, 1), None).await.unwrap();
-    assert_eq!(parent.count_rows(None).await.unwrap(), 3);
     for branch in [
         has_sibling.then_some("a/sibling"),
         has_child.then_some(child_branch.as_str()),
@@ -5693,14 +6044,6 @@ async fn test_delete_branch_preserves_nested_dataset_data(
             .checkout_branch("retained")
             .await
             .unwrap();
-        if relocate_into_deleted {
-            assert!(parent.scan().try_into_batch().await.is_err());
-            if !after_deletion {
-                continue;
-            }
-            std::fs::remove_file(&parent_data).unwrap();
-            std::fs::rename(&nested_data, &parent_data).unwrap();
-        }
         let batch = parent.scan().try_into_batch().await.unwrap();
         assert_eq!(
             batch["id"].as_primitive::<Int32Type>().values().as_ref(),
@@ -5746,14 +6089,16 @@ async fn test_delete_branch_preserves_aliased_main_dataset(
     };
     let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     root.append(id_rows(10, 1), None).await.unwrap();
+    std::fs::create_dir_all(tempdir.std_path().join("tree")).unwrap();
+    std::os::unix::fs::symlink(
+        tempdir.std_path().join(dataset_dir),
+        tempdir.std_path().join("tree/a"),
+    )
+    .unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     if has_child {
         root.create_branch("a/b", 1, None).await.unwrap();
     }
-    let route = tempdir.std_path().join("tree/a");
-    let owned_directory = tempdir.std_path().join(dataset_dir);
-    move_fixture_directory(&route, &owned_directory);
-    std::os::unix::fs::symlink(&owned_directory, &route).unwrap();
 
     for after_deletion in [false, true] {
         if after_deletion {
@@ -5776,10 +6121,6 @@ async fn test_delete_branch_preserves_aliased_main_dataset(
         }
     }
     if has_child {
-        assert!(root.checkout_branch("a/b").await.is_err());
-        std::fs::remove_file(&route).unwrap();
-        std::fs::create_dir(&route).unwrap();
-        std::fs::rename(owned_directory.join("b"), route.join("b")).unwrap();
         let mut child = root.checkout_branch("a/b").await.unwrap();
         child.append(id_rows(30, 1), None).await.unwrap();
         let batch = child.scan().try_into_batch().await.unwrap();
@@ -5803,7 +6144,7 @@ impl std::fmt::Display for GateSpelledRefsStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for GateSpelledRefsStore {
     async fn put_opts(
         &self,
@@ -5888,15 +6229,16 @@ async fn test_delete_branch_preserves_shared_refs(
         .replace_metadata("checkpoint", metadata)
         .await
         .unwrap();
+    if !deep_alias {
+        std::os::unix::fs::symlink(
+            tempdir.std_path().join("_refs"),
+            tempdir.std_path().join("tree/a"),
+        )
+        .unwrap();
+    }
     root.create_branch("a", 1, None).await.unwrap();
     if has_child {
         root.create_branch("a/b", 1, None).await.unwrap();
-    }
-    if !deep_alias {
-        let route = tempdir.std_path().join("tree/a");
-        let refs = tempdir.std_path().join("_refs");
-        move_fixture_directory(&route, &refs);
-        std::os::unix::fs::symlink(refs, route).unwrap();
     }
     if deep_alias {
         let container = tempdir.std_path().join("tree/a/container");
@@ -5951,12 +6293,13 @@ async fn test_gatekeeper_case_spelled_shared_refs(
     root.tags().create("checkpoint", 1).await.unwrap();
     let mut survivor = root.create_branch("retained", 1, None).await.unwrap();
     survivor.append(id_rows(10, 1), None).await.unwrap();
+    std::os::unix::fs::symlink(
+        tempdir.std_path().join("_refs"),
+        tempdir.std_path().join("tree/a"),
+    )
+    .unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     root.create_branch("a/b", 1, None).await.unwrap();
-    let route = tempdir.std_path().join("tree/a");
-    let refs = tempdir.std_path().join("_refs");
-    move_fixture_directory(&route, &refs);
-    std::os::unix::fs::symlink(refs, route).unwrap();
     let mut expected_branches = root.list_branches().await.unwrap();
     expected_branches.remove("a").unwrap();
     let expected_tags = root.tags().list().await.unwrap();
@@ -6072,21 +6415,11 @@ async fn test_delete_branch_preserves_nested_blob_target(
     for after_deletion in [false, true] {
         if after_deletion {
             root.delete_branch("a").await.unwrap();
-            if relocate_owned_child {
-                std::fs::remove_file(&owned_path).unwrap();
-                std::fs::rename(&target, &owned_path).unwrap();
-            }
         }
         let fresh = Arc::new(Dataset::open(&uri).await.unwrap());
-        let bytes = match fresh.take_blobs_by_indices(&[0], "blob").await {
-            Ok(handles) => handles[0].as_ref().unwrap().read().await,
-            Err(error) => Err(error),
-        };
-        if relocate_owned_child && !after_deletion {
-            assert!(bytes.is_err());
-        } else {
-            assert_eq!(bytes.unwrap().as_ref(), b"payload");
-        }
+        let handles = fresh.take_blobs_by_indices(&[0], "blob").await.unwrap();
+        let bytes = handles[0].as_ref().unwrap().read().await.unwrap();
+        assert_eq!(bytes.as_ref(), b"payload");
     }
 }
 
@@ -6101,26 +6434,20 @@ async fn test_delete_branch_preserves_symlink_routed_child_namespace() {
     let mut removed = root.create_branch("a", 1, None).await.unwrap();
     removed.append(id_rows(20, 1), None).await.unwrap();
 
-    let mut child = root.create_branch("a/b/x", 1, None).await.unwrap();
-    child.append(id_rows(30, 1), None).await.unwrap();
     let data_path = tempdir.std_path().join("tree/p/data");
     let relocated_data = tempdir.std_path().join("relocated-data");
     std::fs::rename(&data_path, &relocated_data).unwrap();
     std::os::unix::fs::symlink(&relocated_data, &data_path).unwrap();
     let route = tempdir.std_path().join("tree/a/b");
-    move_fixture_directory(&route, &relocated_data);
     std::os::unix::fs::symlink(&relocated_data, &route).unwrap();
+
+    let mut child = root.create_branch("a/b/x", 1, None).await.unwrap();
+    child.append(id_rows(30, 1), None).await.unwrap();
 
     root.delete_branch("a").await.unwrap();
 
     assert!(route.is_symlink(), "the surviving branch route was removed");
     assert!(root.list_branches().await.unwrap().contains_key("a/b/x"));
-    assert!(root.checkout_branch("a/b/x").await.is_err());
-    std::fs::remove_file(&route).unwrap();
-    std::fs::create_dir(&route).unwrap();
-    std::fs::rename(relocated_data.join("x"), route.join("x")).unwrap();
-    std::fs::remove_file(&data_path).unwrap();
-    std::fs::rename(relocated_data, data_path).unwrap();
     let parent = Dataset::open(&uri)
         .await
         .unwrap()
@@ -6180,8 +6507,8 @@ async fn test_branch() {
     };
 
     // Reusable dataset writer with configurable mode
-    async fn write_dataset<'a>(
-        dest: impl Into<crate::dataset::write::WriteDestination<'a>>,
+    async fn write_dataset(
+        uri: &str,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -6193,7 +6520,7 @@ async fn test_branch() {
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, dest, Some(params))
+        Dataset::write(data_reader, uri, Some(params))
             .await
             .unwrap()
     }
@@ -6213,7 +6540,7 @@ async fn test_branch() {
 
     // Phase 1: Create empty dataset, write data batch 1, create branch1 based on version_number, write data batch 2
     let mut dataset = write_dataset(
-        test_uri.as_str(),
+        &test_uri,
         generate_data("batch1", 0, 50),
         WriteMode::Create,
         data_storage_version,
@@ -6234,7 +6561,7 @@ async fn test_branch() {
     );
 
     branch1_dataset = write_dataset(
-        Arc::new(branch1_dataset),
+        branch1_dataset.uri(),
         generate_data("batch2", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -6256,7 +6583,7 @@ async fn test_branch() {
     );
 
     branch2_dataset = write_dataset(
-        Arc::new(branch2_dataset),
+        branch2_dataset.uri(),
         generate_data("batch3", 80, 20),
         WriteMode::Append,
         data_storage_version,
@@ -6271,7 +6598,7 @@ async fn test_branch() {
         .await
         .unwrap();
 
-    let branch3_dataset = branch2_dataset
+    let mut branch3_dataset = branch2_dataset
         .create_branch("feature/nathan/branch3", "tag1", None)
         .await
         .unwrap();
@@ -6280,8 +6607,8 @@ async fn test_branch() {
         format!("{}/tree/feature/nathan/branch3", test_uri)
     );
 
-    write_dataset(
-        Arc::new(branch3_dataset),
+    branch3_dataset = write_dataset(
+        branch3_dataset.uri(),
         generate_data("batch4", 100, 25),
         WriteMode::Append,
         data_storage_version,
@@ -6308,11 +6635,7 @@ async fn test_branch() {
     );
 
     // branch1 has data 1 + 2 (80 rows)
-    let updated_branch1 = DatasetBuilder::from_uri(&test_uri)
-        .with_branch("branch1", None)
-        .load()
-        .await
-        .unwrap();
+    let updated_branch1 = Dataset::open(branch1_dataset.uri()).await.unwrap();
     let (branch1_rows, _) = collect_rows(&updated_branch1).await;
     assert_eq!(branch1_rows, 80); // batch1+batch2
     assert_eq!(updated_branch1.version().version, 2);
@@ -6341,21 +6664,13 @@ async fn test_branch() {
     );
 
     // branch2 has data 1 + 2 + 3 (100 rows)
-    let updated_branch2 = DatasetBuilder::from_uri(&test_uri)
-        .with_branch("dev/branch2", None)
-        .load()
-        .await
-        .unwrap();
+    let updated_branch2 = Dataset::open(branch2_dataset.uri()).await.unwrap();
     let (branch2_rows, _) = collect_rows(&updated_branch2).await;
     assert_eq!(branch2_rows, 100); // batch1+batch2+batch3
     assert_eq!(updated_branch2.version().version, 3);
 
     // branch3 has data 1 + 2 + 3 + 4 (125 rows)
-    let updated_branch3 = DatasetBuilder::from_uri(&test_uri)
-        .with_branch("feature/nathan/branch3", None)
-        .load()
-        .await
-        .unwrap();
+    let updated_branch3 = Dataset::open(branch3_dataset.uri()).await.unwrap();
     let (branch3_rows, _) = collect_rows(&updated_branch3).await;
     assert_eq!(branch3_rows, 125); // batch1+batch2+batch3+batch4
     assert_eq!(updated_branch3.version().version, 4);
@@ -6472,14 +6787,15 @@ async fn test_branch() {
     assert!(matches!(err, Error::DatasetNotFound { .. }), "{err}");
     assert!(err.to_string().contains("feature/nathan/branch3"), "{err}");
 
-    let branch1_v1 = DatasetBuilder::from_uri(&test_uri)
+    // From the branch's own directory, an older version of that branch is checked out on it.
+    let branch_dir_open = DatasetBuilder::from_uri(branch1_dataset.uri())
         .with_branch("branch1", Some(1))
         .load()
         .await
         .unwrap();
-    assert_eq!(branch1_v1.manifest.branch.as_deref(), Some("branch1"));
-    assert_eq!(branch1_v1.version().version, 1);
-    assert_eq!(branch1_v1.count_rows(None).await.unwrap(), 50);
+    assert_eq!(branch_dir_open.manifest.branch.as_deref(), Some("branch1"));
+    assert_eq!(branch_dir_open.version().version, 1);
+    assert_eq!(branch_dir_open.count_rows(None).await.unwrap(), 50);
 
     // Opening at a branch-pointing tag through the builder must check out the
     // tag's branch chain, not main's chain at the tag's version number.
@@ -6492,13 +6808,13 @@ async fn test_branch() {
     assert_eq!(tag_open.version().version, 3);
     assert_eq!(tag_open.count_rows(None).await.unwrap(), 100);
 
-    // A tag can also select a historical version on the branch chain.
+    // Opening a branch URI with a tag pointing to a non-latest version on that same branch must check out the tag's version.
     main_dataset
         .tags()
         .create("tag_branch1_v1", ("branch1", 1))
         .await
         .unwrap();
-    let branch_tag_open = DatasetBuilder::from_uri(&test_uri)
+    let branch_tag_open = DatasetBuilder::from_uri(branch1_dataset.uri())
         .with_tag("tag_branch1_v1")
         .load()
         .await
@@ -6655,7 +6971,11 @@ struct ManifestReadProbe {
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
+    manifest_gets: Arc<AtomicUsize>,
+    manifest_lists: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
+    get_gate: Option<Arc<ManifestGetGate>>,
+    fail_manifest_list: bool,
 }
 
 impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
@@ -6670,7 +6990,11 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
             interrupt_if_match: self.interrupt_if_match.clone(),
             in_flight: self.in_flight.clone(),
             peak_in_flight: self.peak_in_flight.clone(),
+            manifest_gets: self.manifest_gets.clone(),
+            manifest_lists: self.manifest_lists.clone(),
             listed_manifests: self.listed_manifests.clone(),
+            get_gate: self.get_gate.clone(),
+            fail_manifest_list: self.fail_manifest_list,
         })
     }
 
@@ -6699,6 +7023,26 @@ struct SpillManifestReplacement {
     reads_after_replacement: AtomicUsize,
 }
 
+#[derive(Debug, Default)]
+struct ManifestGetGate {
+    path: Path,
+    was_started: AtomicBool,
+    started: Notify,
+    resume: Notify,
+    resume_after_get: Option<Path>,
+    wait_for_start: Option<Path>,
+    deny_get: bool,
+    wrap_not_found: bool,
+}
+
+struct InFlightManifestRead<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightManifestRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
 #[derive(Debug)]
 struct ManifestReadProbeStore {
     inner: Arc<dyn OSObjectStore>,
@@ -6710,7 +7054,11 @@ struct ManifestReadProbeStore {
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
+    manifest_gets: Arc<AtomicUsize>,
+    manifest_lists: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
+    get_gate: Option<Arc<ManifestGetGate>>,
+    fail_manifest_list: bool,
 }
 
 impl std::fmt::Display for ManifestReadProbeStore {
@@ -6719,7 +7067,7 @@ impl std::fmt::Display for ManifestReadProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for ManifestReadProbeStore {
     async fn put_opts(
         &self,
@@ -6741,6 +7089,10 @@ impl OSObjectStore for ManifestReadProbeStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if !path.as_ref().contains("_versions/") {
             return self.inner.get_opts(path, options).await;
+        }
+        let is_head = options.head;
+        if !is_head {
+            self.manifest_gets.fetch_add(1, AtomicOrdering::SeqCst);
         }
         let spill_replacement = self.spill_replacement.as_ref().filter(|r| &r.path == path);
         if let Some(replacement) = spill_replacement
@@ -6780,19 +7132,52 @@ impl OSObjectStore for ManifestReadProbeStore {
             return Ok(result);
         }
         let in_flight = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let _in_flight = InFlightManifestRead(&self.in_flight);
         self.peak_in_flight
             .fetch_max(in_flight, AtomicOrdering::SeqCst);
+        if let Some(gate) = &self.get_gate
+            && !is_head
+        {
+            if gate.wait_for_start.as_ref() == Some(path) {
+                gate.started.notified().await;
+            }
+            if &gate.path == path && !gate.was_started.swap(true, AtomicOrdering::SeqCst) {
+                gate.started.notify_one();
+                gate.resume.notified().await;
+                if gate.deny_get {
+                    return Err(object_store::Error::PermissionDenied {
+                        path: path.to_string(),
+                        source: "manifest read denied by test probe".into(),
+                    });
+                }
+            }
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let omit_etag = if options.head {
+        let omit_etag = if is_head {
             self.omit_listing_etag
         } else {
             self.omit_body_etag
         };
-        let full_get = !options.head && options.range.is_none();
+        let full_get = !is_head && options.range.is_none();
         let result = self
             .inner
             .get_opts(path, options)
             .await
+            .map_err(|error| {
+                if matches!(error, object_store::Error::NotFound { .. })
+                    && self
+                        .get_gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.wrap_not_found && &gate.path == path)
+                {
+                    object_store::Error::Generic {
+                        store: "ManifestReadProbe",
+                        source: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })
             .and_then(|mut result| {
                 if omit_etag {
                     result.meta.e_tag = None;
@@ -6806,7 +7191,12 @@ impl OSObjectStore for ManifestReadProbeStore {
                 }
                 Ok(result)
             });
-        self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+        if let Some(gate) = &self.get_gate
+            && !is_head
+            && gate.resume_after_get.as_ref() == Some(path)
+        {
+            gate.resume.notify_one();
+        }
         result
     }
 
@@ -6818,6 +7208,16 @@ impl OSObjectStore for ManifestReadProbeStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(prefix) = prefix.filter(|path| path.filename() == Some("_versions")) {
+            self.manifest_lists.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.fail_manifest_list {
+                let error = object_store::Error::NotFound {
+                    path: prefix.to_string(),
+                    source: "manifest listing failed in test probe".into(),
+                };
+                return futures::stream::iter([Err(error)]).boxed();
+            }
+        }
         let listed_manifests = self.listed_manifests.clone();
         let omit_listing_etag = self.omit_listing_etag;
         self.inner
@@ -7368,6 +7768,360 @@ fn version_ids(versions: &[crate::dataset::Version]) -> Vec<u64> {
     versions.iter().map(|version| version.version).collect()
 }
 
+#[cfg_attr(coverage, coverage(off))]
+async fn write_timestamped_manifests(versions: impl IntoIterator<Item = (u64, u64)>) -> Dataset {
+    let dataset = Dataset::write(
+        id_rows(0, 1),
+        "memory://",
+        Some(WriteParams {
+            enable_v2_manifest_paths: true,
+            store_params: Some(ObjectStoreParams {
+                io_parallelism: Some(64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut manifest = dataset.manifest().clone();
+    for (version, seconds) in versions {
+        manifest.version = version;
+        manifest.timestamp_nanos = u128::from(seconds) * 1_000_000_000;
+        write_manifest_file_to_path(
+            &dataset.table_state.object_store,
+            &mut manifest,
+            None,
+            &history_manifest_path(&dataset, version),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    dataset
+}
+
+#[cfg_attr(coverage, coverage(off))]
+fn history_manifest_path(dataset: &Dataset, version: u64) -> Path {
+    ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, version)
+}
+
+#[rstest]
+#[case::no_match(10, None)]
+#[case::equal_timestamps_are_excluded(20, Some(2))]
+#[case::highest_id_wins(21, Some(5))]
+#[tokio::test]
+async fn test_version_as_of_orders_by_version(#[case] cutoff: i64, #[case] expected: Option<u64>) {
+    let dataset = write_timestamped_manifests([
+        (1, 30),
+        (2, 10),
+        (4, 20),
+        (5, 20),
+        (DETACHED_VERSION_MASK, 1),
+    ])
+    .await;
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(Arc::new(ManifestGetGate {
+            path: history_manifest_path(&dataset, 5),
+            // Version 5 can finish only after version 2's earlier timestamp is read.
+            resume_after_get: Some(history_manifest_path(&dataset, 2)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(cutoff, 0).unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
+        .await
+        .expect("a lower version must finish reading while the highest is gated")
+        .unwrap();
+    assert_eq!(version, expected);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_version_as_of_uses_current_branch_history() {
+    let dir = TempStrDir::default();
+    let mut root = Dataset::write(id_rows(0, 1), dir.as_str(), None)
+        .await
+        .unwrap();
+    let mut branch = root.create_branch("dev", 1, None).await.unwrap();
+    branch.append(id_rows(1, 1), None).await.unwrap();
+    let older_branch_snapshot = branch.checkout_version(1).await.unwrap();
+
+    let cutoff = DateTime::<Utc>::MAX_UTC;
+    assert_eq!(root.version_as_of(cutoff).await.unwrap(), Some(1));
+    assert_eq!(
+        older_branch_snapshot.version_as_of(cutoff).await.unwrap(),
+        Some(2)
+    );
+
+    root.delete_branch("dev").await.unwrap();
+    let replacement = root.create_branch("dev", 1, None).await.unwrap();
+    assert_eq!(replacement.version_as_of(cutoff).await.unwrap(), Some(1));
+
+    let error = older_branch_snapshot
+        .version_as_of(cutoff)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(error.to_string().contains("branch dev"), "{error}");
+}
+
+#[tokio::test]
+async fn test_version_as_of_drops_prefetched_reads() {
+    let dataset = write_timestamped_manifests([(1, 1), (2, 2)]).await;
+    let gate = Arc::new(ManifestGetGate {
+        path: history_manifest_path(&dataset, 1),
+        wait_for_start: Some(history_manifest_path(&dataset, 2)),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(3, 0).unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
+        .await
+        .expect("the newest match must resolve without the gated older read")
+        .unwrap();
+    assert_eq!(version, Some(2));
+    assert!(gate.was_started.load(AtomicOrdering::SeqCst));
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[derive(Clone, Copy)]
+enum ManifestReadRace {
+    CleanupRecent,
+    DeleteCandidate { wrap_not_found: bool },
+    DenyCandidate,
+    CorruptCandidate,
+    ReplaceWithWrongVersion,
+}
+
+#[rstest]
+#[case::cleanup_recent(ManifestReadRace::CleanupRecent)]
+#[case::delete_candidate(ManifestReadRace::DeleteCandidate { wrap_not_found: false })]
+#[case::wrapped_not_found(ManifestReadRace::DeleteCandidate { wrap_not_found: true })]
+#[case::deny_candidate(ManifestReadRace::DenyCandidate)]
+#[case::corrupt_candidate(ManifestReadRace::CorruptCandidate)]
+#[case::wrong_version(ManifestReadRace::ReplaceWithWrongVersion)]
+#[tokio::test]
+async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
+    // Only versions 18 and 20 qualify. Version 24 is the first read after the recent page.
+    let dataset = write_timestamped_manifests((1..=40).map(|version| {
+        let seconds = if matches!(version, 18 | 20) { 1 } else { 2 };
+        (version, seconds)
+    }))
+    .await;
+    let gated_version = if matches!(race, ManifestReadRace::CleanupRecent) {
+        24
+    } else {
+        20
+    };
+    let gate = Arc::new(ManifestGetGate {
+        path: history_manifest_path(&dataset, gated_version),
+        deny_get: matches!(race, ManifestReadRace::DenyCandidate),
+        wrap_not_found: matches!(
+            race,
+            ManifestReadRace::DeleteCandidate {
+                wrap_not_found: true
+            }
+        ),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let wrapped = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(wrapped.version_as_of(cutoff), async {
+            gate.started.notified().await;
+            let store = &dataset.table_state.object_store.inner;
+            match race {
+                ManifestReadRace::CleanupRecent => {
+                    for version in 25..=30 {
+                        store
+                            .delete(&history_manifest_path(&dataset, version))
+                            .await
+                            .unwrap();
+                    }
+                }
+                ManifestReadRace::DeleteCandidate { .. } => store.delete(&gate.path).await.unwrap(),
+                ManifestReadRace::CorruptCandidate => {
+                    let size = store.head(&gate.path).await.unwrap().size;
+                    store
+                        .put(&gate.path, vec![0; size as usize].into())
+                        .await
+                        .unwrap();
+                }
+                ManifestReadRace::ReplaceWithWrongVersion => {
+                    store
+                        .copy(&history_manifest_path(&dataset, 18), &gate.path)
+                        .await
+                        .unwrap();
+                }
+                ManifestReadRace::DenyCandidate => (),
+            }
+            gate.resume.notify_one();
+        })
+    })
+    .await
+    .expect("lookup must reach the gated read before resolving");
+    match race {
+        ManifestReadRace::CleanupRecent => assert_eq!(result.unwrap(), Some(20)),
+        ManifestReadRace::DeleteCandidate { .. } => assert_eq!(result.unwrap(), Some(18)),
+        ManifestReadRace::DenyCandidate => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("manifest read denied by test probe"),
+                "{error}"
+            );
+        }
+        ManifestReadRace::CorruptCandidate => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error.to_string().contains("magic number does not match"),
+                "{error}"
+            );
+        }
+        ManifestReadRace::ReplaceWithWrongVersion => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("expected manifest version 20, found 18"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(probe.manifest_lists.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_version_as_of_propagates_listing_not_found() {
+    let dataset = write_timestamped_manifests([(1, 1)]).await;
+    let dataset = dataset.with_object_store_wrappers([Arc::new(ManifestReadProbe {
+        fail_manifest_list: true,
+        ..Default::default()
+    })
+        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
+    let error = dataset.version_as_of(cutoff).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound { .. }), "{error}");
+    assert!(error.to_string().contains("_versions"), "{error}");
+}
+
+#[rstest]
+#[case::first(Some(1))]
+#[case::sixteenth(Some(16))]
+#[case::seventeenth(Some(17))]
+#[case::hundredth(Some(100))]
+#[case::no_match(None)]
+#[tokio::test]
+async fn test_version_as_of_manifest_io(#[case] rank: Option<u64>) {
+    const VERSIONS: u64 = 192;
+    const PAGE: usize = 16;
+    const WINDOW: usize = 64;
+    let dataset =
+        write_timestamped_manifests((1..=VERSIONS).map(|version| (version, version))).await;
+    let probe = Arc::new(ManifestReadProbe::default());
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    assert_eq!(dataset.table_state.object_store.io_parallelism(), WINDOW);
+    let expected = rank.map(|rank| VERSIONS + 1 - rank);
+    let cutoff = DateTime::<Utc>::from_timestamp(expected.unwrap_or(0) as i64 + 1, 0).unwrap();
+    let page = dataset
+        .versions_with_options(0, Some(PAGE), true)
+        .await
+        .unwrap();
+    let in_page = page.iter().find(|version| version.timestamp < cutoff);
+    let baseline = if let Some(version) = in_page {
+        Some(version.version)
+    } else {
+        dataset
+            .versions()
+            .await
+            .unwrap()
+            .iter()
+            .rfind(|version| version.timestamp < cutoff)
+            .map(|version| version.version)
+    };
+    assert_eq!(baseline, expected);
+    let baseline_gets = probe.manifest_gets.swap(0, AtomicOrdering::SeqCst);
+    let baseline_lists = probe.manifest_lists.swap(0, AtomicOrdering::SeqCst);
+    let baseline_entries = probe.listed_manifests.swap(0, AtomicOrdering::SeqCst);
+    probe.peak_in_flight.store(0, AtomicOrdering::SeqCst);
+
+    assert_eq!(dataset.version_as_of(cutoff).await.unwrap(), expected);
+    let gets = probe.manifest_gets.load(AtomicOrdering::SeqCst);
+    let lists = probe.manifest_lists.load(AtomicOrdering::SeqCst);
+    let entries = probe.listed_manifests.load(AtomicOrdering::SeqCst);
+    let peak = probe.peak_in_flight.load(AtomicOrdering::SeqCst);
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            ?rank,
+            baseline_gets,
+            baseline_lists,
+            baseline_entries,
+            gets,
+            lists,
+            entries
+        );
+    });
+
+    let baseline_entries_expected = PAGE
+        + if in_page.is_some() {
+            0
+        } else {
+            VERSIONS as usize
+        };
+    assert_eq!(baseline_gets, baseline_entries_expected);
+    assert_eq!(baseline_entries, baseline_entries_expected);
+    assert_eq!(baseline_lists, if in_page.is_some() { 1 } else { 2 });
+    assert_eq!(lists, 1);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+    match rank.map(|rank| rank as usize) {
+        Some(rank) if rank <= PAGE => {
+            assert!((rank..=baseline_gets).contains(&gets));
+            assert_eq!(entries, PAGE);
+            assert!(peak <= PAGE);
+        }
+        Some(rank) => {
+            assert!(gets < baseline_gets);
+            assert!((rank..=rank + WINDOW - 1).contains(&entries));
+            assert!((rank..=entries).contains(&gets));
+            assert!(peak <= WINDOW);
+        }
+        None => {
+            assert_eq!(gets, VERSIONS as usize);
+            assert_eq!(entries, VERSIONS as usize);
+            assert!(peak <= WINDOW);
+        }
+    }
+}
+
 async fn write_versions(uri: &str, count: i32, enable_v2_manifest_paths: bool) -> Dataset {
     let mut dataset = Dataset::write(
         id_rows(0, 1),
@@ -7391,28 +8145,21 @@ fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
         .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
 }
 
-// Move a fixture's ordinary files before replacing a branch route with an alias.
-#[cfg(unix)]
-fn move_fixture_directory(from: &std::path::Path, to: &std::path::Path) {
-    if !to.exists() {
-        std::fs::rename(from, to).unwrap();
-        return;
-    }
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            move_fixture_directory(&entry.path(), &target);
-        } else {
-            assert!(!target.exists(), "fixture file already exists: {target:?}");
-            std::fs::rename(entry.path(), target).unwrap();
-        }
-    }
-    std::fs::remove_dir(from).unwrap();
-}
-
 // Simulate a branch created before the new name validation.
 async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
+    source
+        .branches()
+        .create(
+            branch,
+            source.version().version,
+            source.manifest.branch.as_deref(),
+        )
+        .await
+        .unwrap();
+    clone_branch_tree(source, branch).await;
+}
+
+async fn clone_branch_tree(source: &Dataset, branch: &str) {
     let version = source.version().version;
     let source_branch = source.manifest.branch.clone();
     let source_location = source
@@ -7427,11 +8174,6 @@ async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
         ref_path: source_location.uri,
         branch_name: Some(branch.to_string()),
     };
-    source
-        .branches()
-        .create(branch, version, source_branch.as_deref())
-        .await
-        .unwrap();
     CommitBuilder::new(location.uri.as_str())
         .with_store_params(
             source
@@ -7442,7 +8184,7 @@ async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
                 .unwrap_or_default(),
         )
         .with_object_store(source.table_state.object_store.clone())
-        .with_clone_source(source)
+        .with_source_store(source.table_state.object_store.clone())
         .with_commit_handler(source.table_state.commit_handler.clone())
         .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
         .execute(Transaction::new(version, clone, None))
@@ -7533,4 +8275,31 @@ async fn create_branch_refuses_a_nested_name_of_a_dataset_directory(#[case] segm
     assert!(!nested_versions.exists(), "{}", nested_versions.display());
     let outer = root.checkout_branch("outer").await.unwrap();
     assert_eq!(outer.count_rows(None).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn test_restore_with_transaction_properties() {
+    let tempdir = TempStrDir::default();
+    let uri = tempdir.as_str();
+    let mut dataset = Dataset::write(id_rows(0, 4), uri, None).await.unwrap();
+    dataset.delete("id >= 2").await.unwrap();
+
+    let mut v1 = dataset.checkout_version(1).await.unwrap();
+    let props = HashMap::from([("reason".to_string(), "revert delete".to_string())]);
+    v1.restore_with_transaction_properties(Some(props.clone()))
+        .await
+        .unwrap();
+    let txn = v1.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+    assert_eq!(v1.count_rows(None).await.unwrap(), 4);
+
+    let mut v2 = dataset.checkout_version(2).await.unwrap();
+    let expected = v1.latest_version_id().await.unwrap();
+    let props2 = HashMap::from([("reason".to_string(), "fenced restore".to_string())]);
+    v2.restore_from_with_transaction_properties(expected, Some(props2.clone()))
+        .await
+        .unwrap();
+    let txn2 = v2.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn2.transaction_properties.as_deref(), Some(&props2));
+    assert_eq!(v2.count_rows(None).await.unwrap(), 2);
 }

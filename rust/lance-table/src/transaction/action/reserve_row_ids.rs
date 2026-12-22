@@ -4,7 +4,7 @@
 //! Reserve a range of stable row ids for a later writer.
 
 use super::Footprint;
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -38,7 +38,7 @@ impl ReserveRowIds {
         self.count
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         state.reserve_row_ids(self.count)
     }
 
@@ -93,6 +93,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
@@ -172,6 +174,8 @@ mod tests {
                     row_id_meta: Some(row_id_meta(1000..1010)),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))],
@@ -204,6 +208,8 @@ mod tests {
                     row_id_meta: Some(row_id_meta(1000..1010)),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))],
@@ -246,6 +252,8 @@ mod tests {
             row_id_meta: Some(RowIdMeta::Inline(write_row_ids(&sequence).into())),
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }

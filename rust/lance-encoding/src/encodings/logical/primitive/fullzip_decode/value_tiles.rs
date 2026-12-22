@@ -885,7 +885,7 @@ fn try_claim_shared_budget(shared: &AtomicU64, bytes: u64) -> bool {
         return true;
     }
     shared
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current.checked_sub(bytes)
         })
         .is_ok()

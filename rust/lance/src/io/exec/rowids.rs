@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
@@ -25,7 +24,7 @@ use lance_core::{
     Error as LanceError, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_OFFSET, ROW_OFFSET_FIELD,
     Result as LanceResult,
 };
-use lance_table::rowids::{FragmentRowOffset, RowIdIndex, compute_row_offset_array};
+use lance_table::rowids::RowIdIndex;
 
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index;
@@ -360,15 +359,12 @@ impl ExecutionPlan for AddRowAddrExec {
 pub struct AddRowOffsetExec {
     input: Arc<dyn ExecutionPlan>,
     row_addr_pos: usize,
-    frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
+    dataset: Arc<Dataset>,
     properties: Arc<PlanProperties>,
 }
 
 impl AddRowOffsetExec {
-    fn internal_new(
-        input: Arc<dyn ExecutionPlan>,
-        frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
-    ) -> LanceResult<Self> {
+    fn internal_new(input: Arc<dyn ExecutionPlan>, dataset: Arc<Dataset>) -> LanceResult<Self> {
         let input_schema = input.schema();
         let row_addr_pos = input_schema.index_of(ROW_ADDR).map_err(|_| {
             LanceError::internal(format!("Input plan does not have a {} column", ROW_ADDR))
@@ -401,7 +397,7 @@ impl AddRowOffsetExec {
         Ok(Self {
             input,
             row_addr_pos,
-            frag_id_to_offset,
+            dataset,
             properties,
         })
     }
@@ -410,27 +406,19 @@ impl AddRowOffsetExec {
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
     ) -> LanceResult<Self> {
-        let offsets = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
-        Self::internal_new(input, Arc::new(offsets))
+        Self::internal_new(input, dataset)
     }
 
     pub async fn compute_row_offset_array(
         row_addr: &ArrayRef,
         dataset: Arc<Dataset>,
     ) -> Result<ArrayRef> {
-        let frag_id_to_offset = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
-        Ok(Arc::new(compute_row_offset_array(
-            row_addr.as_primitive::<UInt64Type>(),
-            &frag_id_to_offset,
-        )?))
+        let mut lookup = dataset.table_view().row_offset_lookup();
+        Ok(Arc::new(
+            lookup
+                .compute(row_addr.as_primitive::<UInt64Type>())
+                .await?,
+        ))
     }
 }
 
@@ -509,7 +497,7 @@ impl ExecutionPlan for AddRowOffsetExec {
         } else {
             Ok(Arc::new(Self::internal_new(
                 children.into_iter().next().unwrap(),
-                self.frag_id_to_offset.clone(),
+                self.dataset.clone(),
             )?))
         }
     }
@@ -522,20 +510,21 @@ impl ExecutionPlan for AddRowOffsetExec {
         let input_stream = self.input.execute(partition, context)?;
         let schema = self.schema();
         let row_addr_pos = self.row_addr_pos;
-        let frag_id_to_offset = self.frag_id_to_offset.clone();
-        let stream = input_stream.then(move |batch| {
-            let schema = schema.clone();
-            let row_addr_pos = row_addr_pos;
-            let frag_id_to_offset = frag_id_to_offset.clone();
-            async move {
-                let batch = batch?;
-                let row_addr = batch.column(row_addr_pos).as_primitive::<UInt64Type>();
-                let row_offsets = compute_row_offset_array(row_addr, frag_id_to_offset.as_ref())?;
-                let mut columns = batch.columns().to_vec();
-                columns.push(Arc::new(row_offsets));
-                Ok(RecordBatch::try_new(schema.clone(), columns)?)
-            }
-        });
+        let lookup = self.dataset.table_view().row_offset_lookup();
+        let stream =
+            futures::stream::try_unfold((input_stream, lookup), move |(mut input, mut lookup)| {
+                let schema = schema.clone();
+                async move {
+                    let Some(batch) = input.try_next().await? else {
+                        return Ok(None);
+                    };
+                    let row_addr = batch.column(row_addr_pos).as_primitive::<UInt64Type>();
+                    let mut columns = batch.columns().to_vec();
+                    columns.push(Arc::new(lookup.compute(row_addr).await?));
+                    let batch = RecordBatch::try_new(schema, columns)?;
+                    Ok(Some((batch, (input, lookup))))
+                }
+            });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
@@ -553,6 +542,7 @@ mod test {
     use datafusion::physical_plan::StatisticsContext;
     use datafusion::{datasource::memory::MemorySourceConfig, prelude::SessionContext};
     use futures::TryStreamExt;
+    use lance_core::utils::address::RowAddress;
     use lance_core::{ROW_ADDR, ROW_ID_FIELD};
     use lance_datafusion::exec::OneShotExec;
     use lance_io::object_store::WrappingObjectStore;
@@ -710,7 +700,8 @@ mod test {
     #[case::first_partition(Some(0), false)]
     #[case::second_partition(Some(1), false)]
     #[case::unknown(None, true)]
-    fn test_row_offset_statistics(
+    #[tokio::test]
+    async fn test_row_offset_statistics(
         #[case] partition: Option<usize>,
         #[case] has_unknown_statistics: bool,
     ) {
@@ -733,7 +724,10 @@ mod test {
         let input_stats = StatisticsContext::new()
             .compute(input.as_ref(), &args)
             .unwrap();
-        let exec = AddRowOffsetExec::internal_new(input.clone(), Arc::new(HashMap::new())).unwrap();
+        let exec =
+            AddRowOffsetExec::try_new(input.clone(), sample_dataset_with_rowid_index().await)
+                .await
+                .unwrap();
         let stats = StatisticsContext::new().compute(&exec, &args).unwrap();
 
         assert_eq!(stats.column_statistics.len(), exec.schema().fields().len());
@@ -788,7 +782,7 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for DeletionReadCounter {
         async fn put_opts(
             &self,
@@ -894,12 +888,9 @@ mod test {
         }
     }
 
-    /// Planning a `_rowoffset` scan fetches one deletion file per fragment that
-    /// has one. Those reads must overlap instead of going out one fragment at a
-    /// time, or planning pays one read latency per fragment with a deletion
-    /// file.
+    /// Deletion reads should overlap in the first batch and in later batches.
     #[tokio::test]
-    async fn test_row_offset_planning_overlaps_deletion_reads() {
+    async fn test_row_offset_overlaps_deletion_reads() {
         const NUM_FRAGMENTS: usize = 32;
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(
@@ -930,19 +921,26 @@ mod test {
                 max_in_flight: max_in_flight.clone(),
             }) as Arc<dyn WrappingObjectStore>]);
 
-        let mut scan = dataset.scan();
-        scan.project(&[ROW_OFFSET]).unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-
-        // One survivor per fragment, so the live row offsets are 0..NUM_FRAGMENTS.
-        let offsets = batch[ROW_OFFSET].as_primitive::<UInt64Type>().values();
-        assert_eq!(offsets, &(0..NUM_FRAGMENTS as u64).collect::<Vec<_>>()[..]);
-
-        assert!(
-            max_in_flight.load(Ordering::SeqCst) >= 2,
-            "deletion-file reads during _rowoffset planning should overlap, but max in-flight was {}",
-            max_in_flight.load(Ordering::SeqCst)
-        );
+        let parallelism = dataset.object_store(None).await.unwrap().io_parallelism();
+        let mut lookup = dataset.table_view().row_offset_lookup();
+        let half = NUM_FRAGMENTS as u32 / 2;
+        for ids in [0..half, half..NUM_FRAGMENTS as u32] {
+            max_in_flight.store(0, Ordering::SeqCst);
+            let addresses = UInt64Array::from_iter_values(
+                ids.clone()
+                    .map(|id| u64::from(RowAddress::new_from_parts(id, 1))),
+            );
+            let offsets = lookup.compute(&addresses).await.unwrap();
+            assert_eq!(
+                offsets.values(),
+                &ids.map(u64::from).collect::<Vec<_>>()[..]
+            );
+            let peak = max_in_flight.load(Ordering::SeqCst);
+            assert!(
+                (parallelism.min(2)..=parallelism).contains(&peak),
+                "peak={peak}, parallelism={parallelism}"
+            );
+        }
     }
 }
 

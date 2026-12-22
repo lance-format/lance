@@ -195,6 +195,20 @@ pub struct IOTracker {
 }
 
 impl IOTracker {
+    /// Identity shared by clones, valid while the counters are alive.
+    ///
+    /// ```
+    /// let tracker = lance_io::utils::tracking_store::IOTracker::default();
+    /// assert_eq!(tracker.counter_id(), tracker.clone().counter_id());
+    /// ```
+    pub fn counter_id(&self) -> usize {
+        #[cfg(feature = "test-util")]
+        let counters = &self.stats;
+        #[cfg(not(feature = "test-util"))]
+        let counters = &self.counters;
+        Arc::as_ptr(counters).addr()
+    }
+
     /// Get IO statistics and reset the counters (incremental pattern).
     ///
     /// This returns the accumulated statistics since the last call and resets
@@ -415,6 +429,20 @@ pub struct IoStats {
     pub requests: Vec<IoRequestRecord>,
 }
 
+impl std::ops::AddAssign for IoStats {
+    fn add_assign(&mut self, other: Self) {
+        self.read_iops += other.read_iops;
+        self.read_bytes += other.read_bytes;
+        self.write_iops += other.write_iops;
+        self.written_bytes += other.written_bytes;
+        #[cfg(feature = "test-util")]
+        {
+            self.num_stages += other.num_stages;
+            self.requests.extend(other.requests);
+        }
+    }
+}
+
 /// Assertions on IO statistics.
 /// assert_io_eq!(io_stats, read_iops, 1);
 /// assert_io_eq!(io_stats, write_iops, 0, "should be no writes");
@@ -579,7 +607,7 @@ impl IoTrackingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl ObjectStore for IoTrackingStore {
     async fn put_opts(
@@ -711,7 +739,7 @@ struct IoTrackingMultipartUpload {
     _guard: StageGuard,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MultipartUpload for IoTrackingMultipartUpload {
     async fn abort(&mut self) -> OSResult<()> {
         self.target.abort().await

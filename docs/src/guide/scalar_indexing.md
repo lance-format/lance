@@ -395,7 +395,7 @@ print(stats["num_unindexed_rows"], stats["num_indexed_rows"])
 
 ## Maintain Indexes
 
-Appends do not automatically add rows to existing scalar indexes. Queries still include new rows by scanning unindexed fragments, but this becomes more expensive as unindexed coverage grows. Periodically run:
+By default, appends leave existing scalar indexes unchanged. Queries still include new rows by scanning unindexed fragments. Run `optimize_indices` periodically to reduce the cost of those scans.
 
 === "Python"
 
@@ -431,6 +431,39 @@ Appends do not automatically add rows to existing scalar indexes. Queries still 
 Omit `index_names` to optimize every index. Use `fast_search=True` only when it is acceptable to skip recently appended unindexed data in exchange for lower latency.
 
 For more on updates, compaction, and replacement, see [Indexing and Search](indexing.md#index-lifecycle).
+
+### Bounded ZoneMap maintenance in Rust
+
+First [create a ZoneMap](#create-indexes) on each column to maintain. Creation can backfill existing fragments without compacting data files. To collect statistics before the first index exists, enable [write-time seeds](../format/table/table_config.md). Set `use_seeds` to `true` on the index to reuse seeds for narrow numeric types as well. The builder combines compatible seeds with scans of missing data.
+
+For recurring appends, opt in on the writer's session. Other sessions and other index types keep their existing behavior.
+
+```rust
+use std::sync::Arc;
+use lance::dataset::builder::DatasetBuilder;
+use lance::index::optimize::ZoneMapMaintenance;
+use lance::session::Session;
+
+let policy = ZoneMapMaintenance::default();
+let session = Arc::new(Session::default().with_zone_map_maintenance(policy));
+let mut dataset = DatasetBuilder::from_uri(uri).with_session(session).load().await?;
+dataset.append(batches, None).await?;
+
+// The append returns its own version. Pick up any subsequent index commit.
+dataset.checkout_latest().await?;
+// Process a remaining batch below the automatic thresholds.
+policy.run(&mut dataset).await?;
+```
+
+A committed append through `Dataset::append` or `InsertBuilder` checks each existing ZoneMap independently. By default, 8 uncovered fragments trigger a refresh and 8 segments trigger a merge. Set `ZoneMapMaintenance::new(min_fragments, merge_segments, max_rows)` to tune these limits. The first threshold must be positive, a merge needs at least two segments, and the row budget must be positive.
+
+A pass starts with the largest backlog, processes one index at a time, and publishes its results in one index commit. When both thresholds are met, new fragments take priority. When only a merge is due, the newest whole segments take priority. An explicit `run` bypasses the thresholds and returns whether it committed any work.
+
+Each attempt admits up to 1,048,576 physical rows by default and at most 64 fragment inputs across columns. A fragment indexed for two columns counts twice. Merge inputs count even when a merge can reuse zones, since incompatible segments can require a rebuild. A segment without any live fragments costs one input slot. These limits bound the data processed. Planning still examines index metadata, and memory also depends on the column type, zone size and index file sizes.
+
+Queries scan uncovered fragments until a later pass catches up. A single oversized fragment or segment is deferred. Increase the row budget or use `optimize_indices` for work that cannot fit. Reads, including statistics requests, never trigger maintenance. A dropped index stays dropped.
+
+The writer waits for the pass. Concurrent appends in the same session skip the check while one pass is active. The index commit honors the append's `skip_auto_cleanup` setting. After a retryable conflict, Lance replans once on the latest snapshot if the original indices are still present. Automatic failures produce a warning and leave the successful append intact. A later append can try again. Explicit calls return errors to the caller.
 
 ### Maintenance Across Lance Versions
 

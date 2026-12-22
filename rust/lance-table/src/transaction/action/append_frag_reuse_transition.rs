@@ -3,7 +3,7 @@
 
 //! Record a compaction's row moves in the fragment reuse history.
 
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
@@ -90,7 +90,7 @@ impl AppendFragReuseTransition {
         &self.mapping
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let resolve = |refs: &[Ref]| {
             refs.iter()
                 .map(|fragment| state.resolve_fragment(*fragment))
@@ -174,7 +174,7 @@ mod tests {
     use crate::transaction::action::test_support::apply_with_indices;
     use crate::transaction::action::test_support::frag_reuse::{
         ROWS, compaction, digest, history, ordered, read_history, recorded, stable_partition,
-        survivors, table, transition,
+        survivors, table, transition, vector_details,
     };
     use crate::transaction::action::{
         Action, AddDataFile, AddFragment, AddFragmentParts, AddOverlays, RemoveFragment,
@@ -571,23 +571,37 @@ mod tests {
 
     /// The history translates row addresses, so it cannot record moves on a
     /// table holding an index of stable row ids.
-    #[test]
-    fn test_a_transition_is_rejected_beside_a_row_id_index() {
+    #[rstest]
+    #[case::legacy_without_details(None, 1, false)]
+    #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::vector(vector_details(), 4, true)]
+    fn test_a_transition_needs_every_index_to_store_row_addresses(
+        #[case] index_details: Option<Arc<prost_types::Any>>,
+        #[case] index_version: i32,
+        #[case] is_allowed: bool,
+    ) {
         let manifest = table(3, true);
-        let mut row_id_index = sample_index_metadata("by_id");
-        row_id_index.index_details = None;
+        let index = IndexMetadata {
+            index_details,
+            index_version,
+            ..sample_index_metadata("idx")
+        };
 
-        let error = commit(
+        let result = commit(
             &manifest,
             compaction(&[0], 0, true, Some(ordered(survivors(&[0], &[])))),
-            vec![row_id_index],
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("stores stable row ids"),
-            "{error}"
+            vec![index],
         );
+
+        if is_allowed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("stores stable row ids"),
+                "{error}"
+            );
+        }
     }
 
     /// A compaction may move covered rows without recording a transition:

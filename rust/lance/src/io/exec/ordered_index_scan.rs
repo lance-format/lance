@@ -51,7 +51,7 @@ use lance_datafusion::utils::{
     SCALAR_INDEX_SEARCH_TIME_METRIC,
 };
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
-use lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE;
+use lance_index::scalar::btree::{BTreeIndex, DEFAULT_BTREE_BATCH_SIZE};
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -60,7 +60,7 @@ use lance_table::format::overlay::staleness::overlay_exclusion_offsets;
 use roaring::RoaringBitmap;
 
 use super::scalar_index::finalize_to_row_addrs;
-use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
+use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter, query_read_budget};
 use super::{LanceFilterExec, Planner};
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::{ProjectionRequest, TakeBuilder};
@@ -402,6 +402,21 @@ impl OrderedIndexScanExec {
         self
     }
 
+    /// A conservative bound on ties after merging the index segments.
+    pub(crate) fn max_equal_key_rows(&self) -> Result<Option<u64>> {
+        let mut total = 0_u64;
+        for segment in &self.segments {
+            let Some(index) = segment.index.as_any().downcast_ref::<BTreeIndex>() else {
+                return Ok(None);
+            };
+            let Some(rows) = index.max_equal_key_rows()? else {
+                return Ok(None);
+            };
+            total = total.saturating_add(rows);
+        }
+        Ok(Some(total))
+    }
+
     /// Merge additional sorted inputs (such as bounded `SortExec` streams over
     /// unindexed fragments) producing `(key, _rowaddr)` in `(options, _rowaddr ASC)`
     /// order alongside the B-tree segment streams.
@@ -423,7 +438,11 @@ impl OrderedIndexScanExec {
         Ok(self)
     }
 
-    async fn resolve_filter_mask(&self, partition: usize) -> Result<Option<Arc<RowAddrMask>>> {
+    async fn resolve_filter_mask(
+        &self,
+        partition: usize,
+        context: &Arc<TaskContext>,
+    ) -> Result<Option<Arc<RowAddrMask>>> {
         let Some(expr) = self.filter_expr.as_ref() else {
             return Ok(None);
         };
@@ -432,7 +451,8 @@ impl OrderedIndexScanExec {
         let mask = self
             .cached_filter_mask
             .get_or_try_init(|| async move {
-                let index_metrics = IndexMetrics::new(&metrics, partition);
+                let index_metrics = IndexMetrics::new(&metrics, partition)
+                    .with_read_budget(&dataset.session, context);
                 let search_time = metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
                 let _timer = search_time.timer();
                 let raw = expr.evaluate(dataset.as_ref(), &index_metrics).await?;
@@ -601,8 +621,11 @@ impl OrderedIndexScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let filter_mask = self.resolve_filter_mask(partition).await?;
-        let pages_loaded = self.metrics.new_count("pages_loaded", partition);
+        let filter_mask = self.resolve_filter_mask(partition, &context).await?;
+        let pages_loaded = PagesLoaded(
+            self.metrics.new_count("pages_loaded", partition),
+            query_read_budget(&self.dataset.session, &context),
+        );
         let metrics = RowMetrics::new(&self.metrics, partition);
         let schema = self.schema();
         let mut streams = if let Some(addrs) = filter_mask
@@ -624,7 +647,7 @@ impl OrderedIndexScanExec {
                     .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
                     .add(1);
             }
-            self.ordered_segment_streams(filter_mask, Arc::new(PagesLoaded(pages_loaded)), metrics)
+            self.ordered_segment_streams(filter_mask, Arc::new(pages_loaded), metrics)
                 .await?
         };
         for child in &self.extra_sorted_inputs {
@@ -693,7 +716,8 @@ fn newer_key_overlay(
     Ok(newest)
 }
 
-struct PagesLoaded(Count);
+/// Counts the pages an ordered walk loads, under the query's read budget.
+struct PagesLoaded(Count, Option<lance_io::read_budget::BudgetReader>);
 
 impl MetricsCollector for PagesLoaded {
     fn record_parts_loaded(&self, num_parts: usize) {
@@ -701,6 +725,11 @@ impl MetricsCollector for PagesLoaded {
     }
     fn record_index_loads(&self, _num_indexes: usize) {}
     fn record_comparisons(&self, _num_comparisons: usize) {}
+    fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+        self.1
+            .as_ref()
+            .map(lance_io::read_budget::BudgetReader::sibling)
+    }
 }
 
 #[derive(Clone)]
@@ -1094,7 +1123,7 @@ mod tests {
         .unwrap();
         let btree = BTreeParameters {
             zone_size: Some(PAGE_ROWS),
-            range_id: None,
+            ..Default::default()
         };
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
             .with_params(&serde_json::to_value(btree).unwrap());
@@ -2227,7 +2256,7 @@ mod tests {
         .unwrap();
         let btree = BTreeParameters {
             zone_size: keys.spans_pages().then_some(PAGE_ROWS),
-            range_id: None,
+            ..Default::default()
         };
         let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
             .with_params(&serde_json::to_value(btree).unwrap());

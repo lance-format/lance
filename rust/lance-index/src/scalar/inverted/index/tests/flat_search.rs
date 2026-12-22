@@ -272,6 +272,83 @@ async fn test_ngram_phrase_preserves_positions_indexed_and_flat(
     );
 }
 
+#[cfg(feature = "tokenizer-jieba")]
+#[rstest::rstest]
+#[case::exact(0)]
+#[case::sloppy(1)]
+#[tokio::test]
+async fn flat_phrase_handles_unordered_jieba_positions(#[case] slop: u32) {
+    let mut jieba = jieba_rs::Jieba::empty();
+    jieba.add_word("NGP渗透率", Some(1_000_000), None);
+    jieba.add_word("渗透", Some(10_000), None);
+    jieba.add_word("透率", Some(10_000), None);
+    let analyzer = lance_tokenizer::JiebaTokenizer::new(jieba).analyzer();
+    let tokenizer: Box<dyn LanceTokenizer> = Box::new(
+        crate::scalar::inverted::tokenizer::document_tokenizer::TextTokenizer::new(analyzer),
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "doc",
+            Utf8,
+            vec![Some("NGP渗透率"), Some("渗透"), None, Some("")]
+        ),
+        ("_rowaddr", UInt64, vec![1_u64, 2, 3, 4])
+    )
+    .unwrap();
+    let direct =
+        flat_full_text_search(&[&batch], "doc", "\"NGP渗透率\"", Some(tokenizer.clone())).unwrap();
+    let (result, _) = flat_bm25_search_stream_with_options_and_scorer(
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        )),
+        "doc".into(),
+        "NGP渗透率".into(),
+        tokenizer,
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop: Some(slop),
+        },
+    )
+    .await
+    .unwrap();
+    let batches = result.try_collect::<Vec<_>>().await.unwrap();
+    let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
+    let scored_rows = scored[ROW_ADDR].as_primitive::<UInt64Type>().values();
+    assert_eq!(
+        (direct.as_slice(), scored_rows.as_ref()),
+        (&[1_u64][..], &[1_u64][..])
+    );
+}
+
+#[rstest::rstest]
+#[case::exact(12, 0, true)]
+#[case::too_close(11, 1, false)]
+#[case::too_far(13, 0, false)]
+#[case::within_slop(13, 1, true)]
+fn flat_phrase_handles_unordered_alternatives_and_gaps(
+    #[case] end_position: u32,
+    #[case] slop: u32,
+    #[case] expected: bool,
+) {
+    let tokens = Tokens::with_positions(
+        vec!["end".into(), "start".into(), "alternative".into()],
+        vec![2, 0, 2],
+        DocType::Text,
+    );
+    let groups = query_position_groups(&tokens, true);
+    let document_positions = [vec![], vec![10], vec![end_position]];
+    assert_eq!(
+        phrase_matches_positions(&tokens, &groups, &document_positions, slop),
+        expected
+    );
+}
+
 #[rstest::rstest]
 #[case::bigrams((2, 2), "abcd", 0, &[1, 6], &[1, 2, 3, 4, 6, 7])]
 #[case::mixed_lengths((1, 3), "abcd", 0, &[1], &[1, 2, 3, 4, 6, 7])]
@@ -691,6 +768,44 @@ fn flat_full_text_search_supports_phrase_queries() {
     assert!(!is_phrase_query("\""));
 }
 
+#[rstest::rstest]
+#[case::list(DataType::new_list(DataType::Utf8, true))]
+#[case::large_list(DataType::new_large_list(DataType::Utf8, true))]
+fn flat_full_text_search_supports_phrases_across_list_elements(#[case] data_type: DataType) {
+    let docs = [
+        Some(vec![Some("alpha"), None, Some("beta")]),
+        Some(vec![Some("alpha"), Some("gap beta")]),
+        None,
+        Some(vec![Some("alpha alpha"), Some("beta")]),
+        Some(vec![None]),
+        Some(vec![]),
+    ];
+    let mut builder = GenericListBuilder::<i32, _>::new(GenericStringBuilder::<i32>::new());
+    builder.extend(docs);
+    let docs = arrow::compute::cast(&builder.finish(), &data_type).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        ROW_ADDR_FIELD.clone(),
+        Field::new("text", data_type, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(UInt64Array::from_iter_values(0..6)), docs],
+    )
+    .unwrap();
+    let first = batch.slice(0, 3);
+    let second = batch.slice(3, 3);
+    let batches = [&first, &second];
+
+    assert_eq!(
+        flat_full_text_search(&batches, "text", "\"alpha beta\"", None).unwrap(),
+        vec![0, 3]
+    );
+    assert_eq!(
+        flat_full_text_search(&batches, "text", "alpha beta", None).unwrap(),
+        vec![0, 1, 3]
+    );
+}
+
 #[tokio::test]
 async fn flat_bm25_skips_zero_token_documents_from_corpus_stats() {
     let schema = Arc::new(Schema::new(vec![
@@ -1015,21 +1130,17 @@ async fn flat_phrase_code_uses_position_groups(
         ("code", Utf8, docs.to_vec())
     )
     .unwrap();
-    let mut tokenizer = InvertedIndexParams::code()
-        .split_identifiers(true)
-        .build()
-        .unwrap();
-    let query_tokens = try_collect_query_tokens(query, &mut tokenizer).unwrap();
-    let direct_matches = docs
-        .iter()
-        .enumerate()
-        .filter_map(|(row, doc)| {
-            doc.filter(|doc| {
-                document_matches_flat_query(doc, &mut tokenizer, &query_tokens, Some(slop)).unwrap()
-            })
-            .map(|_| row as u64)
-        })
-        .collect::<Vec<_>>();
+    let params = InvertedIndexParams::code().split_identifiers(true);
+    let first = batch.slice(0, 4);
+    let second = batch.slice(4, batch.num_rows() - 4);
+    let direct_matches = do_flat_full_text_search(
+        &[&first, &second],
+        "code",
+        query,
+        Some(params.build().unwrap()),
+        Some(slop),
+    )
+    .unwrap();
     assert_eq!(direct_matches, expected);
 
     let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
@@ -1040,7 +1151,7 @@ async fn flat_phrase_code_uses_position_groups(
         input,
         "code".to_string(),
         query.to_string(),
-        tokenizer,
+        params.build().unwrap(),
         None,
         FlatBm25SearchOptions {
             target_batch_size: 100,
@@ -1059,6 +1170,75 @@ async fn flat_phrase_code_uses_position_groups(
         scored[ROW_ADDR].as_primitive::<UInt64Type>().values(),
         expected
     );
+}
+
+#[rstest::rstest]
+#[case::stemmed_code_match("getAPIsList", "get api list", true, false, None, &[1, 1, 1])]
+#[case::stemmed_code_phrase("getAPIsList", "get api list", true, false, Some(0), &[1, 1, 1])]
+#[case::unstemmed_code("getAPIsList", "get api list apis", false, false, None, &[1, 1, 1, 1])]
+#[case::repeated_code_phrase("getAPIsList api", "get api list api", true, false, Some(0), &[1, 2, 1, 2])]
+#[case::ngram_match("banana", "banana", false, true, None, &[1, 2, 2, 2, 2])]
+#[case::legacy_ngram_phrase("banana", "banana", false, true, Some(0), &[1, 2, 2])]
+#[tokio::test]
+async fn flat_bm25_scores_each_term_once_per_logical_position(
+    #[case] query: &str,
+    #[case] doc: &str,
+    #[case] stem: bool,
+    #[case] is_ngram: bool,
+    #[case] phrase_slop: Option<u32>,
+    #[case] scoring_frequencies: &[u32],
+) {
+    let params = if is_ngram {
+        InvertedIndexParams::default()
+            .base_tokenizer("ngram".into())
+            .ngram_min_length(2)
+            .ngram_max_length(2)
+            .with_position(phrase_slop.is_some())
+    } else {
+        InvertedIndexParams::code()
+            .split_identifiers(true)
+            .lower_case(true)
+            .stem(stem)
+            .preserve_original(false)
+            .remove_stop_words(false)
+    };
+    let batch =
+        arrow_array::record_batch!(("doc", Utf8, vec![doc]), ("_rowaddr", UInt64, vec![0_u64]))
+            .unwrap();
+    let (result, _) = flat_bm25_search_stream_with_options_and_scorer(
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        )),
+        "doc".into(),
+        query.into(),
+        params.build().unwrap(),
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop,
+        },
+    )
+    .await
+    .unwrap();
+    let batches: Vec<_> = result.try_collect().await.unwrap();
+    let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
+    assert_eq!(scored[ROW_ADDR].as_primitive::<UInt64Type>().values(), &[0]);
+
+    // There is one document and its length equals the corpus average.
+    let expected: f32 = scoring_frequencies
+        .iter()
+        .map(|freq| {
+            let freq = *freq as f32;
+            idf(1, 1) * freq * (K1 + 1.0) / (freq + K1)
+        })
+        .sum();
+    let actual = scored[SCORE_COL].as_primitive::<Float32Type>().value(0);
+    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
 }
 
 #[tokio::test]
@@ -1165,6 +1345,7 @@ async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
                     fuzziness,
                     max_expansions,
                     prefix_length,
+                    last_as_prefix: false,
                     prepared_query: prepared,
                 },
             )
