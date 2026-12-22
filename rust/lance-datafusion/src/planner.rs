@@ -648,6 +648,21 @@ impl Planner {
         })
     }
 
+    /// The decimal literal that `expr` compares with exactly: `literal` itself
+    /// when the common type keeps every digit of both sides, or otherwise the
+    /// same value as a `Decimal256`, whose common type with a `Decimal128` has
+    /// room for 76 digits. `None` when neither keeps every digit.
+    fn exact_decimal_literal(&self, expr: &Expr, literal: ScalarValue) -> Option<ScalarValue> {
+        if self.compares_as_decimal(expr, &literal) {
+            return Some(literal);
+        }
+        let ScalarValue::Decimal128(Some(value), precision, scale) = literal else {
+            return None;
+        };
+        let wide = ScalarValue::Decimal256(Some(i256::from_i128(value)), precision, scale);
+        self.compares_as_decimal(expr, &wide).then_some(wide)
+    }
+
     /// `operand` as an exact decimal literal when it is a fractional number
     /// such as `0.05` and `column` is a decimal column, or an expression that
     /// computes a decimal. Parsed as a float, its digits would no longer be
@@ -682,11 +697,13 @@ impl Planner {
         }
         let Some(column_type) = self.column_type(column) else {
             // DataFusion coerces this comparison, without the lowering that lets
-            // a column be compared with a number of any size. Numbers it may not
-            // convert to a common decimal type stay floats.
+            // a column be compared with a number of any size. A number whose
+            // common decimal type with the expression would drop digits is
+            // compared as a `Decimal256`; one that no decimal type holds stays a
+            // float.
             let decimal = parse_decimal(number, negative)
                 .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
-                .filter(|decimal| self.compares_as_decimal(column, decimal));
+                .and_then(|decimal| self.exact_decimal_literal(column, decimal));
             return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
         };
         if !column_type.is_decimal() {
