@@ -239,3 +239,76 @@ async fn test_conflicting_rebase(
     assert_io_eq!(io_stats, read_iops, 0, "deletion file should be cached");
     assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
 }
+
+#[tokio::test]
+async fn test_disjoint_deletes_fully_deleting_fragment_do_not_leave_stale_updated_fragment() {
+    let dataset = test_dataset(2, 1).await;
+    let mut frag_other = dataset.fragments().as_slice()[0].clone();
+    let mut frag_ours = frag_other.clone();
+
+    // T1 deletes row 0; T2 (disjoint) deletes row 1 -> together they delete all 2 rows of fragment 0.
+    let other_updated = apply_deletion(&[0], &mut frag_other, &dataset).await;
+    let other_txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::Delete {
+            updated_fragments: vec![other_updated],
+            deleted_fragment_ids: vec![],
+            predicate: "id = 0".into(),
+        },
+    );
+    let latest_dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(other_txn.clone())
+        .await
+        .unwrap();
+
+    let our_updated = apply_deletion(&[1], &mut frag_ours, &dataset).await;
+    let our_txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::Delete {
+            updated_fragments: vec![our_updated],
+            deleted_fragment_ids: vec![],
+            predicate: "id = 1".into(),
+        },
+    );
+    let affected_rows = RowAddrTreeMap::from_iter([u64::from(
+        lance_core::utils::address::RowAddress::new_from_parts(0, 1),
+    )]);
+    let mut rebase = TransactionRebase::try_new_with_inserted_row_count(
+        &dataset,
+        our_txn,
+        Some(&affected_rows),
+        Some(0),
+    )
+    .await
+    .unwrap();
+    rebase.check_txn(&other_txn, 1).unwrap();
+    let rebased = rebase.finish(&latest_dataset).await.unwrap();
+    let committed = CommitBuilder::new(Arc::new(latest_dataset))
+        .execute(rebased)
+        .await
+        .unwrap();
+    let reopened = committed
+        .checkout_version(committed.version_id())
+        .await
+        .unwrap();
+    let persisted = reopened
+        .read_transaction()
+        .await
+        .unwrap()
+        .expect("persisted transaction must exist");
+
+    match &persisted.operation {
+        Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            ..
+        } => {
+            assert_eq!(deleted_fragment_ids, &[0]);
+            assert!(
+                !updated_fragments.iter().any(|f| f.id == 0),
+                "fully-deleted fragment 0 must not remain in persisted updated_fragments: {updated_fragments:?}"
+            );
+        }
+        other => panic!("expected Delete operation, got {other:?}"),
+    }
+}

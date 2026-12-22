@@ -254,6 +254,11 @@ impl<'a> TransactionRebase<'a> {
                         deleted_fragment_ids: removed_fragment_ids,
                         ..
                     } => {
+                        if !new_deleted_frag_ids.is_empty() {
+                            let deleted_set: HashSet<u64> =
+                                new_deleted_frag_ids.iter().copied().collect();
+                            updated_fragments.retain(|f| !deleted_set.contains(&f.id));
+                        }
                         for updated in updated_fragments {
                             if let Some(new_deletion_file) = new_deletion_files.get(&updated.id) {
                                 updated.deletion_file = new_deletion_file.clone();
