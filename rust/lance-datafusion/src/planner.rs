@@ -2178,7 +2178,9 @@ mod tests {
         // The unsimplified filter, only coerced so that it can be planned.
         let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
         let coerced = ExprSimplifier::new(
-            SimplifyContext::builder().with_schema(schema.clone()).build(),
+            SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build(),
         )
         .coerce(expr.clone(), &schema)
         .unwrap();
@@ -2234,9 +2236,7 @@ mod tests {
             cast.clone()
                 .eq(cast.clone())
                 .and(cast.clone().eq(lit(5i32))),
-            cast.clone()
-                .eq(lit(5i32))
-                .and(cast.clone().not_eq(lit(5i32))),
+            cast.clone().eq(lit(5i32)).and(cast.not_eq(lit(5i32))),
         ] {
             let expected = evaluate(&expr);
             let optimized = planner.optimize_expr(expr).unwrap();
