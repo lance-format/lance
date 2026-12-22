@@ -27,6 +27,7 @@ use lance::dataset::mem_wal::util::{pk_index_path, sstable_uri};
 use lance::dataset::{Dataset, WriteParams};
 use lance::session::Session;
 use lance_core::cache::LanceCache;
+use lance_core::datatypes::FieldId;
 use lance_derive::async_trait;
 use lance_index::scalar::btree::train_btree_index;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -452,7 +453,7 @@ async fn stage_multipage_sstable(
         .unwrap();
 
     let mut index = IndexStore::new();
-    index.enable_pk_index(&[("id".to_string(), 0)]);
+    index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     index.insert(&batch, 0).unwrap();
     let training = index.pk_training_batches(page_rows as usize).unwrap();
     let (storage, base_path) = Storage::from_uri(&uri).await.unwrap();
@@ -486,7 +487,7 @@ fn in_memory_memtable(generation: u64, ids: Vec<i32>) -> InMemoryMemTables {
     let schema = batch.schema();
     let store = BatchStore::with_capacity(16);
     let mut index = IndexStore::new();
-    index.enable_pk_index(&[("id".to_string(), 0)]);
+    index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     let (bp, off, _) = store.append(batch.clone()).unwrap();
     index
         .insert_with_batch_position(&batch, off, Some(bp))
