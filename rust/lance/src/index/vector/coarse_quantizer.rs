@@ -147,6 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_matches_v1_encoding() {
+        // Expected digest from the field-10 byte layout, independent of the encoder.
+        let model = model_f32(vec![1.0, -2.0, -0.0, 0.5, 4.0, -8.0], 3);
+        let fingerprint = CoarseQuantizerFingerprint::from_model(&model, DistanceType::L2).unwrap();
+        assert_eq!(
+            fingerprint.0,
+            [
+                0x84, 0x62, 0xf5, 0x1c, 0x6f, 0xa0, 0x65, 0x01, 0x5a, 0x58, 0x60, 0x47, 0x22, 0x93,
+                0x5a, 0xb8, 0xbb, 0x70, 0x59, 0x73, 0x68, 0x58, 0x38, 0x23, 0x9f, 0xd5, 0x6c, 0x83,
+                0xc5, 0x24, 0xe2, 0x14,
+            ]
+        );
+    }
+
+    #[test]
     fn fingerprint_describes_final_routing_state() {
         let first = model_f32(vec![1.0, 2.0, 3.0, 4.0], 2);
         let same = model_f32(vec![1.0, 2.0, 3.0, 4.0], 2);
