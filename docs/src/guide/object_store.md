@@ -267,8 +267,8 @@ sequentially starting at 1, in order) and can be inspected with
 primary storage unless that path was explicitly registered as a base.
 
 Keys that do not match `base_<id>.<key>` exactly (e.g. `base_url`) are treated as
-regular storage options. Exact per-base parameter maps (`base_store_params`, keyed
-by base path URI) take precedence over base-scoped keys for that base.
+regular storage options. Per-base parameter maps (`base_store_params`, keyed
+by base path URI or URI prefix) take precedence over base-scoped keys for that base.
 
 ## S3 Configuration
 
