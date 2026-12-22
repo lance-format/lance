@@ -10,7 +10,7 @@ use lance_file::version::ConcreteFileVersion;
 use super::StagedChanges;
 use super::decisions::{FieldRole, StepDecisions};
 use crate::format::{ColumnAlteration, plan_drop_columns, plan_metadata_alter_columns};
-use crate::transaction::action::{Action, AddField, AlterField, DropField, FieldRef, UserStep};
+use crate::transaction::action::{Action, AddField, AlterField, DropField, FieldRef};
 
 impl StagedChanges {
     /// Stage dropping `columns`, each with everything nested in it.
@@ -122,9 +122,9 @@ impl StagedChanges {
         actions: Vec<Action>,
         decisions: StepDecisions,
     ) -> Result<()> {
-        if !actions.is_empty() {
-            self.apply_step(UserStep::new(label, actions))?;
-        }
+        let mut step = self.step(label);
+        step.actions = actions;
+        step.commit()?;
         self.decisions.push(decisions);
         Ok(())
     }
