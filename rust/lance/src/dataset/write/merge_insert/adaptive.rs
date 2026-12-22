@@ -32,7 +32,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_arrow::json::convert_lance_json_to_arrow;
-use lance_core::datatypes::{Field, Schema, format_field_path_minimal};
+use lance_core::datatypes::{Field, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -371,6 +371,10 @@ where
                 Ok(completer.complete(*fragment_id, batch).await?)
             }
         });
+    // Struct children are encoded by position, and the source may order them
+    // differently from the table, so write them in the source's order.
+    let write_schema =
+        table.project_by_schema(output.as_ref(), OnMissing::Error, OnTypeMismatch::Error)?;
     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(output, rows));
 
     let (new_fragments, _) = write_fragments_internal_impl(
@@ -378,7 +382,7 @@ where
         Some(dataset.as_ref()),
         dataset.table_state.object_store.clone(),
         &dataset.table_state.base,
-        table.clone(),
+        write_schema,
         lance_datafusion::utils::from_datafusion_stream(rows),
         write_params.clone(),
         target_bases_info.clone(),

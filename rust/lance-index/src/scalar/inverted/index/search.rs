@@ -281,6 +281,12 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
 }
 
 impl InvertedIndex {
+    pub(in crate::scalar::inverted) fn contains_token(&self, token: &str) -> bool {
+        self.partitions
+            .iter()
+            .any(|partition| partition.map(token).is_some())
+    }
+
     /// Add this segment's lexicographically smallest fuzzy candidates for one
     /// compiled query-token automaton to a caller-owned cross-segment merge
     /// set.
@@ -427,8 +433,9 @@ impl InvertedIndex {
     /// Fold exact modern row-document statistics into a caller-owned term vector.
     ///
     /// The caller must keep the vocabulary and accumulator charged to `memory`.
-    /// On error, discard the accumulator. This path visits one partition and one
-    /// posting metadata record at a time and never applies the candidate mask.
+    /// On error, discard the accumulator. This path visits one partition and
+    /// bounded chunks of posting metadata records at a time and never applies
+    /// the candidate mask.
     #[doc(hidden)]
     pub async fn accumulate_bm25_stats_admitted(
         &self,
@@ -437,7 +444,6 @@ impl InvertedIndex {
         memory: &FtsSearchMemory,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize)> {
-        let _permit = memory.admit_partition().await;
         self.accumulate_bm25_stats_with_budget(terms, doc_freq, memory, metrics)
             .await
     }
@@ -449,6 +455,8 @@ impl InvertedIndex {
         memory: &dyn lance_io::scheduler::PayloadReadBudget,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize)> {
+        const STATS_TERM_BATCH: usize = 8;
+
         self.validate_admitted_row_documents(memory)?;
         if terms.len() != doc_freq.len() {
             return Err(Error::invalid_input(
@@ -467,13 +475,49 @@ impl InvertedIndex {
             num_docs = num_docs
                 .checked_add(stats.num_docs)
                 .ok_or_else(|| Error::index("FTS corpus document count overflows usize"))?;
-            for (term, total) in terms.iter().zip(doc_freq.iter_mut()) {
-                if let Some(token_id) = partition.tokens.get(term) {
+            let mut cursor = 0_usize;
+            while cursor < terms.len() {
+                let mut batch = [(0_usize, 0_u32); STATS_TERM_BATCH];
+                let mut batch_len = 0_usize;
+                while cursor < terms.len() && batch_len < STATS_TERM_BATCH {
+                    let ordinal = cursor;
+                    cursor += 1;
+                    if let Some(token_id) = partition.tokens.get(&terms[ordinal]) {
+                        batch[batch_len] = (ordinal, token_id);
+                        batch_len += 1;
+                    }
+                }
+                if batch_len == 0 {
+                    continue;
+                }
+                let make_fut = |(ordinal, token_id): (usize, u32)| async move {
                     let count = partition
                         .inverted_list
                         .posting_len_for_token(token_id, metrics)
                         .await?;
-                    *total = total
+                    Result::Ok((ordinal, count))
+                };
+                let fut_bytes = {
+                    let sample = make_fut(batch[0]);
+                    std::mem::size_of_val(&sample)
+                };
+                let per_term_bytes = fut_bytes
+                    .checked_mul(3)
+                    .and_then(|bytes| bytes.checked_add(std::mem::size_of::<(usize, usize)>()))
+                    .and_then(|bytes| bytes.checked_add(128))
+                    .ok_or_else(|| Error::backpressure("FTS statistics batch size overflows"))?;
+                let batch_bytes = batch_len
+                    .checked_mul(per_term_bytes)
+                    .and_then(|bytes| u64::try_from(bytes).ok())
+                    .ok_or_else(|| Error::backpressure("FTS statistics batch exceeds u64"))?;
+                let _chunk_lease = memory.reserve(batch_bytes)?;
+                let mut futs = Vec::with_capacity(batch_len);
+                for &entry in &batch[..batch_len] {
+                    futs.push(make_fut(entry));
+                }
+                let counts = futures::future::try_join_all(futs).await?;
+                for (ordinal, count) in counts {
+                    doc_freq[ordinal] = doc_freq[ordinal]
                         .checked_add(count)
                         .ok_or_else(|| Error::index("FTS corpus term frequency overflows usize"))?;
                 }
@@ -483,7 +527,8 @@ impl InvertedIndex {
         Ok((total_tokens, num_docs))
     }
 
-    pub(in crate::scalar::inverted) fn validate_admitted_row_documents(
+    #[doc(hidden)]
+    pub fn validate_admitted_row_documents(
         &self,
         memory: &dyn lance_io::scheduler::PayloadReadBudget,
     ) -> Result<()> {
@@ -1275,6 +1320,11 @@ impl InvertedIndex {
                 "FTS window requires exact prepared terms and no leaf limit",
             ));
         }
+        if !boost.is_finite() || boost < 0.0 {
+            return Err(Error::invalid_input(format!(
+                "bm25_score_window_admitted requires finite non-negative boost, got {boost}"
+            )));
+        }
         self.validate_prepared_admission(prepared, Some(memory.as_ref()), Some(&pool), true)?;
         self.validate_admitted_row_documents(memory.as_ref())?;
         if self.allowed_rows().is_some() {
@@ -1298,19 +1348,31 @@ impl InvertedIndex {
             allowed,
         ))));
         let prepared = Arc::new(prepared.clone().with_input_reservation(lease));
-        self.bm25_search_prepared_after_with_memory(
-            prepared,
-            Arc::new(params.clone().with_limit(Some(rows))),
-            operator,
-            filter,
-            metrics,
-            None,
-            boost,
-            None,
-            Some(pool),
-            Some(memory),
-        )
-        .await
+        // A zero multiplier leaves membership intact. Score the complete
+        // window with unit boost so the native collector can find every
+        // match, then scale before handing rows to the compound scorer.
+        let native_boost = if boost == 0.0 { 1.0 } else { boost };
+        let mut results = self
+            .bm25_search_prepared_after_with_memory(
+                prepared,
+                Arc::new(params.clone().with_limit(Some(rows))),
+                operator,
+                filter,
+                metrics,
+                None,
+                native_boost,
+                None,
+                Some(pool),
+                Some(memory),
+            )
+            .await?;
+        if boost == 0.0 {
+            for (_, score) in &mut results.rows {
+                *score = 0.0;
+            }
+            results.rows.sort_unstable_by_key(|(address, _)| *address);
+        }
+        Ok(results)
     }
 
     /// Execute a cursor search with shared posting and scoring accounting.

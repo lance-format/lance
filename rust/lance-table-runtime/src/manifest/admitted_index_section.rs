@@ -193,6 +193,19 @@ impl AdmittedIndexSection {
         Ok(Some((entry, Self::fts_entry_workspace(entry)?)))
     }
 
+    /// Check a reserved system index name without decoding any index entry.
+    #[doc(hidden)]
+    pub fn contains_name(&self, name: &str) -> Result<bool> {
+        let mut found = false;
+        self.visit_entries(|entry| {
+            visit_fields(entry, |tag, value| {
+                found |= tag == 3 && value == name.as_bytes();
+                Ok(())
+            })
+        })?;
+        Ok(found)
+    }
+
     /// Inspect the schema key and details type without constructing metadata
     /// for objects outside the selected native inverted index.
     pub fn visit_fts_entries(

@@ -17,6 +17,7 @@ import uuid
 import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -38,8 +39,10 @@ from lance._dataset.scanner import (
     _scanner_from_snapshot,
     _snapshot_scanner_builder,
 )
+from lance.bitmap import Bitmap
 from lance.file import LanceFileReader
-from lance.indices import IndexConfig
+from lance.indices import IndexConfig, ScalarIndexEvaluation
+from lance.optimize import Compaction, CompactionTask
 from lance.query import (
     BooleanQuery,
     BoostQuery,
@@ -133,6 +136,956 @@ def _commit_segmented_btree_index(dataset, column, index_name):
         for fragment in dataset.get_fragments()
     ]
     return dataset.commit_existing_index_segments(index_name, column, segments)
+
+
+@pytest.fixture(params=[False, True], ids=["physical", "stable"])
+def assigned_scalar_dataset(tmp_path, request):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "value": [None, 0, 1, 2] * 3, "payload": range(12)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=request.param,
+    )
+    ds = _commit_segmented_btree_index(ds, "value", "value_idx")
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    assert len(ds.get_fragments()) == len(description.segments) == 3
+    assert set().union(*(set(s.fragment_ids) for s in description.segments)) == set(
+        ds.fragment_ids()
+    )
+    return ds
+
+
+def _assigned_scalar(ds, sql="value >= 1", **overrides):
+    args = dict(
+        index_name="value_idx",
+        expected_snapshot_identity=ds.snapshot_identity,
+        scope_fragments=ds.fragment_ids(),
+    )
+    if "assigned_segments" not in overrides:
+        segments = next(
+            d for d in ds.describe_indices() if d.name == "value_idx"
+        ).segments
+        args["assigned_segments"] = [s.uuid for s in segments]
+    args.update(overrides)
+    return ds.evaluate_assigned_scalar_filter(sql, **args)
+
+
+def _assigned_addresses(result, size=3):
+    chunks = list(result.iter_row_addresses(batch_size=size))
+    assert all(
+        c.type == pa.uint64() and c.null_count == 0 and 0 < len(c) <= size
+        for c in chunks
+    )
+    addresses = [a for chunk in chunks for a in chunk.to_pylist()]
+    assert addresses == sorted(set(addresses))
+    return addresses
+
+
+def _assigned_oracle(ds, sql, scope=None, indexed=False):
+    scope = ds.fragment_ids() if scope is None else scope
+    return sorted(
+        address
+        for fragment in ds.get_fragments()
+        if fragment.fragment_id in scope
+        for batch in fragment.to_batches(
+            columns=[], filter=sql, use_scalar_index=indexed, with_row_address=True
+        )
+        for address in batch["_rowaddr"].to_pylist()
+    )
+
+
+@contextmanager
+def _assigned_hidden_payloads(root, temporary):
+    def restore(source, hidden):
+        if source.exists() or source.is_symlink():
+            raise FileExistsError(f"refusing to overwrite restored payload {source}")
+        shutil.move(hidden, source)
+
+    with ExitStack() as cleanup:
+
+        def hide(segment):
+            source = root / segment
+            hidden = temporary / (segment + "-hidden")
+            if hidden.exists() or hidden.is_symlink():
+                raise FileExistsError(hidden)
+            shutil.move(source, hidden)
+            cleanup.callback(restore, source, hidden)
+            assert not source.exists() and hidden.is_dir()
+
+        yield hide
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AssertionError])
+def test_assigned_scalar_payload_restoration(tmp_path, error):
+    root = tmp_path / "_indices"
+    for segment in ("a", "b"):
+        (root / segment).mkdir(parents=True)
+        (root / segment / "marker").write_text(segment)
+    with pytest.raises(error, match="injected cleanup failure"):
+        with _assigned_hidden_payloads(root, tmp_path) as hide:
+            hide("a")
+            hide("b")
+            raise error("injected cleanup failure")
+    for segment in ("a", "b"):
+        assert (root / segment / "marker").read_text() == segment
+        assert not (tmp_path / (segment + "-hidden")).exists()
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("value = 1", [2, 6, 10]),
+        ("value <> 1", [1, 3, 5, 7, 9, 11]),
+        ("value > 1", [3, 7, 11]),
+        ("value >= 1", [2, 3, 6, 7, 10, 11]),
+        ("value < 1", [1, 5, 9]),
+        ("value <= 1", [1, 2, 5, 6, 9, 10]),
+        ("value BETWEEN 0 AND 1", [1, 2, 5, 6, 9, 10]),
+        ("value IN (0, 2)", [1, 3, 5, 7, 9, 11]),
+        ("value NOT IN (0, 2)", [2, 6, 10]),
+        ("value IS NULL", [0, 4, 8]),
+        ("value IS NOT NULL", [1, 2, 3, 5, 6, 7, 9, 10, 11]),
+        ("NOT (value = 1)", [1, 3, 5, 7, 9, 11]),
+        ("value >= 0 AND value < 2", [1, 2, 5, 6, 9, 10]),
+        ("value = 0 OR value = 2", [1, 3, 5, 7, 9, 11]),
+        ("value = 99", []),
+    ],
+)
+def test_assigned_scalar_predicates(assigned_scalar_dataset, sql, expected):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds, sql)
+    assert isinstance(result, ScalarIndexEvaluation)
+    assert result.bounds_are_exact and not result.requires_residual
+    assert result.evaluated_fragments == result.scope_fragments == ds.fragment_ids()
+    addresses = _assigned_addresses(result)
+    assert (
+        addresses
+        == _assigned_oracle(ds, sql)
+        == _assigned_oracle(ds, sql, indexed=True)
+    )
+    rows = ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")
+    assert rows["id"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "kind,values,sql,expected",
+    [
+        (pa.int32(), [None, -(2**31), 0, 2**31 - 1], "value >= 0", [2, 3]),
+        (pa.int64(), [None, -(2**63), 0, 2**63 - 1], "value >= 0", [2, 3]),
+        (pa.uint32(), [None, 0, 2**31, 2**32 - 1], "value > 0", [2, 3]),
+        (
+            pa.uint64(),
+            [None, 0, 2**63, 2**64 - 1],
+            "value >= 9223372036854775808",
+            [2, 3],
+        ),
+        (pa.string(), [None, "", "a", "z"], "value >= 'a'", [2, 3]),
+        (pa.bool_(), [None, False, True, True], "value = true", [2, 3]),
+        (pa.float32(), [None, -0.0, 0.0, 2.5], "value = 0", [1, 2]),
+        (pa.float64(), [None, -0.0, 0.0, 2.5], "value = 0", [1, 2]),
+    ],
+)
+def test_assigned_scalar_types(tmp_path, kind, values, sql, expected):
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "value": pa.array(values, type=kind)}), tmp_path
+    )
+    ds.create_scalar_index("value", "BTREE", name="value_idx")
+    result = _assigned_scalar(ds, sql)
+    assert not result.requires_residual
+    addresses = _assigned_addresses(result, 1)
+    assert (
+        addresses
+        == _assigned_oracle(ds, sql)
+        == _assigned_oracle(ds, sql, indexed=True)
+    )
+    assert (
+        ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")[
+            "id"
+        ].to_pylist()
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "TRUE",
+        "FALSE",
+        "value IN (1, NULL)",
+        "value NOT IN (1, NULL)",
+        "value = NULL",
+        "value + 1 > 1",
+        "value >= 0 AND payload > 5",
+    ],
+)
+def test_assigned_scalar_native_refusal_and_residual(
+    assigned_scalar_dataset, sql, record_property
+):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds, sql)
+    record_property(
+        "native_outcome",
+        json.dumps(
+            {
+                "sql": sql,
+                "exact": result.bounds_are_exact,
+                "requires_residual": result.requires_residual,
+                "evaluated": list(result.evaluated_fragments),
+            }
+        ),
+    )
+    # Native optimizer may safely simplify a predicate into an exact plan.
+    # Either outcome must retain full predicate semantics; never fake an empty answer.
+    if result.requires_residual:
+        assert not result.evaluated_fragments
+        assert result.to_arrow().num_rows == 2
+        with pytest.raises(ValueError, match="exact"):
+            result.iter_row_addresses()
+        addresses = _assigned_oracle(ds, sql)
+    else:
+        addresses = _assigned_addresses(result)
+    assert addresses == _assigned_oracle(ds, sql, indexed=True)
+
+
+@pytest.mark.parametrize(
+    "sql", ["FALSE AND random() > 0", "TRUE OR now() > TIMESTAMP '2000-01-01'"]
+)
+def test_assigned_scalar_determinism(assigned_scalar_dataset, sql):
+    with pytest.raises(NotImplementedError, match="deterministic"):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+@pytest.mark.parametrize(
+    "sql", ["value IN ()", "unknown_column = 1", "value >", "value = 'not_an_integer'"]
+)
+def test_assigned_scalar_sql_errors(assigned_scalar_dataset, sql):
+    with pytest.raises((ValueError, OSError)):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+@pytest.mark.parametrize(
+    "sql", ["value > (SELECT 1)", "value > $1", "sum(value) OVER () > 0"]
+)
+def test_assigned_scalar_non_row_forms(assigned_scalar_dataset, sql):
+    # Parser rejection may precede the expression visitor. Neither path may
+    # execute a non-row-level predicate or silently replace it with a literal.
+    with pytest.raises((ValueError, NotImplementedError, OSError)):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+def test_assigned_scalar_layouts(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    segments = next(d for d in ds.describe_indices() if d.name == "value_idx").segments
+    scope = ds.fragment_ids()
+    reference = _assigned_oracle(ds, "value >= 1")
+    repeated_scope = list(scope) * 2
+    original_scope = repeated_scope.copy()
+    normalized = _assigned_scalar(ds, scope_fragments=repeated_scope)
+    assert normalized.scope_fragments == scope and repeated_scope == original_scope
+    repeated = _assigned_addresses(normalized)
+    assert sorted(set(reference + repeated)) == reference
+    assert len(reference + repeated) == 2 * len(reference)
+    for assignments in (
+        [segments],
+        [segments[::2], segments[1::2]],
+        [[s] for s in reversed(segments)],
+    ):
+        addresses = []
+        completed = Bitmap()
+        for group in assignments:
+            owned = Bitmap(f for s in group for f in s.fragment_ids)
+            assert owned.isdisjoint(completed)
+            result = _assigned_scalar(
+                ds,
+                scope_fragments=owned,
+                assigned_segments=[uuid.UUID(s.uuid) for s in group],
+            )
+            assert not result.requires_residual and result.evaluated_fragments == owned
+            addresses += _assigned_addresses(result)
+            completed |= owned
+        assert completed == scope and sorted(addresses) == reference
+    forward = _assigned_scalar(ds).to_arrow()
+    reversed_result = _assigned_scalar(
+        ds, assigned_segments=[s.uuid for s in reversed(segments)]
+    ).to_arrow()
+    # Assignment order is context, not a row ranking; native bound columns agree.
+    assert forward.replace_schema_metadata(None).equals(
+        reversed_result.replace_schema_metadata(None)
+    )
+
+
+def test_assigned_scalar_empty_and_metadata(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    caller_scope = ds.fragment_ids()
+    result = _assigned_scalar(ds, "value = 99", scope_fragments=caller_scope)
+    assert caller_scope == ds.fragment_ids()
+    caller_scope.clear()
+    assert result.scope_fragments == ds.fragment_ids()
+    batch = result.to_arrow()
+    assert batch.num_rows == 2
+    assert batch.schema.remove_metadata() == pa.schema(
+        [
+            pa.field("mask_domain", pa.uint8(), nullable=False),
+            pa.field("lower", pa.binary()),
+            pa.field("upper", pa.binary()),
+            pa.field("fragments_covered", pa.binary()),
+        ]
+    )
+    assert batch["mask_domain"].to_pylist() == [1, 1]
+    assert batch["upper"].null_count == 2
+    assert batch["lower"][0].as_py() is None and batch["lower"][1].as_py() is not None
+    assert batch["fragments_covered"][0].as_py() is not None
+    assert result.bounds_are_exact and not result.requires_residual
+    assert _assigned_addresses(result) == []
+    metadata = batch.schema.metadata
+    assert set(metadata) == {
+        b"lance.scalar." + key
+        for key in (
+            b"contract",
+            b"snapshot_identity",
+            b"dataset_version",
+            b"index_name",
+            b"filter",
+            b"assigned_segments",
+            b"scope_fragments",
+        )
+    }
+    assert metadata[b"lance.scalar.contract"] == b"assigned-scalar-bounds-v1"
+    assert (
+        metadata[b"lance.scalar.snapshot_identity"].decode()
+        == result.snapshot_identity
+        == ds.snapshot_identity
+    )
+    assert metadata[b"lance.scalar.dataset_version"] == str(ds.version).encode()
+    assert metadata[b"lance.scalar.index_name"] == b"value_idx"
+    assert metadata[b"lance.scalar.filter"] == b"value = 99"
+    assert metadata[b"lance.scalar.scope_fragments"].startswith(b"roaring-hex:")
+    assert (
+        bytes.fromhex(
+            metadata[b"lance.scalar.scope_fragments"].split(b":", 1)[1].decode()
+        )
+        == batch["fragments_covered"][0].as_py()
+    )
+    assert json.loads(metadata[b"lance.scalar.assigned_segments"]) == [
+        s.uuid for s in ds.describe_indices()[0].segments
+    ]
+    scope = result.scope_fragments
+    evaluated = result.evaluated_fragments
+    scope.clear()
+    evaluated.clear()
+    assert result.scope_fragments == result.evaluated_fragments == ds.fragment_ids()
+    unknown = _assigned_scalar(ds, assigned_segments=[])
+    assert unknown.requires_residual and not unknown.bounds_are_exact
+    assert (
+        not unknown.evaluated_fragments and unknown.to_arrow()["upper"].null_count < 2
+    )
+    empty = _assigned_scalar(ds, scope_fragments=[])
+    assert empty.bounds_are_exact and not empty.requires_residual
+    assert _assigned_addresses(empty) == []
+
+
+@pytest.mark.parametrize("empty_scope", [False, True])
+@pytest.mark.parametrize(
+    "bad", ["duplicate", "canonical_duplicate", "unknown", "foreign"]
+)
+def test_assigned_scalar_bad_assignments(assigned_scalar_dataset, bad, empty_scope):
+    ds = assigned_scalar_dataset
+    assigned = [s.uuid for s in ds.describe_indices()[0].segments]
+    if bad == "duplicate":
+        assigned += [assigned[0]]
+    elif bad == "canonical_duplicate":
+        assigned += [uuid.UUID(assigned[0])]
+    elif bad == "unknown":
+        assigned += [str(uuid.uuid4())]
+    else:
+        ds.create_scalar_index("payload", "BTREE", name="other_idx")
+        assigned += [
+            next(d for d in ds.describe_indices() if d.name == "other_idx")
+            .segments[0]
+            .uuid
+        ]
+    with pytest.raises(ValueError):
+        _assigned_scalar(
+            ds,
+            scope_fragments=[] if empty_scope else ds.fragment_ids(),
+            assigned_segments=assigned,
+        )
+
+
+@pytest.mark.parametrize(
+    "override,error",
+    [
+        ({"assigned_segments": "uuid"}, TypeError),
+        ({"assigned_segments": b"uuid"}, TypeError),
+        ({"assigned_segments": iter([])}, TypeError),
+        ({"assigned_segments": [1]}, TypeError),
+        ({"assigned_segments": ["broken"]}, ValueError),
+        ({"scope_fragments": [True]}, TypeError),
+        ({"scope_fragments": [-1]}, ValueError),
+        ({"scope_fragments": [2**32]}, ValueError),
+        ({"scope_fragments": [1.5]}, TypeError),
+        ({"scope_fragments": [99]}, ValueError),
+        ({"scope_fragments": iter([])}, TypeError),
+        ({"index_name": ""}, ValueError),
+        ({"index_name": "absent"}, ValueError),
+        ({"expected_snapshot_identity": "broken"}, ValueError),
+        ({"expected_snapshot_identity": "v1:" + "0" * 64}, ValueError),
+    ],
+)
+def test_assigned_scalar_arguments(assigned_scalar_dataset, override, error):
+    with pytest.raises(error):
+        _assigned_scalar(assigned_scalar_dataset, **override)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [b"value = 1", 1, MatchQuery("a", "value"), pa.compute.field("value") == 1],
+)
+def test_assigned_scalar_filter_type(assigned_scalar_dataset, predicate):
+    with pytest.raises(TypeError):
+        _assigned_scalar(assigned_scalar_dataset, predicate)
+
+
+@pytest.mark.parametrize(
+    "size,error",
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (0, ValueError),
+        (-1, OverflowError),
+        (2**100, OverflowError),
+    ],
+)
+def test_assigned_scalar_batch_size(assigned_scalar_dataset, size, error):
+    with pytest.raises(error):
+        _assigned_scalar(assigned_scalar_dataset).iter_row_addresses(batch_size=size)
+
+
+def test_assigned_scalar_batch_size_membership(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds)
+    expected = _assigned_addresses(result, 1)
+    for chunks in (
+        result.iter_row_addresses(),
+        result.iter_row_addresses(batch_size=sys.maxsize),
+    ):
+        assert [a for chunk in chunks for a in chunk.to_pylist()] == expected
+    for fragment in (2**32 - 1, 2**32 - 2):
+        assert fragment not in ds.fragment_ids()
+        with pytest.raises(ValueError, match="unknown fragment ID"):
+            _assigned_scalar(ds, scope_fragments=[fragment])
+
+
+def test_assigned_scalar_custom_sequence(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    assigned = [s.uuid for s in ds.describe_indices()[0].segments][::-1]
+
+    class SentinelError(Exception):
+        pass
+
+    class FiniteSequence(collections.abc.Sequence):
+        def __init__(self, values, failure=None):
+            self.values = values
+            self.failure = failure
+            self.accesses = []
+
+        def __len__(self):
+            if self.failure == "len":
+                raise SentinelError("sentinel len")
+            return len(self.values)
+
+        def __getitem__(self, position):
+            if self.failure == "item":
+                raise SentinelError("sentinel item")
+            self.accesses.append(position)
+            return self.values[position]
+
+        def __iter__(self):
+            raise AssertionError("binding must use finite indexed access")
+
+    sequence = FiniteSequence(assigned)
+    scope = FiniteSequence(list(ds.fragment_ids()))
+    result = _assigned_scalar(ds, assigned_segments=sequence, scope_fragments=scope)
+    assert _assigned_addresses(result) == _assigned_oracle(ds, "value >= 1")
+    assert sequence.accesses == list(range(len(assigned)))
+    assert scope.accesses == list(range(len(scope)))
+    assert (
+        json.loads(result.to_arrow().schema.metadata[b"lance.scalar.assigned_segments"])
+        == assigned
+    )
+    with pytest.raises(ValueError, match="duplicate UUID"):
+        _assigned_scalar(
+            ds, assigned_segments=FiniteSequence(assigned + [uuid.UUID(assigned[0])])
+        )
+    for failure in ("len", "item"):
+        for keyword, values in (
+            ("assigned_segments", assigned),
+            ("scope_fragments", list(ds.fragment_ids())),
+        ):
+            with pytest.raises(SentinelError, match=f"^sentinel {failure}$"):
+                _assigned_scalar(ds, **{keyword: FiniteSequence(values, failure)})
+
+
+@pytest.mark.parametrize("family", ["BITMAP", "ZONEMAP"])
+def test_assigned_scalar_unadmitted_family(tmp_path, family):
+    ds = lance.write_dataset(pa.table({"value": [0, 1, None]}), tmp_path)
+    ds.create_scalar_index("value", family, name="value_idx")
+    with pytest.raises(NotImplementedError, match="B-tree"):
+        _assigned_scalar(ds)
+
+
+def test_assigned_scalar_all_null(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"value": pa.array([None] * 4, type=pa.int64())}), tmp_path
+    )
+    ds.create_scalar_index("value", "BTREE", name="value_idx")
+    for sql in ("value IS NULL", "value IS NOT NULL", "NOT (value = 1)"):
+        result = _assigned_scalar(ds, sql)
+        assert not result.requires_residual
+        assert _assigned_addresses(result) == _assigned_oracle(ds, sql)
+
+
+def test_assigned_scalar_missing_identity():
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.5.9/no_fragments"
+    ds = lance.dataset(fixture)
+    assert ds.snapshot_identity is None
+    with pytest.raises(ValueError, match="no immutable snapshot identity"):
+        ds.evaluate_assigned_scalar_filter(
+            "TRUE",
+            index_name="value_idx",
+            expected_snapshot_identity="v1:" + "0" * 64,
+            scope_fragments=[],
+            assigned_segments=[],
+        )
+
+
+def test_assigned_scalar_snapshot_lifetime(assigned_scalar_dataset):
+    ds = lance.dataset(
+        assigned_scalar_dataset.uri, version=assigned_scalar_dataset.version
+    )
+    reference = weakref.ref(ds)
+    old_version = ds.version
+    pinned = lance.dataset(ds.uri, version=old_version)
+    result = _assigned_scalar(ds)
+    expected = _assigned_oracle(ds, "value >= 1")
+    first = result.iter_row_addresses(batch_size=1)
+    second = result.iter_row_addresses(batch_size=1)
+    assert next(first).equals(next(second))
+    ds.create_scalar_index("value", "BTREE", name="value_idx", replace=True)
+    ds.checkout_latest()
+    reopened = ds.checkout_version(old_version)
+    assert reopened.snapshot_identity == result.snapshot_identity
+    assert ds.snapshot_identity != result.snapshot_identity
+    with pytest.raises(ValueError, match="mismatch"):
+        _assigned_scalar(ds, expected_snapshot_identity=result.snapshot_identity)
+    old_ids = json.loads(
+        result.to_arrow().schema.metadata[b"lance.scalar.assigned_segments"]
+    )
+    with pytest.raises(ValueError):
+        _assigned_scalar(ds, assigned_segments=old_ids)
+    assert _assigned_addresses(_assigned_scalar(pinned)) == expected
+    batch = result.to_arrow()
+    for obj in (result, first):
+        with pytest.raises(TypeError, match="process-local"):
+            pickle.dumps(obj)
+    with pytest.raises(TypeError):
+        ScalarIndexEvaluation()
+    with pytest.raises(AttributeError):
+        result.snapshot_identity = "bad"
+    del ds, result, obj, reopened
+    gc.collect()
+    assert reference() is None
+    assert [a for chunk in first for a in chunk.to_pylist()] == expected[1:]
+    assert [a for chunk in second for a in chunk.to_pylist()] == expected[1:]
+    del pinned, first, second
+    gc.collect()
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    assert (
+        pa.ipc.open_stream(sink.getvalue())
+        .read_next_batch()
+        .equals(batch, check_metadata=True)
+    )
+
+
+def test_assigned_scalar_updated_rows(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    ds.update({"value": "0"}, where="id = 2")
+    expected = _assigned_oracle(ds, "value >= 1")
+    result = _assigned_scalar(ds)
+    if result.requires_residual:
+        assert not result.evaluated_fragments
+        with pytest.raises(ValueError):
+            result.iter_row_addresses()
+        actual = expected  # Existing scoped residual reader, not index completion.
+    else:
+        actual = _assigned_addresses(result)
+    assert actual == _assigned_oracle(ds, "value >= 1", indexed=True)
+    rows = ds.take_row_addrs(actual, columns=["id"], missing_row_policy="error")
+    assert sorted(rows["id"].to_pylist()) == [3, 6, 7, 10, 11]
+
+
+def test_assigned_scalar_delete_and_tail(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    ds.delete("id = 2")
+    exact = _assigned_scalar(ds)
+    assert _assigned_addresses(exact) == _assigned_oracle(ds, "value >= 1")
+    ds = lance.write_dataset(
+        pa.table({"id": [12], "value": [2], "payload": [12]}), ds.uri, mode="append"
+    )
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    indexed = Bitmap(f for s in description.segments for f in s.fragment_ids)
+    scope = ds.fragment_ids()
+    assert indexed < scope
+    mixed = _assigned_scalar(ds)
+    assert mixed.requires_residual and not mixed.evaluated_fragments
+    with pytest.raises(ValueError):
+        mixed.iter_row_addresses()
+    completed = _assigned_addresses(_assigned_scalar(ds, scope_fragments=indexed))
+    completed += _assigned_oracle(ds, "value >= 1", scope - indexed)
+    assert sorted(completed) == _assigned_oracle(ds, "value >= 1", indexed=True)
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("fully_covered", [False, True])
+def test_assigned_scalar_compaction(tmp_path, stable, fully_covered, record_property):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable,
+    )
+    if fully_covered:
+        ds.create_scalar_index("value", "BTREE", name="value_idx")
+    else:
+        ds = _commit_segmented_btree_index(ds, "value", "value_idx")
+    original = {
+        "fragments": list(ds.fragment_ids()),
+        "segments": [
+            {"uuid": s.uuid, "coverage": list(s.fragment_ids)}
+            for s in ds.describe_indices()[0].segments
+        ],
+    }
+    old_rows = ds.to_table(columns=[], with_row_address=True)["_rowaddr"]
+    ds.delete("id = 1")
+    options = dict(
+        target_rows_per_fragment=8,
+        defer_index_remap=True,
+        materialize_deletions=True,
+        num_threads=1,
+    )
+    # Match P3's explicit rewrite task. Automatic planning keeps differing
+    # index-coverage groups apart, which cannot create this contributor fixture.
+    plan = Compaction.plan(ds, options)
+    assert plan.tasks
+    task_json = json.loads(plan.tasks[0].json())
+    task_json["task"]["fragments"] = [f.metadata.to_json() for f in ds.get_fragments()]
+    task = CompactionTask.from_json(json.dumps(task_json))
+    assert task.kind == "rewrite_fragments"
+    assert [f.id for f in task.fragments] == original["fragments"]
+    Compaction.commit(ds, [task.execute(ds)], options)
+    scope = ds.fragment_ids()
+    assert len(scope) == 1
+    mapped = ds.remap_row_addrs(old_rows)
+    assert mapped is not None
+    assert {a >> 32 for a in mapped.to_pylist() if a is not None} == set(scope)
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    record_property(
+        "compaction_topology",
+        json.dumps(
+            {
+                "stable": stable,
+                "fully_covered": fully_covered,
+                "original": original,
+                "destination": list(scope),
+                "remapped": mapped.to_pylist(),
+                "segments": [
+                    {"uuid": s.uuid, "coverage": list(s.fragment_ids)}
+                    for s in description.segments
+                ],
+            }
+        ),
+    )
+    if fully_covered:
+        assert any(scope <= s.fragment_ids for s in description.segments)
+        result = _assigned_scalar(ds, "value = 1")
+        assert not result.requires_residual
+        addresses = _assigned_addresses(result)
+        assert addresses == _assigned_oracle(ds, "value = 1")
+        rows = ds.take_row_addrs(
+            addresses, columns=["id", "_rowid"], missing_row_policy="error"
+        )
+        assert sorted(rows["id"].to_pylist()) == [3, 5, 7]
+        if stable:
+            assert rows["_rowid"].to_pylist() != addresses
+    else:
+        assert len(description.segments) >= 2
+        assert all(scope.isdisjoint(s.fragment_ids) for s in description.segments)
+        assignments = [
+            [description.segments[0].uuid],
+            [s.uuid for s in description.segments],
+        ]
+        for assigned in assignments:
+            result = _assigned_scalar(ds, "value = 1", assigned_segments=assigned)
+            assert result.requires_residual and not result.evaluated_fragments
+            with pytest.raises(ValueError):
+                result.iter_row_addresses()
+        assert len(_assigned_oracle(ds, "value = 1")) == 3
+        root = Path(ds.uri) / "_indices"
+        with _assigned_hidden_payloads(root, tmp_path) as hide:
+            for segment in description.segments:
+                hide(segment.uuid)
+            fresh = lance.dataset(
+                ds.uri,
+                version=ds.version,
+                session=lance.Session(index_cache_size_bytes=0),
+            )
+            refused = _assigned_scalar(
+                fresh,
+                "value = 1",
+                scope_fragments=scope,
+                assigned_segments=[s.uuid for s in description.segments],
+            )
+            assert refused.requires_residual and not refused.evaluated_fragments
+        assert all((root / s.uuid).is_dir() for s in description.segments)
+
+
+def test_assigned_scalar_concurrent(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds)
+    expected = _assigned_addresses(result)
+
+    def consume(i):
+        local = _assigned_scalar(ds) if i % 2 else result
+        return _assigned_addresses(local, 1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(consume, range(4))) == [expected] * 4
+
+
+def test_assigned_scalar_payload_isolation(
+    assigned_scalar_dataset, tmp_path, record_property
+):
+    source = assigned_scalar_dataset
+    description = next(d for d in source.describe_indices() if d.name == "value_idx")
+    selected, *unassigned = description.segments
+    assert description.details is not None and selected.fragment_ids
+    assert all(s.fragment_ids.isdisjoint(selected.fragment_ids) for s in unassigned)
+    root = Path(source.uri) / "_indices"
+    assert all((root / s.uuid).is_dir() for s in description.segments)
+    expected = _assigned_oracle(source, "value >= 1", selected.fragment_ids)
+    with _assigned_hidden_payloads(root, tmp_path) as hide:
+        for segment in unassigned:
+            hide(segment.uuid)
+        worker = lance.dataset(
+            source.uri,
+            version=source.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        args = dict(
+            scope_fragments=selected.fragment_ids, assigned_segments=[selected.uuid]
+        )
+        result = _assigned_scalar(worker, **args)
+        assert not result.requires_residual and _assigned_addresses(result) == expected
+        hide(selected.uuid)
+        for scope in ([], selected.fragment_ids):
+            with pytest.raises(ValueError, match="not committed"):
+                _assigned_scalar(
+                    worker,
+                    scope_fragments=scope,
+                    assigned_segments=[selected.uuid, str(uuid.uuid4())],
+                )
+        missing = lance.dataset(
+            source.uri,
+            version=source.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        with pytest.raises(OSError, match=selected.uuid) as missing_error:
+            _assigned_scalar(missing, **args)
+    assert all((root / s.uuid).is_dir() for s in description.segments)
+    record_property(
+        "payload_isolation",
+        json.dumps(
+            {
+                "selected": selected.uuid,
+                "unassigned": [s.uuid for s in unassigned],
+                "index_cache_size_bytes": 0,
+                "negative_error": str(missing_error.value),
+                "restored": True,
+            }
+        ),
+    )
+
+
+def test_assigned_scalar_independent_workers(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    description = ds.describe_indices()[0]
+    fragments = list(ds.fragment_ids())
+    script = textwrap.dedent("""
+        import json, sys
+        import lance
+        uri, version, identity, scope, assigned = sys.argv[1:]
+        ds = lance.dataset(uri, version=int(version))
+        assert ds.snapshot_identity == identity
+        result = ds.evaluate_assigned_scalar_filter(
+            "value >= 1", index_name="value_idx", expected_snapshot_identity=identity,
+            scope_fragments=json.loads(scope), assigned_segments=json.loads(assigned),
+        )
+        assert not result.requires_residual
+        assert set(result.evaluated_fragments) == set(json.loads(scope))
+        addresses = [a for chunk in result.iter_row_addresses(batch_size=2)
+                     for a in chunk.to_pylist()]
+        sys.stdout.write(json.dumps(addresses))
+    """)
+    actual = []
+    for owned in (fragments[::2], fragments[1::2]):
+        assigned = [
+            s.uuid for s in description.segments if not s.fragment_ids.isdisjoint(owned)
+        ]
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(ds.uri),
+                str(ds.version),
+                ds.snapshot_identity,
+                json.dumps(owned),
+                json.dumps(assigned),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert child.returncode == 0, child.stdout + child.stderr
+        actual += json.loads(child.stdout)
+    assert sorted(actual) == _assigned_oracle(ds, "value >= 1")
+
+
+@pytest.mark.parametrize("deny", [False, True], ids=["success", "selected-error"])
+def test_assigned_scalar_releases_gil(tmp_path, deny, record_property):
+    script = textwrap.dedent("""
+        import json, re, sys, threading
+        from pathlib import Path, PureWindowsPath
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import lance
+        import pyarrow as pa
+
+        root = Path(sys.argv[1])
+        deny = sys.argv[2] == "True"
+        local = lance.write_dataset(pa.table({"value": [0, 1, None]}), root)
+        local.create_scalar_index("value", "BTREE", name="value_idx")
+        segments = [s.uuid for s in local.describe_indices()[0].segments]
+        scope = list(local.fragment_ids())
+        def object_key(path, base):
+            return "/bucket/ds/" + path.relative_to(base).as_posix()
+        winroot = PureWindowsPath("C:/fixture")
+        nested = winroot / "_indices" / "id" / "data.lance"
+        assert object_key(nested, winroot) == "/bucket/ds/_indices/id/data.lance"
+        files = {object_key(path, root): path.read_bytes()
+                 for path in root.rglob("*") if path.is_file()}
+        active = threading.Event()
+        served = []
+        class Storage(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if active.is_set():
+                    served.append(path)
+                if active.is_set() and deny and "/_indices/" in path:
+                    self.send_error(403, "GIL_PROGRESS")
+                    return
+                data = files.get(path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                size = len(data)
+                start, end = 0, size - 1
+                header = self.headers.get("Range")
+                if header:
+                    match = re.fullmatch("bytes=([0-9]*)-([0-9]*)", header)
+                    if not match or not any(match.groups()):
+                        self.send_error(416)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(size - int(last), 0)
+                    if start > end:
+                        self.send_error(416)
+                        return
+                part = data[start:end+1]
+                self.send_response(206 if header else 200)
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("ETag", '"fixture"')
+                self.send_header("Last-Modified", self.date_time_string(0))
+                if header:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(part)
+            do_HEAD = do_GET
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Storage)
+        responder = threading.Thread(target=server.serve_forever, daemon=True)
+        responder.start()
+        error = None
+        try:
+            remote = lance.LanceDataset(
+                "s3://bucket/ds", version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                session=lance.Session(index_cache_size_bytes=0),
+                storage_options={"aws_access_key_id": "test",
+                    "aws_secret_access_key": "test", "aws_region": "us-east-1",
+                    "allow_http": "true", "client_max_retries": "0",
+                    "aws_endpoint": f"http://127.0.0.1:{server.server_port}"},
+            )
+            identity = remote.snapshot_identity
+            active.set()
+            try:
+                result = remote.evaluate_assigned_scalar_filter(
+                    "value >= 1", index_name="value_idx",
+                    expected_snapshot_identity=identity,
+                    scope_fragments=scope, assigned_segments=segments,
+                )
+            except OSError as exc:
+                error = str(exc)
+                assert deny and "403" in error
+                assert any(segment in error for segment in segments)
+            finally:
+                active.clear()
+            assert bool(error) == deny
+            if not deny:
+                assert not result.requires_residual
+                assert sum(len(c) for c in result.iter_row_addresses()) == 1
+            assert served and any("/_indices/" in path for path in served)
+        finally:
+            active.clear()
+            server.shutdown()
+            server.server_close()
+            responder.join()
+        assert not responder.is_alive() and server.socket.fileno() == -1
+        sys.stdout.write(json.dumps({"requests": served, "error": error,
+                                    "responder_alive": responder.is_alive(),
+                                    "server_fd": server.socket.fileno()}))
+    """)
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(deny)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    evidence = json.loads(child.stdout)
+    assert evidence["requests"] and not evidence["responder_alive"]
+    assert evidence["server_fd"] == -1 and bool(evidence["error"]) == deny
+    record_property("native_http_progress", evidence)
 
 
 def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
@@ -4047,6 +5000,39 @@ def test_fts_on_list(tmp_path):
     ds.insert(data)
     results = ds.to_table(full_text_query="lance")
     assert results.num_rows == 6
+
+
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+def test_fts_index_config_document_granularity(tmp_path, index_type):
+    tags = [["alpha beta", "gamma alpha"], ["beta"], ["alpha"]]
+    ds = lance.write_dataset(pa.table({"id": [0, 1, 2], "tags": tags}), tmp_path)
+    config = IndexConfig(
+        index_type=index_type, parameters={"document_granularity": "list_element"}
+    )
+    expected = sorted(
+        (row, [pos])
+        for row, elements in enumerate(tags)
+        for pos, text in enumerate(elements)
+        if "alpha" in text.split()
+    )
+
+    def search():
+        return ds.to_table(full_text_query=MatchQuery("alpha", "tags"))
+
+    ds.create_scalar_index("tags", config, name="tags_idx")
+    hits = search()
+    assert "_doc_index" in hits.schema.names
+    assert (
+        sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == expected
+    )
+
+    # An explicit argument still takes precedence over the config.
+    ds.create_scalar_index(
+        "tags", config, name="tags_idx", document_granularity=DocumentGranularity.ROW
+    )
+    hits = search()
+    assert "_doc_index" not in hits.schema.names
+    assert sorted(hits["id"].to_pylist()) == [0, 2]
 
 
 @pytest.mark.parametrize(

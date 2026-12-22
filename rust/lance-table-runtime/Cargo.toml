@@ -60,6 +60,8 @@ lance-io = { workspace = true, features = ["test-util"] }
 metrics-util.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-mock.workspace = true
 wiremock.workspace = true
 
 [features]

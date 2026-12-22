@@ -35,6 +35,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
+use crate::index::scalar::inverted::resolve_fts_field;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
@@ -897,7 +898,9 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     "FTS index for column {column} has no committed segments"
                 ))
             })?;
-            let field_id = dataset.schema().field_id(&column)?;
+            let granularity = first_index.params().get_document_granularity();
+            let field_id =
+                resolve_fts_field(dataset.schema(), &column, granularity)?.final_field_id;
             let tokenizer = first_index.tokenizer();
             let doc_type = tokenizer.doc_type();
             let residual_seed = QueryLocalFtsIndex::try_with_loaded_tokenizer(

@@ -48,7 +48,7 @@ use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
-use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+use lance_io::read_budget::{DEFAULT_MIN_UNIT_BYTES, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use mock_instant::thread_local::MockClock;
@@ -129,7 +129,42 @@ impl Shape {
             ),
         }
     }
+
+    /// The column of [`Self::generator`] at about a sixteenth of the bytes,
+    /// so it spans as many [`SMALL_UNIT_BYTES`] units as that table spans
+    /// default units. Wide values narrow but stay at 256 bytes or more, so
+    /// they keep their encoding, and every shape but large binary keeps over
+    /// `PROBE_UNIT_ROWS` rows per fragment of four.
+    fn small_generator(self) -> (Box<dyn ArrayGenerator>, u64) {
+        match self {
+            Self::VarBinary => (
+                array::rand_varbin(ByteCount::from(1), ByteCount::from(1024)),
+                1024,
+            ),
+            Self::FixedBinary => (array::rand_fixedbin(ByteCount::from(256), true), 2048),
+            Self::ListOfBinary => (
+                array::rand_list_any(array::rand_fixedbin(ByteCount::from(256), true), false),
+                1024,
+            ),
+            Self::Vector => (array::rand_vec::<Float32Type>(128.into()), 1024),
+            // Rows still at least a unit and an eighth of the tighter limits.
+            Self::LargeBinary => (
+                array::rand_varbin(ByteCount::from(64 * 1024), ByteCount::from(256 * 1024)),
+                64,
+            ),
+            // Split units of a sixteenth of the nulls make no more requests
+            // than one unit, so a split that adds requests would go unseen.
+            Self::AllNull => self.generator(),
+            Self::Int | Self::Utf8 | Self::Struct | Self::LowCardinality => {
+                let (generator, rows) = self.generator();
+                (generator, rows / 16)
+            }
+        }
+    }
 }
+
+/// Units a sixteenth of the default, for tables a sixteenth the size.
+pub(super) const SMALL_UNIT_BYTES: u64 = DEFAULT_MIN_UNIT_BYTES / 16;
 
 /// Writes `id` and a `value` column of `shape` in `fragments` fragments.
 async fn write(
@@ -139,7 +174,34 @@ async fn write(
     fragments: u32,
     max_page_bytes: Option<u64>,
 ) -> u64 {
-    let (generator, rows) = shape.generator();
+    write_generated(dir, version, shape.generator(), fragments, max_page_bytes).await
+}
+
+/// [`write`] of [`Shape::small_generator`], to read with [`SMALL_UNIT_BYTES`].
+async fn write_small(
+    dir: &str,
+    version: LanceFileVersion,
+    shape: Shape,
+    fragments: u32,
+    max_page_bytes: Option<u64>,
+) -> u64 {
+    write_generated(
+        dir,
+        version,
+        shape.small_generator(),
+        fragments,
+        max_page_bytes,
+    )
+    .await
+}
+
+async fn write_generated(
+    dir: &str,
+    version: LanceFileVersion,
+    (generator, rows): (Box<dyn ArrayGenerator>, u64),
+    fragments: u32,
+    max_page_bytes: Option<u64>,
+) -> u64 {
     let rows_per_fragment = (rows / fragments as u64).max(1) as u32;
     let params = WriteParams {
         max_rows_per_file: rows_per_fragment as usize,
@@ -171,6 +233,14 @@ pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
         session = session.with_read_memory_limit(limit);
     }
     open_with(dir, session).await
+}
+
+/// [`open`] under `limit`, split into units of at least `min_unit_bytes`.
+pub(super) async fn open_with_min_unit(dir: &str, limit: u64, min_unit_bytes: u64) -> Arc<Dataset> {
+    let budget = ReadMemoryBudget::new(limit)
+        .with_min_unit_bytes(min_unit_bytes)
+        .unwrap();
+    open_with(dir, Session::default().with_read_memory_budget(budget)).await
 }
 
 /// The dataset at `dir` opened on `session`.
@@ -938,9 +1008,9 @@ async fn test_budgeted_reads_match_unbudgeted(
     shape: Shape,
 ) {
     let dir = TempStrDir::default();
-    let rows = write(&dir, version, shape, 4, None).await;
+    let rows = write_small(&dir, version, shape, 4, None).await;
     let expected = read_all(&open(&dir, None).await, 1024, rows).await;
-    let dataset = open(&dir, Some(1)).await;
+    let dataset = open_with_min_unit(&dir, 1, SMALL_UNIT_BYTES).await;
     within(300, async {
         let concurrent = futures::future::join_all(READS.iter().map(|kind| {
             let dataset = dataset.clone();
@@ -950,7 +1020,7 @@ async fn test_budgeted_reads_match_unbudgeted(
         assert_eq!(concurrent, expected);
     })
     .await;
-    assert_released(&dataset);
+    assert_released_eventually(&dataset).await;
 }
 
 /// Each read path reserves memory under a read memory limit. `TakeExec` takes its row
@@ -1176,7 +1246,8 @@ async fn test_cancelled_compaction_stops_waiting() {
     })
     .await;
     drop(held);
-    assert_released(&dataset);
+    // Aborting compaction does not join its spawned reads.
+    assert_released_eventually(&dataset).await;
 }
 
 /// Under a read memory limit, a filtered read has no I/O buffer of its own unless one is
@@ -1212,7 +1283,7 @@ async fn test_unbinding_limit_adds_no_requests(
     shape: Shape,
 ) {
     let dir = TempStrDir::default();
-    let rows = write(&dir, LanceFileVersion::V2_2, shape, 4, None).await;
+    let rows = write_small(&dir, LanceFileVersion::V2_2, shape, 4, None).await;
     let unbudgeted = open(&dir, None).await;
     let (expected, unbudgeted_io) =
         with_io_stats(&unbudgeted, read_all(&unbudgeted, 1024, rows)).await;
@@ -1285,10 +1356,10 @@ fn test_sessions_share_a_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_budgeted_reads_of_any_batch_size(#[values(3, 1024, 65536)] batch_size: usize) {
     let dir = TempStrDir::default();
-    let rows = write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 4, None).await;
+    let rows = write_small(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 4, None).await;
     let expected = read_all(&open(&dir, None).await, batch_size, rows).await;
-    for limit in [1, 4 * 1024 * 1024] {
-        let dataset = open(&dir, Some(limit)).await;
+    for limit in [1, 4 * SMALL_UNIT_BYTES] {
+        let dataset = open_with_min_unit(&dir, limit, SMALL_UNIT_BYTES).await;
         let actual = within(300, read_all(&dataset, batch_size, rows)).await;
         assert_eq!(actual, expected, "limit {limit}");
         assert_released(&dataset);
@@ -1300,9 +1371,9 @@ async fn test_budgeted_reads_of_any_batch_size(#[values(3, 1024, 65536)] batch_s
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_many_concurrent_budgeted_reads() {
     let dir = TempStrDir::default();
-    let rows = write(&dir, LanceFileVersion::V2_2, Shape::LargeBinary, 8, None).await;
+    let rows = write_small(&dir, LanceFileVersion::V2_2, Shape::LargeBinary, 8, None).await;
     let expected = read_all(&open(&dir, None).await, 1024, rows).await;
-    let dataset = open(&dir, Some(4 * 1024 * 1024)).await;
+    let dataset = open_with_min_unit(&dir, 4 * SMALL_UNIT_BYTES, SMALL_UNIT_BYTES).await;
     let reads = (0..4 * READS.len()).map(|query| {
         let (dataset, kind) = (dataset.clone(), READS[query % READS.len()]);
         async move { (query % READS.len(), read(&dataset, kind, 1024, rows).await) }
@@ -1326,7 +1397,7 @@ async fn test_budgeted_reads_of_extreme_layouts(
     #[case] max_page_bytes: Option<u64>,
 ) {
     let dir = TempStrDir::default();
-    let rows = write(
+    let rows = write_small(
         &dir,
         LanceFileVersion::V2_2,
         shape,
@@ -1335,7 +1406,7 @@ async fn test_budgeted_reads_of_extreme_layouts(
     )
     .await;
     let expected = read_all(&open(&dir, None).await, 1024, rows).await;
-    let dataset = open(&dir, Some(4 * 1024 * 1024)).await;
+    let dataset = open_with_min_unit(&dir, 4 * SMALL_UNIT_BYTES, SMALL_UNIT_BYTES).await;
     assert_eq!(within(300, read_all(&dataset, 1024, rows)).await, expected);
     assert_released(&dataset);
 }
@@ -2462,35 +2533,14 @@ async fn test_budgeted_reads_of_evolved_datasets() {
     }
 }
 
-/// The estimate a budgeted read reserves covers what the read loads, for every
-/// file version, column shape and page size, whole fragments and parts of them.
-#[rstest]
+/// A fragment's estimate, which a budgeted read reserves, issues no reads and
+/// covers what the read loads, for whole fragments and parts of them. Each
+/// file version, column shape and page size is checked against a file's
+/// estimate in `lance-file`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_estimate_covers_bytes_read(
-    #[values(
-        LanceFileVersion::V2_0,
-        LanceFileVersion::V2_1,
-        LanceFileVersion::V2_2,
-        LanceFileVersion::V2_3
-    )]
-    version: LanceFileVersion,
-    #[values(
-        Shape::Int,
-        Shape::Utf8,
-        Shape::VarBinary,
-        Shape::FixedBinary,
-        Shape::ListOfBinary,
-        Shape::Vector,
-        Shape::Struct,
-        Shape::LargeBinary,
-        Shape::LowCardinality,
-        Shape::AllNull
-    )]
-    shape: Shape,
-    #[values(None, Some(64 * 1024))] max_page_bytes: Option<u64>,
-) {
+async fn test_fragment_estimate_covers_bytes_read() {
     let dir = TempStrDir::default();
-    let rows = write(&dir, version, shape, 1, max_page_bytes).await;
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Utf8, 1, None).await;
     let schema = open(&dir, None).await.schema().project(&["value"]).unwrap();
     let unit = rows / 16;
     let cases: Vec<(&str, Vec<Range<u64>>)> = vec![
@@ -2536,12 +2586,10 @@ async fn test_estimate_covers_bytes_read(
             "{name}: reads {read} bytes but estimates {estimate}"
         );
         // Stable formats are estimated closely enough not to hold back reads.
-        if matches!(version, LanceFileVersion::V2_1 | LanceFileVersion::V2_2) {
-            assert!(
-                estimate <= 1.5 * read + 4096.0,
-                "{name}: estimates {estimate} bytes but reads {read}"
-            );
-        }
+        assert!(
+            estimate <= 1.5 * read + 4096.0,
+            "{name}: estimates {estimate} bytes but reads {read}"
+        );
     }
 }
 

@@ -273,7 +273,9 @@ def test_delta_rejects_reversed_version_range(method, begin_version):
         getattr(delta, method)()
 
 
-@pytest.mark.parametrize("method", ["get_inserted_rows", "get_updated_rows"])
+@pytest.mark.parametrize(
+    "method", ["get_inserted_rows", "get_updated_rows", "change_counts"]
+)
 @pytest.mark.parametrize("begin_version", [0, 1, 3])
 def test_delta_row_changes_require_stable_row_ids(method, begin_version):
     ds = write_dataset(pa.table({"id": [1, 2]}), "memory://", max_rows_per_file=1)
@@ -435,6 +437,7 @@ def test_date_delta_after_external_append(tmp_path):
     assert len(delta.list_transactions()) == 1
     observed = delta.get_upserted_rows().read_all()["id"].to_pylist()
     assert observed == [2]
+    assert delta.change_counts() == {"inserted": 1, "updated": 0, "deleted": 0}
 
 
 class _NoOffsetTzInfo(tzinfo):
@@ -624,3 +627,61 @@ def test_delta_groups_commits_that_share_a_microsecond(tmp_path):
         .to_pylist()
     )
     assert kept == ids_of(first)
+
+
+@pytest.mark.parametrize("begin,end", [(0, 5), (1, 5), (2, 5), (5, 5), (0, 0)])
+def test_delta_change_counts(tmp_path, begin, end):
+    ds = write_dataset(
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.insert(pa.table({"id": [4, 5], "val": ["d", "e"]}))
+    ds.update({"val": "'changed'"}, where="id IN (1, 4)")
+    ds.delete("id IN (2, 5)")
+    ds.insert(pa.table({"id": [6], "val": ["f"]}))
+    delta = ds.delta(begin_version=begin, end_version=end)
+    expected = {
+        "inserted": sum(batch.num_rows for batch in delta.get_inserted_rows()),
+        "updated": sum(batch.num_rows for batch in delta.get_updated_rows()),
+        "deleted": sum(batch.num_rows for batch in delta.get_deleted_row_ids()),
+    }
+    assert delta.change_counts() == expected
+    if (begin, end) == (1, 5):
+        assert expected == {"inserted": 2, "updated": 1, "deleted": 1}
+
+
+def test_delta_change_counts_avoids_payload_reads(tmp_path):
+    payload_size = 2 * 1024 * 1024
+    random_bytes = random.Random(42)
+    ds = write_dataset(
+        pa.table({"id": [1], "payload": [random_bytes.randbytes(payload_size)]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+    )
+    ds.insert(pa.table({"id": [2], "payload": [random_bytes.randbytes(payload_size)]}))
+    delta = ds.delta(compared_against=1)
+    ds.io_stats_incremental()
+    assert delta.change_counts() == {"inserted": 1, "updated": 0, "deleted": 0}
+    assert ds.io_stats_incremental().read_bytes < payload_size // 2
+    assert delta.get_inserted_rows().read_all().num_rows == 1
+    assert ds.io_stats_incremental().read_bytes >= payload_size
+
+
+def test_delta_change_counts_after_compaction(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.insert(pa.table({"id": [4], "val": ["d"]}))
+    ds.update({"val": "'updated'"}, where="id = 1")
+    ds.delete("id = 2")
+    ds.optimize.compact_files()
+    assert ds.delta(compared_against=1).change_counts() == {
+        "inserted": 1,
+        "updated": 1,
+        "deleted": 1,
+    }

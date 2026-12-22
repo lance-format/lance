@@ -1879,9 +1879,19 @@ impl ObjectStore {
     /// Whether this object store prefers the lite scheduler.
     ///
     /// The lite scheduler is designed for backends like io_uring where
-    /// tasks should only be polled when the consumer polls them.
+    /// tasks should only be polled when the consumer polls them. Memory
+    /// stores prefer it too: their reads complete when issued, so the
+    /// standard scheduler's I/O loop and request limit only add overhead.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// assert!(ObjectStore::memory().prefers_lite_scheduler());
+    /// assert!(!ObjectStore::local().prefers_lite_scheduler());
+    /// ```
     pub fn prefers_lite_scheduler(&self) -> bool {
-        self.scheme == "file+uring" && self.has_direct_local_paths()
+        (self.scheme == "file+uring" && self.has_direct_local_paths())
+            || self.scheme == "memory"
+            || self.scheme == "shared-memory"
     }
 
     pub fn scheme(&self) -> &str {

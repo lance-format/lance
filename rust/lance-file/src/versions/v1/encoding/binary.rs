@@ -58,6 +58,16 @@ impl<'a> BinaryEncoder<'a> {
                 .downcast_ref::<GenericByteArray<T>>()
                 .unwrap();
 
+            // An empty value is the only mark of a null in this format, but Arrow
+            // allows a null slot to keep bytes. Drop them, or the null is lost.
+            let without_null_bytes;
+            let arr = if has_null_bytes(arr) {
+                without_null_bytes = arr.iter().collect::<GenericByteArray<T>>();
+                &without_null_bytes
+            } else {
+                arr
+            };
+
             let offsets = arr.value_offsets();
 
             let start = offsets[0].as_usize();
@@ -81,6 +91,16 @@ impl<'a> BinaryEncoder<'a> {
             .await?;
         Ok(positions_offset)
     }
+}
+
+/// Whether any null slot of `arr` spans bytes in the value buffer.
+fn has_null_bytes<T: ByteArrayType>(arr: &GenericByteArray<T>) -> bool {
+    arr.nulls().is_some_and(|nulls| {
+        arr.value_offsets()
+            .windows(2)
+            .enumerate()
+            .any(|(row, range)| range[0] != range[1] && nulls.is_null(row))
+    })
 }
 
 impl BinaryEncoder<'_> {
@@ -702,5 +722,18 @@ mod tests {
         let actual = decoder.take(&idx).await.unwrap();
         let values: Vec<Option<&[u8]>> = vec![None, Some(b"abcdefgh"), None];
         assert_eq!(actual.as_binary::<i32>(), &BinaryArray::from(values));
+    }
+
+    #[tokio::test]
+    async fn test_write_nulls_that_keep_bytes() {
+        let values = StringArray::from(vec!["skipped", "a", "stale", "b", "stale"]);
+        let nulls = vec![true, true, false, true, false].into();
+        let data = StringArray::new(
+            values.offsets().clone(),
+            values.values().clone(),
+            Some(nulls),
+        );
+        let clean = StringArray::from(vec![Some("c"), None]);
+        test_round_trips(&[&data.slice(1, 4), &clean]).await;
     }
 }

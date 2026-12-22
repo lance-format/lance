@@ -28,8 +28,13 @@ fn extract_row_ids(
     row_id_idx: usize,
     created_at_idx: Option<usize>,
     data_projection: &[usize],
+    any_order: bool,
 ) -> Result<RecordBatch> {
-    row_ids.capture(u64_values(&batch, row_id_idx, "Row ids"))?;
+    let ids = u64_values(&batch, row_id_idx, "Row ids");
+    match row_ids {
+        CapturedRowIds::AddressStyle(addrs) if any_order => addrs.extend(ids.iter().copied()),
+        _ => row_ids.capture(ids)?,
+    }
     if let Some(created_at_idx) = created_at_idx {
         row_ids.capture_created_at(u64_values(&batch, created_at_idx, "Created-at versions"));
     }
@@ -42,9 +47,32 @@ fn extract_row_ids(
 ///
 /// A `_row_created_at_version` column, if the stream carries one, is captured
 /// alongside the row ids and removed from the output the same way.
+///
+/// Without stable row ids, the ids must arrive in ascending order. See
+/// [`capture_unordered_rowids`] for streams that do not keep it.
 pub fn make_rowid_capture_stream(
+    target: SendableRecordBatchStream,
+    stable_row_ids: bool,
+) -> Result<(SendableRecordBatchStream, mpsc::Receiver<CapturedRowIds>)> {
+    capture_stream(target, stable_row_ids, false)
+}
+
+/// Like [`make_rowid_capture_stream`], for callers that only need the set of
+/// captured rows and so accept them in any order.
+///
+/// A filtered scan can return rows out of address order, for example when it
+/// reads the fragments an index covers apart from the ones it does not.
+pub fn capture_unordered_rowids(
+    target: SendableRecordBatchStream,
+    stable_row_ids: bool,
+) -> Result<(SendableRecordBatchStream, mpsc::Receiver<CapturedRowIds>)> {
+    capture_stream(target, stable_row_ids, true)
+}
+
+fn capture_stream(
     mut target: SendableRecordBatchStream,
     stable_row_ids: bool,
+    any_order: bool,
 ) -> Result<(SendableRecordBatchStream, mpsc::Receiver<CapturedRowIds>)> {
     let mut row_ids = CapturedRowIds::new(stable_row_ids);
 
@@ -71,7 +99,14 @@ pub fn make_rowid_capture_stream(
 
     let stream = futures::stream::poll_fn(move |cx| match target.poll_next_unpin(cx) {
         std::task::Poll::Ready(Some(Ok(batch))) => {
-            let res = extract_row_ids(&mut row_ids, batch, row_id_idx, created_at_idx, &data_cols);
+            let res = extract_row_ids(
+                &mut row_ids,
+                batch,
+                row_id_idx,
+                created_at_idx,
+                &data_cols,
+                any_order,
+            );
             std::task::Poll::Ready(Some(res))
         }
         std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Some(Err(err))),

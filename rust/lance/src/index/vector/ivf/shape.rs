@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -134,15 +135,40 @@ impl Dataset {
     }
 }
 
+/// Maximum prefix bytes that [`probe_ivf_header_shape`] may read or allocate
+/// when skipping packed partition offset/length arrays before the centroid
+/// tensor header. Any larger declaration returns `Ok(None)` so callers fall
+/// back sequentially rather than allocating concurrently.
+pub(super) const MAX_HEADER_PROBE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct IvfHeaderShape {
+    pub(super) partitions: usize,
+    pub(super) dimension: usize,
+    pub(super) centroid_value_type: DataType,
+}
+
 // A current writer puts the two packed partition arrays first, followed by
 // the Tensor and an optional fixed64 loss. Other protobuf field orders and
 // representations are valid and go through the normal IVF decoder.
-enum Probe {
-    Shape(usize, usize),
-    NeedPrefix(usize),
+#[derive(Debug, Clone)]
+pub(super) struct IvfHeaderProbe {
+    pub(super) num_partitions: usize,
+    pub(super) dimension: usize,
+    pub(super) has_centroids: bool,
+    pub(super) centroid_value_type: Option<DataType>,
+    /// File byte range of ONLY `centroids_tensor.data` when the IVF global buffer
+    /// uses the canonical v2 tensor layout.
+    pub(super) centroids_data_range: Option<Range<u64>>,
 }
 
-fn probe_shape(prefix: &[u8], loss_tail: &[u8], len: usize) -> Option<Probe> {
+enum Probe {
+    Header(IvfHeaderProbe),
+    NeedPrefix(usize),
+    UnsupportedDataType(i32),
+}
+
+fn probe_header(prefix: &[u8], loss_tail: &[u8], len: usize, buffer_start: u64) -> Option<Probe> {
     let mut input = prefix;
     for tag in [2, 3] {
         let mut field = input;
@@ -173,46 +199,190 @@ fn probe_shape(prefix: &[u8], loss_tail: &[u8], len: usize) -> Option<Probe> {
     }
 
     let mut tensor = pb::Tensor::default();
-    for tag in [1, 2] {
-        let (actual_tag, wire) = decode_key(&mut input).ok()?;
-        if actual_tag != tag {
-            return None;
+    // Canonical proto3 field order is `[1, 2, 3]` (`data_type`, `shape`, `data`),
+    // or `[2, 3]` when default `data_type == 0` (`Bfloat16`) is omitted on the wire.
+    // Any other field order or trailing fields after `data` fall back to the full decoder.
+    let (first_tag, first_wire) = decode_key(&mut input).ok()?;
+    match first_tag {
+        1 => {
+            tensor
+                .merge_field(1, first_wire, &mut input, DecodeContext::default())
+                .ok()?;
+            let (second_tag, second_wire) = decode_key(&mut input).ok()?;
+            if second_tag != 2 {
+                return None;
+            }
+            tensor
+                .merge_field(2, second_wire, &mut input, DecodeContext::default())
+                .ok()?;
         }
-        tensor
-            .merge_field(tag, wire, &mut input, DecodeContext::default())
-            .ok()?;
+        2 => {
+            tensor
+                .merge_field(2, first_wire, &mut input, DecodeContext::default())
+                .ok()?;
+        }
+        _ => return None,
     }
     if decode_key(&mut input).ok()? != (3, WireType::LengthDelimited) {
         return None;
     }
     let data_len = usize::try_from(decode_varint(&mut input).ok()?).ok()?;
+    let data_offset = prefix.len() - input.len();
+    if data_offset.checked_add(data_len)? != tensor_end {
+        return None;
+    }
+    // Validate partition-array wire syntax before rejecting unsupported dtypes so
+    // corrupt IVF prefixes still route through the full protobuf decoder.
+    let arrays_proto = pb::Ivf::decode(arrays).ok()?;
+    let dtype = match pb::tensor::DataType::try_from(tensor.data_type) {
+        Ok(dt) if dt != pb::tensor::DataType::Bfloat16 => dt,
+        _ => return Some(Probe::UnsupportedDataType(tensor.data_type)),
+    };
     let &[partitions, dimension] = tensor.shape.as_slice() else {
         return None;
     };
     let dimension = i32::try_from(dimension).ok()? as usize;
     let partitions = partitions as usize;
-    let dtype = pb::tensor::DataType::try_from(tensor.data_type).ok()?;
-    if dtype == pb::tensor::DataType::Bfloat16 || dimension == 0 {
+    if dimension == 0 {
         return None;
     }
+    let centroid_value_type = DataType::from(dtype);
     let expected = partitions
         .checked_mul(dimension)?
-        .checked_mul(DataType::from(dtype).byte_width())?;
-    if expected != data_len || (prefix.len() - input.len()).checked_add(data_len)? != tensor_end {
+        .checked_mul(centroid_value_type.byte_width())?;
+    if expected != data_len {
         return None;
     }
     // Decode and validate the partition arrays exactly as the model reader does.
-    IvfModel::try_from(pb::Ivf::decode(arrays).ok()?).ok()?;
-    Some(Probe::Shape(partitions, dimension))
+    IvfModel::try_from(arrays_proto).ok()?;
+    let data_start = buffer_start.checked_add(data_offset as u64)?;
+    let data_end = data_start.checked_add(data_len as u64)?;
+    Some(Probe::Header(IvfHeaderProbe {
+        num_partitions: partitions,
+        dimension,
+        has_centroids: true,
+        centroid_value_type: Some(centroid_value_type),
+        centroids_data_range: Some(data_start..data_end),
+    }))
 }
 
-async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(usize, usize)> {
+/// Probe the IVF global buffer header without reading `centroids_tensor.data`.
+///
+/// Returns `Ok(Some(probe))` for canonical v2 tensor layouts and centroid-free
+/// IVF buffers within `max_fallback_bytes`, or `Ok(None)` when the buffer uses
+/// deprecated repeated-float centroids, non-canonical protobuf layout with
+/// centroids, or oversized header arrays (signaling the caller to use a bounded
+/// single-segment fallback opener).
+pub(super) async fn read_ivf_header_probe(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+    max_fallback_bytes: u64,
+) -> Result<Option<IvfHeaderProbe>> {
+    let len = usize::try_from(buffer.size)
+        .map_err(|_| Error::index("IVF buffer exceeds address space"))?;
+    if len == 0 {
+        return Ok(Some(IvfHeaderProbe {
+            num_partitions: 0,
+            dimension: 0,
+            has_centroids: false,
+            centroid_value_type: None,
+            centroids_data_range: None,
+        }));
+    }
+    let start = buffer.position;
+    let end = start
+        .checked_add(buffer.size)
+        .ok_or_else(|| Error::index("IVF buffer range overflow"))?;
+    let initial = len.min(4096);
+    let (mut prefix, tail) = if len <= initial + 9 {
+        let bytes = file.submit_single(start..end, 0).await?;
+        let tail = bytes.slice(len.saturating_sub(9)..);
+        (bytes, tail)
+    } else {
+        futures::try_join!(
+            file.submit_single(start..start + initial as u64, 0),
+            file.submit_single(end - 9..end, 0)
+        )?
+    };
+    loop {
+        match probe_header(&prefix, &tail, len, start) {
+            Some(Probe::Header(header)) => return Ok(Some(header)),
+            Some(Probe::UnsupportedDataType(raw)) => {
+                return Err(Error::index(format!(
+                    "Unsupported IVF centroid data type {raw}"
+                )));
+            }
+            Some(Probe::NeedPrefix(size)) if size < len && size <= MAX_HEADER_PROBE_BYTES => {
+                let rest = file
+                    .submit_single(start + prefix.len() as u64..start + size as u64, 0)
+                    .await?;
+                let mut extended = Vec::with_capacity(size);
+                extended.extend_from_slice(&prefix);
+                extended.extend_from_slice(&rest);
+                prefix = Bytes::from(extended);
+            }
+            _ => break,
+        }
+    }
+
+    if buffer.size > max_fallback_bytes {
+        return Ok(None);
+    }
+
+    let bytes = if prefix.len() == len {
+        prefix
+    } else {
+        file.submit_single(start..end, 0).await?
+    };
+    let proto = pb::Ivf::decode(bytes)?;
+    if let Some(tensor) = &proto.centroids_tensor
+        && !pb::tensor::DataType::try_from(tensor.data_type)
+            .is_ok_and(|t| t != pb::tensor::DataType::Bfloat16)
+    {
+        return Err(Error::index(format!(
+            "Unsupported IVF centroid data type {}",
+            tensor.data_type
+        )));
+    }
+    let model = IvfModel::try_from(proto)?;
+    if model.centroids.is_some() {
+        // Non-canonical layout or deprecated repeated-float centroids: let the
+        // caller fall back to bounded single-segment open for exact parity.
+        return Ok(None);
+    }
+    Ok(Some(IvfHeaderProbe {
+        num_partitions: model.num_partitions(),
+        dimension: model.dimension(),
+        has_centroids: false,
+        centroid_value_type: None,
+        centroids_data_range: None,
+    }))
+}
+
+/// Strictly header-only IVF centroid shape probe.
+///
+/// Reads only the bounded prefix (up to [`MAX_HEADER_PROBE_BYTES`]) and 9-byte
+/// tail of the IVF global buffer and NEVER falls back to downloading the full
+/// centroid buffer. Returns `Ok(None)` for empty/centroid-less IVF messages,
+/// deprecated v1 float centroids, `Bfloat16`, alternate protobuf layouts,
+/// malformed headers, or prefix declarations exceeding [`MAX_HEADER_PROBE_BYTES`].
+pub(super) async fn probe_ivf_header_shape(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+) -> Result<Option<IvfHeaderShape>> {
+    probe_ivf_header_shape_with_limit(file, buffer, Some(MAX_HEADER_PROBE_BYTES)).await
+}
+
+async fn probe_ivf_header_shape_with_limit(
+    file: &FileScheduler,
+    buffer: &BufferDescriptor,
+    max_prefix_bytes: Option<usize>,
+) -> Result<Option<IvfHeaderShape>> {
     // GBO bounds (including overflow) have been checked against the file.
     let len = usize::try_from(buffer.size)
         .map_err(|_| Error::index("IVF buffer exceeds address space"))?;
     if len == 0 {
-        // An empty IVF message encodes an empty partition table.
-        return Ok((0, 0));
+        return Ok(None);
     }
     let start = buffer.position;
     let end = start + buffer.size;
@@ -230,9 +400,19 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
         )?
     };
     loop {
-        match probe_shape(&prefix, &tail, len) {
-            Some(Probe::Shape(partitions, dimension)) => return Ok((partitions, dimension)),
-            Some(Probe::NeedPrefix(size)) if size < len => {
+        match probe_header(&prefix, &tail, len, start) {
+            Some(Probe::Header(header)) => {
+                return Ok(header
+                    .centroid_value_type
+                    .map(|centroid_value_type| IvfHeaderShape {
+                        partitions: header.num_partitions,
+                        dimension: header.dimension,
+                        centroid_value_type,
+                    }));
+            }
+            Some(Probe::NeedPrefix(size))
+                if max_prefix_bytes.is_none_or(|limit| size <= limit) && size < len =>
+            {
                 let rest = file
                     .submit_single(start + prefix.len() as u64..start + size as u64, 0)
                     .await?;
@@ -241,17 +421,28 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
                 extended.extend_from_slice(&rest);
                 prefix = Bytes::from(extended);
             }
-            _ => break,
+            _ => return Ok(None),
         }
     }
+}
 
-    // No centroids, deprecated float arrays, or an alternate protobuf encoding.
-    // The existing model reader owns their semantics and validation.
-    let bytes = if prefix.len() == len {
-        prefix
-    } else {
-        file.submit_single(start..end, 0).await?
-    };
+async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(usize, usize)> {
+    // GBO bounds (including overflow) have been checked against the file.
+    let len = usize::try_from(buffer.size)
+        .map_err(|_| Error::index("IVF buffer exceeds address space"))?;
+    if len == 0 {
+        // An empty IVF message encodes an empty partition table.
+        return Ok((0, 0));
+    }
+    if let Some(shape) = probe_ivf_header_shape_with_limit(file, buffer, None).await? {
+        return Ok((shape.partitions, shape.dimension));
+    }
+
+    // No centroids, deprecated float arrays, oversized prefix, or an alternate
+    // protobuf encoding. The existing model reader owns their semantics and validation.
+    let start = buffer.position;
+    let end = start + buffer.size;
+    let bytes = file.submit_single(start..end, 0).await?;
     let proto = pb::Ivf::decode(bytes)?;
     if let Some(tensor) = &proto.centroids_tensor
         && !pb::tensor::DataType::try_from(tensor.data_type)
@@ -371,5 +562,218 @@ mod tests {
         let mut truncated = corrupt.encode_to_vec();
         truncated.pop();
         assert!(shape_from_bytes(&truncated).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_ivf_header_shape_rejects_oversized_prefix_without_reading_payload() {
+        // Construct a protobuf whose field 2 (packed offsets, wire type 2 = 0x12)
+        // declares a payload larger than MAX_HEADER_PROBE_BYTES inside a huge
+        // buffer, ensuring `probe_ivf_header_shape` returns Ok(None) after only
+        // the initial bounded prefix + 9-byte tail reads.
+        let declared_prefix = MAX_HEADER_PROBE_BYTES + 1024;
+        let mut fake_buf = Vec::with_capacity(declared_prefix + 4096);
+        // Tag 2, wire type LengthDelimited (0x12), followed by varint length.
+        fake_buf.push((2 << 3) | 2);
+        prost::encoding::encode_varint(declared_prefix as u64, &mut fake_buf);
+        fake_buf.resize(declared_prefix + 4096, 0);
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("oversized_prefix.idx");
+        store.put(&path, &fake_buf).await.unwrap();
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let io = IoStats::new();
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::new(fake_buf.len() as u64))
+            .await
+            .unwrap()
+            .with_io_stats(io.recorder());
+        let result = probe_ivf_header_shape(
+            &file,
+            &BufferDescriptor {
+                position: 0,
+                size: fake_buf.len() as u64,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        let bytes_read = io.snapshot().bytes_read;
+        assert!(
+            bytes_read <= 4096 + 9,
+            "expected bounded header+tail read <= 4105 bytes, read {bytes_read}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_ivf_header_shape_returns_none_for_zero_dim_bfloat16_and_reordered() {
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+
+        let probe_bytes = |name: &'static str, bytes: Vec<u8>| {
+            let store = store.clone();
+            let scheduler = scheduler.clone();
+            async move {
+                let path = Path::from(name);
+                store.put(&path, &bytes).await.unwrap();
+                let file = scheduler
+                    .open_file(&path, &CachedFileSize::new(bytes.len() as u64))
+                    .await
+                    .unwrap();
+                probe_ivf_header_shape(
+                    &file,
+                    &BufferDescriptor {
+                        position: 0,
+                        size: bytes.len() as u64,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Centroid-less (dimension == 0)
+        let no_centroids = pb::Ivf {
+            offsets: vec![0, 1],
+            lengths: vec![1, 1],
+            ..Default::default()
+        };
+        assert_eq!(
+            probe_bytes("no_centroids.idx", no_centroids.encode_to_vec()).await,
+            None
+        );
+
+        // Bfloat16 tensor
+        let bf16 = pb::Ivf {
+            offsets: vec![0],
+            lengths: vec![1],
+            centroids_tensor: Some(pb::Tensor {
+                data_type: pb::tensor::DataType::Bfloat16 as i32,
+                shape: vec![1, 4],
+                data: vec![0; 8],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(probe_bytes("bf16.idx", bf16.encode_to_vec()).await, None);
+
+        // Valid Float32 tensor
+        let valid = pb::Ivf {
+            offsets: vec![0, 2],
+            lengths: vec![2, 3],
+            centroids_tensor: Some(pb::Tensor {
+                data_type: pb::tensor::DataType::Float32 as i32,
+                shape: vec![2, 8],
+                data: vec![0; 2 * 8 * 4],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            probe_bytes("valid.idx", valid.encode_to_vec()).await,
+            Some(IvfHeaderShape {
+                partitions: 2,
+                dimension: 8,
+                centroid_value_type: DataType::Float32,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn ivf_header_probe_rejects_oversized_unsupported_tensor_types() {
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        // > 8 MiB centroid tensor payload so any fallback path would exceed `max_fallback_bytes`.
+        let oversized_len = 8 * 1024 * 1024 + 4096;
+        for (label, raw_dtype) in [
+            ("bfloat16", pb::tensor::DataType::Bfloat16 as i32),
+            ("unknown_enum", 999),
+        ] {
+            let proto = pb::Ivf {
+                offsets: vec![0, 1],
+                lengths: vec![1, 1],
+                centroids_tensor: Some(pb::Tensor {
+                    data_type: raw_dtype,
+                    shape: vec![2, (oversized_len / 4) as u32],
+                    data: vec![0u8; oversized_len],
+                }),
+                ..Default::default()
+            };
+            let bytes = proto.encode_to_vec();
+            let path = Path::from(format!("oversized_{label}"));
+            store.put(&path, &bytes).await.unwrap();
+            let file = scheduler
+                .open_file(&path, &CachedFileSize::new(bytes.len() as u64))
+                .await
+                .unwrap();
+            let err = read_ivf_header_probe(
+                &file,
+                &BufferDescriptor {
+                    position: 0,
+                    size: bytes.len() as u64,
+                },
+                8 * 1024 * 1024,
+            )
+            .await
+            .expect_err("oversized unsupported tensor dtype must fail explicitly without fallback");
+            assert!(
+                err.to_string()
+                    .contains("Unsupported IVF centroid data type"),
+                "unexpected error for {label}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ivf_header_probe_routes_noncanonical_tensor_field_orders_to_fallback() {
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+
+        // Valid 1x1 FLOAT32 IVF protobufs with noncanonical Tensor field orders:
+        // - `[shape, data, data_type]` (tag 1 trailing after tag 3)
+        // - `[shape, data_type, data]` (tag 2 before tag 1)
+        const SHAPE_DATA_DTYPE: &[u8] =
+            b"\x12\x01\x00\x1a\x01\x01\x22\x0c\x12\x02\x01\x01\x1a\x04\x00\x00\x80\x3f\x08\x02";
+        const SHAPE_DTYPE_DATA: &[u8] =
+            b"\x12\x01\x00\x1a\x01\x01\x22\x0c\x12\x02\x01\x01\x08\x02\x1a\x04\x00\x00\x80\x3f";
+
+        for (label, bytes) in [
+            ("shape_data_dtype", SHAPE_DATA_DTYPE),
+            ("shape_dtype_data", SHAPE_DTYPE_DATA),
+        ] {
+            let path = Path::from(format!("noncanonical_{label}"));
+            store.put(&path, bytes).await.unwrap();
+            let file = scheduler
+                .open_file(&path, &CachedFileSize::new(bytes.len() as u64))
+                .await
+                .unwrap();
+            let buf = BufferDescriptor {
+                position: 0,
+                size: bytes.len() as u64,
+            };
+
+            // Header-only probe and Tier-1 probe must route to fallback (Ok(None)),
+            // never misclassifying omitted leading tag 1 as Bfloat16.
+            assert_eq!(
+                probe_ivf_header_shape(&file, &buf).await.unwrap(),
+                None,
+                "probe_ivf_header_shape should fall back for {label}"
+            );
+            assert!(
+                read_ivf_header_probe(&file, &buf, 8 * 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "read_ivf_header_probe (small) should fall back for {label}"
+            );
+            assert!(
+                read_ivf_header_probe(&file, &buf, 8)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "read_ivf_header_probe (over max_fallback_bytes) should fall back for {label}"
+            );
+
+            // Full decoder fallback must decode the 1x1 FLOAT32 centroid cleanly.
+            let (shape, _) = shape_from_bytes(bytes).await;
+            assert_eq!(shape.unwrap(), (1, 1), "read_shape mismatch for {label}");
+        }
     }
 }

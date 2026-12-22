@@ -231,6 +231,15 @@ def _sample_scan(
     for batch in batches:
         if not len(batch):
             continue
+        if batch.num_columns == 0:
+            # Rows are indistinguishable and Arrow take loses their count.
+            size = min(len(batch), n)
+            for start in range(0, size, batch_size):
+                yield batch.slice(start, min(batch_size, size - start))
+            n -= size
+            if not n:
+                return
+            continue
         keys = np.random.random(len(batch))
         if cutoff < 1.0:
             positions = np.flatnonzero(keys <= cutoff)
@@ -255,6 +264,27 @@ def _sample_scan(
             keep = np.argpartition(np.concatenate(priorities), n - 1)[:n]
             result = result.take(keep)
         yield from result.to_batches(max_chunksize=batch_size)
+
+
+def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
+    """Whether the default scan options select a subset of the dataset's rows."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    return any(
+        defaults.get(key) is not None
+        for key in (
+            "filter",
+            "fragments",
+            "fragment_slices",
+            "limit",
+            "offset",
+            "row_addr_allowlist",
+            "row_addr_blocklist",
+            "nearest",
+            "minhash_search",
+            "full_text_query",
+            "full_text_search",
+        )
+    )
 
 
 def maybe_sample(
@@ -304,8 +334,8 @@ def maybe_sample(
     Unfiltered sampling uses NumPy's global random state. The bounded-memory
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
-    implementations. Without an explicit filter, a saved filter, fragment
-    selection or window makes partial sampling use the scan rather than
+    implementations. Without an explicit filter, a saved search, filter,
+    fragment selection or window makes partial sampling use the scan rather than
     dataset-wide positions. This scans the matching rows once and buffers
     a number of rows proportional to ``n``. Partial filtered sampling
     drops nulls within each shard of the saved window.
@@ -325,11 +355,12 @@ def maybe_sample(
     if isinstance(columns, str):
         columns = [columns]
 
-    full_scan = n >= len(dataset)
+    live_rows = len(dataset)
+    full_scan = n >= live_rows
     defaults = getattr(dataset, "_default_scan_options", None) or {}
-    scoped_sample = filt is None and any(
-        defaults.get(key) is not None
-        for key in ("filter", "fragments", "fragment_slices", "limit", "offset")
+    include_deleted = defaults.get("include_deleted_rows", False)
+    scoped_sample = filt is None and (
+        include_deleted or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
         batches = dataset.to_batches(
@@ -338,7 +369,11 @@ def maybe_sample(
             filter=filt,
             **({"with_row_id": True} if with_row_id else {}),
         )
-        if full_scan:
+        # A scan including deleted rows can exceed the live row count even
+        # when the requested sample covers every live row.
+        if full_scan and (
+            not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+        ):
             yield from batches
         else:
             # Dataset.take uses positions in the whole dataset, not the saved scan.
@@ -623,6 +658,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     Setting ``randomize=True`` shuffles batches within each rank using a
     bounded shuffle buffer. Each row stays on the same rank across epochs.
 
+    If the dataset's ``default_scan_options`` select a subset of the rows and no
+    filter is passed, the batches cover that subset. Each rank then stores the
+    row IDs of the subset in memory.
+
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
     shuffle the same IDs using the seed plus epoch, then each rank reads
@@ -832,18 +871,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             ids = pa.array(shard[start : start + batch_size])
             yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
 
-    def _sample_all(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-    ) -> Generator[pa.RecordBatch, None, None]:
-        # A computed projection calls take once per batch, unlike native take_scan.
-        # Keep every take on the version used to plan the ranges.
-        if isinstance(columns, dict):
-            dataset = copy.copy(dataset)
-        total = dataset.count_rows()
+    def _batch_starts(self, total: int, batch_size: int) -> Union[range, List[int]]:
+        """Offsets of the batches this rank reads out of ``total`` rows."""
         stop = total
         if not self._even_batches:
             num_batches = -(-total // batch_size)
@@ -857,6 +886,42 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if self._randomize:
             starts = list(starts)
             random.Random(self._seed + self._epoch).shuffle(starts)
+        return starts
+
+    def _sample_saved_selection(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # Offsets passed to take and take_scan address the whole dataset, not the
+        # saved scan, so resolve the selected rows once and take them by ID.
+        snapshot = copy.copy(dataset)
+        row_ids = snapshot.to_table(
+            columns=[],
+            with_row_id=True,
+            scan_in_order=True,
+            batch_readahead=batch_readahead,
+            include_deleted_rows=False,
+        )["_rowid"].combine_chunks()
+        for start in self._batch_starts(len(row_ids), batch_size):
+            ids = row_ids.slice(start, batch_size)
+            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+
+    def _sample_all(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # A computed projection calls take once per batch, unlike native take_scan.
+        # Keep every take on the version used to plan the ranges.
+        if isinstance(columns, dict):
+            dataset = copy.copy(dataset)
+        total = dataset.count_rows()
+        starts = self._batch_starts(total, batch_size)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.
@@ -906,6 +971,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if filter is not None:
             return self._sample_by_row_id(
                 dataset, batch_size, columns, batch_readahead, filter
+            )
+        if _has_saved_row_selection(dataset):
+            return self._sample_saved_selection(
+                dataset, batch_size, columns, batch_readahead
             )
         return self._sample_all(dataset, batch_size, columns, batch_readahead)
 
