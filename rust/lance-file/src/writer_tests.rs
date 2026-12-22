@@ -3204,6 +3204,9 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// One batch per page: lists of the `(a, b)` fields of their packed structs.
+    type PackedListPages = Vec<Vec<Option<Vec<(i32, i64)>>>>;
+
     /// A list of packed structs round-trips when some pages hold no structs because
     /// every list in them is empty or null, including the first page of the column.
     #[rstest]
@@ -3216,7 +3219,7 @@ mod tests {
     #[case::empty_first_page(vec![vec![None, Some(vec![])], vec![Some(vec![(1, 10)])]])]
     #[tokio::test]
     async fn test_list_of_packed_struct_with_empty_pages_round_trips(
-        #[case] batches: Vec<Vec<Option<Vec<(i32, i64)>>>>,
+        #[case] batches: PackedListPages,
         #[values(
             ConcreteFileVersion::V2_0,
             ConcreteFileVersion::V2_1,
