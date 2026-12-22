@@ -152,22 +152,40 @@ ID of `a`. Find `(row address, a node ID)` in the same partition's
 `docs.lance` to recover its parent `z`, then intersect with the `e` hits on
 `(row address, z node ID)`. Combine the resulting rows across partitions.
 
+**Scoring.** BM25 uses indexed sub-documents for the corpus size, document
+frequency and average document length. Within a `MatchQuery`, sum matching
+clause scores at their shared node. For each array step, propagate only
+the highest matching child score to each parent. Rank distinct rows by
+their root scores before applying the result limit.
+
 #### Path and query escaping
 
-In a field name, encode `.`, `\`, `[`, `]` and `,` as `\.`, `\\`, `\[`, `\]`
-and `\,`, respectively. Encode an empty field name as `\e`. Queries use the
-same field-name escapes. Only unescaped bracketed indices and wildcards
-denote array steps. For example, `a[*].b` looks up `a..b,number,1` when
-searching for 1, while the literal key `a..b` uses `a\.\.b,number,1`.
+In `path,type,value`, the first unescaped comma ends the path and the next
+comma ends the type. In `MatchQuery` text, an unescaped semicolon separates
+clauses. In both field names and values, `\;` becomes a literal semicolon.
 
-In a stored token, the first unescaped comma ends the path and the next comma
-ends the type. With raw string values, `{"a":"x,number,1"}` produces
-`a,str,x,number,1`, while `{"a,str,x":1}` produces `a\,str\,x,number,1`.
+- **Field names.** Encode `.`, `\`, `[`, `]` and `,` as `\.`, `\\`, `\[`,
+  `\]` and `\,`. Encode an empty name as `\e`. These escapes stay in the
+  lookup token. Reject unrecognized path escapes. Only unescaped bracketed
+  indices and wildcards denote array steps.
+- **Values.** Decode `\\` to one backslash before tokenization. Apart from
+  `\\` and `\;`, preserve backslashes literally, so `x\y` stays `x\y`.
 
-In query text, an unescaped semicolon separates clauses. Write `\;` for
-a literal semicolon in a field name or value, and `\\` for a literal
-backslash in a value. The query parser removes this quoting before lookup.
-For example, with raw string values, `b\;c,str,x\;y` looks up `b;c,str,x;y`.
+The table shows query text as received by Lance and stored tokens with
+the case-preserving `raw` tokenizer.
+
+| Case | JSON document | MatchQuery text | Stored value token |
+| --- | --- | --- | --- |
+| Array wildcard | `{"a":[{"b":1}]}` | `a[*].b,number,1` | `a..b,number,1` |
+| Dots in a key | `{"a..b":1}` | `a\.\.b,number,1` | `a\.\.b,number,1` |
+| Brackets in a key | `{"a[0]":1}` | `a\[0\],number,1` | `a\[0\],number,1` |
+| Backslash in a key | `{"a\\b":1}` | `a\\b,number,1` | `a\\b,number,1` |
+| Empty key | `{"":1}` | `\e,number,1` | `\e,number,1` |
+| Commas in a key | `{"a,str,x":1}` | `a\,str\,x,number,1` | `a\,str\,x,number,1` |
+| Commas in a value | `{"a":"x,number,1"}` | `a,str,x,number,1` | `a,str,x,number,1` |
+| Semicolons in a key and value | `{"b;c":"x;y"}` | `b\;c,str,x\;y` | `b;c,str,x;y` |
+| Backslash in a value | `{"a":"x\\y"}` | `a,str,x\\y` | `a,str,x\y` |
+| Unrecognized escape in a value | `{"a":"x\\y"}` | `a,str,x\y` | `a,str,x\y` |
 
 ## Storage Layout
 
@@ -191,15 +209,21 @@ posting list encoding.
 Flattened JSON is experimental and opt-in. A segment must set
 `FLAG_FLATTENED_JSON` (bit 0 of `IndexMetadata.index_feature_flags`) if and
 only if `InvertedIndexDetails.json_tokenizer_mode` is `FLATTENED_SUB_DOCS`.
-It requires `IndexMetadata.index_version = 4` and `document_granularity = ROW`.
-The reader returns distinct source rows. `LIST_ELEMENT` uses the document
-coordinates for Arrow list ordinals and cannot be combined with flattened JSON.
+Flattened segments require `IndexMetadata.index_version >= 4`. Even on
+datasets without stable row IDs, writers must use the row-address layout
+and must not downgrade flattened segments to an earlier row-ID version.
 
-Only a JSON tokenizer may declare a JSON mode. Absence selects
-`SINGLE_DOCUMENT` for JSON. The mode in `metadata.lance` must agree with
-the index details after applying defaults. Writers must reject incompatible
-options. Readers must reject unknown modes and inconsistent declarations
-before interpreting postings.
+Any segment that declares a JSON mode in `InvertedIndexDetails` or
+`metadata.lance` must explicitly store `lance_tokenizer = "json"` in the
+`params` of `metadata.lance` and use `document_granularity = ROW`.
+Writers may infer the tokenizer from the Arrow field during the build.
+Readers must reject a declared mode if the stored tokenizer is absent or
+not `json`, or if the granularity is `LIST_ELEMENT`.
+
+For JSON, an absent mode defaults to `SINGLE_DOCUMENT`. The modes in the
+two locations must agree after applying defaults. Writers must reject
+incompatible options. Readers must reject unknown modes and inconsistent
+declarations before interpreting postings.
 
 The [index feature flag rules](../index.md#index-feature-flags) apply.
 A reader that understands the manifest flag but lacks the segment capability
@@ -216,13 +240,21 @@ the flattened JSON bit clear.
 
 ### Document File Schema
 
-| Column        | Type   | Nullable | Description                      |
-|---------------|--------|----------|----------------------------------|
-| `_rowid` | UInt64 | false | Document row ID for `IndexMetadata.index_version <= 3` |
-| `_rowaddr` | UInt64 | false | Physical row address for `IndexMetadata.index_version >= 4` |
-| `_num_tokens` | UInt32 | false | Number of tokens in the document |
-| `_doc_index_0` | UInt32 | false | With `FLAG_FLATTENED_JSON`, the row-local node ID |
-| `_doc_index_1` | UInt32 | false | With `FLAG_FLATTENED_JSON`, its row-local parent ID |
+Each document has one identity column selected by `IndexMetadata.index_version`.
+All columns are non-nullable. A dash indicates an absent column.
+
+| Column | Type | `ROW` (single document) | `LIST_ELEMENT` | `ROW` (flattened JSON) |
+| --- | --- | --- | --- | --- |
+| `_rowid` (`index_version <= 3`) | UInt64 | Logical row ID | Logical row ID | — |
+| `_rowaddr` (`index_version >= 4`) | UInt64 | Physical row address | Physical row address | Physical row address |
+| `_num_tokens` | UInt32 | Token count | Token count | Token count |
+| `_doc_index_0` | UInt32 | — | Outermost list ordinal | Node ID |
+| `_doc_index_1` | UInt32 | — | Nested list ordinal, if present | Parent node ID |
+| `_doc_index_N` (N ≥ 2) | UInt32 | — | Ordinal at list depth N + 1, if present | — |
+
+`LIST_ELEMENT` uses one zero-based ordinal per Arrow list level to identify
+the matching element. Flattened JSON uses two coordinates at any depth to
+follow parent links and returns distinct source rows.
 
 Partitioned `docs.lance` files may include the optional schema metadata key
 `total_tokens`. Its decimal `UInt64` value is the sum of `_num_tokens` in that
@@ -257,8 +289,8 @@ The metadata file contains JSON-serialized configuration and partition informati
 
 | Field                | Type           | Default            | Description                                                    |
 |----------------------|----------------|--------------------|----------------------------------------------------------------|
-| `lance_tokenizer`    | String?        | null               | Document-level tokenizer: `text` for string documents, `json` for JSON string documents. When absent, it is inferred from the Arrow field type during index build. |
-| `json_tokenizer_mode` | String?        | `single_document` | Writers must set this only for a JSON tokenizer. The strings `single_document` and `flattened_sub_docs` correspond to the protobuf enum values. Rebuilds preserve the mode. |
+| `lance_tokenizer`    | String?        | null               | Document tokenizer (`text` or `json`). A declared JSON mode requires an explicit `json` value here, even if inferred at build time. |
+| `json_tokenizer_mode` | String?        | `single_document` | For JSON with `ROW` granularity only. The strings `single_document` and `flattened_sub_docs` correspond to the protobuf enum values. Rebuilds preserve the mode. |
 | `base_tokenizer`     | String         | "simple"           | Lexical tokenizer type (see Tokenizers section)                |
 | `language`           | String         | "English"          | Language for stemming and non-ICU built-in stop words           |
 | `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size) |

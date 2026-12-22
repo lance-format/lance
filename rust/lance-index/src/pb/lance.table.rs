@@ -275,10 +275,10 @@ pub struct InvertedIndexDetails {
     /// which identifies the overall inverted-index layout.
     #[prost(uint32, optional, tag = "15")]
     pub posting_format_version: ::core::option::Option<u32>,
-    /// Only JSON tokenizers may set this field. Absence preserves the
-    /// SINGLE_DOCUMENT default for JSON. FLATTENED_SUB_DOCS requires ROW
-    /// granularity, index_version 4 and FLAG_FLATTENED_JSON. Readers must
-    /// reject unknown values and inconsistent declarations.
+    /// Setting a JSON mode requires lance_tokenizer = "json" in metadata.lance
+    /// and ROW granularity. Absence defaults to SINGLE_DOCUMENT for JSON.
+    /// FLATTENED_SUB_DOCS requires index_version >= 4 and FLAG_FLATTENED_JSON.
+    /// Readers must reject unknown values and inconsistent declarations.
     #[prost(
         enumeration = "inverted_index_details::JsonTokenizerMode",
         optional,
