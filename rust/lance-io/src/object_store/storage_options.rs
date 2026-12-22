@@ -276,15 +276,15 @@ fn is_same_option(left: &str, right: &str) -> bool {
     {
         let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
         #[cfg(feature = "aws")]
-        if is_same_config_key::<AmazonS3ConfigKey>(&left, &right) {
+        if is_same_config_key(&left, &right, s3_config_key) {
             return true;
         }
         #[cfg(feature = "azure")]
-        if is_same_config_key::<AzureConfigKey>(&left, &right) {
+        if is_same_config_key(&left, &right, |key| AzureConfigKey::from_str(key).ok()) {
             return true;
         }
         #[cfg(feature = "gcp")]
-        if is_same_config_key::<GoogleConfigKey>(&left, &right) {
+        if is_same_config_key(&left, &right, |key| GoogleConfigKey::from_str(key).ok()) {
             return true;
         }
     }
@@ -292,8 +292,23 @@ fn is_same_option(left: &str, right: &str) -> bool {
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-fn is_same_config_key<K: FromStr + PartialEq>(left: &str, right: &str) -> bool {
-    matches!((K::from_str(left), K::from_str(right)), (Ok(left), Ok(right)) if left == right)
+fn is_same_config_key<K: PartialEq>(
+    left: &str,
+    right: &str,
+    parse: impl Fn(&str) -> Option<K>,
+) -> bool {
+    matches!((parse(left), parse(right)), (Some(left), Some(right)) if left == right)
+}
+
+/// The S3 option a lowercase key sets. Besides the spellings `object_store`
+/// knows, the dynamic credential reader also accepts `aws_security_token` for
+/// the session token.
+#[cfg(feature = "aws")]
+fn s3_config_key(key: &str) -> Option<AmazonS3ConfigKey> {
+    match key {
+        "aws_security_token" => Some(AmazonS3ConfigKey::Token),
+        _ => AmazonS3ConfigKey::from_str(key).ok(),
+    }
 }
 
 /// A [`StorageOptionsProvider`] that resolves another accessor's options for a

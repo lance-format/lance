@@ -297,6 +297,33 @@ mod tests {
         assert_eq!(credential.token.as_deref(), Some("token"));
     }
 
+    /// `aws_security_token` is read as the session token too, so a scoped token
+    /// must replace it, and a scoped `aws_security_token` must replace the shared
+    /// token.
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::shared_security_token("AWS_SECURITY_TOKEN", "session_token")]
+    #[case::scoped_security_token("aws_session_token", "aws_security_token")]
+    #[tokio::test]
+    async fn test_scoped_aws_token_replaces_security_token(
+        #[case] shared_token: &str,
+        #[case] scoped_token: &str,
+    ) {
+        let shared = [
+            ("aws_access_key_id", "shared"),
+            ("aws_secret_access_key", "shared"),
+            (shared_token, "shared"),
+        ];
+        let scoped = [
+            ("aws_access_key_id", "id"),
+            ("aws_secret_access_key", "secret"),
+            (scoped_token, "token"),
+        ];
+        let credential = base_1_credential::<ObjectStoreAwsCredential>(&shared, &scoped).await;
+        assert_eq!(credential.key_id, "id");
+        assert_eq!(credential.token.as_deref(), Some("token"));
+    }
+
     #[cfg(feature = "azure")]
     #[rstest]
     #[case::sas("azure_storage_sas_token", "AZURE_STORAGE_SAS_KEY", "sig=base1")]
