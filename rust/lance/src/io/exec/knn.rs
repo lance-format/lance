@@ -3644,7 +3644,10 @@ mod tests {
             .unwrap();
         // All-partition IVF_FLAT must retain exact recall across both groups.
         assert_eq!(indexed.num_rows(), 10);
-        assert_eq!(indexed[ROW_ID], exact[ROW_ID]);
+        assert_eq!(
+            indexed[ROW_ID].as_primitive::<UInt64Type>().values(),
+            exact[ROW_ID].as_primitive::<UInt64Type>().values()
+        );
         let stats = stats_holder.consume();
         assert_eq!(stats.all_counts[PARTITIONS_RANKED_METRIC], 4);
         assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
