@@ -2369,3 +2369,96 @@ async fn test_project_packed_struct_children(
     assert_eq!(column_names(&actual), column_names(&expected));
     assert_eq!(actual.columns(), expected.columns());
 }
+
+/// v11 could flag a struct as packed while storing its children in separate
+/// columns. Positions in the footer schema then point at the wrong field, so
+/// full reads must still work and a packed struct after it must still project
+/// its own children.
+#[rstest]
+#[tokio::test]
+async fn test_project_packed_struct_after_historical_unpacked_struct(
+    #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)] version: ConcreteFileVersion,
+    #[values(&[], &["p.b"], &["q.c", "p.a"])] columns: &[&str],
+) {
+    let make_struct = |name: &str, count: usize, base: i32, packed: bool| {
+        let fields = ["a", "b", "c"][..count]
+            .iter()
+            .map(|name| Field::new(*name, DataType::Int32, false))
+            .collect::<Vec<_>>();
+        let arrays = (0..count as i32)
+            .map(|i| Arc::new(Int32Array::from(vec![base + i, base + i + 10])) as ArrayRef)
+            .collect::<Vec<_>>();
+        let array = Arc::new(StructArray::new(fields.into(), arrays, None)) as ArrayRef;
+        let mut field = Field::new(name, array.data_type().clone(), false);
+        if packed {
+            field = field.with_metadata(HashMap::from([("packed".into(), "true".into())]));
+        }
+        (field, array)
+    };
+    let (fields, arrays): (Vec<_>, Vec<_>) = [
+        make_struct("s", 2, 100, false),
+        make_struct("p", 2, 200, true),
+        make_struct("q", 3, 300, true),
+    ]
+    .into_iter()
+    .unzip();
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
+    let fs = FsFixture::default();
+    let written = write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let mut metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+    // Restore the flag v11 wrote while storing s.a and s.b separately.
+    Arc::make_mut(&mut metadata.file_schema).fields[0]
+        .metadata
+        .insert("packed".into(), "1".into());
+    let mapping = written
+        .field_id_mapping
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let (schema, expected) = if columns.is_empty() {
+        (metadata.file_schema.as_ref().clone(), batch.clone())
+    } else {
+        let schema = metadata.file_schema.project(columns).unwrap();
+        let expected = batch
+            .project_by_schema(&ArrowSchema::from(&schema))
+            .unwrap();
+        (schema, expected)
+    };
+    let projection =
+        versions::reader_projection_from_field_ids(version, &schema, &mapping).unwrap();
+    let reader = FileReader::try_open_with_file_metadata(
+        Arc::new(crate::LanceEncodingsIo::new(scheduler)),
+        (*fs.tmp_path).clone(),
+        Some(projection),
+        Arc::<DecoderPlugins>::default(),
+        Arc::new(metadata),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let batches = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            16,
+            1,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(actual.columns(), expected.columns());
+}

@@ -2084,6 +2084,13 @@ impl FileMetadataProvider {
         }
     }
 
+    pub(crate) fn num_columns(&self) -> usize {
+        match self {
+            Self::Full(metadata) => metadata.column_infos.len(),
+            Self::Indexed(metadata_index) => metadata_index.num_columns as usize,
+        }
+    }
+
     pub(crate) fn file_buffers(&self) -> &Vec<BufferDescriptor> {
         match self {
             Self::Full(metadata) => &metadata.file_buffers,
@@ -2665,6 +2672,7 @@ impl DecodeEngine {
             }
             _ => expanded.expand_packed_fields(
                 self.schema(),
+                self.metadata_provider.num_columns(),
                 self.read_projection.field_column_shape(),
                 expand_blobs,
             )?,
@@ -2699,6 +2707,7 @@ impl DecodeEngine {
         let mut expanded = original.clone();
         let output_schema = expanded.expand_packed_fields(
             self.schema(),
+            metadata.column_infos.len(),
             self.read_projection.field_column_shape(),
             true,
         )?;

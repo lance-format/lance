@@ -468,11 +468,13 @@ impl ReaderProjection {
     /// A packed struct or packed Blob descriptor occupies one physical column. Its
     /// decoder consumes children in physical order, even when only a subset is
     /// requested by name. Blob descriptors are expanded only if `expand_blobs`.
-    /// `shape` describes how the file version maps fields to physical columns.
+    /// `shape` describes how the file version maps fields to physical columns, and
+    /// `num_columns` is the number of physical columns the file stores.
     /// Return the requested schema for projection after decoding if expansion was needed.
     pub(super) fn expand_packed_fields(
         &mut self,
         file_schema: &Schema,
+        num_columns: usize,
         shape: fn(&Field) -> (bool, bool),
         expand_blobs: bool,
     ) -> Result<Option<Arc<arrow_schema::Schema>>> {
@@ -490,6 +492,8 @@ impl ReaderProjection {
             fields: &mut [Field],
             indices: &mut std::slice::Iter<'_, u32>,
             stored_fields: &[&Field],
+            file_schema: &Schema,
+            layout_matches: bool,
             shape: fn(&Field) -> (bool, bool),
             expand_blobs: bool,
         ) -> Result<bool> {
@@ -502,6 +506,8 @@ impl ReaderProjection {
                             &mut field.children,
                             indices,
                             stored_fields,
+                            file_schema,
+                            layout_matches,
                             shape,
                             expand_blobs,
                         )?;
@@ -536,9 +542,12 @@ impl ReaderProjection {
                     expanded = true;
                 } else if field.is_packed_struct()
                     && !field.is_blob()
-                    && let Some(stored) = stored_fields
-                        .get(*index as usize)
-                        .filter(|f| f.is_packed_struct() && !f.is_blob())
+                    && let Some(stored) = if layout_matches {
+                        stored_fields.get(*index as usize).copied()
+                    } else {
+                        file_schema.field_by_id(field.id)
+                    }
+                    .filter(|f| f.is_packed_struct() && !f.is_blob())
                     && omits_stored_children(field, stored)
                 {
                     if !selects_stored_children(field, stored) {
@@ -555,6 +564,8 @@ impl ReaderProjection {
                         &mut field.children,
                         indices,
                         stored_fields,
+                        file_schema,
+                        layout_matches,
                         shape,
                         expand_blobs,
                     )?;
@@ -568,10 +579,17 @@ impl ReaderProjection {
         visit_column_fields(&file_schema.fields, shape, &mut |field| {
             stored_fields.push(field);
         });
+        // Files written by v11 can flag a struct as packed while storing its
+        // children in separate columns. The footer's flags then describe fewer
+        // columns than the file holds, and positions after that struct point at
+        // other fields, so resolve packed structs by field id instead.
+        let layout_matches = stored_fields.len() == num_columns;
         let expanded = expand(
             &mut Arc::make_mut(&mut self.schema).fields,
             &mut self.column_indices.iter(),
             &stored_fields,
+            file_schema,
+            layout_matches,
             shape,
             expand_blobs,
         )?;
