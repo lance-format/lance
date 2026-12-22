@@ -165,7 +165,7 @@ The metadata file contains JSON-serialized configuration and partition informati
 | `lance_tokenizer`    | String?        | null               | Document-level tokenizer: `text` for string documents, `json` for JSON string documents. When absent, it is inferred from the Arrow field type during index build. |
 | `base_tokenizer`     | String         | "simple"           | Lexical tokenizer type (see Tokenizers section)                |
 | `language`           | String         | "English"          | Language for stemming and non-ICU built-in stop words           |
-| `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size). Without them, a phrase query re-reads the text of each candidate row. |
+| `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size) |
 | `max_token_length`   | UInt32?        | 40                 | Remove tokens whose UTF-8 byte length is greater than or equal to this value. Null disables the limit. |
 | `lower_case`         | Boolean        | true               | Convert tokens to lowercase                                    |
 | `stem`               | Boolean        | true (code: false) | Apply language-specific stemming                               |
@@ -400,7 +400,7 @@ Here are the query types enabled by the FTS index:
 |---------------------|------------------------------------------------------------------------------------------|------------------------------------------------------|-------------|
 | **contains_tokens** | Basic token-based search (UDF) with BM25 scoring and automatic result ranking            | SQL: `contains_tokens(column, 'search terms')`       | AtMost      |
 | **match**           | Match query with configurable AND/OR operators and relevance scoring                     | `{"match": {"query": "text", "operator": "and/or"}}` | AtMost      |
-| **phrase**          | Exact phrase matching with position information (faster with `with_position: true`)      | `{"phrase": {"query": "exact phrase"}}`              | AtMost      |
+| **phrase**          | Exact phrase matching with position information (requires `with_position: true`)         | `{"phrase": {"query": "exact phrase"}}`              | AtMost      |
 | **boolean**         | Complex boolean queries with must/should/must_not clauses for sophisticated search logic | `{"boolean": {"must": [...], "should": [...]}}`      | AtMost      |
 | **multi_match**     | Search across multiple fields simultaneously with unified scoring                        | `{"multi_match": [{"field1": "query"}, ...]}`        | AtMost      |
 | **boost**           | Boost relevance scores for specific terms or queries by a configurable factor            | `{"boost": {"query": {...}, "factor": 2.0}}`         | AtMost      |
