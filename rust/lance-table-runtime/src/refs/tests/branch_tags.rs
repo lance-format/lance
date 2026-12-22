@@ -49,7 +49,7 @@ async fn inspection_checks_tags_even_when_a_child_blocks_deletion() {
     let branches = table.branches();
     branches.create("child", 1, Some("dev")).await.unwrap();
     let path = tag_path(table.refs.base(), "broken");
-    table.refs.object_store.put(&path, &[0xff]).await.unwrap();
+    table.refs.storage.put(&path, &[0xff]).await.unwrap();
 
     let err = branches.deletion_blockers("dev").await.unwrap_err();
     assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path));
