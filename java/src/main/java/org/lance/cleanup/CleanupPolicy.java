@@ -154,9 +154,11 @@ public class CleanupPolicy {
      * files of a failed commit, even if they are recent. Only safe when no other operation is in
      * progress on the dataset.
      *
-     * <p>Exception: on a table with a MemWAL, objects under {@code _blobs/} that may belong to data
-     * not yet compacted into the table are kept regardless of this flag. Compact the MemWAL and run
-     * cleanup again to reclaim them.
+     * <p>Exception: objects under {@code _blobs/} modified within the Blob v2 upload deadline (five
+     * minutes by default) before cleanup starts are kept regardless of this flag or the unverified
+     * minimum age, because a MemWAL writer may not have recorded them yet. On a table with a
+     * MemWAL, cleanup also keeps those that may belong to data not yet compacted into the table.
+     * Compact the MemWAL and run cleanup again to reclaim them.
      */
     public Builder withDeleteUnverified(boolean deleteUnverified) {
       this.deleteUnverified = Optional.of(deleteUnverified);

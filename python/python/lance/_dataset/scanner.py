@@ -465,6 +465,19 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``timestamp("ns")`` in *t* with ``timestamp("us")``, also inside
+    structs."""
+    if pa.types.is_timestamp(t) and t.unit == "ns":
+        return pa.timestamp("us", t.tz)
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_nanoseconds_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
 def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
     """Return the type to bind a column of type *t* as when PyArrow would
     otherwise cast the column to compare it with a literal.
@@ -572,26 +585,45 @@ def _serialize_expression(
     )
     try:
         serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
-    except pa.ArrowInvalid as err:
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as err:
+        # PyArrow converts a literal compared with a timestamp("ns") column to
+        # nanoseconds, which it cannot write to Substrait. Bind these columns in
+        # microseconds so the literal stays in microseconds. Lance evaluates the
+        # filter with the stored column types, so no column value is rounded, and
+        # PyArrow still rejects a literal that microseconds cannot hold.
+        us_schema = pa.schema(
+            [
+                field.with_type(_bind_nanoseconds_as_microseconds(field.type))
+                for field in scalar_schema
+            ]
+        )
         # Comparing a column with a literal of a wider type, such as a uint8
         # column with a Python int, makes PyArrow cast the column, and its
         # Substrait serializer rejects that cast. Bind such columns as the wider
         # type so no cast is needed.
         wide_schema = pa.schema(
-            [
-                field.with_type(_widen_for_substrait(field.type))
-                for field in scalar_schema
-            ]
+            [field.with_type(_widen_for_substrait(field.type)) for field in us_schema]
         )
-        try:
-            serialized = serialize_expressions([expression], ["my_filter"], wide_schema)
-        except pa.ArrowInvalid:
-            raise err
-        # Wider columns do not change what a comparison returns, but they do
-        # change the result of arithmetic: PyArrow would widen the other operand
-        # of `float32 + float32` as well.
-        if not _substrait_functions(bytes(serialized)) <= _WIDENING_SAFE_FUNCTIONS:
-            raise err
+        serialized = None
+        if us_schema != scalar_schema:
+            try:
+                serialized = serialize_expressions(
+                    [expression], ["my_filter"], us_schema
+                )
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                pass
+        if serialized is None:
+            try:
+                serialized = serialize_expressions(
+                    [expression], ["my_filter"], wide_schema
+                )
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                raise err
+            # Wider columns do not change what a comparison returns, but they do
+            # change the result of arithmetic: PyArrow would widen the other
+            # operand of `float32 + float32` as well.
+            if not _substrait_functions(bytes(serialized)) <= _WIDENING_SAFE_FUNCTIONS:
+                raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:
@@ -2694,6 +2726,13 @@ class VectorSearchQuery:
         )
         if is_multivector:
             vector_type = vector_type.value_type
+            dim = vector_type.list_size
+            q = inner["q"]
+            if not pa.types.is_nested(q.type) and (len(q) == 0 or len(q) % dim != 0):
+                raise ValueError(
+                    f"Query vector size {len(q)} is not a positive multiple of "
+                    f"the multivector column size {dim}"
+                )
         inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
         return inner
 

@@ -51,6 +51,7 @@ use datafusion::sql::sqlparser::ast::{
     DataType as SQLDataType, DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Subscript,
     TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, visit_expressions,
+    visit_expressions_mut,
 };
 use datafusion::{
     common::{Column, TableReference},
@@ -624,7 +625,11 @@ impl Planner {
     /// Whether DataFusion compares `expr`, such as `price * 2` on a decimal
     /// column, with `literal` as decimals. Only the coerced expression tells: a
     /// `CASE` whose first branch is a decimal can still compute a float, and
-    /// the widest decimals share no decimal type with every literal.
+    /// the widest decimals share no decimal type with every literal. The common
+    /// type is capped at the variant's precision, so it must also keep every
+    /// integral and fractional digit of both sides: `abs(d)` on a
+    /// `Decimal128(38, 0)` column would otherwise be cast to `Decimal128(38, 20)`
+    /// to meet `0.00000000000000000001`, which overflows past 18 integral digits.
     fn compares_as_decimal(&self, expr: &Expr, literal: &ScalarValue) -> bool {
         let coerced_type = || {
             let schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
@@ -636,10 +641,27 @@ impl Planner {
                 .get_type(&schema)
         };
         coerced_type().is_ok_and(|data_type: ArrowDataType| {
+            let literal_type = literal.data_type();
             data_type.is_decimal()
-                && comparison_coercion(&data_type, &literal.data_type())
-                    .is_some_and(|common| common.is_decimal())
+                && comparison_coercion(&data_type, &literal_type).is_some_and(|common| {
+                    decimal_holds(&common, &data_type) && decimal_holds(&common, &literal_type)
+                })
         })
+    }
+
+    /// The decimal literal that `expr` compares with exactly: `literal` itself
+    /// when the common type keeps every digit of both sides, or otherwise the
+    /// same value as a `Decimal256`, whose common type with a `Decimal128` has
+    /// room for 76 digits. `None` when neither keeps every digit.
+    fn exact_decimal_literal(&self, expr: &Expr, literal: ScalarValue) -> Option<ScalarValue> {
+        if self.compares_as_decimal(expr, &literal) {
+            return Some(literal);
+        }
+        let ScalarValue::Decimal128(Some(value), precision, scale) = literal else {
+            return None;
+        };
+        let wide = ScalarValue::Decimal256(Some(i256::from_i128(value)), precision, scale);
+        self.compares_as_decimal(expr, &wide).then_some(wide)
     }
 
     /// `operand` as an exact decimal literal when it is a fractional number
@@ -676,11 +698,13 @@ impl Planner {
         }
         let Some(column_type) = self.column_type(column) else {
             // DataFusion coerces this comparison, without the lowering that lets
-            // a column be compared with a number of any size. Numbers it may not
-            // convert to a common decimal type stay floats.
+            // a column be compared with a number of any size. A number whose
+            // common decimal type with the expression would drop digits is
+            // compared as a `Decimal256`; one that no decimal type holds stays a
+            // float.
             let decimal = parse_decimal(number, negative)
                 .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
-                .filter(|decimal| self.compares_as_decimal(column, decimal));
+                .and_then(|decimal| self.exact_decimal_literal(column, decimal));
             return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
         };
         if !column_type.is_decimal() {
@@ -864,9 +888,16 @@ impl Planner {
         } else {
             DFSchema::try_from(self.schema.as_ref().clone())?
         };
+        let mut function = function;
+        let marked = mark_typed_strings(&mut function);
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
+        let expr = if marked {
+            keep_timestamp_offsets(expr)?
+        } else {
+            expr
+        };
         // DataFusion keeps the operand of a simple CASE in an argument, which
         // resolution lowers to one equality per WHEN, so reject a volatile
         // operand as `parse_sql_expr` does.
@@ -1545,6 +1576,18 @@ impl Planner {
             .with_query_execution_start_time(Some(Utc::now()))
             .build();
         let simplifier = ExprSimplifier::new(simplify_context);
+        // Simplify a part of the filter with the same membership protection the
+        // whole filter gets below. The passes before it fold operands, such as the
+        // `x IN (..) AND x IN (..)` in `(..) = TRUE`, and DataFusion's set rules
+        // would otherwise drop the NULL of such an operand there.
+        let simplify_operand = |operand: Expr| -> DFResult<Expr> {
+            let operand =
+                simplify_membership_regions(operand, &|group| simplifier.simplify(group))?;
+            let operand = preserve_membership_semantics(operand, &df_schema, &|operand| {
+                simplifier.simplify(operand)
+            })?;
+            simplifier.simplify(operand)
+        };
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
@@ -1557,11 +1600,7 @@ impl Planner {
         // Also after coercion, which casts a timestamp column compared with an
         // operand in a finer unit to that unit, and before `simplify`, which would
         // move the cast back onto the operand by truncating it to the column's unit.
-        let expr = unwrap_timestamp_widening_casts(
-            expr,
-            &|operand| simplifier.simplify(operand),
-            &df_schema,
-        )?;
+        let expr = unwrap_timestamp_widening_casts(expr, &simplify_operand, &df_schema)?;
 
         // Fold each comparison's own operands and rewrite it before anything above
         // it folds. `simplify` folds an operand and everything above it in one
@@ -1570,8 +1609,7 @@ impl Planner {
         // `-1.0 * 0.0 < (1.0 - 1.0)` answered `true` where IEEE says false, and a
         // wrapper such as `IS TRUE` or a `CAST` did the same to the comparison's
         // own result.
-        let expr =
-            normalize_float_comparisons(expr, &|operand| simplifier.simplify(operand), &df_schema)?;
+        let expr = normalize_float_comparisons(expr, &simplify_operand, &df_schema)?;
 
         // Group compatible memberships before DataFusion shortens small IN lists
         // to equality/OR expressions and loses their set structure.
@@ -1626,6 +1664,29 @@ impl Planner {
     }
 }
 
+/// The integral and fractional digits of a decimal type.
+fn decimal_digits(data_type: &ArrowDataType) -> Option<(i16, i8)> {
+    let (precision, scale) = match data_type {
+        ArrowDataType::Decimal32(precision, scale)
+        | ArrowDataType::Decimal64(precision, scale)
+        | ArrowDataType::Decimal128(precision, scale)
+        | ArrowDataType::Decimal256(precision, scale) => (*precision, *scale),
+        _ => return None,
+    };
+    Some((i16::from(precision) - i16::from(scale), scale))
+}
+
+/// Whether every value of the decimal type `data_type` fits the decimal type
+/// `common` without losing a digit.
+fn decimal_holds(common: &ArrowDataType, data_type: &ArrowDataType) -> bool {
+    match (decimal_digits(common), decimal_digits(data_type)) {
+        (Some((common_integral, common_scale)), Some((integral, scale))) => {
+            common_integral >= integral && common_scale >= scale
+        }
+        _ => false,
+    }
+}
+
 /// The decimal type `DECIMAL(precision, scale)` names: `Decimal128` up to 38
 /// digits and `Decimal256` up to 76, as DataFusion's SQL planner chooses. Any
 /// other precision, or a scale greater than the precision, has no Arrow
@@ -1670,6 +1731,71 @@ fn with_utc_zone_if_offset(value: &str, data_type: ArrowDataType) -> ArrowDataTy
         _ => false,
     };
     ArrowDataType::Timestamp(unit, has_offset.then(|| Arc::from("+00:00")))
+}
+
+/// Put in front of the text of each typed literal by [`mark_typed_strings`]. A
+/// literal's text never holds a NUL, so no other string starts with this.
+const TYPED_STRING_MARK: &str = "\u{0}lance-typed-string\u{0}";
+
+/// Marks the text of each typed literal in `expr`, such as the `2020-01-01` of
+/// `DATE '2020-01-01'`, and returns whether there was any. DataFusion plans
+/// `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`, so the mark is
+/// what tells the literal apart from an explicit cast of the same text in
+/// [`keep_timestamp_offsets`].
+fn mark_typed_strings(expr: &mut SQLExpr) -> bool {
+    let mut marked = false;
+    let _ = visit_expressions_mut(expr, |expr| {
+        if let SQLExpr::TypedString(TypedString { value, .. }) = expr
+            && let Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) =
+                &mut value.value
+        {
+            text.insert_str(0, TYPED_STRING_MARK);
+            marked = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    marked
+}
+
+/// Removes the marks of [`mark_typed_strings`] from `expr` and applies
+/// [`with_utc_zone_if_offset`] to the timestamp literals they marked. Explicit
+/// casts keep the type they were written with.
+fn keep_timestamp_offsets(expr: Expr) -> Result<Expr> {
+    let unmark = |value: &str| value.strip_prefix(TYPED_STRING_MARK).map(str::to_string);
+    // Top-down, so a cast is seen before the literal inside it is unmarked.
+    let expr = expr.transform_down(|expr| {
+        Ok(match expr {
+            Expr::Cast(cast) => {
+                let text = match cast.expr.as_ref() {
+                    Expr::Literal(ScalarValue::Utf8(Some(value)), _) => unmark(value),
+                    _ => None,
+                };
+                match text {
+                    Some(text) => {
+                        let data_type = cast.field.data_type();
+                        let zoned_type = with_utc_zone_if_offset(&text, data_type.clone());
+                        let literal = Box::new(Expr::Literal(ScalarValue::Utf8(Some(text)), None));
+                        Transformed::yes(if zoned_type == *data_type {
+                            Expr::Cast(datafusion::logical_expr::Cast::new_from_field(
+                                literal, cast.field,
+                            ))
+                        } else {
+                            Expr::Cast(datafusion::logical_expr::Cast::new(literal, zoned_type))
+                        })
+                    }
+                    None => Transformed::no(Expr::Cast(cast)),
+                }
+            }
+            Expr::Literal(ScalarValue::Utf8(Some(value)), metadata) => match unmark(&value) {
+                Some(text) => {
+                    Transformed::yes(Expr::Literal(ScalarValue::Utf8(Some(text)), metadata))
+                }
+                None => Transformed::no(Expr::Literal(ScalarValue::Utf8(Some(value)), metadata)),
+            },
+            expr => Transformed::no(expr),
+        })
+    })?;
+    Ok(expr.data)
 }
 
 #[cfg(test)]
@@ -1785,6 +1911,36 @@ mod tests {
         let expr = planner.parse_filter(filter).unwrap();
         for original in [expr.clone(), !expr.clone(), expr.is_null()] {
             assert_optimization_preserves_values(&planner, &batch, original);
+        }
+    }
+
+    #[rstest]
+    #[case::equal_true("({}) = TRUE")]
+    #[case::equal_false("({}) = FALSE")]
+    #[case::not_equal_false("({}) <> FALSE")]
+    #[case::is_not_distinct_true("({}) IS NOT DISTINCT FROM TRUE")]
+    #[case::in_true("({}) IN (TRUE)")]
+    #[case::cast("CAST(({}) AS BOOLEAN)")]
+    #[case::is_true("({}) IS TRUE")]
+    fn test_wrapped_adjacent_memberships_preserve_values(#[case] wrapper: &str) {
+        let batch = arrow_array::record_batch!(
+            ("i", Int64, [Some(1), Some(2), Some(3), Some(9), None]),
+            ("j", Int64, [Some(1), Some(7), Some(3), None, Some(1)]),
+            ("k", Int64, [Some(1), Some(2), Some(8), Some(9), None])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        for membership in [
+            "i IN (1,2) AND i IN (3,4)",
+            "i NOT IN (1,2) OR i NOT IN (3,4)",
+            "i IN (j,100) AND i IN (k,200)",
+        ] {
+            let expr = planner
+                .parse_filter(&wrapper.replace("{}", membership))
+                .unwrap();
+            for original in [expr.clone(), !expr.clone(), expr.is_null()] {
+                assert_optimization_preserves_values(&planner, &batch, original);
+            }
         }
     }
 
@@ -4558,6 +4714,100 @@ mod tests {
 
         let expected = BooleanArray::from_iter((0..6).map(|i| Some(expected_rows.contains(&i))));
         assert_eq!(result.as_ref(), &expected, "unexpected result for {filter}");
+    }
+
+    // 12:00:00 to 12:00:03 UTC, then a null.
+    #[rstest]
+    #[case::fill_null("coalesce(ts, TIMESTAMP '2024-01-01T12:00:09Z')", [Some(0), Some(1), Some(2), Some(3), Some(9)])]
+    #[case::numeric_offset(
+        "coalesce(ts, TIMESTAMP '2024-01-01 17:00:09+05:00')",
+        [Some(0), Some(1), Some(2), Some(3), Some(9)]
+    )]
+    #[case::second_precision(
+        "coalesce(ts, TIMESTAMP(0) '2024-01-01T12:00:09Z')",
+        [Some(0), Some(1), Some(2), Some(3), Some(9)]
+    )]
+    #[case::nullif("nullif(ts, TIMESTAMP '2024-01-01T12:00:02Z')", [Some(0), Some(1), None, Some(3), None])]
+    #[case::greatest(
+        "greatest(ts, TIMESTAMP '2024-01-01T12:00:02Z')",
+        [Some(2), Some(2), Some(2), Some(3), Some(2)]
+    )]
+    #[case::comparison(
+        "nullif(ts, CASE WHEN ts > TIMESTAMP '2024-01-01T12:00:01Z' THEN ts END)",
+        [Some(0), Some(1), None, None, None]
+    )]
+    fn test_zoned_timestamp_literal_in_function(
+        #[case] sql: &str,
+        #[case] expected_seconds: [Option<i64>; 5],
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let start = 1_704_110_400_000_000_i64;
+        let to_micros = |seconds: Option<i64>| seconds.map(|s| start + s * 1_000_000);
+        let ts = TimestampMicrosecondArray::from_iter(
+            [Some(0), Some(1), Some(2), Some(3), None].map(to_micros),
+        )
+        .with_timezone_opt(column_tz);
+        let column_type = ts.data_type().clone();
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+
+        // Cast to the column's type, as `UpdateBuilder::set` does.
+        let expr = planner
+            .parse_expr(sql)
+            .unwrap()
+            .cast_to(&column_type, &df_schema)
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+
+        let expected = TimestampMicrosecondArray::from_iter(expected_seconds.map(to_micros))
+            .with_timezone_opt(column_tz);
+        assert_eq!(result.as_ref(), &expected, "unexpected result for {sql}");
+    }
+
+    /// An explicit cast keeps its type when a timestamp literal elsewhere in the
+    /// call has the same text. The first argument of `coalesce` is never NULL
+    /// for a non-NULL `ts`, so the result must match the explicit cast alone.
+    #[rstest]
+    fn test_explicit_cast_beside_timestamp_literal_with_same_text(
+        #[values("TIMESTAMP(6)", "TIMESTAMP")] precision: &str,
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let start = 1_704_110_400_000_000_i64;
+        let ts = TimestampMicrosecondArray::from_iter(
+            [Some(0), Some(1), Some(2), Some(3), None].map(|s| s.map(|s| start + s * 1_000_000)),
+        )
+        .with_timezone_opt(column_tz);
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |sql: &str| {
+            let expr = planner.parse_expr(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        let text = "'2024-01-01T12:00:02Z'";
+        let cast = format!("ts = CAST({text} AS {precision})");
+        let expected = evaluate(&format!("coalesce({cast})"));
+        for sql in [
+            format!("coalesce({cast}, ts = {precision} {text})"),
+            format!("coalesce({cast}, ts > {precision} {text})"),
+        ] {
+            assert_eq!(evaluate(&sql).as_ref(), expected.as_ref(), "{sql}");
+        }
     }
 
     #[test]
