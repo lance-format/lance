@@ -11,6 +11,7 @@ use crate::format::{
     DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta,
 };
 use crate::rowids::write_row_ids;
+use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::test_support::{frag_reuse, refresh};
 use crate::transaction::action::{
     AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
@@ -19,11 +20,17 @@ use crate::transaction::action::{
     RemoveIndexSegment, ReserveFragmentIds, ResetTable, RowSelection, SelectedRows,
     SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables, UserStep,
 };
-use crate::transaction::test_support::{default_build_config, overlay_with_field};
-use crate::transaction::{Operation, RewriteGroup, Transaction, UpdateMapEntry, UpdateMode};
+use crate::transaction::test_support::{
+    default_build_config, overlay_with_field, sample_index_metadata,
+};
+use crate::transaction::{
+    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
+    UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
+};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use lance_core::datatypes::{Field, Schema};
 use lance_file::version::ConcreteFileVersion;
+use roaring::RoaringBitmap;
 use rstest::rstest;
 use std::collections::HashMap;
 
@@ -427,6 +434,60 @@ fn legacy_update(updated: Vec<Fragment>, new: Vec<Fragment>) -> Operation {
     }
 }
 
+/// The same edit as [`overlay`] of fragment 0, as a named operation.
+fn legacy_overlay() -> Operation {
+    Operation::DataOverlay {
+        groups: vec![DataOverlayGroup {
+            fragment_id: 0,
+            overlays: vec![overlay_with_field(C, 0)],
+        }],
+    }
+}
+
+/// A legacy update that rewrites `c` in the first row of fragment 1 of `read`.
+fn legacy_update_of_c(read: &Manifest) -> Operation {
+    let mut updated = read.fragments[1].clone();
+    updated.files[1] = field_file("c-updated-1", C);
+    let mut operation = legacy_update(vec![updated], vec![]);
+    if let Operation::Update {
+        fields_modified,
+        update_mode,
+        updated_fragment_offsets,
+        ..
+    } = &mut operation
+    {
+        *fields_modified = vec![C as u32];
+        *updated_fragment_offsets = Some(UpdatedFragmentOffsets(HashMap::from([(
+            1,
+            RoaringBitmap::from_iter([0]),
+        )])));
+        *update_mode = Some(UpdateMode::RewriteColumns);
+    }
+    operation
+}
+
+/// A legacy replacement of `c` in fragment 1.
+fn replace_data_of_c(data_change: bool) -> Operation {
+    Operation::DataReplacement {
+        replacements: vec![DataReplacementGroup(1, field_file("c-replaced-1", C))],
+        data_change,
+    }
+}
+
+/// A legacy merge that adds a fragment of new rows.
+fn merge_adding_rows() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    fragments.push(Fragment {
+        id: 9,
+        ..fragments[0].clone()
+    });
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
 /// Fragment 0 of [`table`] with one row deleted, as a legacy delete
 /// restates it.
 fn restated_with_deletions() -> Fragment {
@@ -648,6 +709,24 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+#[case::a_tightening_and_a_merge_adding_rows(
+    alter_c(|alter| alter.with_nullable(false)),
+    merge_adding_rows(),
+    Conflicts,
+    Conflicts
+)]
+#[case::a_tightening_and_a_legacy_update_of_it(
+    alter_c(|alter| alter.with_nullable(false)),
+    legacy_update_of_c(&table()),
+    Conflicts,
+    Conflicts
+)]
+#[case::a_tightening_and_a_legacy_replacement_of_it(
+    alter_c(|alter| alter.with_nullable(false)),
+    replace_data_of_c(true),
+    Conflicts,
+    Conflicts
+)]
 // A merge that unbinds a field's file, or overlays it, changes its values too.
 #[case::a_cast_and_a_merge_unbinding_it(action_cast_c(), merge_unbinding_c(), Conflicts, Conflicts)]
 #[case::a_cast_and_a_merge_overlaying_it(
@@ -841,9 +920,21 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts
 )]
 #[case::two_resets(reset(), reset(), Conflicts, Conflicts)]
+#[case::a_legacy_overwrite_and_an_append(
+    Operation::Overwrite {
+        fragments: vec![],
+        schema: table().schema,
+        config_upsert_values: None,
+        initial_bases: None,
+    },
+    append(),
+    Lands,
+    Conflicts
+)]
 // Named operations: post-images are read whole.
 #[case::a_legacy_delete_and_a_delete(legacy_delete(), delete_rows(0), Conflicts, Conflicts)]
 #[case::a_legacy_delete_and_a_rewrite(legacy_delete(), replace_c(0), Conflicts, Lands)]
+#[case::a_legacy_overlay_and_a_rewrite(legacy_overlay(), replace_c(0), Conflicts, Conflicts)]
 #[case::a_legacy_update_and_a_rename(
     legacy_update(vec![restated_with_deletions()], vec![]),
     alter_c(|alter| alter.with_name("d")),
@@ -1477,6 +1568,69 @@ fn test_a_compaction_over_index_writes(#[case] theirs: Vec<Action>, #[case] conf
     );
 }
 
+/// What a named operation does to an index beside its rows collides as the
+/// action that does the same would.
+#[rstest]
+#[case::memwal_progress_recorded_twice(
+    legacy_update_compacting_a_memwal(),
+    set(vec![compacted_sstables()]),
+    Conflicts
+)]
+#[case::a_segment_remapped_and_removed(
+    legacy_rewrite_remapping(SEGMENT),
+    set(vec![remove_segment(SEGMENT)]),
+    Conflicts
+)]
+// Coverage added since is left stale by the remap. The other way round, the
+// segment reaches the moved rows through the fragment reuse history.
+#[case::a_compaction_and_an_index_over_it(legacy_rewrite(0), legacy_create_index(), Lands)]
+fn test_named_operations_over_index_writes(
+    #[case] ours: Operation,
+    #[case] theirs: Operation,
+    #[case] theirs_over_ours: Outcome,
+) {
+    assert_eq!(by_footprints(&ours, &theirs), Conflicts);
+    assert_eq!(by_footprints(&theirs, &ours), theirs_over_ours);
+}
+
+fn legacy_update_compacting_a_memwal() -> Operation {
+    let mut operation = legacy_update(vec![], vec![]);
+    if let Operation::Update {
+        compacted_sstables, ..
+    } = &mut operation
+    {
+        *compacted_sstables = vec![CompactedSsTable::new(Uuid::nil(), 1)];
+    }
+    operation
+}
+
+/// A legacy compaction of fragment 0 that replaces the index segment `old_id`.
+fn legacy_rewrite_remapping(old_id: Uuid) -> Operation {
+    let mut operation = legacy_rewrite(0);
+    if let Operation::Rewrite {
+        rewritten_indices, ..
+    } = &mut operation
+    {
+        *rewritten_indices = vec![RewrittenIndex {
+            old_id,
+            new_id: Uuid::nil(),
+            new_index_details: Default::default(),
+            new_index_version: 1,
+            new_index_files: None,
+            new_minor_version: None,
+        }];
+    }
+    operation
+}
+
+/// A legacy index over `a` in fragment 0.
+fn legacy_create_index() -> Operation {
+    Operation::CreateIndex {
+        new_indices: vec![sample_index_metadata("idx")],
+        removed_indices: vec![],
+    }
+}
+
 /// A struct made non-nullable holds only if no values were written for it or,
 /// through it, for a child, which may null the struct's rows. Values for an
 /// unrelated field leave it valid.
@@ -1532,9 +1686,10 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 
 /// A MemWAL attached or advanced holds rows matched to fields by id and
 /// definition as it read them, so it cannot land over a field removed or
-/// redefined since. A column added redefines nothing. The other way round
-/// the footprint lets the change land: the manifest build refuses the ones a
-/// MemWAL cannot take.
+/// redefined since. A column added redefines nothing, nor does a child added
+/// under a struct: a row written without it reads it back as null. The other
+/// way round the footprint lets the change land: the manifest build refuses the
+/// ones a MemWAL cannot take.
 #[rstest]
 #[case::a_legacy_cast(legacy_cast_c(), Conflicts)]
 #[case::a_legacy_drop(legacy_drop_c(&table()), Conflicts)]
@@ -1542,6 +1697,7 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 #[case::an_action_drop(drop_c(), Conflicts)]
 #[case::an_action_rename(alter_c(|alter| alter.with_name("d")), Conflicts)]
 #[case::an_action_add(add_column(true), Lands)]
+#[case::an_action_child_add(add_child_under_s(), Lands)]
 fn test_a_memwal_over_a_schema_change(
     #[case] change: Operation,
     #[case] expected: Outcome,
@@ -1600,10 +1756,8 @@ fn named_append() -> Operation {
 
 fn compacted_sstables() -> Action {
     Action::UpdateCompactedSsTables(
-        UpdateCompactedSsTables::try_new_unchecked(vec![
-            crate::system_index::mem_wal::CompactedSsTable::new(Uuid::nil(), 1),
-        ])
-        .unwrap(),
+        UpdateCompactedSsTables::try_new_unchecked(vec![CompactedSsTable::new(Uuid::nil(), 1)])
+            .unwrap(),
     )
 }
 
@@ -1698,6 +1852,18 @@ fn test_a_compaction_and_a_refresh() {
     let refresh = set(vec![refresh(&[0])]);
     assert_eq!(outcome_at(&read, &compaction, &refresh), Conflicts);
     assert_eq!(outcome_at(&read, &refresh, &compaction), Conflicts);
+}
+
+/// A legacy update restates the fragment it deletes from, row versions
+/// included, so landing over a restamp would revert it.
+#[test]
+fn test_a_legacy_update_over_a_refresh() {
+    let read = frag_reuse::table(2, true);
+    let mut updated = read.fragments[0].clone();
+    updated.deletion_file = Some(deletion_file(1));
+    let update = legacy_update(vec![updated], vec![]);
+    let refresh = set(vec![refresh(&[0])]);
+    assert_eq!(outcome_at(&read, &update, &refresh), Conflicts);
 }
 
 /// Fragment 0's overlay over `a` and `c` outlives a drop of `c`, tombstoned;
@@ -2322,6 +2488,60 @@ fn test_clustering_definition_depends_on_key_identity(
     );
 }
 
+/// While field ids can still be reused, a clustering cannot land over a schema
+/// change even if a later commit undid it, which the manifests do not show.
+#[rstest]
+#[case::actions(&[
+    |_: &Manifest| alter_c(|alter| alter.with_name("d")),
+    |_: &Manifest| alter_c(|alter| alter.with_name("c")),
+])]
+#[case::a_legacy_merge_and_projection(&[
+    legacy_add_d,
+    |_: &Manifest| Operation::Project { schema: table().schema, preserves_nullability: true },
+])]
+#[case::legacy_merges(&[
+    legacy_add_d,
+    |_: &Manifest| Operation::Merge {
+        fragments: table().fragments.as_ref().clone(),
+        schema: table().schema,
+        preserves_nullability: true,
+    },
+])]
+#[case::legacy_schema_metadata_edits(&[
+    |_: &Manifest| legacy_schema_metadata(Some("v")),
+    |_: &Manifest| legacy_schema_metadata(None),
+])]
+fn test_a_clustering_over_a_schema_change_undone(#[case] theirs: &[fn(&Manifest) -> Operation]) {
+    let clustering = set(vec![Action::AddClustering(
+        crate::transaction::action::AddClustering::try_new(
+            0,
+            vec![FieldRef::Committed(A)],
+            "provider".into(),
+            1,
+        )
+        .unwrap(),
+    )]);
+    let Verdict::Conflict(conflict) = verdict_over(&table(), &clustering, theirs) else {
+        panic!("the clustering landed");
+    };
+    assert_eq!(
+        conflict.cause,
+        ConflictCause::Collision(Collision::SchemaChanged)
+    );
+}
+
+fn legacy_schema_metadata(value: Option<&str>) -> Operation {
+    Operation::UpdateConfig {
+        config_updates: None,
+        table_metadata_updates: None,
+        schema_metadata_updates: Some(UpdateMap {
+            update_entries: vec![UpdateMapEntry::from(("k", value))],
+            replace: false,
+        }),
+        field_metadata_updates: HashMap::new(),
+    }
+}
+
 #[rstest]
 #[case::rename(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().name = "renamed".into(), false)]
 #[case::nullable(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().nullable = false, false)]
@@ -2615,6 +2835,17 @@ fn test_aba_deletion_cycle_conflicts() {
         ConflictCause::Changed(Part::Deletions(0))
     );
 
+    let update_frag0 = |_: &Manifest| legacy_update(vec![restated_with_deletions()], vec![]);
+    let Verdict::Conflict(update_aba_conflict) =
+        verdict_over(&read, &v2_pending, &[update_frag0, restore_frag0])
+    else {
+        panic!("expected conflict on V1 update -> V1 restore cycle");
+    };
+    assert_eq!(
+        update_aba_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
     let v1_pending = Operation::Update {
         removed_fragment_ids: vec![],
         updated_fragments: vec![read.fragments[0].clone()],
@@ -2695,3 +2926,5 @@ fn test_merge_aba_deletion_cycle_conflicts() {
         Verdict::Compatible(_)
     ));
 }
+
+mod completeness;
