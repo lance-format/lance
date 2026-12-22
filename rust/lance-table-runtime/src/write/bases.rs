@@ -197,19 +197,18 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
         let mut resolved_ids = Vec::with_capacity(names_or_paths.len());
         for reference in names_or_paths {
             let ref_str = reference.as_str();
+            // Manifests record a relative base as an absolute path, so a
+            // reference also matches the path it resolves to. All matches are
+            // collected together, so a name cannot hide another base's path.
+            let absolute_ref = absolute_uri(ref_str)?;
             let mut matching: Vec<(&u32, &BasePath)> = all_bases
                 .iter()
-                .filter(|(_, base)| base.name.as_deref() == Some(ref_str) || base.path == ref_str)
+                .filter(|(_, base)| {
+                    base.name.as_deref() == Some(ref_str)
+                        || base.path == ref_str
+                        || base.path == absolute_ref
+                })
                 .collect();
-            if matching.is_empty() {
-                // Manifests record a relative base as an absolute path.
-                let absolute_ref = absolute_uri(ref_str)?;
-                matching.extend(
-                    all_bases
-                        .iter()
-                        .filter(|(_, base)| base.path == absolute_ref),
-                );
-            }
             match matching.as_slice() {
                 [] => {
                     return Err(Error::invalid_input(format!(
@@ -641,6 +640,40 @@ mod tests {
         assert!(msg.contains(reference), "{msg}");
         // Candidates are listed in ID order, whatever order the map yields.
         assert!(msg.contains(&expected_candidates.join(", ")), "{msg}");
+    }
+
+    /// A base registered as `data` is stored as an absolute path. Another base
+    /// named `data` must not hide it: the reference stays ambiguous, as it was
+    /// when both were registered.
+    #[tokio::test]
+    async fn test_relative_reference_ambiguous_with_stored_absolute_path() {
+        let stored_path = absolute_uri("data").unwrap().into_owned();
+        let existing = HashMap::from([
+            (1, BasePath::new(1, stored_path.clone(), None, true)),
+            (
+                2,
+                BasePath::new(2, "memory://other".to_string(), Some("data".into()), true),
+            ),
+        ]);
+        let mut params = WriteParams {
+            mode: WriteMode::Append,
+            target_base_names_or_paths: Some(vec!["data".to_string()]),
+            ..Default::default()
+        };
+
+        let result = validate_and_resolve_target_bases(&mut params, Some(&existing)).await;
+        let Err(err) = result else {
+            let ids: Vec<u32> = result.unwrap().unwrap().iter().map(|b| b.base_id).collect();
+            panic!("expected 'data' to be ambiguous, selected bases {ids:?}");
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!(
+                "1 -> '{stored_path}' (unnamed), 2 -> 'memory://other' (name 'data')"
+            )),
+            "{msg}"
+        );
     }
 
     #[tokio::test]

@@ -974,12 +974,29 @@ pub fn uri_to_url(uri: &str) -> Result<Url> {
 /// assert!(std::path::Path::new(absolute.as_ref()).is_absolute());
 /// ```
 pub fn absolute_uri(uri: &str) -> Result<Cow<'_, str>> {
-    // On Windows a drive letter parses as a URL scheme, and a path that starts
-    // with a separator has a root but no drive. Neither needs resolving.
-    if Url::parse(uri).is_ok() || std::path::Path::new(uri).has_root() {
+    // On Windows a drive letter parses as a one-letter URL scheme, as in
+    // `uri_to_url`. Such a path, like `C:base` (relative to the current
+    // directory of drive C) or `\base` (on the current drive), is resolved
+    // unless it has both a drive and a root.
+    let is_url = Url::parse(uri).is_ok_and(|url| !(cfg!(windows) && url.scheme().len() == 1));
+    let path = std::path::Path::new(uri);
+    if is_url || path.is_absolute() {
         return Ok(Cow::Borrowed(uri));
     }
-    expand_path(uri)?
+    // `path_abs` turns these into verbatim (`\\?\`) paths, so resolve them
+    // the way Windows does.
+    let partial_windows_path = cfg!(windows)
+        && (path.has_root()
+            || matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ));
+    let absolute = if partial_windows_path {
+        std::path::absolute(path)?
+    } else {
+        expand_path(uri)?
+    };
+    absolute
         .into_os_string()
         .into_string()
         .map(Cow::Owned)
@@ -5463,6 +5480,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(contents, "RELATIVE_URL");
+    }
+
+    /// A drive-relative path (`C:base`) and a rooted path without a drive
+    /// (`\base`) both depend on process state, so they must be resolved.
+    #[cfg(windows)]
+    #[test]
+    fn test_absolute_uri_resolves_partial_windows_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let drive = cwd.to_str().unwrap().chars().next().unwrap();
+        for uri in [
+            format!("{drive}:base"),
+            "\\base".to_string(),
+            "/base".to_string(),
+        ] {
+            let resolved = absolute_uri(&uri).unwrap();
+            assert_eq!(
+                StdPath::new(resolved.as_ref()),
+                std::path::absolute(&uri).unwrap(),
+                "{uri}"
+            );
+        }
+        let full = format!("{drive}:\\base");
+        assert_eq!(absolute_uri(&full).unwrap(), full);
+        assert_eq!(
+            absolute_uri("s3://bucket/base").unwrap(),
+            "s3://bucket/base"
+        );
     }
 
     #[tokio::test]
