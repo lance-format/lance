@@ -15,6 +15,28 @@ use std::time::Instant;
 /// have the same process-wide bound.
 pub const MAX_CACHE_TYPE_SERIES: usize = 64;
 
+/// Probes the reader's `Arc`, returning `None` if the entry has an unexpected type.
+pub(super) type EntryProbe = fn(&super::CacheEntry) -> Option<super::HolderProbe>;
+
+/// Context equality ignores the probe callback. Function addresses are unreliable identifiers,
+/// and different key implementations can share a diagnostic type name.
+#[derive(Clone, Copy, Default)]
+struct HolderProbeSource(Option<EntryProbe>);
+
+impl PartialEq for HolderProbeSource {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HolderProbeSource {}
+
+impl std::fmt::Debug for HolderProbeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HolderProbeSource({})", self.0.is_some())
+    }
+}
+
 /// Stable context passed from typed cache APIs to a physical backend.
 ///
 /// Custom backends can override the context-aware methods on
@@ -28,6 +50,7 @@ pub struct CacheOperationContext {
     pub(super) expected_size_bytes: Option<usize>,
     pub(super) owner: Option<super::CacheEntryOwner>,
     pub(super) index_file: Option<super::InternalCacheKey>,
+    holder_probe: HolderProbeSource,
 }
 
 impl CacheOperationContext {
@@ -38,7 +61,32 @@ impl CacheOperationContext {
             expected_size_bytes: None,
             owner: None,
             index_file: None,
+            holder_probe: HolderProbeSource::default(),
         }
+    }
+
+    pub(super) fn with_holder_probe(mut self, probe: EntryProbe) -> Self {
+        self.holder_probe = HolderProbeSource(Some(probe));
+        self
+    }
+
+    /// Create a probe for the exact entry being admitted or promoted. Record
+    /// the probe before publishing the entry because a reader can get the
+    /// value even if the insert is later cancelled.
+    ///
+    /// Use the context passed with the entry. For an [`UnsizedCacheKey`](super::UnsizedCacheKey)
+    /// it selects the inner `Arc` returned by the cache. A default context or
+    /// a failed downcast falls back to tracking the stored `Arc`.
+    ///
+    /// Readers can keep a buffer, a scalar index, or a legacy vector index
+    /// after dropping the cached wrapper. The probe cannot see those references.
+    /// Summing the weights of held entries can also count shared allocations twice.
+    #[doc(hidden)]
+    pub fn holder_probe(&self, entry: &super::CacheEntry) -> super::HolderProbe {
+        self.holder_probe
+            .0
+            .and_then(|probe| probe(entry))
+            .unwrap_or_else(|| super::HolderProbe::of(entry))
     }
 
     /// Return the stable type name, or `None` for an untagged backend call.
