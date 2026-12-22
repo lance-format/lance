@@ -3682,11 +3682,14 @@ async fn test_fts_global_statistics_bounded_handles_and_single_pass_reads() {
             .scope(
                 budget_bytes,
                 FTS_STATS_LIVE_HANDLE_TRACKER.scope(tracker.clone(), async {
+                    fn assert_send<T: Send>(fut: T) -> T {
+                        fut
+                    }
                     let mut scanner = cold_ds.scan();
                     scanner
                         .full_text_search(FullTextSearchQuery::new_query(query.clone()))
                         .unwrap();
-                    scanner.fts_global_statistics().await.unwrap()
+                    assert_send(scanner.fts_global_statistics()).await.unwrap()
                 }),
             )
             .await;

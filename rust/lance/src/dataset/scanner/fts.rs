@@ -646,28 +646,28 @@ impl Scanner {
         // entirely in Wave 0 (single parallel wave, full pre-DF cutoff pruning);
         // large multi-segment tables drop Wave 0 handles before streaming the
         // remaining segments under the same byte budget.
-        let wave0_opened = stream::iter(&segments[..wave0_len])
-            .map(|segment| {
-                let dataset = &self.dataset;
-                let column = column.as_str();
-                let stored = stored.as_slice();
-                let schedulers = &schedulers;
-                async move {
-                    let index = open_fts_segment_without_coverage_shared(
-                        dataset, column, segment, stored, schedulers,
-                    )
-                    .await?;
-                    #[cfg(test)]
-                    let guard = TrackedFtsHandleGuard::enter();
-                    #[cfg(test)]
-                    return Ok::<_, Error>((index, guard));
-                    #[cfg(not(test))]
-                    Ok::<_, Error>(index)
-                }
-            })
-            .buffered(wave0_len)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let wave0_opened = stream::iter((0..wave0_len).map(|idx| {
+            let segment = &segments[idx];
+            let dataset = &self.dataset;
+            let column = column.as_str();
+            let stored = stored.as_slice();
+            let schedulers = &schedulers;
+            async move {
+                let index = open_fts_segment_without_coverage_shared(
+                    dataset, column, segment, stored, schedulers,
+                )
+                .await?;
+                #[cfg(test)]
+                let guard = TrackedFtsHandleGuard::enter();
+                #[cfg(test)]
+                return Ok::<_, Error>((index, guard));
+                #[cfg(not(test))]
+                Ok::<_, Error>(index)
+            }
+        }))
+        .buffered(wave0_len)
+        .try_collect::<Vec<_>>()
+        .await?;
 
         #[cfg(test)]
         let (wave0, wave0_guards): (Vec<_>, Vec<_>) = wave0_opened.into_iter().unzip();
@@ -685,37 +685,36 @@ impl Scanner {
             let plan = accumulator.segment_plan();
             let total_permits = fts_stats_budget_permits(budget_bytes);
             let byte_gate = Arc::new(tokio::sync::Semaphore::new(total_permits as usize));
-            let mut remaining = stream::iter(&segments[wave0_len..])
-                .map(|segment| {
-                    let plan = Arc::clone(&plan);
-                    let byte_gate = Arc::clone(&byte_gate);
-                    let dataset = &self.dataset;
-                    let column = column.as_str();
-                    let stored = stored.as_slice();
-                    let schedulers = &schedulers;
-                    let needed =
-                        fts_stats_budget_permits(estimated_fts_stats_segment_bytes(segment))
-                            .min(total_permits);
-                    async move {
-                        let permit = byte_gate
-                            .acquire_many_owned(needed)
-                            .await
-                            .map_err(|_| Error::internal("FTS statistics open byte gate closed"))?;
-                        let index = open_fts_segment_without_coverage_shared(
-                            dataset, column, segment, stored, schedulers,
-                        )
-                        .await?;
-                        #[cfg(test)]
-                        let guard = TrackedFtsHandleGuard::enter();
-                        let delta = plan.collect_segment_delta(index.as_ref(), None).await;
-                        drop(index);
-                        #[cfg(test)]
-                        drop(guard);
-                        drop(permit);
-                        delta
-                    }
-                })
-                .buffer_unordered(open_concurrency);
+            let mut remaining = stream::iter((wave0_len..segments.len()).map(|idx| {
+                let segment = &segments[idx];
+                let plan = Arc::clone(&plan);
+                let byte_gate = Arc::clone(&byte_gate);
+                let dataset = &self.dataset;
+                let column = column.as_str();
+                let stored = stored.as_slice();
+                let schedulers = &schedulers;
+                let needed = fts_stats_budget_permits(estimated_fts_stats_segment_bytes(segment))
+                    .min(total_permits);
+                async move {
+                    let permit = byte_gate
+                        .acquire_many_owned(needed)
+                        .await
+                        .map_err(|_| Error::internal("FTS statistics open byte gate closed"))?;
+                    let index = open_fts_segment_without_coverage_shared(
+                        dataset, column, segment, stored, schedulers,
+                    )
+                    .await?;
+                    #[cfg(test)]
+                    let guard = TrackedFtsHandleGuard::enter();
+                    let delta = plan.collect_segment_delta(index.as_ref(), None).await;
+                    drop(index);
+                    #[cfg(test)]
+                    drop(guard);
+                    drop(permit);
+                    delta
+                }
+            }))
+            .buffer_unordered(open_concurrency);
 
             while let Some(delta) = remaining.try_next().await? {
                 accumulator.merge_delta(delta)?;
