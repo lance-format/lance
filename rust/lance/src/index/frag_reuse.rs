@@ -430,7 +430,7 @@ async fn fri_query_plan(
                         .push(entry.uuid);
                 }
             }
-            let mut parts_by_uuid: HashMap<Uuid, TranslationPlan> = HashMap::new();
+            let mut translation_by_uuid: HashMap<Uuid, TranslationPlan> = HashMap::new();
             for members in groups.into_values() {
                 let provenance: Vec<RoaringBitmap> = members
                     .iter()
@@ -444,8 +444,8 @@ async fn fri_query_plan(
                 let plans = mapping
                     .ledger()
                     .segment_plans(&mapping.context(), &provenance);
-                for (uuid, parts) in members.iter().zip(plans) {
-                    parts_by_uuid.insert(*uuid, parts);
+                for (uuid, translation) in members.iter().zip(plans) {
+                    translation_by_uuid.insert(*uuid, translation);
                 }
             }
             let mut segments = HashMap::with_capacity(stored.len());
@@ -471,20 +471,20 @@ async fn fri_query_plan(
                     // Drop paths entering those fragments before later
                     // mappings can merge them with this segment's
                     // contribution.
-                    let parts = parts_by_uuid.remove(&source.uuid).unwrap_or_default();
+                    let translation = translation_by_uuid.remove(&source.uuid).unwrap_or_default();
                     let ownership = source
                         .fragment_bitmap
                         .as_ref()
                         .map(|stored| mapping.ledger().segment_ownership(stored));
                     let fingerprint = mapping.ledger().translation_fingerprint(
                         &coverage,
-                        &parts.excluded,
+                        &translation.excluded,
                         ownership.as_ref(),
-                        &parts.path,
+                        &translation.path,
                     );
                     SegmentRemappingPlan::Translate {
                         coverage,
-                        excluded_fragments: parts.excluded,
+                        excluded_fragments: translation.excluded,
                         ownership,
                         fingerprint,
                         keeps_live_addresses: false,
@@ -849,7 +849,7 @@ pub(crate) async fn plan_staged_segments(
             })
         })
         .collect::<lance_core::Result<_>>()?;
-    let parts = mapping
+    let translations = mapping
         .ledger()
         .segment_plans(&mapping.context(), &provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
@@ -863,7 +863,7 @@ pub(crate) async fn plan_staged_segments(
         }
     }
     let mut plans = HashMap::with_capacity(segments.len());
-    for (segment, parts) in segments.iter().zip(parts) {
+    for (segment, translation) in segments.iter().zip(translations) {
         let plan = if mapping.is_caught_up(segment) {
             SegmentRemappingPlan::Identity
         } else {
@@ -876,23 +876,23 @@ pub(crate) async fn plan_staged_segments(
                 .flatten()
                 .map(|stored| mapping.ledger().segment_ownership(stored));
             let fingerprint = mapping.ledger().translation_fingerprint(
-                &parts.coverage,
-                &parts.excluded,
+                &translation.coverage,
+                &translation.excluded,
                 ownership.as_ref(),
-                &parts.path,
+                &translation.path,
             );
             // The planner can derive a destination from declared sources; a
             // source that did not itself declare the live fragment is not
             // vouched for by its file.
             let keeps_live_addresses = !manifest_bitmaps.contains_key(&segment.uuid)
                 && segment.fragment_bitmap.as_ref().is_some_and(|declared| {
-                    parts
+                    translation
                         .coverage
                         .is_subset(&(declared & mapping.live_fragments()))
                 });
             SegmentRemappingPlan::Translate {
-                coverage: parts.coverage,
-                excluded_fragments: parts.excluded,
+                coverage: translation.coverage,
+                excluded_fragments: translation.excluded,
                 ownership,
                 fingerprint: plan_fingerprint(fingerprint, keeps_live_addresses),
                 keeps_live_addresses,
@@ -984,7 +984,8 @@ impl TaggedHistory {
 /// about to publish, before it is in any manifest.
 ///
 /// Uses the reader's own rules: the membership filter of the listing
-/// (`coverage_membership`) and the coverage backtrack (`segment_plans`), so a
+/// (`coverage_membership`) and the read planner
+/// (`FragReuseLedger::effective_coverage`), so a
 /// composition covers here exactly what it covers once committed.
 pub(crate) struct CompositionPlanner {
     mapping: Arc<super::frag_reuse_reader::FragmentReuseIndex>,

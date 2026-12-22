@@ -139,7 +139,7 @@ struct IndexWalk {
 /// once the record is known pinned, since upstream records need their own
 /// verdict.
 ///
-/// This mirrors the reader's `FragmentReuseIndex::segment_plans` (per index,
+/// This mirrors the read planner's `FragReuseLedger::segment_plans` (per index,
 /// direct coverage first, otherwise back through producers) with two
 /// differences: every stored bitmap pins, while only usable segments stop the
 /// walk.
