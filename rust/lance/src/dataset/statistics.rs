@@ -39,7 +39,7 @@ use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
     DatasetIndexExt,
     loading::{DatasetIndexInternalExt, load_all_indices},
-    scalar::open_scalar_index_for_pruning,
+    scalar::open_scalar_index_from_metadata,
 };
 
 impl Dataset {
@@ -902,7 +902,15 @@ where
         .map(|i| async move {
             let idx = segments[i];
             let field_path = resolve_field_path(idx)?;
-            open_scalar_index_for_pruning(dataset, &field_path, idx, stored, Some(schedulers)).await
+            open_scalar_index_from_metadata(
+                dataset,
+                &field_path,
+                idx,
+                stored,
+                Some(schedulers),
+                &NoOpMetricsCollector,
+            )
+            .await
         })
         .buffered(concurrency)
         .try_collect()
