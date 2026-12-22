@@ -105,19 +105,40 @@ impl<'a> RawJsonb<'a> {
     /// ```
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
+        self.try_to_string().unwrap_or_else(|_| {
+            if self.data.is_empty() {
+                "null".to_string()
+            } else {
+                String::from_utf8_lossy(self.data).to_string()
+            }
+        })
+    }
+
+    /// Converts the JSONB value to a JSON string, or an error when the bytes
+    /// are not a valid JSONB value.
+    ///
+    /// [`Self::to_string`] renders such bytes as text instead, which suits
+    /// display; a caller that must not pass them on as JSON uses this.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use lance_jsonb::RawJsonb;
+    ///
+    /// let jsonb = "[1, 2, 3]".parse::<lance_jsonb::OwnedJsonb>().unwrap();
+    /// assert_eq!(jsonb.as_raw().try_to_string().unwrap(), "[1,2,3]");
+    ///
+    /// // Not JSONB: an error rather than the bytes rendered as text.
+    /// assert!(RawJsonb::new(&[1, 2, 3, 4]).try_to_string().is_err());
+    /// ```
+    pub fn try_to_string(&self) -> Result<String> {
         let mut buf = Vec::with_capacity(self.len());
         let formatter = serde_json::ser::CompactFormatter {};
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-        match self.serialize(&mut ser) {
-            Ok(_) => String::from_utf8(buf).unwrap(),
-            Err(_) => {
-                if self.data.is_empty() {
-                    "null".to_string()
-                } else {
-                    String::from_utf8_lossy(self.data).to_string()
-                }
-            }
-        }
+        self.serialize(&mut ser)
+            .map_err(|e| Error::Message(e.to_string()))?;
+        // serde_json escapes anything that is not UTF-8.
+        Ok(String::from_utf8(buf).expect("serde_json writes UTF-8"))
     }
 }
 

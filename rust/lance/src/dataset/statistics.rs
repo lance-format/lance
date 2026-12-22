@@ -3,21 +3,89 @@
 
 //! Module for statistics related to the dataset.
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+mod blob_objects;
 
-use arrow_array::RecordBatch;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    future::Future,
+    sync::Arc,
+};
+
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, UInt64Array, new_empty_array,
+    types::Int32Type,
+};
+use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::zonemap::ZoneMapIndex;
+use lance_index::scalar::bitmap::BitmapIndex;
+use lance_index::scalar::{ScalarIndex, zonemap::ZoneMapIndex};
+use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::tracking_store::IoStats;
+use lance_select::{RowAddrSelection, RowAddrTreeMap};
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
+use super::index::IndexReadSchedulers;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
+use super::rowids::{get_row_id_index_with, load_row_id_sequence};
+use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
-use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
+use crate::index::{
+    DatasetIndexExt,
+    loading::{DatasetIndexInternalExt, load_all_indices},
+    scalar::open_scalar_index_for_pruning,
+};
+
+impl Dataset {
+    /// Read IO counters without resetting them.
+    /// This includes the primary store and only base stores already opened through this handle.
+    /// Stores shared with other handles include their activity too.
+    ///
+    /// ```
+    /// # fn inspect(dataset: &lance::Dataset) {
+    /// let bytes = dataset.io_stats_snapshot().read_bytes;
+    /// # }
+    /// ```
+    pub fn io_stats_snapshot(&self) -> IoStats {
+        self.io_stats(ObjectStore::io_stats_snapshot)
+    }
+
+    /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
+    /// Resets affect all handles sharing a tracker and occur separately for each tracker.
+    ///
+    /// ```
+    /// # fn measure(dataset: &lance::Dataset) {
+    /// let reads = dataset.io_stats_incremental().read_iops;
+    /// # }
+    /// ```
+    pub fn io_stats_incremental(&self) -> IoStats {
+        self.io_stats(ObjectStore::io_stats_incremental)
+    }
+
+    fn io_stats(&self, collect: fn(&ObjectStore) -> IoStats) -> IoStats {
+        let primary = &self.table_state.object_store;
+        let mut total = collect(primary);
+        if self.manifest.base_paths.is_empty() {
+            return total;
+        }
+        let storage = self.table_view().storage();
+        let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
+        for &id in self.manifest.base_paths.keys() {
+            if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
+                && seen.insert(store.io_tracker().counter_id())
+            {
+                total += collect(&store);
+            }
+        }
+        total
+    }
+}
 
 /// Statistics about a single field in the dataset
 pub struct FieldStatistics {
@@ -76,8 +144,8 @@ pub(super) async fn collect_current_data_stats(
     field_stats: &mut HashMap<u32, FieldStatistics>,
 ) -> Result<()> {
     let scan_scheduler = ScanScheduler::new(
-        dataset.storage.clone(),
-        SchedulerConfig::max_bandwidth(dataset.storage.as_ref()),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(dataset.table_state.object_store.as_ref()),
     );
     let schema = dataset.schema().clone();
     let fragments = dataset.fragments().as_ref().clone();
@@ -86,9 +154,13 @@ pub(super) async fn collect_current_data_stats(
             let file_fragment = FileFragment::new(dataset.clone(), fragment);
             let schema = schema.clone();
             let scan_scheduler = scan_scheduler.clone();
-            async move { file_fragment.storage_stats(&schema, scan_scheduler).await }
+            async move {
+                file_fragment
+                    .storage_stats_with(&schema, scan_scheduler)
+                    .await
+            }
         })
-        .buffer_unordered(dataset.storage.io_parallelism())
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_for_each(|fragment_stats| {
             for (field_id, bytes) in fragment_stats {
                 if let Some(stats) = field_stats.get_mut(&field_id) {
@@ -173,7 +245,12 @@ impl<'a> DatasetStatistics<'a> {
             };
             covered |= bitmap.clone();
         }
-        if !dataset.fragment_bitmap.as_ref().is_subset(&covered) {
+        if !dataset
+            .table_state
+            .fragment_bitmap
+            .as_ref()
+            .is_subset(&covered)
+        {
             return Ok(None);
         }
 
@@ -187,21 +264,14 @@ impl<'a> DatasetStatistics<'a> {
             for idx in &segments {
                 collect_overlay_stale_frags(idx, &overlaid, &mut stale, dataset.schema())?;
             }
-            if !stale.is_disjoint(dataset.fragment_bitmap.as_ref()) {
+            if !stale.is_disjoint(dataset.table_state.fragment_bitmap.as_ref()) {
                 return Ok(None);
             }
         }
 
         // Keep the opened indices alive so the `ZoneMapIndex` refs we fold over
         // stay borrowed.
-        let mut opened = Vec::with_capacity(segments.len());
-        for idx in &segments {
-            opened.push(
-                dataset
-                    .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
-                    .await?,
-            );
-        }
+        let opened = open_zonemap_segments(dataset, &segments, |_| Ok(field_path.clone())).await?;
         let Some(zonemaps) = opened
             .iter()
             .map(|index| index.as_any().downcast_ref::<ZoneMapIndex>())
@@ -263,20 +333,21 @@ impl<'a> DatasetStatistics<'a> {
             )));
         }
 
-        let mut batches = Vec::with_capacity(segments.len());
-        let mut rows_per_zone = Vec::with_capacity(segments.len());
-        for idx in &segments {
+        let opened = open_zonemap_segments(dataset, &segments, |idx| {
             let Some(field_id) = idx.keyed_field() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} has no keyed field",
                     idx.uuid
                 )));
             };
-            let field_path = dataset.schema().field_path(field_id)?;
-            let opened = dataset
-                .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
-                .await?;
-            let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
+            dataset.schema().field_path(field_id)
+        })
+        .await?;
+
+        let mut batches = Vec::with_capacity(segments.len());
+        let mut rows_per_zone = Vec::with_capacity(segments.len());
+        for (idx, index) in segments.iter().zip(&opened) {
+            let Some(zonemap) = index.as_any().downcast_ref::<ZoneMapIndex>() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} is not a ZoneMapIndex",
                     idx.uuid
@@ -300,20 +371,968 @@ impl<'a> DatasetStatistics<'a> {
             ))
         })
     }
+
+    /// Exact null row positions persisted by a ZoneMap index.
+    ///
+    /// Returns `None` when any segment of `index_name` has no persisted null
+    /// bitmap. Otherwise returns a sorted `uint64` array of the stored null
+    /// positions. Values are row addresses when the table does not use stable
+    /// row ids, and row ids when it does. The positions come from the index
+    /// bitmap and do not scan data files. Later deletions do not remove stored
+    /// positions. After compaction and version cleanup, stable row ids are
+    /// recovered from remaining rewrite metadata when the training snapshot is
+    /// gone. If those exact positions cannot be reconstructed, the call returns
+    /// an error instead of a partial list.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let null_rows = dataset.statistics().zone_null_rows("x_zonemap").await?;
+    /// assert!(null_rows.is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn zone_null_rows(&self, index_name: &str) -> Result<Option<UInt64Array>> {
+        let dataset = self.dataset;
+        let indices = dataset.load_indices().await?;
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .filter(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("ZoneMapIndexDetails"))
+            })
+            .collect();
+        if segments.is_empty() {
+            if indices.iter().any(|idx| idx.name == index_name) {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' is not a ZoneMap index"
+                )));
+            }
+            return Err(Error::invalid_input(format!(
+                "zone_null_rows: index '{index_name}' not found"
+            )));
+        }
+
+        // Resolve each segment in its own address and lineage context before
+        // combining results. Stored bitmaps keep training-time fragment ids, so
+        // unioning them first would treat provisional or compacted addresses as
+        // current dataset rows.
+        let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let mut values = Vec::new();
+        let mut lineage_snapshots = HashMap::new();
+        let mut remaining_fragments = None;
+        for idx in &segments {
+            let Some(field_id) = idx.keyed_field() else {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' segment {} has no keyed field",
+                    idx.uuid
+                )));
+            };
+            let field_path = dataset.schema().field_path(field_id)?;
+            let opened = dataset
+                .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?;
+            let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' segment {} is not a ZoneMapIndex",
+                    idx.uuid
+                )));
+            };
+            if stable_row_ids {
+                let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
+                    return Ok(None);
+                };
+                let aliased = apply_local_fragment_aliases(
+                    segment_nulls.as_ref(),
+                    &idx.local_fragment_aliases,
+                );
+                let segment_ids = stable_row_ids_for_segment(
+                    dataset,
+                    zonemap,
+                    idx.dataset_version,
+                    &aliased,
+                    &mut lineage_snapshots,
+                    &mut remaining_fragments,
+                )
+                .await?;
+                values.extend(segment_ids);
+            } else {
+                let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
+                    return Ok(None);
+                };
+                values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
+            }
+        }
+
+        values.sort_unstable();
+        values.dedup();
+        Ok(Some(UInt64Array::from(values)))
+    }
+
+    /// Per-fragment value counts from a BITMAP index.
+    ///
+    /// The table has columns `fragment_id`, `value`, and `count`. `value` is
+    /// nullable: a null means the indexed column's null value. Counts are
+    /// membership at index-build time and do not subtract later deletions.
+    ///
+    /// `fragment_ids` limits the result to those fragments. An empty list, or
+    /// a selection outside the current BITMAP coverage, returns a zero-row
+    /// table with the same three columns. Segments of the named index are
+    /// opened and their `RowAddrTreeMap` postings decoded from the canonical
+    /// `bitmap_page_lookup.lance` file, the same lookup queries read.
+    /// Row-address and row-id domains are both attributed back to fragment
+    /// ids. Each segment contributes only fragments in its current
+    /// `fragment_bitmap`, so postings left behind after an in-place rewrite
+    /// are not counted with a later replacement.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let counts = dataset
+    ///     .statistics()
+    ///     .bitmap_value_counts("status_bitmap", None)
+    ///     .await?;
+    /// assert_eq!(counts.schema().field(0).name(), "fragment_id");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn bitmap_value_counts(
+        &self,
+        index_name: &str,
+        fragment_ids: Option<&[u32]>,
+    ) -> Result<RecordBatch> {
+        let dataset = self.dataset;
+        let indices = dataset.load_indices().await?;
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .filter(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BitmapIndexDetails"))
+            })
+            .collect();
+        if segments.is_empty() {
+            if indices.iter().any(|idx| idx.name == index_name) {
+                return Err(Error::invalid_input(format!(
+                    "bitmap_value_counts: index '{index_name}' is not a BITMAP index"
+                )));
+            }
+            return Err(Error::invalid_input(format!(
+                "bitmap_value_counts: index '{index_name}' not found"
+            )));
+        }
+
+        let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+        let physical_rows = fragment_physical_rows(dataset);
+        let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let row_id_index = if stable_row_ids {
+            get_row_id_index_with(dataset, false).await?
+        } else {
+            None
+        };
+
+        let mut value_type: Option<DataType> = None;
+        let mut counts: HashMap<(u32, CountKey), u64> = HashMap::new();
+        for idx in &segments {
+            let Some(field_id) = idx.keyed_field() else {
+                return Err(Error::invalid_input(format!(
+                    "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                    idx.uuid
+                )));
+            };
+            let field_path = dataset.schema().field_path(field_id)?;
+            let (segment_type, address_domain, value_bitmaps) =
+                load_segment_value_bitmaps(dataset, idx, &field_path, stable_row_ids).await?;
+            match &value_type {
+                Some(existing) if existing != &segment_type => {
+                    return Err(Error::invalid_input(format!(
+                        "bitmap_value_counts: index '{index_name}' segments disagree on value type ({existing:?} vs {segment_type:?})"
+                    )));
+                }
+                None => value_type = Some(segment_type),
+                Some(_) => {}
+            }
+
+            // Apply coverage after remapping so leftover postings from a
+            // withdrawn fragment are dropped in the current fragment domain.
+            let segment_filter =
+                segment_fragment_filter(fragment_filter.as_ref(), idx.fragment_bitmap.as_ref());
+            for (value, bitmap) in value_bitmaps {
+                let key = CountKey::from_scalar(&value);
+                add_bitmap_counts(
+                    &bitmap,
+                    &key,
+                    address_domain,
+                    segment_filter.as_ref(),
+                    &physical_rows,
+                    row_id_index.as_deref(),
+                    &mut counts,
+                )?;
+            }
+        }
+
+        let value_type = value_type.unwrap_or(DataType::Null);
+        counts_to_batch(counts, &value_type)
+    }
+}
+
+fn apply_local_fragment_aliases(
+    null_addrs: &RowAddrTreeMap,
+    aliases: &BTreeMap<u32, u32>,
+) -> RowAddrTreeMap {
+    if aliases.is_empty() {
+        return null_addrs.clone();
+    }
+    let mut translated = RowAddrTreeMap::new();
+    for (fragment, selection) in null_addrs.iter() {
+        let fragment = aliases.get(fragment).copied().unwrap_or(*fragment);
+        let mut selected = RowAddrTreeMap::new();
+        match selection {
+            RowAddrSelection::Full => selected.insert_fragment(fragment),
+            RowAddrSelection::Partial(offsets) => {
+                selected.insert_bitmap(fragment, offsets.clone());
+            }
+        }
+        translated |= selected;
+    }
+    translated
+}
+
+fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
+    null_addrs
+        .iter()
+        .all(|(fragment_id, _)| dataset.get_fragment(*fragment_id as usize).is_some())
+}
+
+async fn lineage_snapshot<'a>(
+    dataset: &'a Dataset,
+    dataset_version: u64,
+    cache: &'a mut HashMap<u64, Dataset>,
+) -> Result<&'a Dataset> {
+    if dataset_version == 0 || dataset_version == dataset.version().version {
+        return Ok(dataset);
+    }
+    if let Entry::Vacant(entry) = cache.entry(dataset_version) {
+        entry.insert(dataset.checkout_version(dataset_version).await?);
+    }
+    cache.get(&dataset_version).ok_or_else(|| {
+        Error::internal(format!(
+            "zone_null_rows: missing cached lineage snapshot for dataset version {dataset_version}"
+        ))
+    })
+}
+
+async fn stable_row_ids_for_segment(
+    dataset: &Dataset,
+    zonemap: &ZoneMapIndex,
+    dataset_version: u64,
+    aliased_nulls: &RowAddrTreeMap,
+    lineage_snapshots: &mut HashMap<u64, Dataset>,
+    remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
+) -> Result<Vec<u64>> {
+    // Live fragments still hold the stored addresses, including after cleanup
+    // removes the training snapshot. Resolve IDs from the current snapshot and
+    // skip retained-history reconstruction.
+    if segment_fragments_present(dataset, aliased_nulls) {
+        let addresses = expand_null_row_addrs(dataset, aliased_nulls)?;
+        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    }
+
+    // Persisted IDs come from the segment's own lineage: stored addresses,
+    // after alias translation, belong to the fragments that existed when the
+    // segment was trained or last updated. Compaction removes those fragments
+    // from the current snapshot, so looking them up on the live dataset would
+    // either miss the fragment or read IDs from an unrelated replacement.
+    if let Ok(lineage) = lineage_snapshot(dataset, dataset_version, lineage_snapshots).await
+        && segment_fragments_present(lineage, aliased_nulls)
+    {
+        let addresses = expand_null_row_addrs(lineage, aliased_nulls)?;
+        return row_addrs_to_stable_row_ids(lineage, &addresses).await;
+    }
+
+    // Cleanup can delete the training snapshot while leaving rewrite
+    // transactions that still carry the retired fragments' row-id sequences.
+    // Those sequences recover the stored ids, including rows deleted before
+    // compaction. Share one history scan across every affected segment.
+    if let Some(row_ids) =
+        stable_row_ids_from_remaining_fragments(dataset, aliased_nulls, remaining_fragments).await?
+    {
+        return Ok(row_ids);
+    }
+
+    // Fragment reuse can translate surviving addresses after the training
+    // snapshot is gone. It drops rows deleted before compaction, so a shorter
+    // remapped set is not the exact stored positions.
+    let stored_count = count_null_row_addrs(aliased_nulls);
+    let Some(remapped) = zonemap.remapped_null_rows().await? else {
+        return Err(Error::invalid_input(
+            "zone_null_rows: persisted null bitmap disappeared while resolving stable row ids",
+        ));
+    };
+    if stored_count.is_some()
+        && count_null_row_addrs(&remapped) == stored_count
+        && segment_fragments_present(dataset, &remapped)
+    {
+        let addresses = expand_null_row_addrs(dataset, &remapped)?;
+        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    }
+
+    Err(Error::invalid_input(
+        "zone_null_rows: exact stored null positions cannot be reconstructed from remaining dataset metadata",
+    ))
+}
+
+fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
+    // Full-fragment selections cannot be counted without the training-time
+    // physical row count, so they are not treated as a complete remap.
+    null_addrs.row_addrs().map(|addrs| addrs.count())
+}
+
+async fn remaining_fragments_for_row_ids<'a>(
+    dataset: &Dataset,
+    cache: &'a mut Option<HashMap<u32, Fragment>>,
+) -> Result<&'a HashMap<u32, Fragment>> {
+    if cache.is_none() {
+        let mut fragments = HashMap::new();
+        for fragment in dataset.fragments().iter() {
+            fragments.insert(fragment.id as u32, fragment.clone());
+        }
+        for version in dataset.versions().await? {
+            let Some(transaction) = dataset.read_transaction_by_version(version.version).await?
+            else {
+                continue;
+            };
+            let Operation::Rewrite { groups, .. } = transaction.operation else {
+                continue;
+            };
+            for group in groups {
+                for fragment in group.old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+        *cache = Some(fragments);
+    }
+    cache.as_ref().ok_or_else(|| {
+        Error::internal("zone_null_rows: missing cached remaining fragment metadata")
+    })
+}
+
+fn fragment_map_covers_nulls(
+    fragments: &HashMap<u32, Fragment>,
+    null_addrs: &RowAddrTreeMap,
+) -> bool {
+    null_addrs
+        .iter()
+        .all(|(fragment_id, _)| fragments.contains_key(fragment_id))
+}
+
+async fn stable_row_ids_from_remaining_fragments(
+    dataset: &Dataset,
+    aliased_nulls: &RowAddrTreeMap,
+    remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
+) -> Result<Option<Vec<u64>>> {
+    let fragments = remaining_fragments_for_row_ids(dataset, remaining_fragments).await?;
+    if !fragment_map_covers_nulls(fragments, aliased_nulls) {
+        return Ok(None);
+    }
+    let mut sequences = HashMap::new();
+    let mut row_ids = Vec::new();
+    for (fragment_id, selection) in aliased_nulls.iter() {
+        let fragment = fragments.get(fragment_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
+            ))
+        })?;
+        if !sequences.contains_key(fragment_id) {
+            match load_row_id_sequence(dataset, fragment).await {
+                Ok(sequence) => {
+                    sequences.insert(*fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        let Some(sequence) = sequences.get(fragment_id) else {
+            return Ok(None);
+        };
+        match selection {
+            RowAddrSelection::Full => {
+                let Some(physical_rows) = fragment.physical_rows else {
+                    return Ok(None);
+                };
+                row_ids.reserve(physical_rows);
+                for offset in 0..physical_rows {
+                    let Some(row_id) = sequence.get(offset) else {
+                        return Ok(None);
+                    };
+                    row_ids.push(row_id);
+                }
+            }
+            RowAddrSelection::Partial(offsets) => {
+                row_ids.reserve(offsets.len() as usize);
+                for offset in offsets {
+                    let Some(row_id) = sequence.get(offset as usize) else {
+                        return Ok(None);
+                    };
+                    row_ids.push(row_id);
+                }
+            }
+        }
+    }
+    Ok(Some(row_ids))
+}
+
+fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+    let mut values = Vec::new();
+    for (fragment_id, selection) in null_addrs.iter() {
+        match selection {
+            RowAddrSelection::Full => {
+                let physical_rows = dataset
+                    .get_fragment(*fragment_id as usize)
+                    .and_then(|fragment| fragment.metadata().physical_rows)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "zone_null_rows: fragment {fragment_id} is fully selected but has no physical row count"
+                        ))
+                    })?;
+                values.reserve(physical_rows);
+                for offset in 0..physical_rows as u32 {
+                    values.push(RowAddress::new_from_parts(*fragment_id, offset).into());
+                }
+            }
+            RowAddrSelection::Partial(offsets) => {
+                values.reserve(offsets.len() as usize);
+                for offset in offsets {
+                    values.push(RowAddress::new_from_parts(*fragment_id, offset).into());
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Result<Vec<u64>> {
+    let mut sequences = HashMap::new();
+    let mut row_ids = Vec::with_capacity(row_addrs.len());
+    for &row_addr in row_addrs {
+        let address = RowAddress::from(row_addr);
+        let fragment_id = address.fragment_id();
+        let sequence = if let Some(sequence) = sequences.get(&fragment_id) {
+            sequence
+        } else {
+            let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "zone_null_rows: fragment {fragment_id} is missing from the dataset"
+                ))
+            })?;
+            sequences.insert(
+                fragment_id,
+                load_row_id_sequence(dataset, fragment.metadata()).await?,
+            );
+            sequences.get(&fragment_id).expect("sequence just inserted")
+        };
+        let Some(row_id) = sequence.get(address.row_offset() as usize) else {
+            return Err(Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} has no row id at offset {}",
+                address.row_offset()
+            )));
+        };
+        row_ids.push(row_id);
+    }
+    Ok(row_ids)
+}
+
+/// Compute the tightest `io_parallelism` across the distinct object stores
+/// backing `segments`, resolving bases in manifest traversal order.
+async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
+    if segments.len() <= 1 {
+        return Ok(1);
+    }
+    let mut seen_bases = Vec::<Option<u32>>::new();
+    let mut min_parallelism = usize::MAX;
+    for idx in segments {
+        if !seen_bases.contains(&idx.base_id) {
+            seen_bases.push(idx.base_id);
+            let store = dataset.object_store_for_index(idx).await?;
+            min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+        }
+    }
+    Ok(min_parallelism.min(segments.len()).max(1))
+}
+
+/// Open ZoneMap segments using a shared scheduler per resolved object store,
+/// bounded by the tightest store `io_parallelism` and yielding in manifest order.
+async fn open_zonemap_segments<F>(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    resolve_field_path: F,
+) -> Result<Vec<Arc<dyn ScalarIndex>>>
+where
+    F: Fn(&IndexMetadata) -> Result<String> + Sync,
+{
+    match segments {
+        [] => return Ok(Vec::new()),
+        [idx] => {
+            let field_path = resolve_field_path(idx)?;
+            let opened = dataset
+                .open_scalar_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?;
+            return Ok(vec![opened]);
+        }
+        _ => {}
+    }
+
+    // Reuse one manifest index listing across all segments so manifests without
+    // an ETag do not re-read storage on every segment open.
+    let stored = load_all_indices(dataset).await?;
+    let stored = stored.as_slice();
+    let concurrency = zonemap_open_concurrency(dataset, segments).await?;
+    let schedulers = IndexReadSchedulers::default();
+    let schedulers = &schedulers;
+    let resolve_field_path = &resolve_field_path;
+
+    stream::iter(0..segments.len())
+        .map(|i| async move {
+            let idx = segments[i];
+            let field_path = resolve_field_path(idx)?;
+            open_scalar_index_for_pruning(dataset, &field_path, idx, stored, Some(schedulers)).await
+        })
+        .buffered(concurrency)
+        .try_collect()
+        .await
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CountKey {
+    Null,
+    Value(ScalarValue),
+}
+
+impl CountKey {
+    fn from_scalar(value: &ScalarValue) -> Self {
+        if value.is_null() {
+            Self::Null
+        } else {
+            Self::Value(value.clone())
+        }
+    }
+
+    fn to_scalar(&self, value_type: &DataType) -> Result<ScalarValue> {
+        match self {
+            Self::Null => ScalarValue::try_from(value_type).map_err(|err| {
+                Error::invalid_input(format!(
+                    "bitmap_value_counts: cannot build a null of type {value_type}: {err}"
+                ))
+            }),
+            Self::Value(value) => Ok(value.clone()),
+        }
+    }
+}
+
+async fn load_segment_value_bitmaps(
+    dataset: &Dataset,
+    idx: &lance_table::format::IndexMetadata,
+    field_path: &str,
+    stable_row_ids: bool,
+) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
+    let opened = dataset
+        .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
+        .await?;
+    let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
+        return Err(Error::invalid_input(format!(
+            "bitmap_value_counts: index segment {} is not a BitmapIndex",
+            idx.uuid
+        )));
+    };
+    Ok((
+        bitmap_index.value_type().clone(),
+        bitmap_index.stores_row_addresses() || !stable_row_ids,
+        bitmap_index.value_bitmaps().await?,
+    ))
+}
+
+fn fragment_physical_rows(dataset: &Dataset) -> HashMap<u32, u64> {
+    dataset
+        .fragments()
+        .iter()
+        .filter_map(|fragment| {
+            fragment
+                .physical_rows
+                .map(|rows| (fragment.id as u32, rows as u64))
+        })
+        .collect()
+}
+
+fn fragment_allowed(fragment_id: u32, fragment_filter: Option<&HashSet<u32>>) -> bool {
+    fragment_filter.is_none_or(|ids| ids.contains(&fragment_id))
+}
+
+fn segment_fragment_filter(
+    fragment_filter: Option<&HashSet<u32>>,
+    segment_coverage: Option<&RoaringBitmap>,
+) -> Option<HashSet<u32>> {
+    match (fragment_filter, segment_coverage) {
+        (None, None) => None,
+        (Some(ids), None) => Some(ids.clone()),
+        (None, Some(coverage)) => Some(coverage.iter().collect()),
+        (Some(ids), Some(coverage)) => Some(
+            ids.iter()
+                .copied()
+                .filter(|fragment_id| coverage.contains(*fragment_id))
+                .collect(),
+        ),
+    }
+}
+
+fn add_bitmap_counts(
+    bitmap: &RowAddrTreeMap,
+    key: &CountKey,
+    address_domain: bool,
+    fragment_filter: Option<&HashSet<u32>>,
+    physical_rows: &HashMap<u32, u64>,
+    row_id_index: Option<&lance_table::rowids::RowIdIndex>,
+    counts: &mut HashMap<(u32, CountKey), u64>,
+) -> Result<()> {
+    if address_domain {
+        for (fragment_id, selection) in bitmap.iter() {
+            if !fragment_allowed(*fragment_id, fragment_filter) {
+                continue;
+            }
+            let count = match selection {
+                RowAddrSelection::Full => physical_rows.get(fragment_id).copied().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "bitmap_value_counts: fragment {fragment_id} is fully selected but has no physical row count"
+                    ))
+                })?,
+                RowAddrSelection::Partial(rows) => rows.len(),
+            };
+            if count > 0 {
+                *counts.entry((*fragment_id, key.clone())).or_default() += count;
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(row_ids) = bitmap.row_addrs() else {
+        return Err(Error::invalid_input(
+            "bitmap_value_counts: a row-id-domain bitmap used a whole-fragment marker",
+        ));
+    };
+    let Some(row_id_index) = row_id_index else {
+        return Err(Error::invalid_input(
+            "bitmap_value_counts: stable row id table is missing a row id index",
+        ));
+    };
+    for row_id in row_ids {
+        let Some(address) = row_id_index.get(u64::from(row_id))? else {
+            continue;
+        };
+        let fragment_id = address.fragment_id();
+        if fragment_allowed(fragment_id, fragment_filter) {
+            *counts.entry((fragment_id, key.clone())).or_default() += 1;
+        }
+    }
+    Ok(())
+}
+
+fn counts_to_batch(
+    counts: HashMap<(u32, CountKey), u64>,
+    value_type: &DataType,
+) -> Result<RecordBatch> {
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by(|left, right| {
+        left.0
+            .0
+            .cmp(&right.0.0)
+            .then_with(|| count_key_order(&left.0.1, &right.0.1))
+    });
+
+    let fragment_ids = UInt64Array::from_iter_values(
+        rows.iter()
+            .map(|((fragment_id, _), _)| u64::from(*fragment_id)),
+    );
+    let values = build_value_column(
+        rows.iter()
+            .map(|((_, key), _)| key.to_scalar(value_type))
+            .collect::<Result<Vec<_>>>()?,
+        value_type,
+    )?;
+    let count_values = UInt64Array::from_iter_values(rows.iter().map(|(_, count)| *count));
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("fragment_id", DataType::UInt64, false),
+        Field::new("value", value_type.clone(), true),
+        Field::new("count", DataType::UInt64, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(fragment_ids) as ArrayRef,
+            values,
+            Arc::new(count_values) as ArrayRef,
+        ],
+    )
+    .map_err(|err| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: failed to build the result table: {err}"
+        ))
+    })
+}
+
+/// Build the nullable `value` column for one result batch.
+///
+/// Dictionary keys are assigned by distinct value, not output row. DataFusion
+/// 55.3's `iter_to_array` uses the row index as the key, so repeated categories
+/// overflow a narrow key type even when the distinct set is small. Utf8 and
+/// Binary arrays also use 32-bit offsets, which a single concatenated result
+/// can exceed.
+fn build_value_column(scalars: Vec<ScalarValue>, value_type: &DataType) -> Result<ArrayRef> {
+    if scalars.is_empty() {
+        // DataFusion rejects an empty iterator, so an empty selection builds a
+        // typed zero-row column instead of calling `iter_to_array`.
+        return Ok(new_empty_array(value_type));
+    }
+    if let DataType::Dictionary(key_type, inner_type) = value_type {
+        return build_dictionary_value_column(&scalars, key_type, inner_type);
+    }
+    check_variable_width_offsets(&scalars, value_type)?;
+    ScalarValue::iter_to_array(scalars).map_err(|err| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: failed to build the value column: {err}"
+        ))
+    })
+}
+
+fn dictionary_inner_scalar(value: &ScalarValue) -> &ScalarValue {
+    match value {
+        ScalarValue::Dictionary(_, inner) => dictionary_inner_scalar(inner),
+        other => other,
+    }
+}
+
+fn dictionary_key_capacity(key_type: &DataType) -> Result<usize> {
+    match key_type {
+        DataType::Int8 => Ok(i8::MAX as usize + 1),
+        DataType::Int16 => Ok(i16::MAX as usize + 1),
+        DataType::Int32 => Ok(i32::MAX as usize + 1),
+        DataType::Int64 => Ok(usize::MAX),
+        DataType::UInt8 => Ok(u8::MAX as usize + 1),
+        DataType::UInt16 => Ok(u16::MAX as usize + 1),
+        DataType::UInt32 => Ok(u32::MAX as usize + 1),
+        DataType::UInt64 => Ok(usize::MAX),
+        other => Err(Error::invalid_input(format!(
+            "bitmap_value_counts: unsupported dictionary key type {other}"
+        ))),
+    }
+}
+
+fn build_dictionary_value_column(
+    scalars: &[ScalarValue],
+    key_type: &DataType,
+    inner_type: &DataType,
+) -> Result<ArrayRef> {
+    let capacity = dictionary_key_capacity(key_type)?;
+    let mut unique: Vec<ScalarValue> = Vec::new();
+    let mut index: HashMap<ScalarValue, i32> = HashMap::new();
+    let mut keys: Vec<Option<i32>> = Vec::with_capacity(scalars.len());
+
+    for scalar in scalars {
+        let inner = dictionary_inner_scalar(scalar);
+        if inner.is_null() {
+            keys.push(None);
+            continue;
+        }
+        if let Some(&key) = index.get(inner) {
+            keys.push(Some(key));
+            continue;
+        }
+        if unique.len() >= capacity {
+            return Err(Error::invalid_input(format!(
+                "bitmap_value_counts: dictionary has {} distinct values, which exceeds the {key_type} key capacity of {capacity}",
+                unique.len() + 1
+            )));
+        }
+        let key = i32::try_from(unique.len()).map_err(|_| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: dictionary has more distinct values than Int32 keys can address ({})",
+                unique.len()
+            ))
+        })?;
+        unique.push(inner.clone());
+        index.insert(inner.clone(), key);
+        keys.push(Some(key));
+    }
+
+    let values = if unique.is_empty() {
+        new_empty_array(inner_type)
+    } else {
+        check_variable_width_offsets(&unique, inner_type)?;
+        ScalarValue::iter_to_array(unique).map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to build dictionary values: {err}"
+            ))
+        })?
+    };
+    let dictionary = DictionaryArray::<Int32Type>::try_new(Int32Array::from(keys), values)
+        .map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to build the dictionary value column: {err}"
+            ))
+        })?;
+    let dictionary_type =
+        DataType::Dictionary(Box::new(key_type.clone()), Box::new(inner_type.clone()));
+    if dictionary.data_type() == &dictionary_type {
+        Ok(Arc::new(dictionary))
+    } else {
+        arrow_cast::cast(&dictionary, &dictionary_type).map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to cast dictionary keys to {key_type}: {err}"
+            ))
+        })
+    }
+}
+
+fn variable_width_bytes(value: &ScalarValue) -> usize {
+    match dictionary_inner_scalar(value) {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => text.len(),
+        ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes))
+        | ScalarValue::FixedSizeBinary(_, Some(bytes)) => bytes.len(),
+        _ => 0,
+    }
+}
+
+fn uses_i32_offsets(value_type: &DataType) -> bool {
+    matches!(value_type, DataType::Utf8 | DataType::Binary)
+}
+
+fn checked_add_offset_bytes(total: usize, extra: usize, value_type: &DataType) -> Result<usize> {
+    let next = total.checked_add(extra).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: {value_type} value column byte length overflowed while adding {extra} bytes to {total}"
+        ))
+    })?;
+    if uses_i32_offsets(value_type) && next > i32::MAX as usize {
+        return Err(Error::invalid_input(format!(
+            "bitmap_value_counts: {value_type} value column is {next} bytes, which exceeds Arrow's 32-bit offset limit of {} bytes",
+            i32::MAX
+        )));
+    }
+    Ok(next)
+}
+
+fn check_variable_width_offsets(scalars: &[ScalarValue], value_type: &DataType) -> Result<()> {
+    if !uses_i32_offsets(value_type) {
+        return Ok(());
+    }
+    let mut total = 0usize;
+    for scalar in scalars {
+        total = checked_add_offset_bytes(total, variable_width_bytes(scalar), value_type)?;
+    }
+    Ok(())
+}
+
+fn count_key_order(left: &CountKey, right: &CountKey) -> std::cmp::Ordering {
+    match (left, right) {
+        (CountKey::Null, CountKey::Null) => std::cmp::Ordering::Equal,
+        (CountKey::Null, CountKey::Value(_)) => std::cmp::Ordering::Less,
+        (CountKey::Value(_), CountKey::Null) => std::cmp::Ordering::Greater,
+        (CountKey::Value(left), CountKey::Value(right)) => {
+            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_array::{
+        Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, RecordBatchIterator,
+        StringArray, UInt64Array, record_batch, types::Int8Type,
+    };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_encoding::decoder::DecoderPlugins;
+    use lance_file::reader::{FileReader, FileReaderOptions};
     use lance_file::version::LanceFileVersion;
+    use lance_table::format::DataFile;
 
-    use crate::dataset::WriteParams;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::transaction::{Operation, Transaction};
+    use crate::dataset::{
+        MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
+        WriteDestination, WriteParams,
+    };
+    use crate::index::DatasetIndexExt;
+    use lance_index::optimize::OptimizeOptions;
 
     use super::*;
+
+    #[tokio::test]
+    async fn referenced_blob_object_bytes_follow_live_rows() {
+        // Lance 11 wrote a 16-byte packed object and a 32-byte dedicated object
+        // in separate fragments, alongside inline values and a null.
+        let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+        let snapshot = Dataset::open(dir.path_str().as_str()).await.unwrap();
+        assert_eq!(snapshot.referenced_blob_object_bytes().await.unwrap(), 48);
+        let mut latest = snapshot.clone();
+        latest.delete("blob.kind = 1").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 32);
+        latest.delete("blob.kind = 2").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 0);
+        let report = tokio::spawn(async move { snapshot.referenced_blob_object_bytes().await });
+        assert_eq!(report.await.unwrap().unwrap(), 48);
+    }
+
+    /// Read one physical Lance file directly and return the page-buffer bytes of
+    /// each field it stores. This deliberately bypasses the dataset statistics
+    /// path so tests can check what the production collector reports.
+    async fn raw_file_field_bytes(dataset: &Dataset, data_file: &DataFile) -> BTreeMap<i32, u64> {
+        let (store, path) = dataset.resolve_data_file_location(data_file).await.unwrap();
+        let scheduler = ScanScheduler::new(
+            store.clone(),
+            SchedulerConfig::max_bandwidth(store.as_ref()),
+        );
+        let file_scheduler = scheduler
+            .open_file(&path, &data_file.file_size_bytes)
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let stats = reader.file_statistics();
+        assert_eq!(
+            data_file.fields.len(),
+            stats.columns.len(),
+            "the fixture expects one physical column per stored field, got fields {:?}",
+            data_file.fields
+        );
+        data_file
+            .fields
+            .iter()
+            .zip(stats.columns.iter())
+            .map(|(field_id, column)| (*field_id, column.size_bytes))
+            .collect()
+    }
 
     #[tokio::test]
     async fn test_calculate_data_stats_after_dropping_wide_dataset_columns() {
@@ -365,5 +1384,1347 @@ mod tests {
             stats.fields[0].bytes_on_disk > 0,
             "bytes_on_disk should include the remaining column after drop_columns"
         );
+    }
+
+    #[tokio::test]
+    async fn test_calculate_data_stats_counts_overlay_bytes() {
+        let batch =
+            record_batch!(("id", Int32, [0, 1, 2, 3]), ("val", Int32, [0, 10, 20, 30])).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2, "expected two fragments");
+        let dataset = Arc::new(dataset);
+        let before = dataset.calculate_data_stats().await.unwrap();
+
+        // The collector must count every fragment, including fragment 1, which
+        // the overlay below never touches.
+        let mut raw_base: BTreeMap<i32, u64> = BTreeMap::new();
+        for fragment in dataset.fragments().iter() {
+            for data_file in &fragment.files {
+                for (field_id, bytes) in raw_file_field_bytes(&dataset, data_file).await {
+                    *raw_base.entry(field_id).or_default() += bytes;
+                }
+            }
+        }
+        let before_id = field_bytes(&before, 0);
+        let before_val = field_bytes(&before, 1);
+        assert_eq!(
+            before_id, raw_base[&0],
+            "id bytes must cover both fragments"
+        );
+        assert_eq!(
+            before_val, raw_base[&1],
+            "val bytes must cover both fragments"
+        );
+        assert!(before_val > 0);
+
+        // Overlay new values for `val` (field 1) on rows 0 and 1 of fragment 0.
+        assert!(
+            dataset
+                .get_fragment(0)
+                .unwrap()
+                .metadata()
+                .overlays
+                .is_empty()
+        );
+        let mut overlay = dataset
+            .get_fragment(0)
+            .unwrap()
+            .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+            .await
+            .unwrap();
+        let values = record_batch!(("_rowaddr", UInt64, [0, 1]), ("val", Int32, [5, 15])).unwrap();
+        overlay.write_batch(&values).await.unwrap();
+        let group = overlay.finish().await.unwrap().unwrap();
+        let read_version = dataset.version().version;
+        let dataset = Dataset::commit(
+            WriteDestination::Dataset(dataset),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            dataset.fragments().len(),
+            2,
+            "overlay must not add fragments"
+        );
+        let overlay_file = dataset.get_fragment(0).unwrap().metadata().overlays[0]
+            .data_file
+            .clone();
+        assert!(
+            dataset
+                .get_fragment(1)
+                .unwrap()
+                .metadata()
+                .overlays
+                .is_empty(),
+            "fragment 1 must stay untouched"
+        );
+        assert_eq!(
+            overlay_file.fields.as_ref(),
+            &[1],
+            "the overlay file should hold only `val` (field 1)"
+        );
+
+        // Measure the overlay column from its raw Lance file metadata. This is
+        // independent of `calculate_data_stats` and of the field aggregation it
+        // performs.
+        let dataset = Arc::new(dataset);
+        let overlay_fields = raw_file_field_bytes(&dataset, &overlay_file).await;
+        assert_eq!(overlay_fields.len(), 1);
+        let overlay_bytes = overlay_fields[&1];
+        assert!(overlay_bytes > 0, "the overlay column has no page bytes");
+
+        let after = dataset.calculate_data_stats().await.unwrap();
+        let after_id = field_bytes(&after, 0);
+        let after_val = field_bytes(&after, 1);
+        assert_eq!(after_id, before_id, "untouched id bytes must not change");
+        assert_eq!(
+            after_val - before_val,
+            overlay_bytes,
+            "val bytes must grow by exactly the overlay column's page-buffer bytes"
+        );
+        assert_eq!(after_val, raw_base[&1] + overlay_bytes);
+    }
+
+    fn field_bytes(stats: &DataStatistics, id: u32) -> u64 {
+        stats
+            .fields
+            .iter()
+            .find(|field| field.id == id)
+            .unwrap_or_else(|| panic!("field {id} missing from data statistics"))
+            .bytes_on_disk
+    }
+
+    async fn write_null_zonemap_dataset(
+        enable_stable_row_ids: bool,
+        store_null_bitmap: bool,
+    ) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": store_null_bitmap
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn expected_null_positions(dataset: &Dataset, stable_row_ids: bool) -> Vec<u64> {
+        let mut scanner = dataset.scan();
+        scanner.filter("x IS NULL").unwrap();
+        if stable_row_ids {
+            scanner.with_row_id();
+        } else {
+            scanner.with_row_address();
+        }
+        let batch = scanner.try_into_batch().await.unwrap();
+        let column = if stable_row_ids { "_rowid" } else { "_rowaddr" };
+        let mut values = batch[column]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        values.sort_unstable();
+        values
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_match_nulls(#[case] enable_stable_row_ids: bool) {
+        let dataset = write_null_zonemap_dataset(enable_stable_row_ids, true).await;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let rows = dataset
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .expect("default ZoneMap stores a null bitmap");
+        assert_eq!(
+            rows.values().as_ref(),
+            expected_null_positions(&dataset, enable_stable_row_ids)
+                .await
+                .as_slice()
+        );
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_absent_without_bitmap() {
+        let dataset = write_null_zonemap_dataset(false, false).await;
+        assert!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_legacy_fixture_without_bitmap() {
+        let dir = crate::utils::test::copy_test_data_to_tmp("v8.0.0/decimal_zonemap").unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let zonemap = indices
+            .iter()
+            .find(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("ZoneMapIndexDetails"))
+            })
+            .expect("legacy fixture should contain a ZoneMap index");
+        assert!(
+            dataset
+                .statistics()
+                .zone_null_rows(&zonemap.name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_rejects_missing_and_wrong_type() {
+        let mut dataset = write_null_zonemap_dataset(false, true).await;
+        dataset
+            .create_index(
+                &["id"],
+                lance_index::IndexType::Scalar,
+                Some("id_btree".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::BTree,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let missing = dataset
+            .statistics()
+            .zone_null_rows("missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, Error::InvalidInput { .. }));
+        assert!(missing.to_string().contains("not found"));
+
+        let wrong = dataset
+            .statistics()
+            .zone_null_rows("id_btree")
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, Error::InvalidInput { .. }));
+        assert!(wrong.to_string().contains("not a ZoneMap"));
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_stable_ids_after_compaction(#[case] defer_index_remap: bool) {
+        let mut dataset = write_null_zonemap_dataset(true, true).await;
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_aliased_segments_use_committed_fragments() {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+
+        let original = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .cloned()
+            .unwrap();
+
+        let append = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        dataset
+            .append(
+                append,
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let live_nulls = expected_null_positions(&dataset, true).await;
+        assert_eq!(live_nulls, vec![1, 3, 5, 9, 11, 13]);
+
+        let mut aliased = original.clone();
+        aliased.dataset_version = dataset.version().version;
+        aliased.fragment_bitmap = Some(RoaringBitmap::from_iter([2u32, 3]));
+        aliased.local_fragment_aliases = BTreeMap::from([(0, 2), (1, 3)]);
+        dataset
+            .apply_commit(
+                Transaction::new(
+                    dataset.manifest.version,
+                    Operation::CreateIndex {
+                        new_indices: vec![aliased],
+                        removed_indices: vec![original],
+                    },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[9, 11, 13]
+        );
+    }
+
+    async fn write_stable_null_zonemap_dir(dir: &TempStrDir) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn cleanup_retaining_latest(dataset: &Dataset) {
+        cleanup_retaining(dataset, 1).await;
+    }
+
+    async fn cleanup_retaining(dataset: &Dataset, versions: usize) {
+        let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+            .retain_n_versions(dataset, versions)
+            .await
+            .unwrap()
+            .delete_unverified(true)
+            .error_if_tagged_old_versions(false)
+            .build();
+        let removed = dataset.cleanup_with_policy(policy).await.unwrap();
+        assert!(removed.old_versions > 0);
+    }
+
+    fn zonemap_null_bitmap_params() -> lance_index::scalar::ScalarIndexParams {
+        lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }))
+    }
+
+    async fn write_two_segment_stable_null_zonemap(dir: &TempStrDir) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        let params = zonemap_null_bitmap_params();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let append = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        dataset
+            .append(
+                append,
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let segments = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .count();
+        assert_eq!(segments, 2);
+        dataset
+    }
+
+    async fn append_retained_versions(dataset: &mut Dataset, versions: usize) {
+        for offset in 0..versions {
+            let value = 100 + offset as i32;
+            let batch = record_batch!(("x", Int32, [Some(value)]), ("id", Int32, [value])).unwrap();
+            let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+            dataset
+                .append(
+                    reader,
+                    Some(WriteParams {
+                        max_rows_per_file: 4,
+                        enable_stable_row_ids: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_after_cleanup(#[case] defer_index_remap: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        let indices = dataset.load_indices().await.unwrap();
+        let segment_version = indices
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .unwrap()
+            .dataset_version;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(reopened.checkout_version(segment_version).await.is_err());
+        assert_eq!(
+            expected_null_positions(&reopened, true).await,
+            vec![1, 3, 5]
+        );
+        assert_eq!(
+            reopened
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_deleted_ids_after_cleanup(#[case] defer_index_remap: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        dataset.delete("id = 1").await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let segment_version = indices
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .unwrap()
+            .dataset_version;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(reopened.checkout_version(segment_version).await.is_err());
+        assert_eq!(expected_null_positions(&reopened, true).await, vec![3, 5]);
+        assert_eq!(
+            reopened
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_skips_history_when_live_fragments_cover() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        let training_versions: Vec<u64> = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .map(|idx| idx.dataset_version)
+            .collect();
+        append_retained_versions(&mut dataset, 16).await;
+        cleanup_retaining(&dataset, 16).await;
+        let checked = Dataset::open(dir.as_ref()).await.unwrap();
+        for version in training_versions {
+            assert!(checked.checkout_version(version).await.is_err());
+        }
+        assert_eq!(checked.versions().await.unwrap().len(), 16);
+
+        let history_probe = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = history_probe.io_stats_incremental();
+        let _ = history_probe.versions().await.unwrap();
+        let history_iops = history_probe.io_stats_incremental().read_iops;
+        assert!(
+            history_iops >= 16,
+            "versions() should read every retained manifest, got {history_iops} reads"
+        );
+
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = reopened.io_stats_incremental();
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        let lookup_iops = reopened.io_stats_incremental().read_iops;
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+        assert!(
+            lookup_iops < history_iops,
+            "live fragment coverage should skip retained history; lookup reads={lookup_iops}, history reads={history_iops}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_shares_history_lookup_across_segments() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 15).await;
+        cleanup_retaining(&dataset, 16).await;
+        let checked = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(
+            [0usize, 1, 2, 3]
+                .into_iter()
+                .all(|fragment_id| checked.get_fragment(fragment_id).is_none()),
+            "compaction should retire the stored fragment addresses"
+        );
+        let segments = checked
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .count();
+        assert_eq!(segments, 2);
+        assert_eq!(checked.versions().await.unwrap().len(), 16);
+
+        let history_probe = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = history_probe.io_stats_incremental();
+        let versions = history_probe.versions().await.unwrap();
+        let manifest_iops = history_probe.io_stats_incremental().read_iops;
+        assert!(
+            manifest_iops >= 16,
+            "versions() should read every retained manifest, got {manifest_iops} reads"
+        );
+        let _ = history_probe.io_stats_incremental();
+        for version in &versions {
+            let _ = history_probe
+                .read_transaction_by_version(version.version)
+                .await
+                .unwrap();
+        }
+        let history_scan_iops = manifest_iops + history_probe.io_stats_incremental().read_iops;
+
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = reopened.io_stats_incremental();
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        let lookup_iops = reopened.io_stats_incremental().read_iops;
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+        assert!(
+            lookup_iops < history_scan_iops + manifest_iops,
+            "history lookup should be shared across segments; lookup reads={lookup_iops}, one history scan reads={history_scan_iops}, manifest reads={manifest_iops}"
+        );
+    }
+
+    async fn write_status_dataset(
+        uri: &str,
+        enable_stable_row_ids: bool,
+    ) -> crate::dataset::Dataset {
+        let batch = record_batch!(
+            (
+                "status",
+                Utf8,
+                [
+                    Some("CREATED"),
+                    Some("PAID"),
+                    Some("CREATED"),
+                    None,
+                    Some("PAID"),
+                    Some("UNKNOWN"),
+                    Some("UNKNOWN"),
+                    Some("PAID")
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    fn counts_map(batch: &RecordBatch) -> BTreeMap<(u64, Option<String>), u64> {
+        let fragment_ids = batch["fragment_id"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        let values = batch["value"]
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        let counts = batch["count"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        (0..batch.num_rows())
+            .map(|idx| {
+                let value = if values.is_null(idx) {
+                    None
+                } else {
+                    Some(values.value(idx).to_string())
+                };
+                ((fragment_ids.value(idx), value), counts.value(idx))
+            })
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_multi_fragment_and_nulls(
+        #[case] enable_stable_row_ids: bool,
+    ) {
+        let dataset = write_status_dataset("memory://", enable_stable_row_ids).await;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["fragment_id", "value", "count"]
+        );
+        assert_eq!(
+            counts_map(&batch),
+            BTreeMap::from([
+                ((0, Some("CREATED".to_string())), 2),
+                ((0, Some("PAID".to_string())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_string())), 2),
+                ((1, Some("UNKNOWN".to_string())), 2),
+            ])
+        );
+
+        let filtered = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&filtered),
+            BTreeMap::from([
+                ((1, Some("PAID".to_string())), 2),
+                ((1, Some("UNKNOWN".to_string())), 2),
+            ])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_selection(&[])]
+    #[case::uncovered_fragment(&[99])]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_empty_selection(#[case] fragment_ids: &[u32]) {
+        let dataset = write_status_dataset("memory://", false).await;
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(fragment_ids))
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| (
+                    field.name().as_str(),
+                    field.data_type().clone(),
+                    field.is_nullable()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("fragment_id", DataType::UInt64, false),
+                ("value", DataType::Utf8, true),
+                ("count", DataType::UInt64, false),
+            ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_keep_deleted_membership(#[case] enable_stable_row_ids: bool) {
+        let mut dataset = write_status_dataset("memory://", enable_stable_row_ids).await;
+        dataset.delete("status = 'UNKNOWN'").await.unwrap();
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&batch).get(&(1, Some("UNKNOWN".to_string()))),
+            Some(&2)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_withdrawn_segment_coverage(#[case] stable_row_ids: bool) {
+        // An in-place column rewrite withdraws fragment 0 from the old segment
+        // while leaving its postings in the file. After an append, those
+        // leftover postings must not be counted with the replacement segment.
+        let dir = TempStrDir::default();
+        let mut dataset = write_status_dataset(dir.as_str(), stable_row_ids).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let source = record_batch!(("id", Int32, [0]), ("status", Utf8, ["CHANGED"])).unwrap();
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let bitmap = indices
+            .iter()
+            .find(|idx| idx.name == "status_bitmap")
+            .unwrap();
+        assert_eq!(
+            bitmap.fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([1])
+        );
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("status_bitmap")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let counts = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&counts),
+            BTreeMap::from([
+                ((0, Some("CHANGED".to_owned())), 1),
+                ((0, Some("CREATED".to_owned())), 1),
+                ((0, Some("PAID".to_owned())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_owned())), 2),
+                ((1, Some("UNKNOWN".to_owned())), 2),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_rejects_missing_and_wrong_type() {
+        let mut dataset = write_status_dataset("memory://", false).await;
+        dataset
+            .create_index(
+                &["id"],
+                lance_index::IndexType::Scalar,
+                Some("id_btree".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::BTree,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let missing = dataset
+            .statistics()
+            .bitmap_value_counts("missing", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, Error::InvalidInput { .. }));
+        assert!(missing.to_string().contains("not found"));
+
+        let wrong = dataset
+            .statistics()
+            .bitmap_value_counts("id_btree", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, Error::InvalidInput { .. }));
+        assert!(wrong.to_string().contains("not a BITMAP"));
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_ignores_leftover_partial_shard() {
+        let test_dir = TempStrDir::default();
+        let dataset = write_status_dataset(&test_dir, false).await;
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let index_dir = std::path::Path::new(test_dir.as_ref())
+            .join("_indices")
+            .join(uuid.to_string());
+
+        // A leftover shard from a smaller index is incomplete relative to the
+        // canonical lookup that queries still open.
+        let shard_dir = TempStrDir::default();
+        let shard_batch =
+            record_batch!(("status", Utf8, [Some("CREATED")]), ("id", Int32, [0])).unwrap();
+        let shard_reader =
+            RecordBatchIterator::new(vec![Ok(shard_batch.clone())], shard_batch.schema());
+        let mut shard_dataset = Dataset::write(shard_reader, shard_dir.as_ref(), None)
+            .await
+            .unwrap();
+        shard_dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        let shard_uuid = shard_dataset.load_indices().await.unwrap()[0].uuid;
+        let shard_lookup = std::path::Path::new(shard_dir.as_ref())
+            .join("_indices")
+            .join(shard_uuid.to_string())
+            .join("bitmap_page_lookup.lance");
+        std::fs::copy(
+            &shard_lookup,
+            index_dir.join("part_0_bitmap_page_lookup.lance"),
+        )
+        .unwrap();
+        assert!(index_dir.join("bitmap_page_lookup.lance").exists());
+        assert!(index_dir.join("part_0_bitmap_page_lookup.lance").exists());
+
+        let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(counts_map(&batch), expected);
+        assert_eq!(
+            expected,
+            BTreeMap::from([
+                ((0, Some("CREATED".to_owned())), 2),
+                ((0, Some("PAID".to_owned())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_owned())), 2),
+                ((1, Some("UNKNOWN".to_owned())), 2),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_preserves_canonical_open_error() {
+        let test_dir = TempStrDir::default();
+        let dataset = write_status_dataset(&test_dir, false).await;
+        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let index_dir = std::path::Path::new(test_dir.as_ref())
+            .join("_indices")
+            .join(uuid.to_string());
+        std::fs::rename(
+            index_dir.join("bitmap_page_lookup.lance"),
+            index_dir.join("part_0_bitmap_page_lookup.lance"),
+        )
+        .unwrap();
+
+        let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
+        let err = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("bitmap_page_lookup.lance"),
+            "open error should name the canonical lookup file, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_legacy_row_id_domain_fixture() {
+        let dir =
+            crate::utils::test::copy_test_data_to_tmp("v0.20.0/old_btree_bitmap_indices.lance")
+                .unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let bitmap = indices
+            .iter()
+            .find(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BitmapIndexDetails"))
+            })
+            .expect("legacy fixture should contain a bitmap index");
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts(&bitmap.name, None)
+            .await
+            .unwrap();
+        assert!(batch.num_rows() > 0);
+        let total: u64 = batch["count"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .sum();
+        assert_eq!(total, dataset.count_rows(None).await.unwrap() as u64);
+    }
+
+    fn dictionary_utf8_scalar(value: &str) -> ScalarValue {
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(ScalarValue::Utf8(Some(value.to_string()))),
+        )
+    }
+
+    #[test]
+    fn test_counts_to_batch_repeated_dictionary_categories() {
+        // DataFusion 55.3 assigns dictionary keys by output row. Two categories
+        // repeated across 65 fragments produce 130 rows, which overflows Int8
+        // keys even though only two distinct values are present.
+        let value_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let mut counts = HashMap::new();
+        for fragment_id in 0..65 {
+            counts.insert(
+                (
+                    fragment_id,
+                    CountKey::Value(dictionary_utf8_scalar("CREATED")),
+                ),
+                1,
+            );
+            counts.insert(
+                (fragment_id, CountKey::Value(dictionary_utf8_scalar("PAID"))),
+                1,
+            );
+        }
+
+        let batch = counts_to_batch(counts, &value_type).unwrap();
+        assert_eq!(batch.num_rows(), 130);
+        assert_eq!(batch.schema().field(1).data_type(), &value_type);
+
+        let values = batch["value"]
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int8Type>>()
+            .unwrap();
+        let dictionary = values
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let decoded: Vec<_> = (0..values.len())
+            .map(|idx| {
+                dictionary
+                    .value(values.keys().value(idx) as usize)
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            decoded.iter().filter(|value| *value == "CREATED").count(),
+            65
+        );
+        assert_eq!(decoded.iter().filter(|value| *value == "PAID").count(), 65);
+        assert!(dictionary.len() <= 2);
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    fn test_counts_to_batch_rejects_i32_offset_overflow(#[case] value_type: DataType) {
+        // A 2 GiB fixture is unnecessary: the bound is checked before Arrow
+        // builds 32-bit offsets, so the unit test can feed the limit directly.
+        let at_limit = checked_add_offset_bytes(i32::MAX as usize, 0, &value_type).unwrap();
+        assert_eq!(at_limit, i32::MAX as usize);
+
+        let err = checked_add_offset_bytes(i32::MAX as usize, 1, &value_type).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("32-bit offset"),
+            "overflow should name the Arrow offset limit, got: {err}"
+        );
+
+        let scalars = match &value_type {
+            DataType::Utf8 => vec![
+                ScalarValue::Utf8(Some("CREATED".to_string())),
+                ScalarValue::Utf8(Some("PAID".to_string())),
+            ],
+            DataType::Binary => vec![
+                ScalarValue::Binary(Some(b"CREATED".to_vec())),
+                ScalarValue::Binary(Some(b"PAID".to_vec())),
+            ],
+            other => panic!("unexpected value type {other}"),
+        };
+        check_variable_width_offsets(&scalars, &value_type).unwrap();
+    }
+
+    #[test]
+    fn zonemap_statistics_futures_are_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F)
+        where
+            F::Output: Send,
+        {
+        }
+        fn check(dataset: &Dataset) {
+            assert_send(dataset.statistics().column_value_range("id"));
+            assert_send(dataset.statistics().zone_statistics("id_idx"));
+        }
+        let _ = check;
     }
 }

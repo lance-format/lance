@@ -36,7 +36,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&FieldStatistics> {
     }
 }
 
-impl<'py> IntoPyObject<'py> for PyLance<DataStatistics> {
+impl<'py> IntoPyObject<'py> for PyLance<(DataStatistics, Option<u64>)> {
     type Target = PyAny;
     type Output = Bound<'py, Self::Target>;
     type Error = PyErr;
@@ -44,12 +44,10 @@ impl<'py> IntoPyObject<'py> for PyLance<DataStatistics> {
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let cls = py
             .import(intern!(py, "lance"))
-            .and_then(|m| m.getattr("DataStatistics"))
-            .expect("DataStatistics class not found");
+            .and_then(|m| m.getattr("DataStatistics"))?;
 
-        let fields = export_vec(py, &self.0.fields)?;
-
-        // unwrap due to infallible
-        Ok(cls.call1((fields,)).unwrap())
+        let (stats, blob_bytes) = self.0;
+        let fields = export_vec(py, &stats.fields)?;
+        cls.call1((fields, blob_bytes))
     }
 }

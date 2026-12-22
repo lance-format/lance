@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use lance_core::storage::path::Path;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::traits::{Reader, Writer};
 use lance_io::{bytes_read_counter, iops_counter};
 use tokio::io::AsyncWriteExt;

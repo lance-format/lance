@@ -13,7 +13,7 @@ use lance_core::{Error, Result};
 use log::{debug, warn};
 
 use super::config::ShardWriterConfig;
-use super::writer::ResidentMemTables;
+use super::writer::{ResidentMemTables, RetiredMemTable};
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
 use crate::dataset::mem_wal::util::{WatchableOnceCell, WatchableOnceCellReader};
 use crate::dataset::mem_wal::wal::WalOnlyState;
@@ -322,33 +322,44 @@ impl ShardMemory {
         }
     }
 
-    /// Every resident byte the shard is holding: [`Self::unflushed_bytes`] plus
-    /// the generations already flushed but still inside `frozen_memtable_grace`.
+    /// Resident bytes attributable to the shard. Includes unflushed memory
+    /// and flushed generations held through grace or by existing readers.
     ///
     /// This is the figure a process-wide budget wants. `unflushed_bytes` is the
     /// narrower one — what a flush can still reclaim — and is what the per-shard
     /// valve throttles on, because throttling on grace-retained memory would
-    /// stall the writer waiting for a sweeper tick. The two differ only when a
-    /// grace is configured; under the default zero grace they are equal.
+    /// stall the writer waiting for a sweeper tick or for a reader to finish.
+    ///
+    /// The sum over the writers of the process is reported as the `mem_wal`
+    /// component of `lance_memory_component_bytes` while `LANCE_MEMORY_OBSERVE`
+    /// is on in a build with the `metrics` feature, once `ShardWriter::open`
+    /// has replayed the WAL.
     pub fn retained_bytes(&self) -> usize {
         match &self.source {
-            ShardMemorySource::MemTables(t) => {
-                let tables = t.load();
-                tables
-                    .active
-                    .as_ref()
-                    .map_or(0, InMemoryMemTableRef::resident_bytes)
-                    + tables
-                        .frozen
-                        .iter()
-                        .chain(tables.grace.iter())
-                        .map(InMemoryMemTableRef::resident_bytes)
-                        .sum::<usize>()
-            }
+            ShardMemorySource::MemTables(t) => Self::retained_in(&t.load()),
             ShardMemorySource::Queue(q) => q.queue_bytes(),
             #[cfg(test)]
             ShardMemorySource::Fake(f) => f(),
         }
+    }
+
+    /// [`Self::retained_bytes`] of one published set of resident memtables.
+    pub(super) fn retained_in(tables: &ResidentMemTables) -> usize {
+        tables
+            .active
+            .as_ref()
+            .map_or(0, InMemoryMemTableRef::resident_bytes)
+            + tables
+                .frozen
+                .iter()
+                .chain(tables.grace.iter())
+                .map(InMemoryMemTableRef::resident_bytes)
+                .sum::<usize>()
+            + tables
+                .retired
+                .iter()
+                .map(RetiredMemTable::retained_bytes)
+                .sum::<usize>()
     }
 
     /// What could reclaim memory here while a writer waits on it.
@@ -419,7 +430,7 @@ impl Debug for ShardMemory {
 /// [`ShardMemory`] is self-sufficient, a replacement that also wants the
 /// built-in per-shard behaviour can call [`LocalBackpressureController`] from
 /// inside its own implementation rather than reimplementing it.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait BackpressureController: Send + Sync + Debug {
     /// Decide whether to admit a write into a shard currently holding `shard`.
     ///
@@ -507,7 +518,7 @@ impl LocalBackpressureController {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for LocalBackpressureController {
     fn stats_snapshot(&self) -> BackpressureStatsSnapshot {
         self.stats.snapshot()

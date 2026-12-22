@@ -26,7 +26,8 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-07-13 --component llvm-tools-preview
           rustup default nightly-2026-07-13
-      - uses: rui314/setup-mold@725a8794d15fc7563f59595bd9556495c0564878 # v1
+      - name: Install mold
+        run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
           key: daily-code-coverage
@@ -47,6 +48,8 @@ jobs:
       - name: Run coverage tests
         env:
           NEXTEST_PROFILE: daily-code-coverage
+          # Merge profiles as tests exit, with a bounded pool per binary build ID.
+          LLVM_PROFILE_FILE_NAME: "%b-%8m.profraw"
         run: |
           ALL_FEATURES=$(cargo metadata --format-version=1 --no-deps | jq -r '.packages[] | .features | keys | .[]' | grep -v -e protoc | sort | uniq | paste -s -d "," -)
           cargo +nightly-2026-07-13 llvm-cov nextest \

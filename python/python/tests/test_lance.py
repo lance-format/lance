@@ -318,6 +318,17 @@ def test_simd_info():
             {"analyzer": "code", "index_operators": True},
             [("a", 0), ("::", 1), ("b", 2)],
         ),
+        (
+            "\u093e\u0301cafe\u0301Reader2",
+            {"analyzer": "code", "split_identifiers": True, "preserve_original": False},
+            [("cafe", 0), ("reader", 1), ("2", 2)],
+        ),
+        (
+            "\u093eA\u0308x x\u20dd தமிழ்",
+            {"stem": False, "remove_stop_words": False, "ascii_folding": False},
+            [("a\u0308x", 0), ("x\u20dd", 1), ("தமிழ்", 2)],
+        ),
+        ("e\u0301", {"analyzer": "code", "max_token_length": 3}, []),
     ],
 )
 def test_tokenize_fts_query(query, options, expected):

@@ -3,8 +3,12 @@
 
 //! Utility functions for MemWAL operations.
 
-use lance_core::storage::path::Path;
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::Path;
 use uuid::Uuid;
+
+pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
+pub use lance_table::system_index::mem_wal::mem_wal_dir_name;
 
 // ============================================================================
 // Watchable Cell
@@ -130,38 +134,20 @@ pub fn parse_bit_reversed_filename(filename: &str) -> Option<u64> {
     Some(bit_reverse_u64(reversed))
 }
 
-/// Name of the legacy MemWAL directory, used when the index carries no `dir_id`.
-const LEGACY_MEM_WAL_DIR: &str = "_mem_wal";
-
-/// Returns whether `name` is a directory owned by a MemWAL index.
-pub(crate) fn is_mem_wal_dir_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name == LEGACY_MEM_WAL_DIR
-        || name
-            .strip_prefix('_')
-            .and_then(|name| name.strip_suffix("_mem_wal"))
-            .is_some_and(|dir_id| !dir_id.is_empty())
-}
-
-/// Name of the MemWAL directory for `dir_id`: `_{dir_id}_mem_wal`, or the
-/// legacy `_mem_wal` when `dir_id` is empty.
-pub fn mem_wal_dir_name(dir_id: &str) -> String {
-    if dir_id.is_empty() {
-        LEGACY_MEM_WAL_DIR.to_string()
-    } else {
-        format!("_{dir_id}_mem_wal")
-    }
-}
-
-/// Mint a random 8-hex-character `dir_id`; callers re-mint on collision.
-pub(crate) fn generate_mem_wal_dir_id(base_uri: &str) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let random: u64 = rand::random();
-    let mut hasher = DefaultHasher::new();
-    random.hash(&mut hasher);
-    base_uri.hash(&mut hasher);
-    format!("{:08x}", hasher.finish() as u32)
+/// Adapt the store params a base dataset was opened with for use on a URI
+/// *derived* from it (an SSTable under `_mem_wal/`).
+///
+/// The deprecated `object_store` binding pins a store to one location: given
+/// `Some((store, url))`, both `ObjectStore::from_uri_and_params` and
+/// `DatasetBuilder::build_object_store` take the path from `url` and ignore the
+/// URI they were asked to open. Carried onto a generation URI it would silently
+/// redirect the open — and, on the flush path, the write — at the base table
+/// itself. Drop it so the generation URI resolves its own store; everything
+/// else (storage options, wrapper, credentials, block size) still carries over.
+///
+/// Only the base's *own* URI may reuse the params verbatim.
+pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStoreParams {
+    params.clone()
 }
 
 /// Path to the MemWAL root directory.
@@ -421,5 +407,29 @@ mod tests {
         let handle = tokio::spawn(async move { reader.await_value().await });
         drop(cell);
         assert_eq!(handle.await.unwrap(), None);
+    }
+
+    /// The path-bound store binding is the only thing dropped — credentials and
+    /// storage options must still reach the generation's store.
+    #[test]
+    fn test_derived_store_params_preserves_options() {
+        let accessor = lance_io::object_store::StorageOptionsAccessor::with_static_options(
+            std::collections::HashMap::from([("access_key_id".to_string(), "key".to_string())]),
+        );
+        let params = ObjectStoreParams {
+            block_size: Some(1234),
+            storage_options_accessor: Some(std::sync::Arc::new(accessor)),
+            ..Default::default()
+        };
+
+        let derived = derived_store_params(&params);
+
+        assert_eq!(derived.block_size, Some(1234));
+        assert_eq!(
+            derived
+                .storage_options()
+                .and_then(|o| o.get("access_key_id")),
+            Some(&"key".to_string()),
+        );
     }
 }

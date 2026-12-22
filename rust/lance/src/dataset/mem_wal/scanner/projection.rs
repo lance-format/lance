@@ -19,20 +19,56 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::scalar::ScalarValue;
+use lance_arrow::SchemaExt;
 use lance_core::datatypes::{Schema as LanceSchema, parse_field_path};
-use lance_core::{ROW_ADDR, ROW_ID, Result, is_system_column};
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, Result, is_system_column};
 
-use super::exec::SchemaRelabelExec;
+use super::data_source::LsmGeneration;
+use super::exec::{MEMTABLE_GEN_COLUMN, MemtableGenTagExec, SchemaRelabelExec};
 use crate::dataset::mem_wal::TOMBSTONE;
 
 /// Column name for distance in vector search results.
 pub const DISTANCE_COLUMN: &str = "_distance";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SystemColumns {
+    pub row_address: bool,
+    pub memtable_gen: bool,
+}
+
+impl SystemColumns {
+    pub fn append_row_address(self, schema: SchemaRef) -> Result<SchemaRef> {
+        if self.row_address && schema.column_with_name(ROW_ADDR).is_none() {
+            Ok(Arc::new(schema.try_with_column(ROW_ADDR_FIELD.clone())?))
+        } else {
+            Ok(schema)
+        }
+    }
+
+    /// Only tag canonical output: a projected stored field of this name wins,
+    /// but one read only for a filter must not hide the source generation.
+    pub fn tag_generation(
+        self,
+        plan: Arc<dyn ExecutionPlan>,
+        generation: LsmGeneration,
+    ) -> Arc<dyn ExecutionPlan> {
+        if self.memtable_gen
+            && plan
+                .schema()
+                .column_with_name(MEMTABLE_GEN_COLUMN)
+                .is_none()
+        {
+            Arc::new(MemtableGenTagExec::new(plan, generation))
+        } else {
+            plan
+        }
+    }
+}
 
 /// Did the caller list `_rowid` in their projection?
 pub fn wants_row_id(projection: Option<&[String]>) -> bool {
@@ -216,40 +252,6 @@ pub fn canonical_output_schema(
     }
 
     Ok(Arc::new(Schema::new(fields)))
-}
-
-/// Multiply `plan`'s `_distance` by `factor`, forwarding other columns; no-op
-/// at `1.0`.
-pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<dyn ExecutionPlan>> {
-    if factor == 1.0 {
-        return Ok(plan);
-    }
-    let input_schema = plan.schema();
-    let project_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = input_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, field)| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-            let expr = if field.name() == DISTANCE_COLUMN {
-                Arc::new(BinaryExpr::new(
-                    column,
-                    Operator::Multiply,
-                    Arc::new(Literal::new(ScalarValue::Float32(Some(factor)))),
-                ))
-            } else {
-                column
-            };
-            (expr, field.name().clone())
-        })
-        .collect();
-    let projection_exec = ProjectionExec::try_new(project_exprs, plan).map_err(|e| {
-        lance_core::Error::internal(format!(
-            "Failed to build scale_distance ProjectionExec: {}",
-            e
-        ))
-    })?;
-    Ok(Arc::new(projection_exec))
 }
 
 /// Wrap `plan` so the named columns become typed NULL literals; all

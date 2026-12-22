@@ -14,12 +14,14 @@
 //! ```
 //!
 //! The lambda never reaches DataFusion's lambda planning, Substrait or
-//! execution: everything after parsing sees `any_element`. Its body is printed
+//! execution: everything after parsing sees a scalar function. Its body is printed
 //! back as written, with `d.field` and `d['field']` as `field`, so Lance's
 //! literal handling applies inside it.
 //!
-//! Only this shape is accepted. The body may refer to the fields of the lambda
-//! parameter and nothing else, and any other lambda is an error.
+//! `array_filter(list, x -> predicate)` is similarly rewritten to
+//! `filter_elements(list, 'predicate')` in filters.
+//! The body may refer to the fields of the lambda parameter and nothing else,
+//! and any other lambda is an error.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -28,27 +30,30 @@ use arrow_schema::DataType;
 use datafusion::sql::sqlparser::ast::{
     AccessExpr, BinaryOperator, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, Ident, LambdaFunction, ObjectName, ObjectNamePart,
-    OneOrManyWithParens, Subscript, Value, Visit, VisitMut, Visitor, VisitorMut, visit_expressions,
-    visit_expressions_mut,
+    OneOrManyWithParens, Subscript, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
+    visit_expressions, visit_expressions_mut,
 };
 use lance_core::{Error, Result};
 
-use super::{ANY_ELEMENT, element_schema};
+use super::{ALL_ELEMENTS, ANY_ELEMENT, FILTER_ELEMENTS, element_schema, filtered_list_type};
 
-/// Higher-order functions whose lambda form is rewritten to `any_element`.
-const LAMBDA_FUNCTIONS: [&str; 2] = ["array_any_match", "any_match"];
+/// Higher-order functions whose lambda form is rewritten to a scalar UDF.
+const LAMBDA_FUNCTIONS: [&str; 4] = [
+    "array_any_match",
+    "any_match",
+    "array_all_match",
+    "array_filter",
+];
 
-const SUPPORTED_FORM: &str =
-    "array_any_match(<list<struct> column>, x -> <predicate on the fields of x>)";
+const SUPPORTED_FORM: &str = "array_any_match(<list<struct> column>, x -> <predicate on the fields of x>) \
+     or array_all_match(<list<struct> column>, x -> <predicate on the fields of x>) \
+     or array_filter(<list<struct> column>, x -> <predicate on the fields of x>)";
 
-/// Rewrite every `array_any_match(list, x -> predicate)` in a parsed filter to
-/// `any_element(list, 'predicate')`, and reject any other lambda.
+/// Rewrite supported list predicate lambdas in an expression to scalar UDFs,
+/// and reject any other lambda.
 ///
-/// Before visiting, each chain of one logical operator (`AND` or `OR`) is
-/// regrouped into a balanced tree. The visitors below recurse over the AST,
-/// and `a AND b AND ...` parses as a chain as deep as its operand count, so
-/// balancing bounds that recursion. Only one operator is regrouped at a time,
-/// which leaves the filter's meaning unchanged.
+/// Before visiting, balance logical operator chains and Boolean `>=` chains
+/// so that the visitors and planner can recurse over their ASTs.
 ///
 /// `type_of` returns the data type of an argument, to check that it is a
 /// `list<struct>`.
@@ -56,12 +61,10 @@ pub fn rewrite_element_lambdas(
     filter: &mut SQLExpr,
     type_of: impl Fn(&SQLExpr) -> Result<DataType>,
 ) -> Result<()> {
-    // The visitors below recurse over the AST, and a filter such as
-    // `a AND b AND ...` parses as a chain as deep as its number of operands.
-    // Balance those chains first; `Planner::binary_expr` rebuilds the same
-    // chains balanced after parsing, so the result is unchanged.
-    let _ = VisitMut::visit(filter, &mut BalanceLogicalBinaryExprs);
-    if let ControlFlow::Break(err) = VisitMut::visit(filter, &mut LambdaRewriter { type_of }) {
+    let _ = VisitMut::visit(filter, &mut BalanceFilterChains::default());
+    if let ControlFlow::Break(err) =
+        VisitMut::visit(filter, &mut LambdaRewriter { type_of: &type_of })
+    {
         return Err(err);
     }
     let mut unsupported = None;
@@ -80,15 +83,122 @@ pub fn rewrite_element_lambdas(
     }
 }
 
-struct BalanceLogicalBinaryExprs;
+#[derive(Default)]
+struct BalanceFilterChains {
+    lambda_depth: usize,
+}
 
-impl VisitorMut for BalanceLogicalBinaryExprs {
+impl VisitorMut for BalanceFilterChains {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if matches!(expr, SQLExpr::Lambda(_)) {
+            self.lambda_depth += 1;
+        }
         balance_logical_binary_expr(expr);
+        // Only lambda bodies are printed to SQL before planning. Extra Nested
+        // nodes deepen the recursive planner walk for ordinary filters.
+        balance_boolean_comparison_chain(expr, self.lambda_depth > 0);
         ControlFlow::Continue(())
     }
+
+    fn post_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if matches!(expr, SQLExpr::Lambda(_)) {
+            self.lambda_depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn is_comparison(mut expr: &SQLExpr) -> bool {
+    while let SQLExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    matches!(
+        expr,
+        SQLExpr::BinaryOp {
+            op: BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq,
+            ..
+        }
+    )
+}
+
+fn boolean_comparison_link(mut expr: &SQLExpr) -> Option<&SQLExpr> {
+    while let SQLExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        SQLExpr::BinaryOp {
+            left,
+            op: BinaryOperator::GtEq,
+            right,
+        } if is_comparison(left) && is_comparison(right) => Some(left),
+        _ => None,
+    }
+}
+
+fn group_for_sql(expr: SQLExpr, needs_parentheses: bool) -> SQLExpr {
+    if needs_parentheses && !matches!(expr, SQLExpr::Nested(_)) {
+        SQLExpr::Nested(Box::new(expr))
+    } else {
+        expr
+    }
+}
+
+/// For Boolean operands, `(a >= b) >= c` is `a >= (b AND c)` with strict
+/// NULL propagation. Implement strict AND as `b > NOT c` so NULL on either
+/// side produces NULL, even when the other side is false.
+fn balance_boolean_comparison_chain(expr: &mut SQLExpr, needs_parentheses: bool) {
+    if boolean_comparison_link(expr)
+        .and_then(boolean_comparison_link)
+        .is_none()
+    {
+        return;
+    }
+
+    let mut leftmost = std::mem::replace(expr, SQLExpr::value(Value::Null));
+    let mut operands = VecDeque::new();
+    loop {
+        match leftmost {
+            SQLExpr::Nested(inner) => leftmost = *inner,
+            SQLExpr::BinaryOp {
+                left,
+                op: BinaryOperator::GtEq,
+                right,
+            } if is_comparison(&left) && is_comparison(&right) => {
+                operands.push_front(*right);
+                leftmost = *left;
+            }
+            _ => break,
+        }
+    }
+
+    // sqlparser's Display emits parentheses only for explicit Nested nodes.
+    let operand = |expr| Box::new(group_for_sql(expr, needs_parentheses));
+    let rhs = balance_operands(operands, |left, right| SQLExpr::BinaryOp {
+        left: operand(left),
+        op: BinaryOperator::Gt,
+        right: operand(SQLExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: operand(right),
+        }),
+    });
+    *expr = match rhs {
+        Some(rhs) => group_for_sql(
+            SQLExpr::BinaryOp {
+                left: operand(leftmost),
+                op: BinaryOperator::GtEq,
+                right: operand(rhs),
+            },
+            needs_parentheses,
+        ),
+        None => leftmost,
+    };
 }
 
 /// Rebuild `expr`, when it is a chain of `AND` or `OR`, as a balanced tree.
@@ -132,16 +242,25 @@ fn balance_logical_binary_expr(expr: &mut SQLExpr) {
         }
     }
 
-    let mut exprs = VecDeque::from(leaves);
+    let balanced = balance_operands(VecDeque::from(leaves), |left, right| SQLExpr::BinaryOp {
+        left: Box::new(left),
+        op: op.clone(),
+        right: Box::new(right),
+    });
+    if let Some(balanced) = balanced {
+        *expr = balanced;
+    }
+}
+
+fn balance_operands(
+    mut exprs: VecDeque<SQLExpr>,
+    combine: impl Fn(SQLExpr, SQLExpr) -> SQLExpr,
+) -> Option<SQLExpr> {
     while exprs.len() > 1 {
         let mut next = VecDeque::with_capacity(exprs.len().div_ceil(2));
         while let Some(left) = exprs.pop_front() {
             if let Some(right) = exprs.pop_front() {
-                next.push_back(SQLExpr::BinaryOp {
-                    left: Box::new(left),
-                    op: op.clone(),
-                    right: Box::new(right),
-                });
+                next.push_back(combine(left, right));
             } else {
                 next.push_back(left);
             }
@@ -149,17 +268,14 @@ fn balance_logical_binary_expr(expr: &mut SQLExpr) {
         exprs = next;
     }
 
-    debug_assert_eq!(exprs.len(), 1, "balancing keeps one expression");
-    if let Some(balanced) = exprs.pop_front() {
-        *expr = balanced;
-    }
+    exprs.pop_front()
 }
 
-struct LambdaRewriter<F> {
-    type_of: F,
+struct LambdaRewriter<'a> {
+    type_of: &'a dyn Fn(&SQLExpr) -> Result<DataType>,
 }
 
-impl<F: Fn(&SQLExpr) -> Result<DataType>> VisitorMut for LambdaRewriter<F> {
+impl VisitorMut for LambdaRewriter<'_> {
     type Break = Error;
 
     // Pre-order: a call is rewritten before the visitor reaches its lambda, so
@@ -176,8 +292,8 @@ impl<F: Fn(&SQLExpr) -> Result<DataType>> VisitorMut for LambdaRewriter<F> {
     }
 }
 
-impl<F: Fn(&SQLExpr) -> Result<DataType>> LambdaRewriter<F> {
-    /// The `any_element` call for `expr`, when it is a supported lambda call.
+impl LambdaRewriter<'_> {
+    /// The scalar call for `expr`, when it is a supported lambda call.
     fn rewrite(&self, expr: &SQLExpr) -> Result<Option<SQLExpr>> {
         let SQLExpr::Function(function) = expr else {
             return Ok(None);
@@ -200,19 +316,40 @@ impl<F: Fn(&SQLExpr) -> Result<DataType>> LambdaRewriter<F> {
             return Ok(None);
         };
         let param = lambda_parameter(&name, lambda)?;
-        let list_type = (self.type_of)(list)?;
-        if element_schema(&list_type).is_err() {
+        let scalar_function = match name.as_str() {
+            "array_filter" => FILTER_ELEMENTS,
+            "array_all_match" => ALL_ELEMENTS,
+            _ => ANY_ELEMENT,
+        };
+        let mut list = list.clone();
+        // An input can itself be a filtered list. Rewrite that input before
+        // asking DataFusion for its type, without accepting nested body lambdas.
+        if let ControlFlow::Break(err) = VisitMut::visit(
+            &mut list,
+            &mut LambdaRewriter {
+                type_of: self.type_of,
+            },
+        ) {
+            return Err(err);
+        }
+        let list_type = (self.type_of)(&list)?;
+        let checked_type = if scalar_function == FILTER_ELEMENTS {
+            filtered_list_type(&list_type)
+        } else {
+            list_type.clone()
+        };
+        if element_schema(&checked_type, scalar_function).is_err() {
             return Err(Error::invalid_input(format!(
                 "{name}: `{list}` is {list_type}, but Lance filters only accept {SUPPORTED_FORM}"
             )));
         }
         let predicate = element_predicate(&name, param, &lambda.body)?;
         let mut call = function.clone();
-        call.name = ObjectName::from(vec![Ident::new(ANY_ELEMENT)]);
+        call.name = ObjectName::from(vec![Ident::new(scalar_function)]);
         call.args = FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
             args: vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(list.clone())),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(list)),
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(SQLExpr::value(
                     Value::SingleQuotedString(predicate),
                 ))),
@@ -479,6 +616,10 @@ mod tests {
         "array_any_match(detections, d -> d.label = 'car' AND width > 1)",
         "`width` is outside the element"
     )]
+    #[case::filter_outside_column(
+        "array_filter(detections, d -> d.area > width)",
+        "`width` is outside the element"
+    )]
     #[case::column_without_parameter(
         "array_any_match(detections, d -> label = 'car')",
         "`label` is outside the element"
@@ -498,7 +639,7 @@ mod tests {
     )]
     #[case::not_a_list_of_structs("array_any_match(width, x -> x.y > 1)", "`width` is Int32")]
     #[case::other_function(
-        "cardinality(array_filter(detections, d -> d.confidence > 0.5)) > 0",
+        "cardinality(array_transform(detections, d -> d.confidence > 0.5)) > 0",
         "only accept lambdas as array_any_match"
     )]
     #[case::bare_lambda("x -> x > 1", "only accept lambdas as array_any_match")]

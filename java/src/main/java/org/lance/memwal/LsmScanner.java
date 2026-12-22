@@ -16,6 +16,7 @@ package org.lance.memwal;
 import org.lance.Dataset;
 import org.lance.JniLoader;
 import org.lance.LockManager;
+import org.lance.ipc.FullTextQuery;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -34,8 +35,9 @@ import java.util.Optional;
  * across the base table, SSTables, and (when created from a {@link ShardWriter}) the active
  * MemTable.
  *
- * <p>The builder methods ({@link #project}, {@link #filter}, {@link #limit}, {@link
- * #withRowAddress}, {@link #withMemtableGen}) mutate this scanner and return it for chaining.
+ * <p>The builder methods ({@link #project}, {@link #filter}, {@link #fullTextSearch}, {@link
+ * #limit}, {@link #withRowAddress}, {@link #withMemtableGen}) mutate this scanner and return it for
+ * chaining.
  */
 public class LsmScanner implements Closeable {
   static {
@@ -70,6 +72,37 @@ public class LsmScanner implements Closeable {
 
   static native LsmScanner createFromSnapshots(Dataset dataset, List<ShardSnapshot> shardSnapshots);
 
+  /**
+   * Create a scanner over the dataset's current version and every shard's latest flushed manifest.
+   *
+   * <p>The dataset must define an unenforced primary key. Rows still in a writer's active MemTable
+   * or WAL are excluded; use {@link ShardWriter#lsmScanner} for read-your-writes consistency. This
+   * is neither a checkout of a newer base version nor an atomic snapshot across shards. Recreate
+   * the scanner to observe later flushes, and reopen the dataset to observe later base commits.
+   *
+   * <pre>{@code
+   * try (LsmScanner scanner = LsmScanner.latest(dataset);
+   *     ArrowReader reader = scanner.scanBatches()) {
+   *   while (reader.loadNextBatch()) {
+   *     // consume reader.getVectorSchemaRoot()
+   *   }
+   * }
+   * }</pre>
+   *
+   * @param dataset the base dataset to scan
+   * @return an LSM scanner over the base table and discovered flushed SSTables
+   */
+  public static LsmScanner latest(Dataset dataset) {
+    Preconditions.checkNotNull(dataset, "dataset must not be null");
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      LsmScanner scanner = nativeLatest(dataset);
+      scanner.allocator = dataset.allocator();
+      return scanner;
+    }
+  }
+
+  private static native LsmScanner nativeLatest(Dataset dataset);
+
   /** Select specific columns to return. */
   public LsmScanner project(List<String> columns) {
     Preconditions.checkNotNull(columns, "columns must not be null");
@@ -101,6 +134,39 @@ public class LsmScanner implements Closeable {
   }
 
   private native void nativeFilter(String expr);
+
+  /**
+   * Find rows matching a full-text search query across the base table, SSTables, and any attached
+   * in-memory MemTables.
+   *
+   * <p>The query must name its column(s). Calling this method again replaces the earlier query.
+   * Each source computes local BM25 scores and results merge by descending {@code _score}, with
+   * newer primary-key values and deletes suppressing stale hits. Combined-fields queries are not
+   * supported when an in-memory source must execute them.
+   *
+   * <pre>{@code
+   * try (LsmScanner scanner = LsmScanner.latest(dataset);
+   *     ArrowReader hits =
+   *         scanner.fullTextSearch(FullTextQuery.match("ocean", "name")).scanBatches()) {
+   *   while (hits.loadNextBatch()) {
+   *     // consume hits.getVectorSchemaRoot()
+   *   }
+   * }
+   * }</pre>
+   *
+   * @param query the typed full-text query to execute
+   * @return this scanner
+   */
+  public LsmScanner fullTextSearch(FullTextQuery query) {
+    Preconditions.checkNotNull(query, "query must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeLsmScannerHandle != 0, "LsmScanner is closed");
+      nativeFullTextSearch(query);
+      return this;
+    }
+  }
+
+  private native void nativeFullTextSearch(FullTextQuery query);
 
   /** Limit the number of rows returned, optionally skipping {@code offset} rows first. */
   public LsmScanner limit(Optional<Long> limit, Optional<Long> offset) {

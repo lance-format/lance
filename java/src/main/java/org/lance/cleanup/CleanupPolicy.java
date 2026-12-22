@@ -149,7 +149,15 @@ public class CleanupPolicy {
       return this;
     }
 
-    /** If true, delete unverified data files even if they are recent. */
+    /**
+     * If true, delete files that no manifest references, such as the data, transaction and deletion
+     * files of a failed commit, even if they are recent. Only safe when no other operation is in
+     * progress on the dataset.
+     *
+     * <p>Exception: on a table with a MemWAL, objects under {@code _blobs/} that may belong to data
+     * not yet compacted into the table are kept regardless of this flag. Compact the MemWAL and run
+     * cleanup again to reclaim them.
+     */
     public Builder withDeleteUnverified(boolean deleteUnverified) {
       this.deleteUnverified = Optional.of(deleteUnverified);
       return this;

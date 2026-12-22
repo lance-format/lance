@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use lance::dataset::statistics::DatasetStatisticsExt;
+use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
 use lance::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
     WhenNotMatchedBySource, WriteMode,
 };
 use lance::index::DatasetIndexExt;
-use lance_core::storage::path::Path;
 use lance_core::{Error, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::is_system_index;
-use lance_index::scalar::FullTextSearchQuery;
-use lance_io::object_store::Error as ObjectStoreError;
-use lance_linalg::distance::MetricType;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -50,15 +47,46 @@ use lance_namespace::models::{
     UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
     UpdateTableTagResponse,
 };
-use lance_table::io::commit::ManifestNamingScheme;
 
+use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
-use super::query::{apply_probe_bounds, build_engine_fts_query};
+use super::query::query_request_for_analysis;
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
 use super::{
-    DirectoryNamespace, build_column_alterations, build_sql_expressions, manifest_feature_flags,
+    DirectoryNamespace, TableDiscoveryMode, build_column_alterations, build_sql_expressions,
+    manifest_feature_flags,
 };
 use crate::merge_insert_on_columns;
+
+mod data_file_sizes;
+
+fn check_branch_cursor(token: &str) -> Result<()> {
+    // OpenDAL lists a native flat branch key with its escaping intact.
+    // Accept that spelling as a cursor without allowing it in mutations.
+    if token.contains('%')
+        && let Ok(name) = Path::from_url_path(token)
+        && PathPart::from(name.as_ref()).as_ref() == token
+    {
+        return check_valid_branch(name.as_ref());
+    }
+    check_valid_branch(token)
+}
+
+// Match directory table and version pagination. A token need not still
+// exist, and an escaped tag selector must keep its original spelling.
+fn reference_page(
+    token: Option<&str>,
+    limit: Option<i32>,
+    validate: impl FnOnce(&str) -> Result<()>,
+) -> Result<(Option<&str>, Option<usize>)> {
+    let after = token.filter(|t| !t.is_empty());
+    if let Some(value) = after {
+        validate(value).map_err(|e| NamespaceError::InvalidInput {
+            message: format!("Invalid reference page_token '{value}': {e}"),
+        })?;
+    }
+    Ok((after, limit.and_then(|n| usize::try_from(n).ok())))
+}
 
 #[async_trait]
 impl LanceNamespace for DirectoryNamespace {
@@ -166,15 +194,14 @@ impl LanceNamespace for DirectoryNamespace {
             })
         })?;
 
+        let mode = self.table_discovery_mode;
+
         // Self-heal the manifest wherever it can be authoritative: a child
         // namespace, a manifest-only namespace, or migration mode (which merges
         // manifest entries -- including registered aliases -- into the root
-        // listing). The bypass applies only to migration-disabled directory-backed
-        // root lists.
-        if !namespace_id.is_empty()
-            || !self.dir_listing_enabled
-            || self.dir_listing_to_manifest_migration_enabled
-        {
+        // listing). The bypass applies only to directory-backed root lists
+        // without migration.
+        if !namespace_id.is_empty() || mode.uses_manifest_for_root() {
             self.ensure_read_manifest().await?;
         }
 
@@ -186,39 +213,29 @@ impl LanceNamespace for DirectoryNamespace {
             return Err(self.child_namespace_requires_manifest_error());
         }
 
-        // When only manifest is enabled (no directory listing), delegate directly to manifest
-        if let Some(manifest_ns) = self.manifest_ns_for_read()
-            && !self.dir_listing_enabled
-        {
-            return manifest_ns.list_tables(request).await;
+        if mode == TableDiscoveryMode::ManifestOnly {
+            return match self.manifest_ns_for_read() {
+                Some(manifest_ns) => manifest_ns.list_tables(request).await,
+                None => Ok(ListTablesResponse::new(vec![])),
+            };
         }
-        if !self.dir_listing_enabled {
+        if !mode.has_directory_listing() {
             return Ok(ListTablesResponse::new(vec![]));
         }
 
         // When both manifest and directory listing are enabled with migration mode,
         // we need to merge and deduplicate
-        let mut tables = if self.manifest_ns_for_read().is_some()
-            && self.dir_listing_enabled
-            && self.dir_listing_to_manifest_migration_enabled
+        let mut tables = if mode.merges_manifest_listing()
+            && let Some(manifest_ns) = self.manifest_ns_for_read()
         {
             // Get all manifest table locations (for deduplication)
-            let manifest_locations = if let Some(manifest_ns) = self.manifest_ns_for_read() {
-                manifest_ns.list_manifest_table_locations().await?
-            } else {
-                std::collections::HashSet::new()
-            };
+            let manifest_locations = manifest_ns.list_manifest_table_locations().await?;
 
             // Get all manifest tables (without pagination for merging)
             let mut manifest_request = request.clone();
             manifest_request.limit = None;
             manifest_request.page_token = None;
-            let manifest_tables = if let Some(manifest_ns) = self.manifest_ns_for_read() {
-                let manifest_response = manifest_ns.list_tables(manifest_request).await?;
-                manifest_response.tables
-            } else {
-                vec![]
-            };
+            let manifest_tables = manifest_ns.list_tables(manifest_request).await?.tables;
 
             // Start with all manifest table names
             // Add directory tables that aren't already in the manifest (by location)
@@ -255,35 +272,33 @@ impl LanceNamespace for DirectoryNamespace {
 
     async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
         self.record_op("describe_table");
-        self.describe_table_impl(request).await
+        self.describe_table_impl(request, &self.root).await
     }
 
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
         self.record_op("table_exists");
         let is_root_level = request.id.as_ref().is_some_and(|id| id.len() == 1);
         let is_child_table = request.id.as_ref().is_some_and(|id| id.len() > 1);
-        let skip_manifest_for_root = self.dir_listing_enabled
-            && is_root_level
-            && !self.dir_listing_to_manifest_migration_enabled;
+        let probe_manifest_for_root = self.table_discovery_mode.uses_manifest_for_root();
+        let skip_manifest_for_root = is_root_level
+            && self.table_discovery_mode.has_directory_listing()
+            && !probe_manifest_for_root;
         // Child table, manifest-only, or migration mode (see describe_table_impl).
-        // Only a migration-disabled directory-backed root read bypasses the probe.
-        if is_child_table
-            || !self.dir_listing_enabled
-            || self.dir_listing_to_manifest_migration_enabled
-        {
+        // Only a directory-backed root read without migration bypasses the probe.
+        if is_child_table || probe_manifest_for_root {
             self.ensure_read_manifest().await?;
         }
         if let Some(manifest_ns) = self.manifest_ns_for_read()
             && !skip_manifest_for_root
         {
             match manifest_ns.table_exists(request.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.check_table_exists_version(&request).await,
                 Err(e) if manifest_feature_flags::is_incompatible_manifest_error(&e) => {
                     // An incompatible manifest must surface "please upgrade"
                     // rather than degrading to a directory-listing view.
                     return Err(e);
                 }
-                Err(e) if self.dir_listing_enabled && is_root_level => {
+                Err(e) if self.table_discovery_mode.has_directory_listing() && is_root_level => {
                     // Only a genuinely-absent table (e.g. an unmigrated on-disk
                     // table) may fall through to the directory check; any other
                     // manifest error must propagate rather than be read as missing.
@@ -300,7 +315,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_id = Self::format_table_id_from_request(&request.id);
-        if !self.dir_listing_enabled {
+        if !self.table_discovery_mode.has_directory_listing() {
             return Err(NamespaceError::TableNotFound { message: table_id }.into());
         }
 
@@ -321,7 +336,7 @@ impl LanceNamespace for DirectoryNamespace {
             .into());
         }
 
-        Ok(())
+        self.check_table_exists_version(&request).await
     }
 
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
@@ -334,11 +349,50 @@ impl LanceNamespace for DirectoryNamespace {
         let table_uri = self.table_full_uri(&table_name);
         let table_path = self.table_path(&table_name);
 
-        self.storage.remove_dir_all(table_path).await.map_err(|e| {
+        let drop_error = |e: lance_core::Error| {
             lance_core::Error::from(NamespaceError::Internal {
                 message: format!("Failed to drop table {}: {:?}", table_name, e),
             })
-        })?;
+        };
+        let legacy = self.legacy_marker_dir(&table_name);
+        let missing = match self.object_store.remove_dir_all(table_path).await {
+            Ok(()) => None,
+            // A table declared by an earlier release may have only the markers
+            // under the legacy name below, and no directory here.
+            Err(e)
+                if legacy.is_some()
+                    && super::manifest::ManifestNamespace::is_not_found_load_error(&e) =>
+            {
+                Some(e)
+            }
+            Err(e) => return Err(drop_error(e)),
+        };
+        // Remove the markers an earlier release wrote under the legacy name, but
+        // nothing else there: other files under that name belong to another table.
+        let mut removed_marker = false;
+        if let Some(legacy) = legacy {
+            for marker in [".lance-reserved", ".lance-deregistered"] {
+                let marker = legacy.clone().join(marker);
+                if !self
+                    .object_store
+                    .exists(&marker)
+                    .await
+                    .map_err(drop_error)?
+                {
+                    continue;
+                }
+                self.object_store
+                    .delete(&marker)
+                    .await
+                    .map_err(drop_error)?;
+                removed_marker = true;
+            }
+        }
+        if let Some(e) = missing
+            && !removed_marker
+        {
+            return Err(drop_error(e));
+        }
 
         Ok(DropTableResponse {
             id: request.id,
@@ -373,10 +427,10 @@ impl LanceNamespace for DirectoryNamespace {
             .new_namespace_id
             .as_ref()
             .is_none_or(|namespace| !namespace.is_empty());
-        let manifest_is_authoritative =
-            !self.dir_listing_enabled || (source_is_child && destination_is_child);
+        let manifest_is_authoritative = !self.table_discovery_mode.has_directory_listing()
+            || (source_is_child && destination_is_child);
 
-        if !self.manifest_enabled || !manifest_is_authoritative {
+        if !self.table_discovery_mode.has_manifest() || !manifest_is_authoritative {
             return Err(NamespaceError::Unsupported {
                 message: "rename_table requires manifest-authoritative source and destination resolution; directory-only and directory-listing root tables are not supported".to_string(),
             }
@@ -399,46 +453,129 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.create_table(request, request_data).await;
+            let identity = request.identity.clone();
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                match CreateTableMode::parse(request.mode.as_deref())? {
+                    CreateTableMode::Create => {
+                        return Err(NamespaceError::TableAlreadyExists {
+                            message: table_name,
+                        }
+                        .into());
+                    }
+                    CreateTableMode::ExistOk => {
+                        let table_uri = self.table_full_uri(&table_name);
+                        let storage_options = self
+                            .get_storage_options_for_table(&table_uri, true, identity.as_deref())
+                            .await?;
+                        return Ok(CreateTableResponse {
+                            location: Some(table_uri),
+                            storage_options,
+                            ..Default::default()
+                        });
+                    }
+                    // The write below replaces the data and adds the table to
+                    // the manifest.
+                    CreateTableMode::Overwrite => {}
+                }
+            }
+            let mut response = manifest_ns.create_table(request, request_data).await?;
+            // The manifest namespace returns its own storage options, which can hold
+            // the namespace's static credentials. Hand out what describe_table would.
+            response.storage_options = match response.location.as_deref() {
+                Some(location) => {
+                    self.get_storage_options_for_table(location, true, identity.as_deref())
+                        .await?
+                }
+                None => None,
+            };
+            return Ok(response);
         }
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
 
+        let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
+        let open_uri = self.table_open_uri(&table_name);
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
 
-        if status.exists && self.table_has_actual_manifests(&table_name).await? {
+        // A deregistered table keeps its data at this location but stays hidden,
+        // so no create mode may claim it: `exist_ok` would report a table that
+        // cannot be loaded, and `overwrite` would replace the retained data.
+        if status.is_deregistered {
             return Err(NamespaceError::TableAlreadyExists {
-                message: table_name,
+                message: format!("{} (location holds a deregistered table)", table_name),
             }
             .into());
         }
 
+        let table_exists = status.exists && self.table_has_actual_manifests(&table_name).await?;
+        if table_exists {
+            match create_mode {
+                CreateTableMode::Create => {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
+                }
+                CreateTableMode::ExistOk => {
+                    let storage_options = self
+                        .get_storage_options_for_table(
+                            &table_uri,
+                            true,
+                            request.identity.as_deref(),
+                        )
+                        .await?;
+                    return Ok(CreateTableResponse {
+                        location: Some(table_uri),
+                        storage_options,
+                        ..Default::default()
+                    });
+                }
+                CreateTableMode::Overwrite => {}
+            }
+        }
+        let write_mode = if table_exists {
+            create_mode.write_mode()
+        } else {
+            WriteMode::Create
+        };
+
         let write_result = self
             .write_reader_to_table(
-                &table_uri,
+                &open_uri,
                 None,
                 reader,
-                WriteMode::Create,
+                write_mode,
                 request.storage_options.clone(),
             )
             .await;
-        if let Err(err) = write_result {
-            if self.table_uri_has_actual_manifests(&table_uri).await? {
-                return Err(NamespaceError::TableAlreadyExists {
-                    message: table_name,
+        let dataset = match write_result {
+            Ok(dataset) => dataset,
+            Err(err) => {
+                if matches!(write_mode, WriteMode::Create)
+                    && self.table_uri_has_actual_manifests(&open_uri).await?
+                {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
                 }
-                .into());
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
+        let storage_options = self
+            .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
+            .await?;
         Ok(CreateTableResponse {
-            version: Some(1),
+            version: Some(dataset.version().version as i64),
             location: Some(table_uri),
-            storage_options: self.storage_options.clone(),
+            storage_options,
             properties: request.properties,
             ..Default::default()
         })
@@ -447,6 +584,15 @@ impl LanceNamespace for DirectoryNamespace {
     async fn declare_table(&self, request: DeclareTableRequest) -> Result<DeclareTableResponse> {
         self.record_op("declare_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                return Err(NamespaceError::TableAlreadyExists {
+                    message: table_name,
+                }
+                .into());
+            }
             let mut response = manifest_ns.declare_table(request.clone()).await?;
             if let Some(ref location) = response.location {
                 // For backwards compatibility, only skip vending credentials when explicitly set to false
@@ -486,8 +632,11 @@ impl LanceNamespace for DirectoryNamespace {
         // The atomic put only prevents races between concurrent declare_table calls,
         // not between declare_table and existing data.
         let status = self.check_table_status(&table_name).await?;
-        if status.exists && !status.has_reserved_file {
-            // Table has data but no reserved file - it was created with data
+        // A table with data but no reserved file was created with data. A
+        // reserved file is also checked here because one written by an earlier
+        // release sits in the legacy marker directory, which the atomic put
+        // below does not see.
+        if status.exists {
             return Err(NamespaceError::TableAlreadyExists {
                 message: table_name.to_string(),
             }
@@ -500,7 +649,7 @@ impl LanceNamespace for DirectoryNamespace {
         let reserved_file_path = self.table_reserved_file_path(&table_name);
 
         put_marker_file_atomic(
-            &self.storage,
+            &self.object_store,
             &reserved_file_path,
             &format!("table {}", table_name),
         )
@@ -592,7 +741,7 @@ impl LanceNamespace for DirectoryNamespace {
         // we'll get an AlreadyExists error which we convert to a proper message.
         let deregistered_path = self.table_deregistered_file_path(&table_name);
         put_marker_file_atomic(
-            &self.storage,
+            &self.object_store,
             &deregistered_path,
             &format!("deregistration marker for table {}", table_name),
         )
@@ -620,13 +769,13 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAddColumnsRequest,
     ) -> Result<AlterTableAddColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_add_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_add_columns(request).await;
         }
 
-        // Non-manifest mode: open Dataset directly via table URI and perform the operation
+        // The table is found by directory listing: open it directly via its URI
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -663,12 +812,7 @@ impl LanceNamespace for DirectoryNamespace {
                 None,
             )
             .await
-            .map_err(|e| {
-                Error::io_source(box_error(std::io::Error::other(format!(
-                    "Failed to add columns: {}",
-                    e
-                ))))
-            })?;
+            .map_err(|e| Self::map_mutation_error(e, "add_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableAddColumnsResponse::new(version))
@@ -679,12 +823,12 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAlterColumnsRequest,
     ) -> Result<AlterTableAlterColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_alter_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_alter_columns(request).await;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -714,12 +858,10 @@ impl LanceNamespace for DirectoryNamespace {
 
         let alterations = build_column_alterations(&request.alterations)?;
 
-        dataset.alter_columns(&alterations).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to alter columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .alter_columns(&alterations)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "alter_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableAlterColumnsResponse::new(version))
@@ -730,12 +872,12 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableDropColumnsRequest,
     ) -> Result<AlterTableDropColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_drop_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_drop_columns(request).await;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -764,12 +906,10 @@ impl LanceNamespace for DirectoryNamespace {
             })?;
 
         let columns: Vec<&str> = request.columns.iter().map(|s| s.as_str()).collect();
-        dataset.drop_columns(&columns).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to drop columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .drop_columns(&columns)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "drop_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableDropColumnsResponse::new(version))
@@ -786,16 +926,14 @@ impl LanceNamespace for DirectoryNamespace {
             Some(b) => self.resolve_branch_location(&table_uri, b).await?,
             None => table_uri,
         };
-        let want_descending = request.descending == Some(true);
-        let table_versions = self
-            .list_table_versions_from_storage(&table_uri, want_descending, request.limit)
-            .await?;
-
-        Ok(ListTableVersionsResponse {
-            versions: table_versions,
-            page_token: None,
-            ..Default::default()
-        })
+        let page_token = request.page_token.as_deref();
+        if request.descending == Some(true) {
+            self.list_descending_version_page(&table_uri, request.limit, page_token)
+                .await
+        } else {
+            self.list_ascending_version_page(&table_uri, request.limit, page_token)
+                .await
+        }
     }
 
     async fn create_table_version(
@@ -808,7 +946,7 @@ impl LanceNamespace for DirectoryNamespace {
         let (table_uri, table_path, branch_parent_version) = match branch {
             Some(b) => self.resolve_branch_for_commit(&table_uri, b).await?,
             None => {
-                let table_path = self.storage_path_from_uri(&table_uri)?;
+                let table_path = self.object_store_path_from_uri(&table_uri)?;
                 (table_uri, table_path, None)
             }
         };
@@ -816,14 +954,8 @@ impl LanceNamespace for DirectoryNamespace {
         let staging_manifest_path = &request.manifest_path;
         let version = request.version as u64;
 
-        // Determine naming scheme from request, default to V2
-        let naming_scheme = match request.naming_scheme.as_deref() {
-            Some("V1") => ManifestNamingScheme::V1,
-            _ => ManifestNamingScheme::V2,
-        };
-
-        // Compute final path using the naming scheme
-        let final_path = naming_scheme.manifest_path(&table_path, version);
+        let final_path =
+            Self::version_manifest_path(&table_path, version, request.naming_scheme.as_deref())?;
 
         let staging_path = Path::parse(staging_manifest_path).map_err(|e| {
             lance_core::Error::from(NamespaceError::InvalidInput {
@@ -835,7 +967,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Idempotent retry: version path already published with the same content.
-        match self.storage.stat(&final_path).await {
+        match self.object_store.stat(&final_path).await {
             Ok(existing_meta) => {
                 return self
                     .resolve_existing_table_version(ExistingTableVersionResolve {
@@ -861,12 +993,12 @@ impl LanceNamespace for DirectoryNamespace {
 
         // Strict CAS: only allow appending latest+1 (or the empty-chain bootstrap
         // version: v1 on main, BranchContents.parent_version on a registered branch).
-        let is_branch = branch.is_some();
         self.enforce_create_table_version_cas(
             &table_path,
             version,
             &table_uri,
-            is_branch,
+            request.naming_scheme.as_deref(),
+            branch.is_some(),
             branch_parent_version,
         )
         .await?;
@@ -881,7 +1013,7 @@ impl LanceNamespace for DirectoryNamespace {
             Err(ObjectStoreError::AlreadyExists { .. })
             | Err(ObjectStoreError::Precondition { .. }) => {
                 // Lost a Create race: succeed only if the winner published identical bytes.
-                let existing_meta = self.storage.stat(&final_path).await.map_err(|e| {
+                let existing_meta = self.object_store.stat(&final_path).await.map_err(|e| {
                     lance_core::Error::from(NamespaceError::Internal {
                         message: format!(
                             "Version {} conflict for table at '{}' but failed to stat winner: {}",
@@ -918,7 +1050,7 @@ impl LanceNamespace for DirectoryNamespace {
             }
         }
 
-        let final_meta = self.storage.stat(&final_path).await.map_err(|e| {
+        let final_meta = self.object_store.stat(&final_path).await.map_err(|e| {
             lance_core::Error::from(NamespaceError::Internal {
                 message: format!(
                     "Failed to stat created version {} for table at '{}': {}",
@@ -928,7 +1060,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Delete the staging manifest after successful copy
-        if let Err(e) = self.storage.delete(&staging_path).await {
+        if let Err(e) = self.object_store.delete(&staging_path).await {
             log::warn!(
                 "Failed to delete staging manifest at '{}': {:?}",
                 staging_path,
@@ -954,32 +1086,23 @@ impl LanceNamespace for DirectoryNamespace {
             Some(b) => self.resolve_branch_location(&table_uri, b).await?,
             None => table_uri,
         };
-        let versions = self
-            .list_table_versions_from_storage(&table_uri, true, None)
-            .await?;
-        let table_version = if let Some(requested_version) = request.version {
-            versions
+        let table_version = match request.version {
+            Some(version) => self.find_stored_version(&table_uri, version).await?,
+            None => self
+                .list_table_versions_from_storage(&table_uri, true, None)
+                .await?
                 .into_iter()
-                .find(|version| version.version == requested_version)
-                .ok_or_else(|| {
-                    lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                        message: format!(
-                            "version {} for table {}",
-                            requested_version,
-                            Self::format_table_id_from_request(&request.id)
-                        ),
-                    })
-                })?
-        } else {
-            versions.into_iter().next().ok_or_else(|| {
-                lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                    message: format!(
-                        "latest version for table {}",
-                        Self::format_table_id_from_request(&request.id)
-                    ),
-                })
-            })?
-        };
+                .next(),
+        }
+        .ok_or_else(|| {
+            let version = request
+                .version
+                .map_or_else(|| "latest version".into(), |v| format!("version {v}"));
+            let id = Self::format_table_id_from_request(&request.id);
+            lance_core::Error::from(NamespaceError::TableVersionNotFound {
+                message: format!("{version} for table {id}"),
+            })
+        })?;
 
         Ok(DescribeTableVersionResponse {
             version: Box::new(table_version),
@@ -1597,14 +1720,55 @@ impl LanceNamespace for DirectoryNamespace {
     }
 
     async fn list_all_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
-        // In dir-only mode there are no child namespaces, so all tables live in the
-        // root directory. This is equivalent to listing the root namespace.
-        let mut tables = self.list_directory_tables().await?;
-        tables = self
-            .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
-            .await?;
-        Self::apply_pagination(&mut tables, request.page_token, request.limit);
-        Ok(ListTablesResponse::new(tables))
+        let mode = self.table_discovery_mode;
+        let include_declared = request.include_declared.unwrap_or(true);
+
+        if mode.has_manifest() {
+            self.ensure_read_manifest().await?;
+        }
+
+        // Tables in child namespaces only exist in the manifest. Root tables come from
+        // the same sources `list_tables` uses for the root namespace.
+        let mut tables = Vec::new();
+        let mut manifest_root_locations = std::collections::HashSet::new();
+        if let Some(manifest_ns) = self.manifest_ns_for_read() {
+            for (id, location) in manifest_ns
+                .list_all_manifest_tables(include_declared)
+                .await?
+            {
+                if id.len() == 1 {
+                    if !mode.uses_manifest_for_root() {
+                        continue;
+                    }
+                    manifest_root_locations.insert(location);
+                }
+                tables.push(super::manifest::ManifestNamespace::str_object_id(&id));
+            }
+        }
+
+        if mode.has_directory_listing() {
+            let dir_tables = self
+                .filter_declared_tables(self.list_directory_tables().await?, include_declared)
+                .await?;
+            for table_name in dir_tables {
+                let full_location = format!("{}/{}.lance", self.root, table_name);
+                let relative_location = format!("{}.lance", table_name);
+                if !manifest_root_locations.contains(&full_location)
+                    && !manifest_root_locations.contains(&relative_location)
+                {
+                    // Encode the name like a manifest ID, so a root table `a$b` does
+                    // not collide with the table `b` in child namespace `a`.
+                    tables.push(super::manifest::ManifestNamespace::str_object_id(&[
+                        table_name,
+                    ]));
+                }
+            }
+        }
+        let next_page_token =
+            Self::apply_pagination(&mut tables, request.page_token, request.limit);
+        let mut response = ListTablesResponse::new(tables);
+        response.page_token = next_page_token;
+        Ok(response)
     }
 
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {
@@ -1720,37 +1884,32 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<GetTableStatsResponse> {
         let table_uri = self.resolve_table_location(&request.id).await?;
         let branch = request.branch.as_deref();
-        let dataset = Arc::new(
-            self.load_branch_dataset(&table_uri, branch, None, "get_table_stats")
-                .await?,
-        );
+        let dataset = self
+            .load_branch_dataset(&table_uri, branch, None, "get_table_stats")
+            .await?;
 
-        // Compute total bytes on disk using field-level statistics
-        let data_stats = dataset.calculate_data_stats().await.map_err(|e| {
-            Error::namespace_source(
-                format!(
-                    "Failed to calculate data statistics for table at '{}': {}",
-                    table_uri, e
-                )
-                .into(),
-            )
+        let total_bytes = data_file_sizes::total(&dataset).await.map_err(|e| {
+            Error::namespace_source(format!("Cannot size data files at '{table_uri}': {e}").into())
         })?;
-        let total_bytes: i64 = data_stats
-            .fields
-            .iter()
-            .map(|f| f.bytes_on_disk as i64)
-            .sum();
 
-        // Collect per-fragment row counts
+        // Collect per-fragment row counts, excluding deleted rows
         let fragment_row_futures: Vec<_> = dataset
             .get_fragments()
             .into_iter()
-            .map(|f| async move { f.physical_rows().await })
+            .map(|f| async move { f.count_rows(None).await })
             .collect();
-        let fragment_row_results = futures::future::join_all(fragment_row_futures).await;
-        let mut fragment_row_counts: Vec<i64> = fragment_row_results
+        let mut fragment_row_counts: Vec<i64> = futures::future::try_join_all(fragment_row_futures)
+            .await
+            .map_err(|e| {
+                Error::namespace_source(
+                    format!(
+                        "Failed to count fragment rows for table at '{}': {}",
+                        table_uri, e
+                    )
+                    .into(),
+                )
+            })?
             .into_iter()
-            .filter_map(|r| r.ok())
             .map(|r| r as i64)
             .collect();
 
@@ -1778,13 +1937,18 @@ impl LanceNamespace for DirectoryNamespace {
             FragmentSummary::new(min, max, mean, pct(0.25), pct(0.50), pct(0.75), pct(0.99))
         };
 
-        // Count non-system indices
+        // Segments of the same logical index share a name.
         let indices = dataset.load_indices().await.map_err(|e| {
             Error::namespace_source(
                 format!("Failed to load indices for table at '{}': {}", table_uri, e).into(),
             )
         })?;
-        let num_indices = indices.iter().filter(|m| !is_system_index(m)).count() as i64;
+        let num_indices = indices
+            .iter()
+            .filter(|metadata| !is_system_index(metadata))
+            .map(|metadata| metadata.name.as_str())
+            .collect::<HashSet<_>>()
+            .len() as i64;
 
         let fragment_stats = FragmentStats::new(num_fragments, num_small_fragments, lengths);
         Ok(GetTableStatsResponse::new(
@@ -1828,28 +1992,7 @@ impl LanceNamespace for DirectoryNamespace {
         let verbose = request.verbose.unwrap_or(false);
 
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.query.filter.as_deref(),
-            request.query.columns.as_deref(),
-            request.query.vector_column.as_deref(),
-            &request.query.vector,
-            request.query.k,
-            request.query.offset,
-            request.query.prefilter,
-            request.query.bypass_vector_index,
-            request.query.nprobes,
-            request.query.minimum_nprobes,
-            request.query.maximum_nprobes,
-            request.query.ef,
-            request.query.refine_factor,
-            request.query.distance_type.as_deref(),
-            request.query.fast_search,
-            request.query.with_row_id,
-            request.query.lower_bound,
-            request.query.upper_bound,
-            "explain_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &request.query)?;
 
         scanner.explain_plan(verbose).await.map_err(|e| {
             Error::namespace_source(
@@ -1877,29 +2020,9 @@ impl LanceNamespace for DirectoryNamespace {
             )
             .await?;
 
+        let query = query_request_for_analysis(request);
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.filter.as_deref(),
-            request.columns.as_deref(),
-            request.vector_column.as_deref(),
-            &request.vector,
-            request.k,
-            request.offset,
-            request.prefilter,
-            request.bypass_vector_index,
-            request.nprobes,
-            request.minimum_nprobes,
-            request.maximum_nprobes,
-            request.ef,
-            request.refine_factor,
-            request.distance_type.as_deref(),
-            request.fast_search,
-            request.with_row_id,
-            request.lower_bound,
-            request.upper_bound,
-            "analyze_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &query)?;
 
         scanner.analyze_plan().await.map_err(|e| {
             Error::namespace_source(
@@ -2206,187 +2329,9 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, request.version, "query_table")
             .await?;
 
-        // Build scanner
         let mut scanner = dataset.scan();
 
-        let query_array =
-            Self::query_vector_array(&request.vector, request.offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search for query_table: {}", e),
-                }
-            })?;
-        let has_vector_query = query_array.is_some();
-
-        // Apply prefilter setting (must be set before nearest)
-        if let Some(prefilter) = request.prefilter {
-            scanner.prefilter(prefilter);
-        }
-
-        // Apply vector search if query vector is provided
-        if let Some(query_array) = query_array {
-            let vector_column = request.vector_column.as_deref().unwrap_or("vector");
-
-            let k = if request.k > 0 {
-                request.k as usize
-            } else {
-                10
-            };
-            scanner
-                .nearest(vector_column, query_array.as_ref(), k)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search: {:?}", e),
-                })?;
-
-            // Apply distance type if specified
-            if let Some(ref distance_type) = request.distance_type {
-                let metric = match distance_type.to_lowercase().as_str() {
-                    "l2" | "euclidean" => MetricType::L2,
-                    "cosine" => MetricType::Cosine,
-                    "dot" | "inner_product" => MetricType::Dot,
-                    "hamming" => MetricType::Hamming,
-                    _ => {
-                        return Err(NamespaceError::InvalidInput {
-                            message: format!("Unknown distance type: {}", distance_type),
-                        }
-                        .into());
-                    }
-                };
-                scanner.distance_metric(metric);
-            }
-
-            apply_probe_bounds(
-                &mut scanner,
-                request.nprobes,
-                request.minimum_nprobes,
-                request.maximum_nprobes,
-            )?;
-
-            // Apply ef (HNSW search effort) if specified
-            if let Some(ef) = request.ef {
-                scanner.ef(ef as usize);
-            }
-
-            // Apply refine_factor if specified
-            if let Some(refine_factor) = request.refine_factor {
-                scanner.refine(refine_factor as u32);
-            }
-
-            // Apply distance bounds if specified
-            if request.lower_bound.is_some() || request.upper_bound.is_some() {
-                scanner.distance_range(request.lower_bound, request.upper_bound);
-            }
-
-            // Apply use_index (inverse of bypass_vector_index)
-            if let Some(bypass) = request.bypass_vector_index {
-                scanner.use_index(!bypass);
-            }
-
-            // Apply fast_search if specified
-            if request.fast_search == Some(true) {
-                scanner.fast_search();
-            }
-        }
-
-        // Apply full text search if specified
-        if let Some(ref fts_query) = request.full_text_query {
-            // Handle string_query (simple string FTS)
-            if let Some(ref string_query) = fts_query.string_query {
-                let mut fts = FullTextSearchQuery::new(string_query.query.clone());
-
-                // Apply column filter if specified
-                if let Some(ref columns) = string_query.columns
-                    && !columns.is_empty()
-                {
-                    fts = fts
-                        .with_columns(columns)
-                        .map_err(|e| NamespaceError::InvalidInput {
-                            message: format!("Invalid FTS columns: {:?}", e),
-                        })?;
-                }
-
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            } else if let Some(ref structured_query) = fts_query.structured_query {
-                // Structured FTS: map the namespace query model into the engine FtsQuery.
-                let engine_query = build_engine_fts_query(&structured_query.query)?;
-                let fts = FullTextSearchQuery::new_query(engine_query);
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply column projection if specified
-        if let Some(ref columns) = request.columns {
-            if let Some(ref column_names) = columns.column_names
-                && !column_names.is_empty()
-            {
-                scanner
-                    .project(column_names)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column projection: {:?}", e),
-                    })?;
-            } else if let Some(ref column_aliases) = columns.column_aliases
-                && !column_aliases.is_empty()
-            {
-                // column_aliases is HashMap<String, String> where key is alias, value is SQL expression
-                let transform_pairs: Vec<(String, String)> = column_aliases
-                    .iter()
-                    .map(|(alias, sql)| (alias.clone(), sql.clone()))
-                    .collect();
-                scanner
-                    .project_with_transform(
-                        &transform_pairs
-                            .iter()
-                            .map(|(a, s)| (a.as_str(), s.as_str()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column alias expression: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply filter if specified
-        if let Some(ref filter) = request.filter
-            && !filter.is_empty()
-        {
-            scanner
-                .filter(filter)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid filter expression: {:?}", e),
-                })?;
-        }
-
-        // Apply with_row_id if requested
-        if request.with_row_id == Some(true) {
-            scanner.with_row_id();
-        }
-
-        // Apply limit if specified (k is the number of results to return)
-        // k == 0 means no limit
-        // Note: For vector search, limit is already applied via nearest()
-        if !has_vector_query && request.k > 0 {
-            let offset = request.offset.map(|o| o as i64);
-            scanner.limit(Some(request.k as i64), offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid limit/offset: {:?}", e),
-                }
-            })?;
-        } else if has_vector_query && request.offset.is_some() {
-            // For vector search, offset is handled separately
-            let offset = request.offset.map(|o| o as i64);
-            scanner
-                .limit(None, offset)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid offset: {:?}", e),
-                })?;
-        }
+        Self::apply_query_params_to_scanner(&mut scanner, &request)?;
 
         // Execute the scan and collect results
         let batch = scanner
@@ -2426,11 +2371,16 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_tags")
             .await?;
 
-        let raw_tags = dataset.tags().list().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
-            })
-        })?;
+        let (after, limit) =
+            reference_page(request.page_token.as_deref(), request.limit, |name| {
+                tag_name_from_selector(name).map(drop)
+            })?;
+        let (raw_tags, page_token) =
+            dataset.tags().fetch_page(after, limit).await.map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
+                })
+            })?;
 
         let tags = raw_tags
             .into_iter()
@@ -2444,7 +2394,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableTagsResponse {
             tags,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
@@ -2507,11 +2457,28 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, None, "create_table_tag")
             .await?;
 
-        dataset
+        if let Err(err) = dataset
             .tags()
             .create(&request.tag, request.version as u64)
             .await
-            .map_err(|e| Self::map_tag_error(e, &request.tag, &table_uri))?;
+        {
+            // Publication can conflict with deletion even when the tag is absent.
+            return Err(match err {
+                Error::RefConflict { .. } if dataset.tags().get(&request.tag).await.is_ok() => {
+                    NamespaceError::TableTagAlreadyExists {
+                        message: format!(
+                            "tag '{}' for table at '{}': {err}",
+                            request.tag, table_uri
+                        ),
+                    }
+                    .into()
+                }
+                Error::RefNotFound { message } if branch.is_some() => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
+                other => Self::map_tag_error(other, &request.tag, &table_uri),
+            });
+        }
 
         Ok(CreateTableTagResponse {
             transaction_id: None,
@@ -2613,35 +2580,52 @@ impl LanceNamespace for DirectoryNamespace {
         };
 
         let table_uri = self.resolve_table_location(&request.id).await?;
-        let mut dataset = self
+        let dataset = self
             .load_dataset(&table_uri, None, "create_table_branch")
             .await?;
-
-        dataset
-            .create_branch(
+        let missing_source = |err: Error| {
+            Error::from(NamespaceError::InvalidInput {
+                message: format!(
+                    "from_branch/from_version for branch '{}' refers to a source that does not exist: {err}",
+                    request.name
+                ),
+            })
+        };
+        // Before reservation a missing ref is the source. During completion
+        // it means another writer removed the destination we just reserved.
+        let reservation = match dataset
+            .reserve_branch(
                 &request.name,
                 (request.from_branch.as_deref(), from_version),
-                None,
             )
             .await
-            .map_err(|e| {
-                // Missing sources can be detected while reserving the branch name or cloning.
-                // Both phases must preserve the create API's InvalidInput response.
-                if matches!(
-                    e,
-                    lance_core::Error::DatasetNotFound { .. }
-                        | lance_core::Error::VersionNotFound { .. }
-                ) {
-                    NamespaceError::InvalidInput {
-                        message: format!(
-                            "from_branch/from_version for branch '{}' refers to a source that does not exist: {}",
-                            request.name, e
-                        ),
-                    }
-                    .into()
-                } else {
-                    Self::map_branch_error(e, &request.name, &table_uri)
+        {
+            Ok(reservation) => reservation,
+            Err(
+                err @ (Error::DatasetNotFound { .. }
+                | Error::VersionNotFound { .. }
+                | Error::RefNotFound { .. }),
+            ) => {
+                return Err(missing_source(err));
+            }
+            Err(Error::RefConflict { message })
+                if dataset.branches().get(&request.name).await.is_err() =>
+            {
+                return Err(NamespaceError::ConcurrentModification { message }.into());
+            }
+            Err(err) => return Err(Self::map_branch_error(err, &request.name, &table_uri)),
+        };
+        dataset
+            .complete_branch(reservation, None)
+            .await
+            .map_err(|err| match err {
+                Error::DatasetNotFound { .. } | Error::VersionNotFound { .. } => {
+                    missing_source(err)
                 }
+                Error::RefConflict { message } | Error::RefNotFound { message } => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
+                other => Self::map_branch_error(other, &request.name, &table_uri),
             })?;
 
         Ok(CreateTableBranchResponse {
@@ -2660,14 +2644,23 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_branches")
             .await?;
 
-        let raw_branches = dataset.list_branches().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!(
-                    "Failed to list branches for table at '{}': {}",
-                    table_uri, e
-                ),
-            })
-        })?;
+        let (after, limit) = reference_page(
+            request.page_token.as_deref(),
+            request.limit,
+            check_branch_cursor,
+        )?;
+        let (raw_branches, page_token) = dataset
+            .branches()
+            .fetch_page(after, limit)
+            .await
+            .map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!(
+                        "Failed to list branches for table at '{}': {}",
+                        table_uri, e
+                    ),
+                })
+            })?;
 
         let branches = raw_branches
             .into_iter()
@@ -2691,7 +2684,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableBranchesResponse {
             branches,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
@@ -2731,6 +2724,11 @@ impl LanceNamespace for DirectoryNamespace {
             transaction_id: None,
             ..Default::default()
         })
+    }
+
+    fn versions_derived_from_storage(&self) -> bool {
+        // Listing and describing versions read the table's manifests directly.
+        true
     }
 
     fn namespace_id(&self) -> String {

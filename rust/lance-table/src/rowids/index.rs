@@ -65,6 +65,7 @@ pub struct RowIdIndex {
     /// sits at `end_tree[len() / 2 + i]`.
     end_tree: Vec<u64>,
     merged: Option<MergedIndex>,
+    merged_has_bitmap: bool,
     sources: Vec<FragmentIdentity>,
 }
 
@@ -185,13 +186,7 @@ impl RowIdIndex {
         if let Some(previous) = previous
             && let Some(merged) = previous.reuse_merged(fragment_indices, &sources)?
         {
-            return Ok(Self {
-                fragments: Vec::new(),
-                probes: Vec::new(),
-                end_tree: Vec::new(),
-                merged: Some(merged),
-                sources,
-            });
+            return Ok(Self::from_merged(merged, sources));
         }
         let prepared: HashMap<_, _> = previous
             .into_iter()
@@ -210,13 +205,10 @@ impl RowIdIndex {
             .collect();
         let probes = probe_entries(&fragments);
         if !probing_beats_merging(&fragments, &probes) {
-            return Ok(Self {
-                fragments: Vec::new(),
-                probes: Vec::new(),
-                end_tree: Vec::new(),
-                merged: Some(Self::build_merged(fragment_indices)?),
+            return Ok(Self::from_merged(
+                Self::build_merged(fragment_indices)?,
                 sources,
-            });
+            ));
         }
         Ok(Self::build_probe(fragments, probes, sources))
     }
@@ -289,13 +281,7 @@ impl RowIdIndex {
         if self.merged.is_some() {
             return Ok(self
                 .reuse_merged(new_fragments, &sources)?
-                .map(|merged| Self {
-                    fragments: Vec::new(),
-                    probes: Vec::new(),
-                    end_tree: Vec::new(),
-                    merged: Some(merged),
-                    sources,
-                }));
+                .map(|merged| Self::from_merged(merged, sources)));
         }
         let prepared: HashMap<_, _> = self
             .fragments
@@ -407,6 +393,21 @@ impl RowIdIndex {
             probes,
             fragments,
             merged: None,
+            merged_has_bitmap: false,
+            sources,
+        }
+    }
+
+    fn from_merged(merged: MergedIndex, sources: Vec<FragmentIdentity>) -> Self {
+        let merged_has_bitmap = merged
+            .iter()
+            .any(|(_, chunk)| matches!(chunk.segments.0, U64Segment::RangeWithBitmap { .. }));
+        Self {
+            fragments: Vec::new(),
+            probes: Vec::new(),
+            end_tree: Vec::new(),
+            merged: Some(merged),
+            merged_has_bitmap,
             sources,
         }
     }
@@ -495,10 +496,10 @@ impl RowIdIndex {
                 .map(FragmentIdentity::new)
                 .collect::<Vec<_>>(),
         );
-        let chunks = sources
-            .iter()
-            .flat_map(decompose_sequence)
-            .collect::<Vec<_>>();
+        let mut chunks = Vec::new();
+        for source in sources {
+            chunks.extend(decompose_sequence(source)?);
+        }
 
         let mut final_chunks = Vec::new();
         for processed_chunk in prep_index_chunks(chunks) {
@@ -541,7 +542,7 @@ impl RowIdIndex {
         if let Some(merged) = &self.merged {
             return Ok(merged_get(merged, row_id));
         }
-        self.probe(row_id)
+        self.probe(row_id, &|_| true)
     }
 
     /// Get addresses for many row ids, preserving input order and duplicates.
@@ -557,6 +558,40 @@ impl RowIdIndex {
     /// Returns an error if any requested row id is live in more than one
     /// fragment, which means the stable row ids are corrupt.
     pub fn get_many(&self, row_ids: &[u64]) -> Result<Vec<Option<RowAddress>>> {
+        self.get_many_with_filter(row_ids, |_| true)
+    }
+
+    /// Look up row IDs with an additional physical-address visibility filter.
+    ///
+    /// The filter runs before checking for duplicate live IDs in a probe index.
+    /// This lets snapshots share an immutable lookup while applying their own
+    /// deletions. It cannot restore rows excluded when this index was built.
+    /// Input order and duplicate requests are preserved, as with [`Self::get_many`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a requested ID has multiple visible addresses.
+    ///
+    /// ```
+    /// # use lance_table::rowids::RowIdIndex;
+    /// # fn example(index: &RowIdIndex) -> lance_core::Result<()> {
+    /// let addresses = index.get_many_with_filter(&[10, 20], |address| {
+    ///     address.row_offset() != 3
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get_many_with_filter(
+        &self,
+        row_ids: &[u64],
+        is_visible: impl Fn(RowAddress) -> bool,
+    ) -> Result<Vec<Option<RowAddress>>> {
+        if let (Some(merged), [id]) = (&self.merged, row_ids) {
+            return Ok(vec![
+                merged_get(merged, *id).filter(|&addr| is_visible(addr)),
+            ]);
+        }
+
         let n = row_ids.len();
         let mut out = vec![None; n];
         if n == 0 {
@@ -569,36 +604,39 @@ impl RowIdIndex {
         let Some(merged) = &self.merged else {
             if n < batch::LANES {
                 for (id, orig_idx) in sorted {
-                    out[orig_idx] = self.probe(id)?;
+                    out[orig_idx] = self.probe(id, &is_visible)?;
                 }
             } else {
-                self.probe_many(&sorted, &mut out)?;
+                self.probe_many(&sorted, &mut out, &is_visible)?;
             }
             return Ok(out);
         };
 
-        let mut chunks = merged.iter().peekable();
-        for (id, orig_idx) in sorted {
-            // Advance past chunks that end before this id.
-            while let Some((range, _)) = chunks.peek() {
-                if *range.end() < id {
-                    chunks.next();
-                } else {
-                    break;
+        // A prepared fragment commonly has one sparse merged chunk. Advance
+        // independent searches together instead of serializing their memory
+        // loads. Keep positions as usize: a complete merged index can span
+        // more than one fragment's u32 address space.
+        if n >= batch::LANES
+            && merged.len() == 1
+            && let Some((_, chunk)) = merged.iter().next()
+            && let U64Segment::SortedArray(ids) = &chunk.segments.0
+        {
+            batch::search_encoded(ids, &sorted, &mut |_, ordinal, position| {
+                if let Some(addr) = chunk.segments.1.get(position) {
+                    let address = RowAddress::from(addr);
+                    if is_visible(address) {
+                        out[ordinal] = Some(address);
+                    }
                 }
-            }
-            let Some((range, segments)) = chunks.peek() else {
-                break;
-            };
-            let (row_id_seg, addr_seg) = &segments.segments;
-            if id < *range.start() {
-                continue; // falls in a gap between chunks
-            }
-            if let Some(pos) = row_id_seg.position(id)
-                && let Some(addr) = addr_seg.get(pos)
-            {
-                out[orig_idx] = Some(RowAddress::from(addr));
-            }
+                Ok(())
+            })?;
+            return Ok(out);
+        }
+
+        if self.merged_has_bitmap {
+            lookup_merged_batch::<true>(merged, sorted, &mut out, &is_visible);
+        } else {
+            lookup_merged_batch::<false>(merged, sorted, &mut out, &is_visible);
         }
         Ok(out)
     }
@@ -608,7 +646,11 @@ impl RowIdIndex {
     ///
     /// Visits every candidate rather than stopping at the first hit, and
     /// errors when a second fragment holds the id live.
-    fn probe(&self, row_id: u64) -> Result<Option<RowAddress>> {
+    fn probe(
+        &self,
+        row_id: u64,
+        is_visible: &impl Fn(RowAddress) -> bool,
+    ) -> Result<Option<RowAddress>> {
         let probes = self.probes.len();
         if probes == 0 {
             return Ok(None);
@@ -638,6 +680,7 @@ impl RowIdIndex {
                 if let Some(probe) = self.probes.get(lo)
                     && let Some(candidate) = self.fragments[probe.fragment as usize]
                         .resolve_segment(probe.segment as usize, row_id)
+                    && is_visible(candidate)
                 {
                     if found.is_some() {
                         return Err(Error::internal(format!(
@@ -668,6 +711,95 @@ fn merged_get(merged: &MergedIndex, row_id: u64) -> Option<RowAddress> {
     let pos = row_id_segment.position(row_id)?;
     let address = address_segment.get(pos)?;
     Some(RowAddress::from(address))
+}
+
+fn lookup_merged_batch<const RANK_BITMAP: bool>(
+    merged: &MergedIndex,
+    sorted: Vec<(u64, usize)>,
+    out: &mut [Option<RowAddress>],
+    is_visible: &impl Fn(RowAddress) -> bool,
+) {
+    let mut chunks = merged.iter().peekable();
+    let mut pending = sorted.into_iter();
+    while let Some((id, orig_idx)) = pending.next() {
+        // Advance past chunks that end before this id.
+        while let Some((range, _)) = chunks.peek() {
+            if *range.end() < id {
+                chunks.next();
+            } else {
+                break;
+            }
+        }
+        let Some((range, segments)) = chunks.peek() else {
+            break;
+        };
+        let (row_id_seg, addr_seg) = &segments.segments;
+        if id < *range.start() {
+            continue; // falls in a gap between chunks
+        }
+        if RANK_BITMAP
+            && let U64Segment::RangeWithBitmap {
+                range: bitmap_range,
+                bitmap,
+            } = row_id_seg
+            && pending
+                .as_slice()
+                .first()
+                .is_some_and(|(next_id, _)| next_id <= range.end())
+        {
+            // Only group requests when this bitmap chunk has another lookup.
+            // Range-backed and sparse chunks retain the ordinary cursor scan.
+            let count = pending
+                .as_slice()
+                .partition_point(|(next_id, _)| next_id <= range.end());
+            let requests = std::iter::once((id, orig_idx)).chain(pending.by_ref().take(count));
+            let mut previous = 0;
+            let mut rank = 0;
+            write_merged_addresses(requests, addr_seg, out, is_visible, |id| {
+                debug_assert!(
+                    bitmap_range.contains(&id),
+                    "merged bitmap range must cover the request"
+                );
+                let offset = (id - bitmap_range.start) as usize;
+                if !bitmap.get(offset) {
+                    return None;
+                }
+                // The next hit's prefix extends the last one, including
+                // zero additional bits when the same ID is requested twice.
+                rank += bitmap.slice(previous, offset - previous).count_ones();
+                previous = offset;
+                Some(rank)
+            });
+            continue;
+        }
+        if let Some(pos) = row_id_seg.position(id)
+            && let Some(addr) = addr_seg.get(pos)
+        {
+            let address = RowAddress::from(addr);
+            if is_visible(address) {
+                out[orig_idx] = Some(address);
+            }
+        }
+    }
+}
+
+fn write_merged_addresses(
+    requests: impl Iterator<Item = (u64, usize)>,
+    addresses: &U64Segment,
+    out: &mut [Option<RowAddress>],
+    is_visible: &impl Fn(RowAddress) -> bool,
+    mut position: impl FnMut(u64) -> Option<usize>,
+) {
+    for (id, ordinal) in requests {
+        if let Some(position) = position(id)
+            && let Some(raw) = addresses.get(position)
+        {
+            let address = RowAddress::from(raw);
+            if is_visible(address) {
+                out[ordinal] = Some(address);
+            }
+        }
+    }
 }
 
 /// One segment of a sequence, and the offset its first row sits at.
@@ -1029,63 +1161,65 @@ impl DeepSizeOf for RowIdIndex {
     }
 }
 
-fn decompose_sequence(
-    frag_index: &FragmentRowIdIndex,
-) -> Vec<(RangeInclusive<u64>, (U64Segment, U64Segment))> {
+fn decompose_sequence(frag_index: &FragmentRowIdIndex) -> Result<Vec<IndexChunk>> {
     let mut start_address: u64 = RowAddress::first_row(frag_index.fragment_id).into();
     let mut current_offset = 0u32;
-    let no_deletions = frag_index.deletion_vector.is_empty();
-
-    frag_index
-        .row_id_sequence
-        .0
-        .iter()
-        .filter_map(|segment| {
-            let segment_len = segment.len();
-
-            let result = if no_deletions {
-                decompose_segment_no_deletions(segment, start_address)
-            } else {
-                decompose_segment_with_deletions(
-                    segment,
-                    start_address,
-                    current_offset,
-                    &frag_index.deletion_vector,
-                )
-            };
-
-            current_offset += segment_len as u32;
-            start_address += segment_len as u64;
-
-            result
-        })
-        .collect()
+    let mut chunks = Vec::with_capacity(frag_index.row_id_sequence.0.len());
+    for segment in &frag_index.row_id_sequence.0 {
+        let chunk = if frag_index.deletion_vector.is_empty() {
+            decompose_segment_no_deletions(segment, start_address)?
+        } else {
+            decompose_segment_with_deletions(
+                segment,
+                start_address,
+                current_offset,
+                &frag_index.deletion_vector,
+            )?
+        };
+        let segment_len = segment.len();
+        current_offset += segment_len as u32;
+        start_address += segment_len as u64;
+        if let Some(chunk) = chunk {
+            chunks.push(chunk);
+        }
+    }
+    Ok(chunks)
 }
 
 /// Build an IndexChunk from a list of (row_id, address) pairs.
-fn build_chunk_from_pairs(mut pairs: Vec<(u64, u64)>) -> Option<IndexChunk> {
+fn build_chunk_from_pairs(mut pairs: Vec<(u64, u64)>) -> Result<Option<IndexChunk>> {
     if pairs.is_empty() {
-        return None;
+        return Ok(None);
     }
     // Sorted, so the row id segment encodes as one a lookup can search rather
     // than an `Array` it has to scan. The address segment follows the pairing.
     pairs.sort_unstable_by_key(|(row_id, _)| *row_id);
+    if let Some(pair) = pairs.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::internal(format!(
+            "row id index corrupt: stable row id {} has multiple physical positions",
+            pair[0].0
+        )));
+    }
     let (row_ids, addresses): (Vec<u64>, Vec<u64>) = pairs.into_iter().unzip();
     let row_id_segment = U64Segment::from_iter(row_ids);
     let address_segment = U64Segment::from_iter(addresses);
-    let coverage = row_id_segment.range()?;
-    Some((coverage, (row_id_segment, address_segment)))
+    Ok(row_id_segment
+        .range()
+        .map(|coverage| (coverage, (row_id_segment, address_segment))))
 }
 
 /// Fast path: no deletions. O(1) for Range segments.
-fn decompose_segment_no_deletions(segment: &U64Segment, start_address: u64) -> Option<IndexChunk> {
+fn decompose_segment_no_deletions(
+    segment: &U64Segment,
+    start_address: u64,
+) -> Result<Option<IndexChunk>> {
     match segment {
         U64Segment::Range(range) if !range.is_empty() => {
             let len = range.end - range.start;
             let row_id_segment = U64Segment::Range(range.clone());
             let address_segment = U64Segment::Range(start_address..start_address + len);
             let coverage = range.start..=range.end - 1;
-            Some((coverage, (row_id_segment, address_segment)))
+            Ok(Some((coverage, (row_id_segment, address_segment))))
         }
         U64Segment::Ranges { .. } if !segment.is_empty() => {
             // Without deletions, a live ID's position is also its physical
@@ -1093,10 +1227,12 @@ fn decompose_segment_no_deletions(segment: &U64Segment, start_address: u64) -> O
             let row_id_segment = segment.clone();
             let address_segment =
                 U64Segment::Range(start_address..start_address + row_id_segment.len() as u64);
-            let coverage = row_id_segment.range()?;
-            Some((coverage, (row_id_segment, address_segment)))
+            let Some(coverage) = row_id_segment.range() else {
+                return Ok(None);
+            };
+            Ok(Some((coverage, (row_id_segment, address_segment))))
         }
-        _ if segment.is_empty() => None,
+        _ if segment.is_empty() => Ok(None),
         _ => {
             // Non-Range segments: must iterate to build address mapping.
             let pairs: Vec<(u64, u64)> = segment
@@ -1115,7 +1251,7 @@ fn decompose_segment_with_deletions(
     start_address: u64,
     current_offset: u32,
     deletion_vector: &DeletionVector,
-) -> Option<IndexChunk> {
+) -> Result<Option<IndexChunk>> {
     let pairs: Vec<(u64, u64)> = segment
         .iter()
         .enumerate()
@@ -1303,6 +1439,7 @@ impl RowIdIndex {
             probes,
             fragments,
             merged: None,
+            merged_has_bitmap: false,
             sources: fragment_indices.iter().map(FragmentIdentity::new).collect(),
         })
     }
@@ -1329,6 +1466,71 @@ mod tests {
             row_id_sequence: Arc::new(sequence),
             deletion_vector: Arc::new(DeletionVector::default()),
         }
+    }
+
+    #[test]
+    fn merged_batch_preserves_addresses_across_bitmap_chunks() {
+        let first: Vec<_> = (64_u64..256).filter(|id| !id.is_multiple_of(3)).collect();
+        let last: Vec<_> = (900_u64..1100).filter(|id| !id.is_multiple_of(3)).collect();
+        let mut last_fragment = fragment(7, RowIdSequence::from(last.as_slice()));
+        last_fragment.deletion_vector = Arc::new(DeletionVector::Bitmap([3].into_iter().collect()));
+        let index = RowIdIndex::new(&[
+            last_fragment,
+            fragment(5, RowIdSequence::from(500..508)),
+            fragment(2, RowIdSequence::from(first.as_slice())),
+        ])
+        .unwrap();
+        let merged = index.merged.as_ref().unwrap();
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|(_, chunk)| {
+                    matches!(chunk.segments.0, U64Segment::RangeWithBitmap { .. })
+                })
+                .count(),
+            2
+        );
+
+        let expected_by_id: HashMap<_, _> = [(2, first), (5, (500..508).collect()), (7, last)]
+            .into_iter()
+            .flat_map(|(fragment_id, ids)| {
+                ids.into_iter().enumerate().filter_map(move |(offset, id)| {
+                    (fragment_id != 7 || offset != 3)
+                        .then_some((id, RowAddress::new_from_parts(fragment_id, offset as u32)))
+                })
+            })
+            .collect();
+        let queries: Vec<_> = (62..260)
+            .chain(495..512)
+            .chain(892..1104)
+            .rev()
+            .chain([64, 65, 65, 66, 500, 500, 905, 905, 0, u64::MAX])
+            .collect();
+        let expected: Vec<_> = queries
+            .iter()
+            .map(|id| expected_by_id.get(id).copied())
+            .collect();
+        assert_eq!(index.get_many(&queries).unwrap(), expected);
+
+        let is_visible = |address: RowAddress| !address.row_offset().is_multiple_of(7);
+        for id in [64, 65, 66, 500, 905, u64::MAX] {
+            let expected = expected_by_id
+                .get(&id)
+                .copied()
+                .filter(|&addr| is_visible(addr));
+            assert_eq!(
+                index.get_many_with_filter(&[id], is_visible).unwrap(),
+                [expected]
+            );
+        }
+        let visible: Vec<_> = expected
+            .into_iter()
+            .map(|address| address.filter(|&address| is_visible(address)))
+            .collect();
+        assert_eq!(
+            index.get_many_with_filter(&queries, is_visible).unwrap(),
+            visible
+        );
     }
 
     #[test]

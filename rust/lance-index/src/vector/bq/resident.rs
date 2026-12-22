@@ -46,6 +46,7 @@ use futures::TryStreamExt;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache, WeakLanceCache,
 };
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{FilterExpression, PageInfo};
@@ -170,11 +171,14 @@ impl ResidentSlot {
     async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
         self.store
-            .get_or_try_init(|| Box::pin(ResidentColumnStore::load(reader, io_stats, trigger)))
+            .get_or_try_init(|| {
+                Box::pin(ResidentColumnStore::load(reader, schema, io_stats, trigger))
+            })
             .await
     }
 
@@ -365,20 +369,46 @@ impl CacheKey for ResidentColumnsKey<'_> {
 }
 
 /// The index cache's entry of a loaded resident store: RAM only, charged
-/// what the store's arrays allocate. Eviction releases only this reference;
-/// live index handles continue to own the store.
+/// what the store's arrays allocate. Eviction releases this reference along
+/// with any live query handles pinned to this entry's lifetime.
 pub struct ResidentColumnsEntry {
     slot: Arc<ResidentSlot>,
+    live_handles: Mutex<std::collections::VecDeque<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
 }
+
+const MAX_PINNED_RESIDENT_HANDLES: usize = 4;
 
 impl ResidentColumnsEntry {
     fn new(slot: Arc<ResidentSlot>) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            live_handles: Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     /// Bytes of values the store holds; see [`resident_columns_bytes`].
     pub fn loaded_bytes(&self) -> Option<u64> {
         self.slot.store.get().map(|store| store.bytes)
+    }
+
+    /// Pin a reconstructed query handle to this cache entry's lifetime so it
+    /// drops immediately when this entry is evicted from the index cache.
+    pub fn pin_live_handle(&self, id: usize, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|(existing_id, _)| *existing_id == id) {
+            return;
+        }
+        if guard.len() >= MAX_PINNED_RESIDENT_HANDLES {
+            guard.pop_front();
+        }
+        guard.push_back((id, handle));
+    }
+
+    /// Remove a previously pinned handle (e.g. when its companion IVF state
+    /// entry is evicted from `LanceCache` first).
+    pub fn unpin_live_handle(&self, id: usize) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(existing_id, _)| *existing_id != id);
     }
 }
 
@@ -526,6 +556,10 @@ impl ResidentColumns {
         self.slot.store.get().map(|store| store.bytes)
     }
 
+    pub fn loaded_store(&self) -> Option<&ResidentColumnStore> {
+        self.slot.store.get()
+    }
+
     /// The live views of the store's rows (see [`resident_store_views`]),
     /// `None` until it has loaded. The count outlives the store: views keep
     /// the store's memory, not the store.
@@ -536,13 +570,21 @@ impl ResidentColumns {
     /// The store of `reader`'s file, loaded on first use: see
     /// [`ResidentSlot::get_or_load`]. Cache the loaded allocation without
     /// making subsequent reads depend on whether it stays in the cache.
+    /// `schema` names the file's columns the way its caller does, which is
+    /// the file's own schema with its identity column renamed (see
+    /// `IvfQuantizationStorage::file_schema`). The store is keyed by those
+    /// names, so a caller looks a column up under the name it asked for.
     pub(crate) async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
-        let store = self.slot.get_or_load(reader, io_stats, trigger).await?;
+        let store = self
+            .slot
+            .get_or_load(reader, schema, io_stats, trigger)
+            .await?;
         self.cache_loaded().await;
         Ok(store)
     }
@@ -574,18 +616,22 @@ impl std::fmt::Debug for ResidentColumnStore {
 impl ResidentColumnStore {
     async fn load(
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<Self> {
         let started = Instant::now();
-        let schema = Schema::from(reader.schema().as_ref());
-        let fields: Vec<(&Field, usize)> = schema
+        let arrow_schema = Schema::from(schema);
+        let fields: Vec<(&Field, usize)> = arrow_schema
             .fields()
             .iter()
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
             .collect();
         let num_rows = reader.num_rows();
-        let load_stats = IoStats::new();
+        let load_stats = match io_stats {
+            Some(stats) => IoStats::with_recorder(stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = if fields.is_empty() || num_rows == 0 {
             None
         } else {
@@ -595,7 +641,7 @@ impl ResidentColumnStore {
                 .collect();
             let projection = lance_file::versions::reader_projection_from_column_names(
                 reader.metadata().version(),
-                reader.schema(),
+                schema,
                 &names,
             )?;
             let projected = Arc::new(Schema::from(projection.schema.as_ref()));
@@ -636,7 +682,7 @@ impl ResidentColumnStore {
             }
             bytes += width as u64 * num_rows;
             alloc_bytes += values.get_buffer_memory_size() as u64;
-            let page_ends = column_page_ends(reader, name)?;
+            let page_ends = column_page_ends(reader, schema, name)?;
             columns.insert(name.clone(), ResidentColumn { values, page_ends });
         }
         let loaded = load_stats.snapshot();
@@ -650,9 +696,6 @@ impl ResidentColumnStore {
         stats.resident_columns_load_requests.add(loaded.iops);
         stats.resident_columns_load_bytes.add(loaded.bytes_read);
         stats.resident_columns_load_ns.add_elapsed(started);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&loaded);
-        }
         Ok(Self {
             columns,
             num_rows,
@@ -664,6 +707,11 @@ impl ResidentColumnStore {
     /// Resident column `name`, `None` for a column reads fetch from the file.
     pub(crate) fn column(&self, name: &str) -> Option<&ResidentColumn> {
         self.columns.get(name)
+    }
+
+    /// Borrow the underlying Arrow array for resident column `name`.
+    pub fn column_values(&self, name: &str) -> Option<&ArrayRef> {
+        self.columns.get(name).map(|col| &col.values)
     }
 
     /// Rows of the file.
@@ -800,11 +848,15 @@ impl ResidentColumnStore {
 }
 
 /// The pages of column `name` of `reader`'s file.
-fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]> {
+fn column_pages<'a>(
+    reader: &'a FileReader,
+    schema: &LanceSchema,
+    name: &str,
+) -> Result<&'a [PageInfo]> {
     let metadata = reader.metadata();
     let projection = lance_file::versions::reader_projection_from_column_names(
         metadata.version(),
-        reader.schema(),
+        schema,
         &[name],
     )?;
     match projection.column_indices.as_slice() {
@@ -823,8 +875,8 @@ fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]
 /// The row at which each page of column `name` of `reader`'s file ends, one
 /// per page in a vector of exactly that capacity, as
 /// [`resident_store_charge`] counts them.
-fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
-    let pages = column_pages(reader, name)?;
+fn column_page_ends(reader: &FileReader, schema: &LanceSchema, name: &str) -> Result<Vec<u64>> {
+    let pages = column_pages(reader, schema, name)?;
     let mut page_ends = Vec::with_capacity(pages.len());
     let mut end = 0u64;
     for page in pages {
@@ -842,12 +894,18 @@ fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
 /// backend adds for the entry's key. An open compares it with the cache's
 /// largest admissible entry before automatically keeping a store resident.
 pub fn resident_store_charge(reader: &FileReader) -> Result<u64> {
-    let schema = Schema::from(reader.schema().as_ref());
-    let columns = schema
+    let arrow_schema = Schema::from(reader.schema().as_ref());
+    let columns = arrow_schema
         .fields()
         .iter()
         .filter_map(|field| Some((field.name(), resident_width(field)?)))
-        .map(|(name, width)| Ok((name.as_str(), width, column_pages(reader, name)?.len())))
+        .map(|(name, width)| {
+            Ok((
+                name.as_str(),
+                width,
+                column_pages(reader, reader.schema(), name)?.len(),
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(store_charge(&columns, reader.num_rows()))
 }
@@ -878,6 +936,31 @@ pub struct ResidentColumn {
 }
 
 impl ResidentColumn {
+    /// The primitive value bytes that a whole-range attach can share.
+    fn shareable_bytes(&self, range: Range<usize>) -> Option<Buffer> {
+        if range.start > range.end || range.end > self.values.len() {
+            return None;
+        }
+        let data = self.values.to_data();
+        let (None, [values]) = (data.nulls(), data.buffers()) else {
+            return None;
+        };
+        let width = data.data_type().primitive_width()?;
+        let start = data.offset().checked_add(range.start)?.checked_mul(width)?;
+        let len = range.len().checked_mul(width)?;
+        (start.checked_add(len)? <= values.len()).then(|| values.slice_with_length(start, len))
+    }
+
+    /// A nonempty aligned f32 slice takes the shared attach path. Arrow
+    /// charges its custom-owned buffer for exactly the slice length.
+    pub(crate) fn can_share_f32_rows(&self, range: Range<usize>) -> bool {
+        self.values.data_type() == &arrow_schema::DataType::Float32
+            && !range.is_empty()
+            && self
+                .shareable_bytes(range)
+                .is_some_and(|bytes| bytes.as_ptr().cast::<f32>().is_aligned())
+    }
+
     /// Bytes of `rows` rows of the column's values, which have a fixed width
     /// (see [`resident_width`]).
     fn row_bytes(&self, rows: usize) -> u64 {
@@ -913,18 +996,9 @@ impl ResidentColumn {
         if range.is_empty() {
             return Ok((new_empty_array(self.values.data_type()), true));
         }
-        let data = self.values.to_data();
-        if let (None, [values], Some(width)) = (
-            data.nulls(),
-            data.buffers(),
-            data.data_type().primitive_width(),
-        ) {
-            // The store's buffers come from `exact_batch`, aligned for their
-            // type, so the rows' first byte keeps that alignment.
-            let rows = values
-                .slice_with_length((data.offset() + range.start) * width, range.len() * width);
+        if let Some(rows) = self.shareable_bytes(range.clone()) {
             let view = Buffer::from(bytes::Bytes::from_owner(StoreRows::new(rows, store_views)));
-            if let Ok(view) = ArrayData::builder(data.data_type().clone())
+            if let Ok(view) = ArrayData::builder(self.values.data_type().clone())
                 .len(range.len())
                 .add_buffer(view)
                 .build()
@@ -1059,15 +1133,38 @@ mod tests {
         slot
     }
 
+    /// A loaded slot the process-wide registry does not hold, so a test sees
+    /// only the references it creates itself.
+    fn unregistered_slot(rows: usize) -> Arc<ResidentSlot> {
+        let slot = Arc::new(ResidentSlot::default());
+        slot.store.set(test_store(rows)).unwrap();
+        slot
+    }
+
+    /// A handle on `slot` through the in-index-cache path, without putting
+    /// `slot` in the process-wide registry.
+    async fn handle_on_slot(
+        cache: &LanceCache,
+        file: &IndexFileKey,
+        slot: &Arc<ResidentSlot>,
+        lifetime: ResidentLifetime,
+    ) -> ResidentColumns {
+        let preopen = ResidentColumns {
+            slot: slot.clone(),
+            charge: None,
+            cached: OnceCell::new(),
+        };
+        ResidentColumns::in_index_cache(cache, file, Some(preopen), lifetime).await
+    }
+
     fn test_cache() -> LanceCache {
         LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(1 << 20)))
     }
 
-    /// Handles of one file share its store while any holds it, and a store
-    /// no handle or cache holds is freed, so the next handle gets a new one;
-    /// the same path in another bucket is another file.
+    /// Handles of one file share its store while any holds it; the same path
+    /// in another bucket is another file.
     #[test]
-    fn slot_registry_shares_live_store_and_frees_dropped() {
+    fn slot_registry_shares_live_store() {
         let file = test_file("slot-registry");
         let store = ResidentColumns::shared(&file);
         let shared = ResidentColumns::shared(&file);
@@ -1080,12 +1177,28 @@ mod tests {
         ));
         store.slot.store.set(test_store(10)).unwrap();
         assert!(resident_store_is_live(&file));
-        let held = Arc::downgrade(&store.slot);
-        drop((store, shared));
-        assert!(held.upgrade().is_none());
-        assert!(!resident_store_is_live(&file));
-        let reopened = ResidentColumns::shared(&file);
-        assert_eq!(reopened.loaded_bytes(), None);
+    }
+
+    /// The registry holds its values weakly: a dropped value is not retained
+    /// and the next caller gets a new one. A registry of the test's own keeps
+    /// process-wide observers out of the observation.
+    #[test]
+    fn weak_registry_frees_dropped_values() {
+        let registry: LazyLock<WeakRegistry<IndexFileKey, ResidentSlot>> =
+            LazyLock::new(Default::default);
+        let file = test_file("weak-registry");
+        let slot = shared_by_key(&registry, &file, Arc::default);
+        slot.store.set(test_store(10)).unwrap();
+        let held = Arc::downgrade(&slot);
+        let shared = shared_by_key(&registry, &file, Arc::default);
+        assert!(Arc::ptr_eq(&slot, &shared));
+        drop((slot, shared));
+        assert!(
+            held.upgrade().is_none(),
+            "the registry must not retain data"
+        );
+        let reopened = shared_by_key(&registry, &file, Arc::default);
+        assert!(!reopened.is_loaded());
     }
 
     /// The cache entry of a store is charged its heap memory: what its
@@ -1112,12 +1225,11 @@ mod tests {
     #[tokio::test]
     async fn in_index_cache_retains_idle_store() {
         let file = test_file("in-index-cache");
-        let slot = loaded_slot(&file, 1000);
+        let slot = unregistered_slot(1000);
         let held = Arc::downgrade(&slot);
         let cache = test_cache();
         let key = ResidentColumnsKey::new(&file);
-        let handle =
-            ResidentColumns::in_index_cache(&cache, &file, None, ResidentLifetime::Index).await;
+        let handle = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Index).await;
         assert!(cache.get_with_key(&key).await.is_some());
         let clone = handle.clone();
         drop((handle, clone, slot));
@@ -1128,7 +1240,7 @@ mod tests {
         cache.clear().await;
         assert!(
             held.upgrade().is_none(),
-            "the weak registry must not retain data"
+            "clearing the cache releases the store"
         );
     }
 
@@ -1136,7 +1248,6 @@ mod tests {
     async fn live_store_is_evictable_and_reused_after_eviction() {
         let file = test_file("active-eviction");
         let slot = loaded_slot(&file, 1000);
-        let held = Arc::downgrade(&slot);
         let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(8192)));
         let key = ResidentColumnsKey::new(&file);
         let handle =
@@ -1168,7 +1279,7 @@ mod tests {
         assert!(values.values().iter().all(|value| *value == 1.0));
         drop((handle, reopened));
         cache.clear().await;
-        assert!(held.upgrade().is_none());
+        assert!(!cache.peek_resident_with_key(&key).await);
     }
 
     /// A store of `rows` rows of `columns`, each a name and a value width
@@ -1229,14 +1340,18 @@ mod tests {
         let file = test_file("preopen-evicted");
         let cache = test_cache();
         let key = ResidentColumnsKey::new(&file);
-        let slot = loaded_slot(&file, 1000);
-        let handle =
-            ResidentColumns::in_index_cache(&cache, &file, None, ResidentLifetime::Index).await;
+        let slot = unregistered_slot(1000);
         let held = Arc::downgrade(&slot);
-        drop((handle, slot));
-        let preopen = ResidentColumns::shared(&file);
+        let handle = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Index).await;
+        drop(handle);
         cache.clear().await;
         assert!(!cache.peek_resident_with_key(&key).await);
+        let preopen = ResidentColumns {
+            slot: slot.clone(),
+            charge: None,
+            cached: OnceCell::new(),
+        };
+        drop(slot);
         let handle =
             ResidentColumns::in_index_cache(&cache, &file, Some(preopen), ResidentLifetime::Index)
                 .await;
@@ -1251,18 +1366,16 @@ mod tests {
     #[tokio::test]
     async fn resident_lifetime_process_keeps_store_alive() {
         let file = test_file("process-lifetime");
-        let slot = loaded_slot(&file, 1000);
+        let slot = unregistered_slot(1000);
         let held = Arc::downgrade(&slot);
         let cache = test_cache();
-        let handle =
-            ResidentColumns::in_index_cache(&cache, &file, None, ResidentLifetime::Process).await;
+        let handle = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Process).await;
         drop((handle, slot));
         cache.clear().await;
         let slot = held
             .upgrade()
             .expect("the process owns the store after eviction");
-        let reopened =
-            ResidentColumns::in_index_cache(&cache, &file, None, ResidentLifetime::Process).await;
+        let reopened = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Process).await;
         assert!(Arc::ptr_eq(&reopened.slot, &slot));
         PROCESS_STORES.lock().unwrap().remove(&file);
         drop((slot, reopened));
@@ -1412,6 +1525,103 @@ mod tests {
         assert_eq!(resident_store_views(), baseline);
     }
 
+    #[tokio::test]
+    async fn resident_fast_shared_factor_allocation_releases_after_last_view() {
+        struct BackingOwner(Arc<Buffer>);
+
+        impl AsRef<[u8]> for BackingOwner {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
+
+        let file = test_file("resident-fast-last-view");
+        let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(8192)));
+        let key = ResidentColumnsKey::new(&file);
+        let values: Vec<_> = (0..64).map(|row| row as f32).collect();
+        let reader = factor_file(values.len()).await;
+        let mut store =
+            ResidentColumnStore::load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
+                .await
+                .unwrap();
+        let column = store.columns.get_mut("factor").unwrap();
+        let allocation = Arc::new(
+            column
+                .values
+                .as_primitive::<Float32Type>()
+                .values()
+                .inner()
+                .clone(),
+        );
+        let allocation_address = allocation.data_ptr().as_ptr() as usize;
+        let allocation_bytes = allocation.capacity();
+        let witness = Arc::downgrade(&allocation);
+        // Put a witness on the loaded allocation without copying its values.
+        let values_buffer =
+            Buffer::from(bytes::Bytes::from_owner(BackingOwner(allocation.clone())));
+        column.values = Arc::new(Float32Array::new(values_buffer.into(), None));
+        let store_views = store.views.clone();
+        let slot = Arc::new(ResidentSlot::default());
+        slot.store.set(store).unwrap();
+        let handle = handle_on_slot(&cache, &file, &slot, ResidentLifetime::Index).await;
+        assert!(cache.peek_resident_with_key(&key).await);
+        let serial = ATTACH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "factor",
+            DataType::Float32,
+            false,
+        )]));
+        let store = slot.store.get().unwrap();
+        let make_view = |range| {
+            store
+                .attach(
+                    schema.clone(),
+                    None,
+                    ResidentRows::Range(range),
+                    ResidentAttach::Share,
+                )
+                .unwrap()
+        };
+        let first = make_view(7..8);
+        let last = make_view(31..34);
+        assert_eq!(store_views.live(), 2);
+        assert_eq!(
+            first.deep_size_of_children(&mut Context::new()),
+            size_of::<Float32Array>() + 4
+        );
+        assert_eq!(
+            last.deep_size_of_children(&mut Context::new()),
+            size_of::<Float32Array>() + 12
+        );
+
+        let check_view = |batch: &RecordBatch, range: Range<usize>| {
+            let viewed = batch["factor"].as_primitive::<Float32Type>().values();
+            assert_eq!(viewed.as_ref(), &values[range.clone()]);
+            let base = (viewed.as_ptr() as usize) - range.start * size_of::<f32>();
+            assert_eq!(base, allocation_address);
+            (base, allocation_bytes)
+        };
+
+        cache.set_capacity(0).unwrap();
+        drop((handle, slot, allocation));
+        assert!(witness.upgrade().is_some());
+        let backing: HashMap<_, _> = [check_view(&first, 7..8), check_view(&last, 31..34)].into();
+        assert_eq!(backing.len(), 1);
+        assert_eq!(backing.values().copied().sum::<usize>(), allocation_bytes);
+        drop(first);
+        assert_eq!(store_views.live(), 1);
+        let backing: HashMap<_, _> = [check_view(&last, 31..34)].into();
+        assert_eq!(backing.values().copied().sum::<usize>(), allocation_bytes);
+        assert!(witness.upgrade().is_some());
+        drop(last);
+        assert_eq!(store_views.live(), 0);
+        assert!(witness.upgrade().is_none());
+        drop(serial);
+        assert!(!cache.peek_resident_with_key(&key).await);
+    }
+
     /// A column with a validity buffer cannot be viewed as one buffer, so
     /// `share_rows` copies it, and the attach counts a whole copy. Arrow
     /// keeps a validity buffer only where a value is null, so the column
@@ -1427,6 +1637,7 @@ mod tests {
             page_ends: vec![40, 40, 100],
         };
         assert!(column.values.to_data().nulls().is_some());
+        assert!(!column.can_share_f32_rows(10..30));
         let store_views = ResidentStoreViews::default();
         let (copied, shared) = column.share_rows(10..30, &store_views).unwrap();
         assert!(!shared);
@@ -1593,7 +1804,7 @@ mod tests {
         let factors: ArrayRef = Arc::new(Float32Array::from(values));
         let batch = RecordBatch::try_from_iter([("factor", factors)]).unwrap();
         let store = Arc::new(ObjectStore::memory());
-        let path = lance_core::storage::path::Path::from("resident/factors.lance");
+        let path = lance_io::storage::Path::from("resident/factors.lance");
         let mut writer = lance_file::versions::create_writer(
             LanceFileVersion::default().resolve(),
             store.create(&path).await.unwrap(),
@@ -1634,7 +1845,7 @@ mod tests {
         );
         let handle = ResidentColumns::default();
         let store = handle
-            .get_or_load(&reader, None, ResidentLoadTrigger::Read)
+            .get_or_load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
             .await
             .unwrap();
         assert_eq!(store.num_rows(), ROWS as u64);

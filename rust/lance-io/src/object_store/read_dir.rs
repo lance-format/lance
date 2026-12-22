@@ -4,23 +4,29 @@
 //! Paginated listing of a single directory level.
 //!
 //! [`ObjectStore::read_dir_page`] returns one page of the immediate children of a prefix, plus
-//! a token that resumes after it. Where the backend implements paginated listing — S3, GCS and Azure do — the page size and the resume position are pushed into the list
-//! request, so a caller that wants the first few children pays for the first few children
-//! rather than for the whole prefix. Everything else lists the level in full and pages
-//! locally, which is correct but costs what the whole directory costs.
+//! a token that resumes after it. Where the backend implements paginated listing — S3, GCS and
+//! Azure do — the page size and the resume position are pushed into the list request, so a caller
+//! that wants the first few children pays for the first few children rather than for the whole
+//! prefix. Everything else lists the level in full and pages locally, which is correct but costs
+//! what the whole directory costs.
 //!
 //! The token is opaque, and a caller only ever hands it back: it is the backend's own
 //! continuation token where there is one, and the last key of the page where there is not.
 //! That is what lets a store without key-ordered listings, such as S3 Express, be paged at
 //! all — nothing outside this module compares one token to another.
 
-use crate::object_store::PaginatedListOptions;
-use crate::object_store::PaginatedListResult;
-use crate::object_store::{ListResult, ObjectMeta, path::Path};
+use std::num::NonZeroUsize;
+
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 
 use lance_core::{Error, Result};
 
-use super::ObjectStore;
+use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
+use crate::storage::{
+    Error as StorageError, ListResult, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    StorageBackend,
+};
 
 /// The path delimiter that separates directory levels.
 const DELIMITER: &str = "/";
@@ -109,11 +115,116 @@ impl ObjectStore {
                 retain_children(&mut page.result, prefix.as_deref());
                 Ok(page)
             }
-            Err(super::Error::NotSupported { .. }) => {
+            Err(StorageError::NotSupported { .. }) => {
                 full_listing_page(self.inner.as_ref(), &dir, options).await
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Recursive listing with the retry behavior of [`Self::list`]. Only the
+    /// first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
+    #[doc(hidden)]
+    pub fn try_list_with_first_page_limit(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        let pages = self.list_with_bounded_first_page(dir.clone(), limit)?;
+        Some(
+            ListRetryStream::with_initial_stream(
+                self.inner.clone(),
+                Some(dir),
+                LIST_MAX_RETRIES,
+                pages,
+            )
+            .with_lexical_ordering(self.list_is_lexically_ordered)
+            .map_err(Error::from)
+            .boxed(),
+        )
+    }
+
+    /// Recursive listing with the error behavior of [`Self::read_dir_all`]. Only
+    /// the first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
+    #[doc(hidden)]
+    pub fn try_read_dir_all_with_first_page_limit(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        self.list_with_bounded_first_page(dir, limit)
+            .map(|pages| pages.map_err(Error::from).boxed())
+    }
+
+    fn list_with_bounded_first_page(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, crate::storage::Result<ObjectMeta>>> {
+        // S3 Standard supports ordered keys and continuing a listing with a
+        // different MaxKeys. The generic paginated API makes no such guarantees.
+        if self.scheme() != "s3"
+            || !self.list_is_lexically_ordered
+            || self.commit_handler_type().is_none()
+            || !self.has_native_s3_lister()
+        {
+            return None;
+        }
+        enum PageState {
+            First(PaginatedListOptions),
+            Next(PaginatedListOptions),
+            Done,
+        }
+        let inner = self.inner.clone();
+        let first = PaginatedListOptions {
+            max_keys: Some(limit.get()),
+            ..Default::default()
+        };
+        let pages = stream::try_unfold(
+            (inner, dir, PageState::First(first)),
+            |(inner, dir, state)| async move {
+                let prefix = list_prefix(&dir);
+                match state {
+                    PageState::First(options) => {
+                        match inner.list_paginated(prefix.as_deref(), options).await {
+                            Ok(page) => {
+                                let next = match page.page_token {
+                                    Some(token) => PageState::Next(PaginatedListOptions {
+                                        page_token: Some(token),
+                                        ..Default::default()
+                                    }),
+                                    None => PageState::Done,
+                                };
+                                let objects =
+                                    stream::iter(page.result.objects.into_iter().map(Ok)).boxed();
+                                Ok(Some((objects, (inner, dir, next))))
+                            }
+                            Err(StorageError::NotSupported { .. }) => {
+                                let fallback = inner.list(Some(&dir));
+                                Ok(Some((fallback, (inner, dir, PageState::Done))))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    PageState::Next(options) => {
+                        let page = inner.list_paginated(prefix.as_deref(), options).await?;
+                        let next = match page.page_token {
+                            Some(token) => PageState::Next(PaginatedListOptions {
+                                page_token: Some(token),
+                                ..Default::default()
+                            }),
+                            None => PageState::Done,
+                        };
+                        let objects = stream::iter(page.result.objects.into_iter().map(Ok)).boxed();
+                        Ok(Some((objects, (inner, dir, next))))
+                    }
+                    PageState::Done => Ok(None),
+                }
+            },
+        );
+        Some(pages.try_flatten().boxed())
     }
 }
 
@@ -133,7 +244,7 @@ fn list_prefix(dir: &Path) -> Option<String> {
 /// `list_with_delimiter` does not promise — a sort over children already in memory, costing no
 /// extra request.
 async fn full_listing_page(
-    store: &dyn super::StorageBackend,
+    store: &dyn StorageBackend,
     dir: &Path,
     options: ReadDirOptions,
 ) -> Result<PaginatedListResult> {
@@ -163,6 +274,9 @@ async fn full_listing_page(
             Child::File(meta) => result.objects.push(meta),
         }
     }
+    // Keys and tokens above come from the displayed names, so page order and resumption are
+    // unchanged; only the locations handed to the caller are made reopenable.
+    super::restore_file_locations(&mut result, dir);
     Ok(PaginatedListResult { result, page_token })
 }
 
@@ -243,9 +357,18 @@ mod tests {
 
     use super::*;
     use crate::object_store::ObjectStoreParams;
-    use crate::object_store::PutPayload;
+    use crate::storage::{BackendConfig, PutPayload};
+    use crate::utils::testing::TestObjectStoreProvider;
     use chrono::Utc;
+    use object_store::list::{
+        PaginatedListOptions as OSPaginatedListOptions,
+        PaginatedListResult as OSPaginatedListResult, PaginatedListStore,
+    };
     use object_store::memory::InMemory;
+    use object_store::{
+        ListResult as OSListResult, ObjectMeta as OSObjectMeta, ObjectStoreExt,
+        PutPayload as OSPutPayload, path::Path as OSPath,
+    };
     use rstest::rstest;
 
     /// How the store under test resolves a listing.
@@ -262,15 +385,10 @@ mod tests {
     #[derive(Debug, Clone)]
     struct ListRequest {
         prefix: Option<String>,
-        opts: PaginatedListOptions,
+        opts: OSPaginatedListOptions,
     }
 
     /// A stand-in for a store with a paginated list API.
-    ///
-    /// Keys are listed in the order they were given, a delimiter collapses each level, and the
-    /// continuation token is a position in that listing order — which is what a real token is:
-    /// exact, and never compared against a key. `page_bound` is the store's own cap, which is
-    /// why a page can come back holding less than it was asked for.
     #[derive(Debug)]
     struct FakeListStore {
         keys: Vec<String>,
@@ -278,12 +396,13 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    impl FakeListStore {
-        fn list_paginated(
+    #[lance_derive::async_trait]
+    impl PaginatedListStore for FakeListStore {
+        async fn list_paginated(
             &self,
             prefix: Option<&str>,
-            opts: PaginatedListOptions,
-        ) -> crate::object_store::Result<PaginatedListResult> {
+            opts: OSPaginatedListOptions,
+        ) -> object_store::Result<OSPaginatedListResult> {
             self.requests.lock().unwrap().push(ListRequest {
                 prefix: prefix.map(String::from),
                 opts: opts.clone(),
@@ -293,7 +412,7 @@ mod tests {
                 .max_keys
                 .unwrap_or(self.page_bound)
                 .min(self.page_bound);
-            let mut result = ListResult {
+            let mut result = OSListResult {
                 common_prefixes: Vec::new(),
                 objects: Vec::new(),
                 extensions: Default::default(),
@@ -305,31 +424,26 @@ mod tests {
 
             while idx < self.keys.len() {
                 if result.common_prefixes.len() + result.objects.len() >= budget {
-                    return Ok(PaginatedListResult {
+                    return Ok(OSPaginatedListResult {
                         result,
                         page_token: Some(idx.to_string()),
                     });
                 }
-                // `Path::parse`, so that a key holding a character `Path::from` would encode
-                // is reported under the name it was stored with. This is what the S3, GCS and
-                // Azure clients do.
                 let key = self.keys[idx].clone();
                 idx += 1;
                 let Some(rest) = key.strip_prefix(prefix) else {
                     continue;
                 };
                 match rest.find(DELIMITER) {
-                    // A collapsed prefix, and everything behind it: a store reports the child
-                    // directory once and skips the keys it stands for.
                     Some(end) => {
                         let child = format!("{prefix}{}", &rest[..=end]);
-                        result.common_prefixes.push(Path::parse(&child).unwrap());
+                        result.common_prefixes.push(OSPath::parse(&child).unwrap());
                         while idx < self.keys.len() && self.keys[idx].starts_with(&child) {
                             idx += 1;
                         }
                     }
-                    None => result.objects.push(ObjectMeta {
-                        location: Path::parse(&key).unwrap(),
+                    None => result.objects.push(OSObjectMeta {
+                        location: OSPath::parse(&key).unwrap(),
                         last_modified: Utc::now(),
                         size: 1,
                         e_tag: None,
@@ -338,7 +452,7 @@ mod tests {
                 }
             }
 
-            Ok(PaginatedListResult {
+            Ok(OSPaginatedListResult {
                 result,
                 page_token: None,
             })
@@ -351,8 +465,6 @@ mod tests {
     }
 
     impl TestStore {
-        /// Every child of `dir`, taken a page at a time, which is how a caller walks a
-        /// directory: the token ends the walk, never a short page.
         async fn walk(&self, dir: &str, limit: Option<usize>) -> Result<Vec<String>> {
             let mut names = Vec::new();
             let mut page_token = None;
@@ -374,7 +486,6 @@ mod tests {
             self.walk(dir, limit).await.unwrap()
         }
 
-        /// The first page only, as a caller wanting a bounded number of children would take it.
         async fn first_page(&self, dir: &str, limit: Option<usize>) -> PaginatedListResult {
             self.store
                 .read_dir_page(
@@ -389,7 +500,6 @@ mod tests {
         }
     }
 
-    /// The names of every child in a page, directories and files alike.
     fn page_names(page: &PaginatedListResult) -> Vec<String> {
         page.result
             .common_prefixes
@@ -403,127 +513,37 @@ mod tests {
         paged_test_store(backend, keys, usize::MAX).await
     }
 
-    #[rstest]
-    #[case::page("page")]
-    #[case::fallback("fallback")]
-    #[case::denied("denied")]
-    #[tokio::test]
-    async fn pagination_obeys_backend_wrapper(
-        #[case] mode: &'static str,
-        #[values(false, true)] apply_late: bool,
-    ) {
-        use crate::object_store::{BackendConfig, ObjectStoreParams, WrappingObjectStore};
-        use crate::testing::MockStorageBackend;
-        use crate::utils::testing::{TestObjectStoreProvider, TestWrappingObjectStore};
-        let mut wrapped = MockStorageBackend::new();
-        wrapped
-            .expect_list_paginated()
-            .times(1)
-            .returning(move |prefix, _| {
-                assert_eq!(prefix, Some("db/"));
-                match mode {
-                    "page" => Ok(PaginatedListResult {
-                        result: ListResult {
-                            common_prefixes: vec![Path::from("db/visible")],
-                            objects: vec![],
-                            extensions: Default::default(),
-                        },
-                        page_token: None,
-                    }),
-                    "fallback" => Err(crate::object_store::Error::NotSupported {
-                        source: "no pagination".into(),
-                    }),
-                    _ => Err(crate::object_store::Error::PermissionDenied {
-                        path: "db/".into(),
-                        source: "denied by policy".into(),
-                    }),
-                }
-            });
-        if mode == "fallback" {
-            wrapped
-                .expect_list_with_delimiter()
-                .times(1)
-                .returning(|_| {
-                    Ok(ListResult {
-                        common_prefixes: vec![Path::from("db/visible")],
-                        objects: vec![],
-                        extensions: Default::default(),
-                    })
-                });
-        }
-        let wrapped: Arc<dyn crate::object_store::StorageBackend> = Arc::new(wrapped);
-        let wrapper: Arc<dyn WrappingObjectStore> =
-            Arc::new(TestWrappingObjectStore::new(move |_| wrapped.clone()));
-        // Any access to the unwrapped backend panics: it must never serve a page or fallback.
-        let provider = TestObjectStoreProvider(BackendConfig::new(
-            Arc::new(MockStorageBackend::new()),
-            "test",
-        ));
-        let params = ObjectStoreParams {
-            backend_wrappers: if apply_late {
-                vec![]
-            } else {
-                vec![wrapper.clone()]
-            },
-            ..Default::default()
-        };
-        let mut storage = provider.build(url::Url::parse("test://bucket").unwrap(), &params);
-        if apply_late {
-            storage.apply_wrapper(wrapper.as_ref());
-        }
-        let result = storage.read_dir_page("db", Default::default()).await;
-        if mode == "denied" {
-            assert!(result.unwrap_err().to_string().contains("denied by policy"));
-        } else {
-            assert_eq!(
-                result.unwrap().result.common_prefixes,
-                vec![Path::from("db/visible")]
-            );
-            assert_eq!(
-                storage.io_stats_snapshot().read_iops,
-                u64::from(!apply_late)
-            );
-        }
-    }
-
-    /// A store over `keys`, listing them in the order given. `page_bound` is the store's own
-    /// cap on a page, which only the pushdown backend has.
     async fn paged_test_store(backend: Backend, keys: &[&str], page_bound: usize) -> TestStore {
-        let inner =
-            crate::object_store::backend::native::from_object_store(Arc::new(InMemory::new()));
+        let inner = Arc::new(InMemory::new());
         for key in keys {
-            // `Path::parse`, so that a key holding a character `Path::from` would encode is
-            // stored under the name it was given.
             inner
-                .put(&Path::parse(key).unwrap(), PutPayload::from_static(b"x"))
+                .put(
+                    &OSPath::parse(key).unwrap(),
+                    OSPutPayload::from_static(b"x"),
+                )
                 .await
                 .unwrap();
         }
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let inner: Arc<dyn super::super::StorageBackend> = if backend == Pushdown {
-            let lister = FakeListStore {
-                keys: keys.iter().map(|key| key.to_string()).collect(),
-                page_bound,
-                requests: requests.clone(),
-            };
-            let mut mock = crate::testing::MockStorageBackend::new();
-            mock.expect_list_paginated()
-                .returning(move |prefix, options| lister.list_paginated(prefix, options));
-            Arc::new(mock)
+        let storage_backend = if backend == Pushdown {
+            crate::storage::backend::object_store::from_object_store_with_pagination(
+                inner,
+                Arc::new(FakeListStore {
+                    keys: keys.iter().map(|key| key.to_string()).collect(),
+                    page_bound,
+                    requests: requests.clone(),
+                }),
+            )
         } else {
-            inner
+            crate::storage::backend::object_store::from_object_store(inner)
         };
-        let provider = crate::utils::testing::TestObjectStoreProvider(
-            crate::object_store::BackendConfig::new(inner, "memory"),
-        );
-        let (store, _) = ObjectStore::from_uri_and_params(
-            provider.registry(),
-            "memory:///",
+        let mut config = BackendConfig::new(storage_backend, "memory");
+        config.list_is_lexically_ordered = false;
+        let store = TestObjectStoreProvider(config).build(
+            url::Url::parse("memory:///").unwrap(),
             &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap();
-        let store = Arc::try_unwrap(store).unwrap();
+        );
+        let _ = PutPayload::from_static(b"");
         TestStore { store, requests }
     }
 
@@ -540,7 +560,7 @@ mod tests {
     async fn test_full_listing_page_preserves_response_extensions() {
         let mut store = crate::testing::MockStorageBackend::new();
         store.expect_list_with_delimiter().once().returning(|_| {
-            let mut extensions = object_store::Extensions::new();
+            let mut extensions = http::Extensions::new();
             extensions.insert(String::from("listing-request-id"));
             Ok(ListResult {
                 common_prefixes: vec![Path::from("db/b"), Path::from("db/a")],
@@ -549,9 +569,8 @@ mod tests {
             })
         });
 
-        let store = std::sync::Arc::new(store);
         let page = full_listing_page(
-            store.as_ref(),
+            &store,
             &Path::from("db"),
             ReadDirOptions {
                 limit: Some(1),
@@ -569,24 +588,13 @@ mod tests {
         );
     }
 
-    /// Walking a directory hands back every child exactly once, however the store resolves the
-    /// listing and however small the pages are. That it holds whatever order the store lists
-    /// in is [`test_an_unordered_store_is_still_paged`].
     #[rstest]
     #[case::whole_directory(TABLES, "db", vec!["a.lance", "b.lance", "c.lance", "loose.txt"])]
+    #[case::nested_table_directory(TABLES, "db/a.lance", vec!["_versions", "data"])]
     #[case::empty_directory(TABLES, "nonexistent", vec![])]
-    // A directory and the sibling that follows it: `foo/` and `foo0` are adjacent in key order
-    // with nothing between them, so resuming past `foo`'s contents must not swallow `foo0`.
     #[case::the_sibling_after_a_directory(&["db/foo/inside", "db/foo0"], "db", vec!["foo", "foo0"])]
-    // Siblings where one name is a prefix of another, which is where a page boundary is easiest
-    // to get wrong: `foo/` and `foo-bar/` differ at `/` against `-`.
     #[case::a_prefix_shaped_sibling(&["db/foo/inside", "db/foo-bar/inside", "db/zzz.txt"], "db", vec!["foo", "foo-bar", "zzz.txt"])]
-    // A store that keeps a marker object for a directory reports the directory itself when
-    // that directory is listed. Dropping the marker must not also drop the progress the page
-    // made, or a page holding nothing but the marker reads as the end of the listing.
     #[case::a_directory_marker(&["db/marked/", "db/marked/a.txt", "db/marked/b.txt"], "db/marked", vec!["a.txt", "b.txt"])]
-    // A name holding a character `Path::from` would percent-encode is still reported, and
-    // sorted, under the name it was stored with.
     #[case::an_encodable_name(&["db/az", "db/a~"], "db", vec!["az", "a~"])]
     #[tokio::test]
     async fn test_walking_a_directory_is_complete(
@@ -598,17 +606,12 @@ mod tests {
     ) {
         let store = test_store(backend, keys).await;
 
-        // The order children come back in is the store's, so the walk is checked for holding
-        // every child once rather than for holding them in one particular order.
         let mut listed = store.names(dir, limit).await;
         let seen = listed.clone();
         listed.sort();
         assert_eq!(listed, expected, "from {seen:?}");
     }
 
-    /// A store that lists in no particular order — S3 Express — is still paged, because a
-    /// continuation token is never compared to anything. This is the case a token spelled as a
-    /// key could not serve.
     #[tokio::test]
     async fn test_an_unordered_store_is_still_paged() {
         let reversed: Vec<&str> = TABLES.iter().rev().copied().collect();
@@ -624,9 +627,6 @@ mod tests {
         );
     }
 
-    /// The point of the pushdown: a caller that wants one child of a directory makes one
-    /// request, for one child, one level deep. A listing that quietly fell back to reading the
-    /// whole directory would answer the same thing, so what tells the two apart is the request.
     #[tokio::test]
     async fn test_a_bounded_page_is_one_request_for_that_page() {
         let store = test_store(Pushdown, TABLES).await;
@@ -639,15 +639,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].prefix.as_deref(), Some("db/"));
         assert_eq!(requests[0].opts.max_keys, Some(1));
-        // Without a delimiter the listing would be recursive rather than one level deep.
         assert_eq!(requests[0].opts.delimiter.as_deref(), Some(DELIMITER));
-        // A continuation token is a position of its own, so no offset goes with it.
         assert_eq!(requests[0].opts.offset, None);
     }
 
-    /// A backend that caps its pages below what was asked for hands back a short page with
-    /// more to come. Only the token ends a walk, so a caller that stopped at a short page
-    /// would report a directory as smaller than it is.
     #[tokio::test]
     async fn test_a_short_page_is_not_the_end_of_the_listing() {
         let store = paged_test_store(Pushdown, TABLES, 1).await;
@@ -666,9 +661,6 @@ mod tests {
         );
     }
 
-    /// A page of nothing is rejected rather than left to mean whatever the backend makes of it:
-    /// pushing it down reports an empty directory, and a full listing ignores it. The rejection
-    /// comes before the store is consulted, so one backend covers it.
     #[tokio::test]
     async fn test_zero_limit_is_rejected() {
         let store = test_store(Pushdown, TABLES).await;
@@ -680,8 +672,6 @@ mod tests {
         assert!(store.requests.lock().unwrap().is_empty());
     }
 
-    /// Child directories and child objects stay in the two lists a listing reports them in, so
-    /// a caller that wants only one of the two — tables are directories — can take it.
     #[rstest]
     #[tokio::test]
     async fn test_directories_and_files_stay_apart(
@@ -706,13 +696,9 @@ mod tests {
             .map(|object| object.location.filename().unwrap())
             .collect();
         assert_eq!(files, vec!["loose.txt"]);
-        // The metadata a listing reports for a child object survives the page.
         assert_eq!(page.result.objects[0].size, 1);
     }
 
-    /// The pushdown path holds the backend directly, so it has to record its own IO. A listing
-    /// invisible to `io_tracker` would also be invisible to the metrics and tracing layers that
-    /// sit in the same chain.
     #[rstest]
     #[tokio::test]
     async fn test_listing_is_recorded_in_io_stats(
@@ -723,7 +709,6 @@ mod tests {
 
         let _ = store.first_page("db", Some(2)).await;
 
-        // The full listing reaches the store through its wrappers, which record it there.
         assert_eq!(store.store.io_tracker().stats().read_iops, 1);
     }
 }

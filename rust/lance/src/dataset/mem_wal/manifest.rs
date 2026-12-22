@@ -47,10 +47,10 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use lance_core::storage::path::Path;
 use lance_core::{Error, Result};
 use lance_index::mem_wal::{ShardManifest, ShardStatus};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::pb;
 use log::{info, warn};
 use prost::Message;
@@ -79,7 +79,7 @@ struct VersionHint {
 /// and PUT-IF-NOT-EXISTS atomicity.
 #[derive(Debug)]
 pub struct ShardManifestStore {
-    storage: Arc<ObjectStore>,
+    object_store: Arc<ObjectStore>,
     shard_id: Uuid,
     manifest_dir: Path,
     manifest_scan_batch_size: usize,
@@ -110,13 +110,13 @@ impl ShardManifestStore {
     ///
     /// # Arguments
     ///
-    /// * `storage` - Object store for reading/writing manifests
+    /// * `object_store` - Object store for reading/writing manifests
     /// * `base_path` - Base path within the object store (from ObjectStore::from_uri)
     /// * `dir_id` - The MemWAL's `dir_id` (empty for the legacy `_mem_wal`)
     /// * `shard_id` - Shard UUID
     /// * `manifest_scan_batch_size` - Batch size for parallel HEAD requests when scanning versions
     pub fn new(
-        storage: Arc<ObjectStore>,
+        object_store: Arc<ObjectStore>,
         base_path: &Path,
         dir_id: &str,
         shard_id: Uuid,
@@ -124,7 +124,7 @@ impl ShardManifestStore {
     ) -> Self {
         let manifest_dir = shard_manifest_path(base_path, dir_id, &shard_id);
         Self {
-            storage,
+            object_store,
             shard_id,
             manifest_dir,
             manifest_scan_batch_size,
@@ -236,7 +236,7 @@ impl ShardManifestStore {
         let filename = manifest_filename(version);
         let path = self.manifest_dir.clone().join(filename.as_str());
 
-        let data = self.storage.read_object(&path).await.map_err(|e| {
+        let data = self.object_store.read_object(&path).await.map_err(|e| {
             Error::io(format!(
                 "Failed to read manifest version {} for shard {}: {}",
                 version, self.shard_id, e
@@ -340,15 +340,15 @@ impl ShardManifestStore {
         let bytes = pb_manifest.encode_to_vec();
 
         let started = Instant::now();
-        self.storage
+        self.object_store
             .put_if_absent(&path, Bytes::from(bytes).into())
             .await
             .inspect_err(|_| self.invalidate())
             .map_err(|error| {
                 if matches!(
                     error,
-                    lance_io::object_store::Error::AlreadyExists { .. }
-                        | lance_io::object_store::Error::Precondition { .. }
+                    lance_io::storage::Error::AlreadyExists { .. }
+                        | lance_io::storage::Error::Precondition { .. }
                 ) {
                     self.version_taken(version)
                 } else {
@@ -422,9 +422,9 @@ impl ShardManifestStore {
         let filename = manifest_filename(version);
         let path = self.manifest_dir.clone().join(filename.as_str());
 
-        match self.storage.stat(&path).await {
+        match self.object_store.stat(&path).await {
             Ok(_) => Ok(true),
-            Err(lance_io::object_store::Error::NotFound { .. }) => Ok(false),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(Error::io(format!(
                 "HEAD request failed for version {}: {}",
                 version, e
@@ -437,10 +437,10 @@ impl ShardManifestStore {
     /// versions instead.
     async fn read_version_hint(&self) -> Option<u64> {
         let path = self.manifest_dir.clone().join("version_hint.json");
-        let read = async { self.storage.read_object(&path).await?.bytes().await };
+        let read = async { self.object_store.read_object(&path).await?.bytes().await };
         let bytes = match read.await {
             Ok(bytes) => bytes,
-            Err(lance_io::object_store::Error::NotFound { .. }) => return None,
+            Err(lance_io::storage::Error::NotFound { .. }) => return None,
             Err(e) => {
                 warn!(
                     "Failed to read version hint for shard {}: {}",
@@ -461,7 +461,11 @@ impl ShardManifestStore {
 
         match serde_json::to_vec(&hint) {
             Ok(bytes) => {
-                if let Err(e) = self.storage.put_payload(&path, bytes.into()).await {
+                if let Err(e) = self
+                    .object_store
+                    .put_payload(&path, Bytes::from(bytes).into())
+                    .await
+                {
                     warn!(
                         "Failed to write version hint for shard {}: {}",
                         self.shard_id, e
@@ -488,7 +492,7 @@ impl ShardManifestStore {
     /// version order.
     async fn list_version_times(&self) -> Result<Vec<(u64, DateTime<Utc>)>> {
         let mut versions = Vec::new();
-        let mut listing = self.storage.list_objects(Some(&self.manifest_dir));
+        let mut listing = self.object_store.list_objects(Some(&self.manifest_dir));
         while let Some(item) = listing.next().await {
             let meta = item.map_err(|e| {
                 Error::io(format!(
@@ -539,9 +543,8 @@ impl ShardManifestStore {
             .collect();
         let count = pruned.len();
         for path in pruned {
-            match self.storage.delete(&path).await {
-                Ok(()) => {}
-                Err(error) if error.is_not_found() => {}
+            match self.object_store.delete(&path).await {
+                Ok(()) | Err(Error::NotFound { .. }) => {}
                 Err(e) => {
                     return Err(Error::io(format!(
                         "Failed to prune manifest version {path} for shard {}: {e}",
@@ -685,6 +688,26 @@ impl ShardManifestStore {
         // position can never show us.
         let current = self.refresh_latest().await?;
         Self::check_fenced_against(&current, local_epoch, self.shard_id)
+    }
+
+    /// Require positive evidence of epoch ownership before recovering a WAL append.
+    pub(super) async fn verify_writer_epoch(&self, local_epoch: u64) -> Result<()> {
+        let current = self.refresh_latest().await.map_err(|error| {
+            Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {}: {error}; reopen to replay",
+                self.shard_id
+            ))
+        })?;
+        Self::check_fenced_against(&current, local_epoch, self.shard_id)?;
+        let stored_epoch = current.map(|manifest| manifest.writer_epoch);
+        if stored_epoch != Some(local_epoch) {
+            return Err(Error::writer_poisoned(format!(
+                "could not verify writer epoch {local_epoch} for shard {} from manifest epoch \
+                 {stored_epoch:?}; reopen to replay",
+                self.shard_id
+            )));
+        }
+        Ok(())
     }
 
     /// Check fencing against a pre-read manifest (avoids redundant read).
@@ -1382,7 +1405,7 @@ mod tests {
             method,
             Arc::new(move |called: &str, path: &Path| {
                 if called == method && fails(path) {
-                    return Err(lance_io::object_store::Error::Generic {
+                    return Err(lance_io::storage::Error::Generic {
                         store: "test",
                         source: format!("{method} refused").into(),
                     }
@@ -1392,8 +1415,8 @@ mod tests {
             }),
         );
         let mut proxied = store.clone();
-        proxied.apply_wrapper(&lance_io::utils::testing::TestWrappingObjectStore::new(
-            |backend| Arc::new(ProxyBackend::new(backend, policy.clone())),
+        proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+            move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
         ));
         Arc::new(proxied)
     }
@@ -1602,7 +1625,7 @@ mod tests {
             "503",
             Arc::new(move |method: &str, path: &Path| {
                 if method == "get_opts" && path.as_ref().ends_with(v3_file.as_str()) {
-                    return Err(lance_io::object_store::Error::Generic {
+                    return Err(lance_io::storage::Error::Generic {
                         store: "test",
                         source: "503 slow down".into(),
                     }
@@ -1612,8 +1635,9 @@ mod tests {
             }),
         );
         let mut proxied = (*store).clone();
-        proxied.apply_wrapper(&lance_io::utils::testing::TestWrappingObjectStore::new(
-            |backend| Arc::new(ProxyBackend::new(backend, policy.clone())),
+        let policy_for_wrap = policy.clone();
+        proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+            move |inner| Arc::new(ProxyBackend::new(inner, policy_for_wrap.clone())),
         ));
         let ours = ShardManifestStore::new(Arc::new(proxied), &base_path, "", shard_id, 2);
 

@@ -244,12 +244,10 @@ public class ReadOptions {
      * Set storage options. Extra options that make sense for a particular storage connection. This
      * is used to store connection parameters like credentials, endpoint, etc.
      *
-     * <p>For datasets with additional registered base paths, a key of the form {@code
-     * base_<id>.<key>} applies {@code <key>} only to the base path with that manifest id,
-     * overriding the unscoped options that every base inherits. For example {@code
-     * base_1.account_key = abc} makes base 1 use {@code account_key = abc} while all other options
-     * are shared. Exact per-base bindings set via {@link #setBaseStoreParams(Map)} take precedence
-     * over base-scoped keys.
+     * <p>Unscoped options apply to the primary store and registered bases within the same storage
+     * authority. A {@code base_<id>.<key>} entry overrides {@code <key>} for the base with that
+     * manifest ID within that authority. Use {@link #setBaseStoreParams(Map)} to supply independent
+     * options for a base, including when it uses a different storage authority.
      *
      * @param storageOptions the storage options
      * @return this builder
@@ -262,12 +260,13 @@ public class ReadOptions {
     /**
      * Set runtime-only object store parameters for registered base paths.
      *
-     * <p>Entries are keyed by the exact {@link BasePath#getPath()} value persisted in the manifest.
-     * Each value is the storage options map used as-is for that base. These params are not
-     * persisted in the manifest. If a base has no explicit entry, {@link #setStorageOptions(Map)}
-     * remains the fallback.
+     * <p>Entries are keyed by a base path URI or URI prefix (within the same canonical scheme and
+     * storage authority). The most specific matching prefix supplies that base's independent
+     * storage options. These params are not persisted in the manifest. Registered bases in the same
+     * storage authority as the dataset reuse the primary store options by default; cross-store
+     * registered bases require an explicit entry here.
      *
-     * @param baseStoreParams object store parameters keyed by base path URI
+     * @param baseStoreParams object store parameters keyed by base path URI or URI prefix
      * @return this builder
      */
     public Builder setBaseStoreParams(Map<String, Map<String, String>> baseStoreParams) {

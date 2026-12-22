@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::object_store::BackendConfig;
-use crate::object_store::backend::native::from_error;
-use crate::object_store::transport::Transport;
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc};
 
+#[cfg(test)]
+use std::time::Duration;
+
+use crate::object_store::directory_markers::MarkerConnector;
+use object_store::list::PaginatedListStore;
 use object_store::{
-    ClientOptions, CredentialProvider, Result as ObjectStoreResult,
+    ClientOptions, CredentialProvider, ObjectStore as OSObjectStore, Result as ObjectStoreResult,
     client::{HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector},
 };
 use opendal::{Operator, services::Gcs};
@@ -17,25 +19,26 @@ use reqsign_google::{Credential as ReqsignCredential, FileCredentialProvider};
 use tokio::sync::RwLock;
 
 use object_store::{
-    RetryConfig, StaticCredentialProvider,
+    StaticCredentialProvider,
     gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey},
 };
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreProvider,
     StorageOptions, StorageOptionsAccessor,
     dynamic_credentials::build_dynamic_credential_provider,
+    storage_options::find_option,
     throttle::{
-        AimdThrottleState, cloud_http_connector, reject_http_client_wrapper_for_opendal,
-        shared_throttle_state, with_throttling,
+        AimdThrottleState, cloud_http_connector, reject_http_connector_for_opendal,
+        shared_throttle_state,
     },
 };
+use crate::storage::transport::Transport;
 use lance_core::error::{Error, Result};
 use lance_core::utils::parse::str_is_truthy;
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct GcsStoreProvider;
@@ -107,7 +110,7 @@ fn workload_identity_error(
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CredentialProvider for WorkloadIdentityCredentialProvider {
     type Credential = GcpCredential;
 
@@ -205,7 +208,7 @@ fn workload_identity_credential_provider(
 
     let http_client = ReqwestConnector::default()
         .connect(client_options)
-        .map_err(from_error)?;
+        .map_err(crate::storage::backend::object_store::from_error)?;
     Ok(Some(Arc::new(WorkloadIdentityCredentialProvider::new(
         application_credentials_path.clone(),
         http_client,
@@ -217,7 +220,7 @@ impl GcsStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<Arc<dyn crate::object_store::StorageBackend>> {
+    ) -> Result<crate::object_store::opendal_store::OpendalStore> {
         let bucket = base_path
             .host_str()
             .ok_or_else(|| Error::invalid_input("GCS URL must contain bucket name"))?
@@ -232,15 +235,16 @@ impl GcsStoreProvider {
         // Set required OpenDAL configuration
         config_map.insert("bucket".to_string(), bucket);
 
+        // Object paths already start with the URL path, so it must not also be
+        // the OpenDAL root.
         if !prefix.is_empty() {
-            config_map.insert("root".to_string(), format!("/{}", prefix));
+            config_map.insert("root".to_string(), "/".to_string());
         }
 
         let operator = Operator::from_iter::<Gcs>(config_map)
             .map_err(|e| Error::invalid_input(format!("Failed to create GCS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        Ok(Arc::new(OpendalStore::new(operator)) as Arc<dyn crate::object_store::StorageBackend>)
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        Ok(store)
     }
 
     async fn build_google_cloud_store(
@@ -252,14 +256,10 @@ impl GcsStoreProvider {
         transport: Transport,
         // Concrete rather than `dyn`, so the caller keeps the handle a paginated listing
         // needs: `PaginatedListStore` is a separate trait from `ObjectStore`.
-    ) -> Result<Arc<GoogleCloudStorage>> {
+    ) -> Result<(Arc<GoogleCloudStorage>, Arc<dyn OSObjectStore>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let client_options = gcs_client_options(storage_options)?;
 
@@ -275,7 +275,9 @@ impl GcsStoreProvider {
             build_dynamic_credential_provider::<GcpCredential>(accessor).await?
         {
             builder = builder.with_credentials(credentials);
-        } else if let Some(storage_token) = storage_options.get("google_storage_token") {
+        } else if let Some(storage_token) =
+            find_option(&storage_options.0, &["google_storage_token"])
+        {
             let credential = GcpCredential {
                 bearer: storage_token.clone(),
             };
@@ -290,24 +292,49 @@ impl GcsStoreProvider {
             builder = builder.with_credentials(credential_provider);
         }
 
-        let store_prefix = self.calculate_storage_prefix(base_path, Some(&storage_options.0))?;
-        builder = builder.with_http_connector(cloud_http_connector(
-            throttle_state,
-            crate::object_store::metrics_base(&store_prefix, base_path),
-            transport,
-        ));
+        let store_prefix =
+            self.calculate_object_store_prefix(base_path, Some(&storage_options.0))?;
+        let metrics_base = crate::object_store::metrics_base(&store_prefix, base_path);
+        let files_store = builder
+            .clone()
+            .with_http_connector(MarkerConnector::files(cloud_http_connector(
+                throttle_state,
+                metrics_base.clone(),
+                transport.clone(),
+            )))
+            .build()
+            .map_err(crate::storage::backend::object_store::from_error)?;
 
-        Ok(Arc::new(builder.build().map_err(from_error)?))
+        // Keep credential refresh on the files transport. The directory transport
+        // only accepts object DELETE requests.
+        let directory_store = builder
+            .with_disable_bulk_delete(true)
+            .with_credentials(files_store.credentials().clone())
+            .with_signing_credentials(files_store.signing_credentials().clone())
+            .with_http_connector(MarkerConnector::gcs_directories(cloud_http_connector(
+                throttle_state,
+                metrics_base,
+                transport,
+            )))
+            .build()
+            .map_err(crate::storage::backend::object_store::from_error)?;
+
+        Ok((Arc::new(files_store), Arc::new(directory_store)))
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Gcp,
+        ))
+    }
     async fn new_backend(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+    ) -> Result<super::BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let mut storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
@@ -320,20 +347,26 @@ impl ObjectStoreProvider for GcsStoreProvider {
             .unwrap_or(false);
 
         let accessor = params.get_accessor();
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        // Keyed like the registry cache so per-dataset stores share the bucket's budget.
-        let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
-        let throttle_state = shared_throttle_state(&store_prefix, params)?;
-
-        let inner = if use_opendal {
-            reject_http_client_wrapper_for_opendal(params)?;
-            // OpenDAL GCS intentionally uses static/environment-backed configuration only.
-            // Namespace-vended dynamic credentials are supported on the native object_store path.
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            self.build_opendal_gcs_store(&base_path, &storage_options)
-                .await?
-        } else {
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
             let store = self
+                .build_opendal_gcs_store(&base_path, &storage_options)
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, dir)
+        } else {
+            let (store, directory_store) = self
                 .build_google_cloud_store(
                     &base_path,
                     &storage_options,
@@ -342,29 +375,40 @@ impl ObjectStoreProvider for GcsStoreProvider {
                     Transport::new(params.http_client_wrapper.as_ref()),
                 )
                 .await?;
-            crate::object_store::backend::native::from_object_store_with_pagination(
-                store.clone(),
-                store,
-            )
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                store.clone() as Arc<dyn OSObjectStore>,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            let dir = crate::storage::backend::object_store::from_object_store(directory_store);
+            (backend, dir)
         };
-        let inner = with_throttling(throttle_state, !use_opendal, inner);
 
-        Ok(BackendConfig {
-            store_prefix: None,
-            backend: inner,
-            local_dir_operations: None,
-            local_fsync: false,
-            direct_local_io: false,
-            local_io: crate::object_store::LocalIo::Backend,
-            is_local: false,
-            is_remote: true,
-            max_single_copy_size: Some(5 * 1024 * 1024 * 1024),
-            scheme: String::from("gs"),
-            block_size,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: true,
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
-        })
+        let directory_backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state.clone(),
+            !use_opendal,
+            directory_backend,
+        );
+        let backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config = super::BackendConfig::new(backend, String::from("gs"));
+        backend_config.directory_backend = Some(directory_backend);
+        backend_config.store_prefix = Some(store_prefix);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.list_is_lexically_ordered = true;
+        backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
+        backend_config.mutation_backend = (!use_opendal && params.http_client_wrapper.is_none())
+            .then_some(crate::object_store::MutationBackend::SinglePutGeneration {
+                use_version_id: true,
+            });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
+        Ok(backend_config)
     }
 }
 
@@ -382,7 +426,7 @@ impl StorageOptions {
         for (os_key, os_value) in std::env::vars_os() {
             if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str())
                 && key.eq_ignore_ascii_case(token_key)
-                && !self.0.contains_key(token_key)
+                && find_option(&self.0, &[token_key]).is_none()
             {
                 self.0.insert(token_key.to_string(), value.to_string());
             }
@@ -415,16 +459,145 @@ impl StorageOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, fs, sync::Arc};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        fs,
+        sync::{Arc, Mutex},
+    };
 
-    use crate::object_store::test_utils::RecordingHttpClientWrapper;
+    use crate::object_store::test_utils::RecordingConnector;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
-    use crate::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+    use crate::object_store::{
+        ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
+    };
+    use crate::object_writer::initial_upload_size;
+    use crate::storage::transport::{
+        HttpClient as LanceHttpClient, HttpClientWrapper, HttpError as LanceHttpError,
+        HttpRequest as LanceHttpRequest, HttpResponse as LanceHttpResponse,
+    };
+    use http::{StatusCode, header::AUTHORIZATION};
+    use http_body_util::BodyExt as _;
+    use object_store::{
+        ObjectStoreExt as _,
+        client::{HttpError, HttpErrorKind},
+        path::Path,
+    };
     use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{header, method, path, query_param},
     };
+
+    #[rstest::rstest]
+    #[case::native(false)]
+    #[case::opendal(true)]
+    #[tokio::test]
+    async fn test_gcs_tag_overwrite_preserves_multipart(#[case] use_opendal: bool) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bucket/tag"))
+            .and(query_param("uploads", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<InitiateMultipartUploadResult><UploadId>test</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let part_size = initial_upload_size();
+        for (part_number, size) in [("1", part_size), ("2", 1)] {
+            Mock::given(method("PUT"))
+                .and(path("/bucket/tag"))
+                .and(query_param("uploadId", "test"))
+                .and(query_param("partNumber", part_number))
+                .and(header("content-length", size.to_string()))
+                .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/bucket/tag"))
+            .and(query_param("uploadId", "test"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"v2\"").set_body_string(
+                "<CompleteMultipartUploadResult><ETag>\"v2\"</ETag></CompleteMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let options = HashMap::from([
+            ("use_opendal".into(), use_opendal.to_string()),
+            ("google_base_url".into(), server.uri()),
+            ("google_storage_token".into(), "test-token".into()),
+            ("allow_http".into(), "true".into()),
+            ("endpoint".into(), server.uri()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_vm_metadata".into(), "true".into()),
+            ("skip_signature".into(), "true".into()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let (store, root) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "gs://bucket",
+            &params,
+        )
+        .await
+        .unwrap();
+        let tag = root.join("tag");
+        assert!(store.read_for_update(&tag).await.unwrap().is_none());
+        let payload = vec![b'x'; part_size + 1];
+        let result = store.put(&tag, &payload).await.unwrap();
+        assert_eq!(result.size, payload.len());
+        assert_eq!(result.e_tag.as_deref(), Some("\"v2\""));
+    }
+
+    #[tokio::test]
+    async fn test_opendal_gcs_uses_dataset_path_once() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let options = HashMap::from([
+            ("use_opendal".into(), "true".into()),
+            ("allow_http".into(), "true".into()),
+            ("endpoint".into(), server.uri()),
+            ("token".into(), "test-token".into()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_vm_metadata".into(), "true".into()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "gs://bucket/prefix/table.lance",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.as_ref(), "prefix/table.lance");
+        // The object is missing; only the key the request names matters.
+        let _ = store.exists(&base.join("probe")).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let url = request.url.to_string().replace("%2F", "/");
+            assert!(url.contains("prefix/table.lance/probe"), "{url}");
+            assert!(!url.contains("table.lance/prefix"), "{url}");
+        }
+    }
 
     #[rstest::rstest]
     #[case::canonical("google_service_account", "service_account")]
@@ -491,6 +664,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_use_opendal_flag() {
+        let provider = GcsStoreProvider;
         let url = Url::parse("gs://test-bucket/path").unwrap();
         let params_with_flag = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
@@ -505,8 +679,8 @@ mod tests {
             ..Default::default()
         };
 
-        let store = crate::object_store::ObjectStoreRegistry::default()
-            .new_store(url.clone(), &params_with_flag)
+        let store = provider
+            .new_backend(url.clone(), &params_with_flag)
             .await
             .unwrap();
         assert_eq!(store.scheme, "gs");
@@ -561,8 +735,8 @@ mod tests {
             ..Default::default()
         };
 
-        let store = crate::object_store::ObjectStoreRegistry::default()
-            .new_store(Url::parse("gs://test-bucket/path").unwrap(), &params)
+        let store = GcsStoreProvider
+            .new_backend(Url::parse("gs://test-bucket/path").unwrap(), &params)
             .await
             .expect("external account credentials should build a GCS store");
         assert_eq!(store.scheme, "gs");
@@ -587,26 +761,21 @@ mod tests {
         assert!(!requests[0].headers.contains_key("authorization"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_external_account_respects_client_timeout() {
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_secs(1))
-                    .set_body_json(serde_json::json!({
-                        "access_token": "federated-token",
-                        "expires_in": 3600
-                    })),
-            )
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
+        // Keep virtual time stationary while real file and socket I/O completes.
+        // Dropping the sender also releases the blocking task if an assertion panics.
+        let (release_clock, clock_inhibited) = std::sync::mpsc::channel::<()>();
+        let clock_guard = tokio::task::spawn_blocking(move || {
+            let _ = clock_inhibited.recv_timeout(Duration::from_secs(10));
+        });
+        let start = tokio::time::Instant::now();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
-        let mut storage_options =
-            external_account_storage_options(&temp_dir, format!("{}/token", mock_server.uri()));
+        let mut storage_options = external_account_storage_options(
+            &temp_dir,
+            format!("http://{}/token", listener.local_addr().unwrap()),
+        );
         storage_options.insert("timeout".to_string(), "50ms".to_string());
         let storage_options = StorageOptions::new(storage_options);
         let client_options = gcs_client_options(&storage_options).unwrap();
@@ -616,14 +785,45 @@ mod tests {
         )
         .expect("external account credential provider should build")
         .expect("external account credentials should select the reqsign provider");
+        let mut request = tokio::spawn(async move { credential_provider.get_credential().await });
 
-        let credential_result = tokio::time::timeout(
-            Duration::from_millis(200),
-            credential_provider.get_credential(),
-        )
-        .await
-        .expect("configured client timeout should bound the credential exchange");
-        let error = credential_result.expect_err("the delayed token exchange should time out");
+        // Hold the connection open without responding, so only the client timeout
+        // can end the exchange. The endpoint uses the same runtime as the client.
+        let accept_request = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request_line = String::new();
+            socket.read_line(&mut request_line).await.unwrap();
+            assert_eq!(request_line, "POST /token HTTP/1.1\r\n");
+            socket
+        };
+        let _connection = tokio::select! {
+            result = &mut request => panic!("credential request ended before reaching the endpoint: {result:?}"),
+            connection = tokio::time::timeout(Duration::from_secs(1), accept_request) => {
+                connection.expect("credential request should reach the endpoint")
+            }
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let observe_timeout = async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                !request.is_finished(),
+                "credential request timed out too early"
+            );
+            tokio::time::timeout(Duration::from_millis(20), &mut request)
+                .await
+                .expect("configured 50ms client timeout should end the request")
+                .unwrap()
+        };
+        tokio::pin!(observe_timeout);
+        // Register the observation timer before allowing virtual time to advance.
+        assert!(futures::poll!(&mut observe_timeout).is_pending());
+        drop(release_clock);
+        let error = observe_timeout
+            .await
+            .expect_err("the unanswered token exchange should time out");
+        clock_guard.await.unwrap();
         assert!(matches!(&error, object_store::Error::Generic { .. }));
         assert!(
             error
@@ -631,36 +831,143 @@ mod tests {
                 .contains("failed to send Google workload identity HTTP request"),
             "unexpected error: {error}"
         );
-        mock_server.verify().await;
+        let mut cause: &(dyn std::error::Error + 'static) = &error;
+        let http_error = loop {
+            if let Some(http_error) = cause.downcast_ref::<HttpError>() {
+                break http_error;
+            }
+            cause = cause
+                .source()
+                .expect("HTTP timeout source should be preserved");
+        };
+        assert_eq!(http_error.kind(), HttpErrorKind::Timeout);
+    }
+
+    #[derive(Clone, Debug)]
+    struct AuthorizedUserGcsMock {
+        keys: Arc<Mutex<BTreeSet<&'static str>>>,
+    }
+
+    impl HttpClientWrapper for AuthorizedUserGcsMock {
+        fn wrap(&self, _client: Arc<dyn LanceHttpClient>) -> Result<Arc<dyn LanceHttpClient>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl LanceHttpClient for AuthorizedUserGcsMock {
+        async fn execute(
+            &self,
+            request: LanceHttpRequest,
+        ) -> std::result::Result<LanceHttpResponse, LanceHttpError> {
+            let (status, body) = match (request.method().as_str(), request.uri().path()) {
+                ("POST", "/o/oauth2/token") => (
+                    StatusCode::OK,
+                    r#"{"access_token":"fixture-token","expires_in":3600}"#,
+                ),
+                ("DELETE", path) => {
+                    assert_eq!(request.headers()[AUTHORIZATION], "Bearer fixture-token");
+                    let key = path.strip_prefix("/bucket/").unwrap();
+                    assert!(
+                        self.keys.lock().unwrap().remove(key),
+                        "unexpected key {key}"
+                    );
+                    (StatusCode::NO_CONTENT, "")
+                }
+                (method, path) => panic!("unexpected GCS mock request: {method} {path}"),
+            };
+            let body = http_body_util::Full::new(bytes::Bytes::from(body.to_string()))
+                .map_err(|never| match never {})
+                .boxed();
+            let mut response = http::Response::new(body);
+            *response.status_mut() = status;
+            Ok(response)
+        }
     }
 
     #[tokio::test]
-    async fn test_gcs_store_opens_its_clients_with_the_given_http_client_wrapper() {
-        let wrapper = Arc::new(RecordingHttpClientWrapper::default());
+    async fn test_gcs_directory_removal_uses_lazy_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let adc_path = temp_dir.path().join("authorized-user.json");
+        fs::write(
+            &adc_path,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "authorized_user",
+                "client_id": "fixture-client",
+                "client_secret": "fixture-secret",
+                "refresh_token": "fixture-refresh-token",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let storage_options = StorageOptions::new(HashMap::from([
+            (
+                "google_application_credentials".to_string(),
+                adc_path.to_string_lossy().into_owned(),
+            ),
+            (
+                "google_base_url".to_string(),
+                "http://127.0.0.1".to_string(),
+            ),
+            ("client_max_retries".to_string(), "0".to_string()),
+        ]));
+        let keys = Arc::new(Mutex::new(BTreeSet::from(["dataset", "dataset/"])));
+        let connector: Arc<dyn HttpClientWrapper> =
+            Arc::new(AuthorizedUserGcsMock { keys: keys.clone() });
+
+        // Build from explicit options so the fixture always selects the upstream ADC provider.
+        let (_, directory_store) = GcsStoreProvider
+            .build_google_cloud_store(
+                &Url::parse("gs://bucket").unwrap(),
+                &storage_options,
+                None,
+                None,
+                Transport::new(Some(&connector)),
+            )
+            .await
+            .unwrap();
+
+        // The first request uses the directory view, before any file I/O can fetch a token.
+        directory_store
+            .delete(&Path::from("dataset"))
+            .await
+            .unwrap();
+        assert_eq!(*keys.lock().unwrap(), BTreeSet::from(["dataset"]));
+    }
+
+    #[tokio::test]
+    async fn test_gcs_store_opens_its_clients_with_the_given_http_connector() {
+        let connector = Arc::new(RecordingConnector::default());
         let params = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([("google_skip_signature".to_string(), "true".to_string())]),
             ))),
-            http_client_wrapper: Some(wrapper.clone()),
+            http_client_wrapper: Some(connector.clone()),
             ..Default::default()
         };
 
         let url = Url::parse("gs://bucket/path").unwrap();
-        let store = crate::object_store::ObjectStoreRegistry::default()
+        let store = ObjectStoreRegistry::default()
             .new_store(url, &params)
             .await
             .unwrap();
+        assert!(
+            store
+                .read_for_generation_update(&crate::storage::Path::from("path/file"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let found = store
-            .inner
-            .get(&lance_core::storage::path::Path::from("path/file"))
+            .read_object(&crate::storage::Path::from("path/file"))
             .await;
 
         assert!(
-            matches!(found, Err(crate::object_store::Error::NotFound { .. })),
+            matches!(found, Err(crate::storage::Error::NotFound { .. })),
             "{found:?}"
         );
-        assert!(wrapper.clients.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        let requests = wrapper.requests.lock().unwrap();
+        assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let requests = connector.requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(requests[0].ends_with("/bucket/path%2Ffile"), "{requests:?}");
     }

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import json
 import os
 import uuid
+from decimal import Decimal
 from pathlib import Path
 
 import lance
@@ -227,6 +229,144 @@ def test_add_columns_from_file(tmp_path):
     assert expected == dataset.to_table()
 
 
+@pytest.mark.parametrize("cache_kind", ["fragment", "batch"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unchanged",
+        "delete",
+        "update",
+        "schema",
+        "projection",
+        "batch_size",
+        "output_schema",
+        "dataset",
+        "branch_recreated",
+        "branch_unchanged",
+        "missing_context",
+        "malformed_context",
+    ],
+)
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_checkpoint_resume(tmp_path, monkeypatch, cache_kind, change, stable_row_ids):
+    table = pa.table({"id": range(30), "value": [None, 1, 2] * 10})
+    dataset = lance.write_dataset(
+        table,
+        tmp_path / "data",
+        max_rows_per_file=10,
+        data_storage_version="2.2",
+        enable_stable_row_ids=stable_row_ids,
+    )
+    if change in ("branch_recreated", "branch_unchanged"):
+        original = dataset
+        dataset = original.create_branch("checkpoint")
+    metadata_key = b"lance:udf_checkpoint_context"
+    output_schema = pa.schema(
+        [pa.field("double", pa.int64())],
+        metadata={metadata_key: b"user value", b"b": b"2", b"a": b"1"},
+    )
+    fail_at = 20 if cache_kind == "fragment" else 4
+    checkpoint = tmp_path / "checkpoint.sqlite"
+
+    @lance.batch_udf(output_schema=output_schema, checkpoint_file=checkpoint)
+    def interrupted(batch):
+        if batch["id"][0].as_py() >= fail_at:
+            raise RuntimeError("injected UDF failure")
+        return pa.record_batch([pc.multiply(batch["value"], 2)], schema=output_schema)
+
+    with pytest.raises(Exception, match="injected UDF failure"):
+        dataset.add_columns(interrupted, read_columns=["id", "value"], batch_size=2)
+
+    read_columns = ["id", "value"]
+    batch_size = 2
+    if change == "delete":
+        dataset.delete("id < 3")
+    elif change == "update":
+        dataset.update({"value": "100"}, where="id = 5")
+    elif change == "schema":
+        dataset.add_columns({"z": "CAST(NULL AS BIGINT)"})
+    elif change == "projection":
+        read_columns.reverse()
+    elif change == "batch_size":
+        batch_size = 3
+    elif change == "output_schema":
+        output_schema = pa.schema([pa.field("another_column", pa.int64())])
+    elif change == "dataset":
+        dataset = lance.write_dataset(
+            table,
+            tmp_path / "other",
+            max_rows_per_file=10,
+            data_storage_version="2.2",
+            enable_stable_row_ids=stable_row_ids,
+        )
+    elif change == "branch_recreated":
+        original.branches.delete("checkpoint")
+        dataset = original.create_branch("checkpoint")
+    elif change in ("missing_context", "malformed_context"):
+        # Model an older checkpoint or a store that did not preserve metadata.
+        if cache_kind == "fragment":
+            get_fragment = udf_module.BatchUDFCheckpoint.get_fragment
+
+            def read_fragment(store, fragment_id):
+                cached = get_fragment(store, fragment_id)
+                if cached is None:
+                    return None
+                fragment = json.loads(cached)
+                metadata = fragment.setdefault("metadata", {})
+                metadata.pop(metadata_key.decode(), None)
+                if change == "malformed_context":
+                    metadata[metadata_key.decode()] = "invalid context"
+                return json.dumps(fragment)
+
+            monkeypatch.setattr(
+                udf_module.BatchUDFCheckpoint, "get_fragment", read_fragment
+            )
+        else:
+            get_batch = udf_module.BatchUDFCheckpoint.get_batch
+
+            def read_batch(store, info):
+                cached = get_batch(store, info)
+                if cached is None:
+                    return None
+                metadata = dict(cached.schema.metadata or {})
+                metadata.pop(metadata_key, None)
+                if change == "malformed_context":
+                    metadata[metadata_key] = b"invalid context"
+                return cached.replace_schema_metadata(metadata)
+
+            monkeypatch.setattr(udf_module.BatchUDFCheckpoint, "get_batch", read_batch)
+
+    before = dataset.to_table()
+    version = dataset.version
+    calls = []
+
+    @lance.batch_udf(output_schema=output_schema, checkpoint_file=checkpoint)
+    def resumed(batch):
+        calls.append(batch["id"][0].as_py())
+        return pa.record_batch([pc.multiply(batch["value"], 2)], schema=output_schema)
+
+    if change in ("unchanged", "branch_unchanged"):
+        dataset.add_columns(resumed, read_columns=read_columns, batch_size=batch_size)
+        assert dataset.to_table() == table.append_column(
+            "double", pc.multiply(table["value"], 2)
+        )
+        assert min(calls) == fail_at
+        assert all(
+            not fragment.metadata.metadata for fragment in dataset.get_fragments()
+        )
+        for fragment in dataset.get_fragments():
+            column_file = fragment.metadata.files[-1].path
+            reader = LanceFileReader(str(Path(dataset.uri) / "data" / column_file))
+            assert reader.metadata().schema.metadata[metadata_key] == b"user value"
+    else:
+        with pytest.raises(OSError, match="UDF checkpoint.*incompatible"):
+            dataset.add_columns(
+                resumed, read_columns=read_columns, batch_size=batch_size
+            )
+        assert dataset.version == version
+        assert dataset.to_table() == before
+
+
 def test_add_columns_udf_caching(tmp_path):
     tab = pa.table(
         {
@@ -412,6 +552,215 @@ def test_alter_columns(tmp_path: Path):
         match="At least one of name, nullable, or data_type must be specified",
     ):
         dataset.alter_columns({"path": "x"})
+
+
+@pytest.mark.parametrize("data_storage_version", ["2.1", "2.2"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_alter_columns_tightens_child_under_null_structs(
+    tmp_path: Path, data_storage_version: str, nested: bool
+):
+    def struct_type(nullable):
+        leaf = pa.struct(
+            [pa.field("value", pa.int64(), nullable=nullable), ("label", pa.string())]
+        )
+        return pa.struct([("inner", leaf)]) if nested else leaf
+
+    values = [{"value": 1, "label": "first"}, None, {"value": 3}]
+    path = "value"
+    if nested:
+        values = [
+            {"inner": values[0]},
+            None,
+            {"inner": values[2]},
+            {"inner": None},
+        ]
+        path = "inner.value"
+
+    source = pa.table({"profile": pa.array(values, type=struct_type(True))})
+    target = pa.table({"renamed": pa.array(values, type=struct_type(False))})
+    dataset = lance.write_dataset(
+        source,
+        tmp_path / "alter",
+        data_storage_version=data_storage_version,
+        max_rows_per_file=1,
+    )
+
+    dataset.alter_columns(
+        {"path": "profile", "name": "renamed"},
+        {"path": f"profile.{path}", "nullable": False},
+    )
+    dataset = lance.dataset(tmp_path / "alter")
+    assert dataset.version == 2
+    assert dataset.schema == target.schema
+    assert dataset.to_table() == target
+    assert dataset.take([2, 1, 0]) == target.take([2, 1, 0])
+    flat = dataset.to_table(columns=[f"renamed.{path}"])
+    assert flat.column(0).to_pylist() == [1, None, 3] + ([None] if nested else [])
+    assert flat.schema.field(0).nullable
+
+    # The tightened schema should read and accept the same data as a direct write.
+    direct = lance.write_dataset(
+        target, tmp_path / "direct", data_storage_version=data_storage_version
+    )
+    assert dataset.to_table() == direct.to_table()
+    dataset.insert(target)
+    assert dataset.to_table() == pa.concat_tables([target, target])
+
+
+@pytest.mark.parametrize(
+    ("deleted_id", "expected_error"),
+    [
+        (None, r'Column "profile.value" contains NULL values'),
+        (1, "deleted rows still store NULL values"),
+    ],
+)
+def test_alter_columns_rejects_unmasked_nulls(
+    tmp_path: Path, deleted_id, expected_error
+):
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "profile": pa.array(
+                [None, {"value": None}, {"value": 3}],
+                type=pa.struct([("value", pa.int64())]),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    if deleted_id is not None:
+        dataset.delete(f"id = {deleted_id}")
+    version = dataset.version
+
+    with pytest.raises(OSError, match=expected_error):
+        dataset.alter_columns({"path": "profile.value", "nullable": False})
+    assert dataset.version == version
+    assert dataset.schema == table.schema
+
+
+@pytest.mark.parametrize("masked_in_base", [False, True])
+def test_alter_columns_checks_unmasked_nulls_beneath_overlay(
+    tmp_path: Path, enable_unstable_data_overlay_files, masked_in_base: bool
+):
+    profile_type = pa.struct([("value", pa.int64())])
+    table = pa.table(
+        {
+            "profile": pa.array(
+                [None, None if masked_in_base else {"value": None}, {"value": 3}],
+                type=profile_type,
+            )
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    fragment = dataset.get_fragment(0)
+    addr = fragment.to_table(with_row_address=True)["_rowaddr"].slice(1, 1)
+    with fragment.write_overlay(["profile"]) as writer:
+        writer.write_batch(
+            pa.table(
+                {
+                    "_rowaddr": addr,
+                    "profile": pa.array([{"value": 2}], type=profile_type),
+                }
+            )
+        )
+        group = writer.finish()
+    dataset = LanceDataset.commit(
+        dataset, lance.LanceOperation.DataOverlay([group]), read_version=dataset.version
+    )
+
+    version = dataset.version
+    alteration = {"path": "profile.value", "nullable": False}
+    if masked_in_base:
+        dataset.alter_columns(alteration)
+        assert dataset.version == version + 1
+        assert dataset.to_table()["profile"].to_pylist() == [
+            None,
+            {"value": 2},
+            {"value": 3},
+        ]
+    else:
+        with pytest.raises(OSError, match="data overlays hide NULL values"):
+            dataset.alter_columns(alteration)
+        assert dataset.version == version
+
+
+def test_alter_columns_tightens_parent_and_child_atomically(tmp_path: Path):
+    table = pa.table(
+        {
+            "profile": pa.array(
+                [{"value": 1}, None], type=pa.struct([("value", pa.int64())])
+            )
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    with pytest.raises(OSError, match=r'Column "profile" contains NULL values'):
+        dataset.alter_columns(
+            {"path": "profile.value", "nullable": False},
+            {"path": "profile", "nullable": False},
+        )
+    assert dataset.version == 1
+    assert dataset.to_table() == table
+
+
+@pytest.mark.parametrize(
+    ("values", "data_type"),
+    [
+        pytest.param(pa.array([1.5, 1e300]), pa.float32(), id="float_overflow"),
+        pytest.param(
+            pa.array([1_000_000_001_500_000_000], pa.timestamp("ns")),
+            pa.timestamp("s"),
+            id="timestamp_unit",
+        ),
+        pytest.param(
+            pa.array([1_000_000_001_500_000_000], pa.timestamp("ns")),
+            pa.date32(),
+            id="timestamp_to_date",
+        ),
+        pytest.param(
+            pa.array([Decimal("1.25"), Decimal("2.50")], pa.decimal128(10, 2)),
+            pa.decimal128(10, 0),
+            id="decimal_scale",
+        ),
+    ],
+)
+def test_alter_columns_rejects_lossy_cast(tmp_path: Path, values, data_type):
+    dataset = lance.write_dataset(pa.table({"x": values}), tmp_path)
+
+    with pytest.raises(OSError, match="cannot be represented in the new type"):
+        dataset.alter_columns({"path": "x", "data_type": data_type})
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert dataset.to_table()["x"].combine_chunks() == values
+
+
+@pytest.mark.parametrize(
+    ("values", "data_type"),
+    [
+        pytest.param(pa.array([1.5, 0.1, None]), pa.float32(), id="float_precision"),
+        pytest.param(
+            pa.array([1_000_000_001_000_000_000, None], pa.timestamp("ns")),
+            pa.timestamp("s"),
+            id="whole_seconds",
+        ),
+        pytest.param(
+            pa.array([86_400_000_000_000], pa.timestamp("ns")),
+            pa.date32(),
+            id="midnight_to_date",
+        ),
+        pytest.param(
+            pa.array([Decimal("1.00"), None], pa.decimal128(10, 2)),
+            pa.decimal128(10, 0),
+            id="whole_decimal",
+        ),
+    ],
+)
+def test_alter_columns_representable_downcast(tmp_path: Path, values, data_type):
+    dataset = lance.write_dataset(pa.table({"x": values}), tmp_path)
+
+    dataset.alter_columns({"path": "x", "data_type": data_type})
+
+    expected = values.cast(data_type, safe=False)
+    assert dataset.to_table()["x"].combine_chunks() == expected
 
 
 def test_merge_columns(tmp_path: Path):

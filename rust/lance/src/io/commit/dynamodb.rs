@@ -33,7 +33,8 @@ mod test {
         },
     };
     use futures::future::join_all;
-    use lance_io::object_store::path::Path;
+    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
     use crate::{
@@ -326,27 +327,23 @@ mod test {
         }
 
         // manually simulate last version is out of sync
+        let localfs = ObjectStore::local();
         // Move version 6 to a temporary location, put that in the store.
         let base_path = Path::parse(ds_uri).unwrap();
         let version_six_staging_location = base_path
             .clone()
             .join(format!("6.manifest-{}", uuid::Uuid::new_v4()));
-        ds.storage
+        localfs
             .rename(
-                &ManifestNamingScheme::V1.manifest_path(&ds.base, 6),
+                &ManifestNamingScheme::V1.manifest_path(&ds.table_state.base, 6),
                 &version_six_staging_location,
             )
             .await
             .unwrap();
-        let size = ds
-            .storage
-            .stat(&version_six_staging_location)
-            .await
-            .unwrap()
-            .size;
+        let size = localfs.size(&version_six_staging_location).await.unwrap();
         store
             .put_if_exists(
-                ds.base.as_ref(),
+                ds.table_state.base.as_ref(),
                 6,
                 version_six_staging_location.as_ref(),
                 size,

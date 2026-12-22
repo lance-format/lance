@@ -24,9 +24,11 @@ from .lance import (
 from .lance import (
     LanceFileWriter as _LanceFileWriter,
 )
+from .types import _rebase_nested_structs
 
 if TYPE_CHECKING:
     from .blob import DedicatedBlobWriter, ManagedBlobWriter, PackedBlobWriter
+    from .dataset import Session
     from .namespace import LanceNamespace
 
 
@@ -73,6 +75,7 @@ class LanceFileReader:
         *,
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
+        session: Optional["Session"] = None,
         _inner_reader: Optional[_LanceFileReader] = None,
     ):
         """
@@ -96,6 +99,14 @@ class LanceFileReader:
         columns: list of str, default None
             List of column names to be fetched.
             All columns are fetched if None or unspecified.
+        session : optional, lance.Session
+            A session whose metadata cache stores the pages read through this
+            reader, so reading the same page again in this reader reuses the
+            cached page data instead of reading it again. The footer and column
+            metadata are read when the reader is opened, before any page is
+            read, so they are not cached. When omitted, no metadata cache is
+            used. Entries are scoped to this reader and are not reused by
+            another reader.
         """
         if _inner_reader is not None:
             self._reader = _inner_reader
@@ -108,6 +119,7 @@ class LanceFileReader:
                 namespace_client=namespace_client,
                 table_id=table_id,
                 columns=columns,
+                session=session,
             )
 
     def read_all(self, *, batch_size: int = 1024, batch_readahead=16) -> ReaderResults:
@@ -244,6 +256,8 @@ class LanceFileSession:
         storage_options: Optional[Dict[str, str]] = None,
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
+        *,
+        session: Optional["Session"] = None,
     ):
         """
         Creates a new file session
@@ -263,6 +277,14 @@ class LanceFileSession:
         table_id : optional, List[str]
             The table identifier within the namespace.
             Must be provided together with namespace_client.
+        session : optional, lance.Session
+            A session whose metadata cache stores the pages read through every
+            reader opened from this file session, so reading the same page again
+            in one reader reuses the cached page data instead of reading it
+            again. Footer and column metadata are read when each reader is
+            opened and are not cached. When omitted, readers use no metadata
+            cache. Each reader's entries are scoped to that reader and are not
+            reused by another reader.
         """
         if isinstance(base_path, Path):
             base_path = str(base_path)
@@ -271,6 +293,7 @@ class LanceFileSession:
             storage_options=storage_options,
             namespace_client=namespace_client,
             table_id=table_id,
+            session=session,
         )
 
     def open_reader(
@@ -282,7 +305,7 @@ class LanceFileSession:
         The path will be appended to the base path of the session.
         """
         return LanceFileReader(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
             _inner_reader=self._session.open_reader(path, columns),
         )
 
@@ -315,7 +338,7 @@ class LanceFileSession:
         keep_original_array : bool, optional
             If True, retain original arrays in the writer (advanced/diagnostic).
         max_page_bytes : int, optional
-            Target max page size in bytes.
+            Best-effort target page size in bytes.
 
         Returns
         -------
@@ -330,7 +353,8 @@ class LanceFileSession:
             max_page_bytes,
         )
         return LanceFileWriter(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
+            schema,
             _inner_writer=inner,
         )
 
@@ -341,7 +365,10 @@ class LanceFileSession:
 
         Open this session at the table root, or at a registered base's root and
         supply its ``base_id``. The dataset write must use the same base registry
-        and schema metadata ``lance.blob.managed=true``. With ``base_id=None``,
+        and have Managed Blobs enabled (automatic for newly created v2.2+ Blob v2
+        tables unless opted out via ``lance.blob.managed=false``; existing
+        unflagged tables must opt in with ``lance.blob.managed=true``). With
+        ``base_id=None``,
         write the referencing data files in primary storage. Supply a registered
         payload base ID when writing data files to other bases. This method does not
         register bases or commit a dataset version. Finish the upload before
@@ -460,6 +487,25 @@ class LanceFileSession:
         """
         return self._session.read_range(path, offset, length)
 
+    def size(self, path: str) -> int:
+        """
+        Return the size in bytes of a file (relative to this session's base path).
+
+        Issues a single metadata request and reads no data. A missing object
+        raises ``OSError``, consistent with ``read_range``.
+
+        Parameters
+        ----------
+        path : str
+            Path relative to `base_path`.
+
+        Returns
+        -------
+        int
+            The object size in bytes.
+        """
+        return self._session.size(path)
+
     def delete_file(self, path: str) -> None:
         """
         Delete a file (relative to this session's base path).
@@ -564,9 +610,9 @@ class LanceFileWriter:
             The table identifier within the namespace.
             Must be provided together with namespace_client.
         max_page_bytes : optional, int
-            The maximum size of a page in bytes, if a single array would create a
-            page larger than this then it will be split into multiple pages. The
-            default value is 32MB.
+            Best-effort target page size in bytes, with a default of 32 MiB. In
+            2.1 and later, this option splits pages on write only for eligible
+            wide variable-width values.
         """
         if _inner_writer is not None:
             self._writer = _inner_writer
@@ -586,6 +632,8 @@ class LanceFileWriter:
             )
         self.closed = False
         self.size_bytes: Optional[int] = None
+        # A writer opened without a schema takes it from the first batch.
+        self._schema_known = schema is not None
 
     def write_batch(self, batch: Union[pa.RecordBatch, pa.Table]) -> None:
         """
@@ -597,10 +645,17 @@ class LanceFileWriter:
             The data to write to the file
         """
         if isinstance(batch, pa.Table):
-            for batch in batch.to_batches():
-                self._writer.write_batch(batch)
+            batches = batch.to_batches()
+            if not batches and not self._schema_known:
+                # An empty table can have no batches. Still pass its schema to
+                # a writer that has none yet, or the file cannot be created.
+                batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
+            for record_batch in batches:
+                self._writer.write_batch(_rebase_nested_structs(record_batch))
+                self._schema_known = True
         else:
-            self._writer.write_batch(batch)
+            self._writer.write_batch(_rebase_nested_structs(batch))
+            self._schema_known = True
 
     def close(self) -> Optional[int]:
         """

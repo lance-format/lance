@@ -7,9 +7,9 @@ use std::fmt::Debug;
 use std::sync::RwLock as StdRwLock;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lance_core::utils::tokio::JoinHandle;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use log::{debug, error, info, warn};
 use tokio::sync::mpsc;
 use tokio::time::{Interval, interval_at};
@@ -135,9 +135,22 @@ impl<T: Send + Debug + 'static> TaskDispatcher<T> {
     }
 }
 
+struct TaskHandle {
+    name: String,
+    handle: JoinHandle<Result<()>>,
+}
+
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        // Ownership follows the handle when shutdown_all takes it to join.
+        // Dropping either the executor or the join future cancels the task.
+        self.handle.abort();
+    }
+}
+
 /// Executor that manages multiple background tasks.
 pub struct TaskExecutor {
-    tasks: StdRwLock<Vec<(String, JoinHandle<Result<()>>)>>,
+    tasks: StdRwLock<Vec<TaskHandle>>,
     cancellation_token: CancellationToken,
 }
 
@@ -162,14 +175,33 @@ impl TaskExecutor {
             name: name.clone(),
         };
 
-        let handle = lance_core::utils::tokio::spawn(async move { dispatcher.run().await });
-        self.tasks.write().unwrap().push((name, handle));
+        let task = TaskHandle {
+            name,
+            handle: lance_core::utils::tokio::spawn(async move { dispatcher.run().await }),
+        };
+        self.tasks.write().unwrap().push(task);
         Ok(())
     }
 
     /// A token cancelled when every task is, which its holder may cancel sooner.
     pub(super) fn child_token(&self) -> CancellationToken {
         self.cancellation_token.child_token()
+    }
+
+    /// Register a custom background task sharing the executor's cancellation
+    /// token and shutdown join lifecycle.
+    pub(super) fn add_task<F, Fut>(&self, name: String, task: F) -> Result<()>
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let cancellation_token = self.cancellation_token.clone();
+        let task = TaskHandle {
+            name,
+            handle: lance_core::utils::tokio::spawn(task(cancellation_token)),
+        };
+        self.tasks.write().unwrap().push(task);
+        Ok(())
     }
 
     /// Register periodic work that is **not** driven by a message.
@@ -205,7 +237,8 @@ impl TaskExecutor {
                 }
             }
         });
-        self.tasks.write().unwrap().push((name, handle));
+        let task = TaskHandle { name, handle };
+        self.tasks.write().unwrap().push(task);
         Ok(())
     }
 
@@ -221,8 +254,9 @@ impl TaskExecutor {
 
         let tasks = std::mem::take(&mut *self.tasks.write().unwrap());
         let mut first_error = None;
-        for (name, handle) in tasks {
-            match handle.await {
+        for mut task in tasks {
+            let name = &task.name;
+            match (&mut task.handle).await {
                 Ok(Ok(())) => debug!("Task '{}' completed successfully", name),
                 Ok(Err(e)) => {
                     warn!("Task '{}' completed with error: {}", name, e);

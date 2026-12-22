@@ -12,9 +12,9 @@ use std::time::Duration;
 use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
-use lance_core::storage::path::Path;
 use lance_core::{Result, datatypes::Schema};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -88,7 +88,7 @@ pub(super) async fn blob_sidecars(store: &ObjectStore, data_dir: &Path) -> Vec<P
     use futures::TryStreamExt;
 
     let mut paths = store
-        .list(Some(data_dir.clone()))
+        .list_objects(Some(data_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -407,7 +407,7 @@ pub(super) struct FreezeBlocker {
     pub(super) blocked: std::sync::atomic::AtomicBool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for FreezeBlocker {
     async fn maybe_apply_backpressure(&self, _shard: ShardMemory) -> Result<()> {
         Ok(())

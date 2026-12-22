@@ -28,6 +28,7 @@
 //! generations, preserving the per-row short-circuit.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -46,7 +47,8 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::future::BoxFuture;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use lance_core::utils::tokio::with_compute_concurrency;
 use tracing::warn;
 
 use super::super::block_list::{GenMembership, on_disk_pk_key};
@@ -189,13 +191,111 @@ struct PkBlockFilterStream {
     warned: bool,
 }
 
+/// Probe `keys` against all `memberships`, returning a row-aligned mask where
+/// `true` means at least one membership contains that key.
+///
+/// In-memory memberships run synchronously in place first so batches fully
+/// shadowed in memory skip async overhead, key clones, and on-disk I/O.
+/// Surviving rows probe on-disk SSTable BTrees in bounded waves of size
+/// `outer_cap`, pruning newly blocked keys between waves so mixed hit/miss
+/// batches stop re-reading older generations for keys already found. Each
+/// task's inner page fan-out is capped via [`with_compute_concurrency`] so
+/// `outer_cap * inner_page_cap` stays within the tightest backing store's
+/// `io_parallelism`.
+pub(in crate::dataset::mem_wal::scanner) async fn probe_blocked_keys(
+    keys: &[ScalarValue],
+    memberships: &[GenMembership],
+) -> lance_core::Result<Vec<bool>> {
+    let mut blocked_row = vec![false; keys.len()];
+    if keys.is_empty() || memberships.is_empty() {
+        return Ok(blocked_row);
+    }
+
+    let mut live: Vec<usize> = (0..keys.len()).collect();
+    let mut on_disk: Vec<&GenMembership> = Vec::new();
+    for membership in memberships {
+        match membership.io_parallelism() {
+            None => {
+                if !live.is_empty() {
+                    live.retain(|&row| {
+                        if membership.contains_in_memory(&keys[row]) == Some(true) {
+                            blocked_row[row] = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            Some(_) => on_disk.push(membership),
+        }
+    }
+    if live.is_empty() || on_disk.is_empty() {
+        return Ok(blocked_row);
+    }
+
+    let mut filtered_keys: Option<Vec<ScalarValue>> = if live.len() == keys.len() {
+        None
+    } else {
+        Some(live.iter().map(|&i| keys[i].clone()).collect())
+    };
+
+    let tightest_cap = on_disk
+        .iter()
+        .filter_map(|m| m.io_parallelism())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+    let outer_cap = tightest_cap.min(on_disk.len()).max(1);
+    let inner_page_cap =
+        NonZeroUsize::new((tightest_cap / outer_cap).max(1)).expect("inner_page_cap is at least 1");
+
+    let on_disk = on_disk.as_slice();
+    let mut remaining_live = live.len();
+    let mut offset = 0;
+    while offset < on_disk.len() {
+        let end = (offset + outer_cap).min(on_disk.len());
+        let wave = &on_disk[offset..end];
+        offset = end;
+
+        let keys_to_probe: &[ScalarValue] = filtered_keys.as_deref().unwrap_or(keys);
+        let mut wave_blocked_any = false;
+        {
+            let mut probes = futures::stream::iter(0..wave.len())
+                .map(|i| {
+                    with_compute_concurrency(inner_page_cap, wave[i].contains_keys(keys_to_probe))
+                })
+                .buffered(outer_cap);
+
+            while let Some(mask) = probes.try_next().await? {
+                for (pos, &row) in live.iter().enumerate() {
+                    if mask[pos] && !blocked_row[row] {
+                        blocked_row[row] = true;
+                        wave_blocked_any = true;
+                        remaining_live -= 1;
+                    }
+                }
+                if remaining_live == 0 {
+                    return Ok(blocked_row);
+                }
+            }
+        }
+
+        if wave_blocked_any {
+            live.retain(|&row| !blocked_row[row]);
+            filtered_keys = Some(live.iter().map(|&i| keys[i].clone()).collect());
+        }
+    }
+    Ok(blocked_row)
+}
+
 /// Keep only the rows no newer-gen membership contains. Async because SSTables
 /// are probed against their on-disk PK BTree.
-async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult<RecordBatch> {
-    let FilterConfig {
-        pk_columns,
-        blocked,
-    } = config.as_ref();
+pub(in crate::dataset::mem_wal::scanner) async fn filter_batch(
+    batch: RecordBatch,
+    pk_columns: &[String],
+    blocked: &[GenMembership],
+) -> DFResult<RecordBatch> {
     if blocked.is_empty() || batch.num_rows() == 0 {
         return Ok(batch);
     }
@@ -213,28 +313,7 @@ async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult
         })
         .collect::<DFResult<_>>()?;
 
-    // A row is dropped if any newer generation contains its key. Probe each
-    // generation once (batched) rather than once per row, narrowing to the
-    // still-live rows so an already-blocked row isn't re-probed against older
-    // generations.
-    let mut blocked_row = vec![false; keys.len()];
-    let mut live: Vec<usize> = (0..keys.len()).collect();
-    for membership in blocked {
-        if live.is_empty() {
-            break;
-        }
-        let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-        let mask = membership.contains_keys(&live_keys).await.map_err(to_df)?;
-        let mut next_live = Vec::with_capacity(live.len());
-        for (pos, &row) in live.iter().enumerate() {
-            if mask[pos] {
-                blocked_row[row] = true;
-            } else {
-                next_live.push(row);
-            }
-        }
-        live = next_live;
-    }
+    let blocked_row = probe_blocked_keys(&keys, blocked).await.map_err(to_df)?;
 
     let keep = BooleanArray::from_iter(blocked_row.into_iter().map(|b| Some(!b)));
     filter_record_batch(&batch, &keep).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
@@ -265,7 +344,14 @@ impl Stream for PkBlockFilterStream {
             match this.input.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
                     this.input_seen += batch.num_rows();
-                    this.pending = Some(filter_batch(batch, this.config.clone()).boxed());
+                    let config = this.config.clone();
+                    this.pending =
+                        Some(
+                            async move {
+                                filter_batch(batch, &config.pk_columns, &config.blocked).await
+                            }
+                            .boxed(),
+                        );
                     // Loop to poll the just-created future.
                 }
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),

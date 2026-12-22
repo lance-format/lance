@@ -4,7 +4,7 @@
 use super::*;
 use arrow_array::{ArrayRef, LargeBinaryArray};
 use lance_datagen::{ArrayGeneratorExt, ByteCount};
-use lance_io::{object_store::WrappingObjectStore, utils::tracking_store::IOTracker};
+use lance_io::{storage::BackendWrapper, utils::tracking_store::IOTracker};
 use rstest::rstest;
 
 const PAYLOAD_BYTES: u64 = 16 * 1024;
@@ -50,7 +50,7 @@ async fn fixture() -> Fixture {
     .unwrap();
     let io = IOTracker::default();
     let ds =
-        Arc::new(ds.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn WrappingObjectStore>]));
+        Arc::new(ds.with_object_store_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
     io.incremental_stats();
     Fixture { ds, batch, io }
 }
@@ -749,4 +749,102 @@ async fn delete_if_over_column_the_source_omits() {
         vec![(25, None), (30, stored(&batch, 30)), (1000, None)]
     );
     assert_eq!(updated.count_rows(None).await.unwrap(), NUM_ROWS - 3 + 1);
+}
+
+/// `doc` is `{"n": key}` on keys 1 and 3 and null on key 2; `info` holds the
+/// same document beside a plain integer.
+fn json_rows(keys: &[i32], docs: Vec<Option<&str>>, tag: &str) -> RecordBatch {
+    let doc_field = Field::new("doc", DataType::Utf8, true).with_metadata(HashMap::from([(
+        lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+        lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let keys: ArrayRef = Arc::new(Int32Array::from(keys.to_vec()));
+    let docs: ArrayRef = Arc::new(StringArray::from(docs));
+    let info_fields = arrow_schema::Fields::from(vec![
+        Field::new("n", DataType::Int32, true),
+        doc_field.clone(),
+    ]);
+    let info = StructArray::new(info_fields.clone(), vec![keys.clone(), docs.clone()], None);
+    let tags = StringArray::from(vec![tag; keys.len()]);
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            doc_field,
+            Field::new("info", DataType::Struct(info_fields), true),
+            Field::new("tag", DataType::Utf8, false),
+        ])),
+        vec![keys, docs, Arc::new(info), Arc::new(tags)],
+    )
+    .unwrap()
+}
+
+async fn json_dataset() -> Arc<Dataset> {
+    let batch = json_rows(
+        &[1, 2, 3],
+        vec![Some(r#"{"n":1}"#), None, Some(r#"{"n":3}"#)],
+        "old",
+    );
+    let schema = batch.schema();
+    Arc::new(
+        Dataset::write(
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema)),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn sorted_keys(ds: &Dataset, filter: Option<&str>) -> Vec<i32> {
+    let mut scan = ds.scan();
+    scan.project(&["key"]).unwrap();
+    if let Some(filter) = filter {
+        scan.filter(filter).unwrap();
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+    keys.sort_unstable();
+    keys
+}
+
+/// The target columns a condition takes keep the stored JSONB, as the scan the
+/// condition was planned against presents them.
+#[rstest]
+#[case::both_sides("source.doc != target.doc", vec![3])]
+#[case::null_check("target.doc IS NULL", vec![2])]
+#[case::json_function("json_get_int(target.doc, 'n') = 1", vec![1])]
+#[case::nested_json("json_get_int(target.info.doc, 'n') = 1", vec![1])]
+#[case::beside_nested_json("target.info.n = 3", vec![3])]
+#[tokio::test]
+async fn update_if_over_json_target_column(#[case] condition: &str, #[case] expected: Vec<i32>) {
+    let ds = json_dataset().await;
+    let source = json_rows(
+        &[1, 2, 3],
+        vec![Some(r#"{"n":1}"#), Some(r#"{"n":2}"#), Some(r#"{"n":4}"#)],
+        "new",
+    );
+    let job = builder(&ds)
+        .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
+        .try_build()
+        .unwrap();
+    let (updated, stats) = run(job, &source).await;
+    assert_eq!(stats.num_updated_rows, expected.len() as u64);
+    assert_eq!(sorted_keys(&updated, Some("tag = 'new'")).await, expected);
+    assert_eq!(sorted_keys(&updated, None).await, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn delete_if_over_json_target_column() {
+    let ds = json_dataset().await;
+    let source = json_rows(&[1], vec![Some(r#"{"n":1}"#)], "new");
+    let job = builder(&ds)
+        .when_not_matched_by_source(
+            WhenNotMatchedBySource::delete_if(&ds, "json_get_int(doc, 'n') = 3").unwrap(),
+        )
+        .try_build()
+        .unwrap();
+    let (updated, stats) = run(job, &source).await;
+    assert_eq!(stats.num_deleted_rows, 1);
+    assert_eq!(sorted_keys(&updated, None).await, [1, 2]);
 }

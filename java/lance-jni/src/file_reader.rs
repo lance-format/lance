@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use crate::arrow_compat::{widen_reader_for_java, widened_schema};
 use crate::utils::to_rust_map;
 use crate::{
     JNIEnvExt, RT, block_on,
@@ -22,11 +23,11 @@ use jni::{
 use lance::io::ObjectStore;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::{BlobHandling, OnMissing, Projection, Schema};
-use lance_core::storage::path::Path;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::reader::{FileReader, FileReaderOptions, ReaderProjection};
 use lance_file::versions as file_versions;
 use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},
@@ -206,6 +207,8 @@ fn inner_populate_schema(env: &mut JNIEnv, reader: JObject, schema_addr: jlong) 
     let reader = unsafe { env.get_rust_field::<_, _, BlockingFileReader>(reader, NATIVE_READER) };
     let reader = unwrap_reader(reader)?;
     let schema = reader.schema()?;
+    // Describes the stream from `readAll`, so it carries the same widening.
+    let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(schema.as_ref())?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())
@@ -351,7 +354,7 @@ fn inner_read_all(
         reader_projection,
         filter_expression,
     )?;
-    let ffi_stream = FFI_ArrowArrayStream::new(arrow_stream);
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(arrow_stream));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }

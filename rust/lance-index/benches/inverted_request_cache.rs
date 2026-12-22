@@ -13,7 +13,6 @@ use std::{
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::{FutureExt, future::try_join_all};
 use lance_core::cache::LanceCache;
-use lance_core::storage::path::Path;
 use lance_core::utils::address::RowAddress;
 use lance_index::Index;
 use lance_index::scalar::inverted::{
@@ -24,18 +23,15 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, registry::ScalarIndexPlugin};
-use lance_io::object_store::{ObjectStore, WrappingObjectStore};
+use lance_io::object_store::ObjectStore;
+use lance_io::storage::{BackendWrapper, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 #[derive(Debug)]
 struct RequestWrapper;
 
-impl WrappingObjectStore for RequestWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn lance_io::object_store::StorageBackend>,
-    ) -> Arc<dyn lance_io::object_store::StorageBackend> {
+impl BackendWrapper for RequestWrapper {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ProxyBackend::new(
             original,
             Arc::new(Mutex::new(ProxyBackendPolicy::new())),
@@ -44,7 +40,7 @@ impl WrappingObjectStore for RequestWrapper {
 }
 
 struct Fixture {
-    storage: ObjectStore,
+    object_store: ObjectStore,
     metadata_cache: Arc<LanceCache>,
     index_cache: LanceCache,
     file_sizes: HashMap<String, u64>,
@@ -52,11 +48,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new(partitions: u64, with_file_sizes: bool) -> Self {
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let metadata_cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let index_cache = LanceCache::with_capacity(64 * 1024 * 1024);
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(storage.clone()),
+            Arc::new(object_store.clone()),
             Path::from("index"),
             metadata_cache.clone(),
         ));
@@ -129,7 +125,7 @@ impl Fixture {
             file_sizes.clear();
         }
         Self {
-            storage,
+            object_store,
             metadata_cache,
             index_cache,
             file_sizes,
@@ -137,11 +133,11 @@ impl Fixture {
     }
 
     async fn open_request(&self) {
-        let mut storage = self.storage.clone();
-        storage.apply_wrapper(&RequestWrapper);
+        let mut object_store = self.object_store.clone();
+        object_store.apply_wrapper(&RequestWrapper);
         let store = Arc::new(
             LanceIndexStore::new(
-                Arc::new(storage),
+                Arc::new(object_store),
                 Path::from("index"),
                 self.metadata_cache.clone(),
             )
@@ -189,7 +185,7 @@ fn request_cache(c: &mut Criterion) {
                             try_join_all(tasks).await.unwrap();
                             // Test-util builds retain individual I/O records. Bound
                             // their lifetime to a batch on both compared revisions.
-                            black_box(fixture.storage.io_stats_incremental());
+                            black_box(fixture.object_store.io_stats_incremental());
                         });
                     },
                 );

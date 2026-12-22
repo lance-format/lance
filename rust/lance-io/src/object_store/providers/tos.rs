@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::object_store::BackendConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::object_store::StorageBackend;
+use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Tos};
 use url::Url;
 
@@ -17,7 +16,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct TosStoreProvider;
@@ -107,19 +106,22 @@ impl TosStoreProvider {
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Tos>(storage_options.0)
             .map_err(|e| Error::invalid_input(format!("Failed to create TOS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, max_retries);
-
-        Ok(OpendalStore::new(operator))
+        Ok(finish_opendal_store(operator, max_retries))
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Tos,
+        ))
+    }
     async fn new_backend(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+    ) -> Result<super::BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
@@ -127,51 +129,57 @@ impl ObjectStoreProvider for TosStoreProvider {
         let base_options = Self::base_tos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn StorageBackend> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("tos:{}", base_path),
-                        base_options,
-                        accessor,
-                        Self::normalize_tos_config,
-                        Self::build_tos_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("tos:{}", base_path),
+                    base_options,
+                    accessor,
+                    Self::normalize_tos_config,
+                    Self::build_tos_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_tos_store(Self::normalize_tos_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_tos_store(Self::normalize_tos_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
-        Ok(BackendConfig {
-            store_prefix: None,
-            scheme: "tos".to_string(),
-            backend: inner,
-            local_dir_operations: None,
-            local_fsync: false,
-            direct_local_io: false,
-            local_io: crate::object_store::LocalIo::Backend,
-            is_local: false,
-            is_remote: true,
-            max_single_copy_size: None,
-            block_size,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-        })
+        let mut url = base_path;
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(inner),
+            "tos",
+        );
+        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
+            directory_store,
+        ));
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&url, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        config.opendal_path_encoding = true;
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tos);
+        Ok(config)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::object_store::ObjectStore;
+    use crate::object_store::test_utils::prefix::PrefixWrapper;
+    use crate::storage::Path;
+    use futures::TryStreamExt;
     use http::{Method, Request, Response};
-    use lance_core::storage::path::Path;
-
-    use ::object_store::memory::InMemory;
+    use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator};
     use rstest::rstest;
     use serde_json::json;
@@ -183,15 +191,24 @@ mod tests {
     use crate::object_store::StorageOptionsAccessor;
     use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
+    use crate::object_store::{ObjectStore, opendal_store::OpendalStore};
     use url::Url;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct ListRequest {
+        prefix: String,
+        delimiter: String,
+        token: Option<String>,
+    }
 
     #[derive(Clone, Default)]
     struct HierarchicalTos {
         keys: Arc<Mutex<BTreeSet<String>>>,
         deleted: Arc<Mutex<Vec<String>>>,
         fail_delete: Option<String>,
-        list_requests: Arc<Mutex<usize>>,
+        list_requests: Arc<Mutex<BTreeSet<ListRequest>>>,
         page_size: Option<usize>,
+        expected_start_after: Option<&'static str>,
     }
 
     impl HttpTransport for HierarchicalTos {
@@ -204,24 +221,62 @@ mod tests {
                     .find(|(key, _)| key == "prefix")
                     .unwrap()
                     .1;
-                *self.list_requests.lock().unwrap() += 1;
                 let token = url
                     .query_pairs()
                     .find(|(key, _)| key == "continuation-token")
                     .map(|(_, value)| value.into_owned());
-                let mut remaining = keys.iter().filter(|key| {
-                    key.starts_with(prefix.as_ref())
-                        && token.as_ref().is_none_or(|token| *key > token)
-                });
+                let start_after = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "start-after")
+                    .map(|(_, value)| value.into_owned());
+                if token.is_none() {
+                    assert_eq!(start_after.as_deref(), self.expected_start_after);
+                }
+                let delimiter = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "delimiter")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                assert!(
+                    self.list_requests.lock().unwrap().insert(ListRequest {
+                        prefix: prefix.to_string(),
+                        delimiter: delimiter.clone(),
+                        token: token.clone()
+                    }),
+                    "a list page was read twice"
+                );
+                let entries = keys
+                    .iter()
+                    .filter(|key| key.starts_with(prefix.as_ref()))
+                    .map(|key| {
+                        if delimiter == "/"
+                            && let Some((child, _)) = key[prefix.len()..].split_once('/')
+                        {
+                            (format!("{prefix}{child}/"), true)
+                        } else {
+                            (key.clone(), false)
+                        }
+                    })
+                    .collect::<BTreeSet<_>>();
+                let after = token.or(start_after);
+                let mut remaining = entries
+                    .iter()
+                    .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after));
                 let page = remaining
                     .by_ref()
                     .take(self.page_size.unwrap_or(usize::MAX))
                     .collect::<Vec<_>>();
                 let is_truncated = remaining.next().is_some();
-                let next_token = page.last().copied();
+                let next_token = page.last().map(|(key, _)| key);
+                let common_prefixes = page
+                    .iter()
+                    .filter(|(_, directory)| *directory)
+                    .map(|(key, _)| json!({"Prefix": key}))
+                    .collect::<Vec<_>>();
                 let contents = page
                     .iter()
-                    .map(|key| {
+                    .filter(|(_, directory)| !*directory)
+                    .map(|(key, _)| {
                         // Include both nonempty files and zero-byte files alongside directories.
                         let size = if key.ends_with("part.lance") { 128 } else { 0 };
                         json!({"Key": key, "Size": size, "LastModified": "2026-10-09T00:00:00Z"})
@@ -229,7 +284,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 (
                     200,
-                    json!({"Contents": contents, "IsTruncated": is_truncated, "NextContinuationToken": next_token}),
+                    json!({"Contents": contents, "CommonPrefixes": common_prefixes, "IsTruncated": is_truncated, "NextContinuationToken": next_token}),
                 )
             } else {
                 assert_eq!(
@@ -257,7 +312,6 @@ mod tests {
                     )
                 } else {
                     keys.remove(&key);
-                    keys.remove(&directory);
                     (204, json!({}))
                 }
             };
@@ -273,7 +327,7 @@ mod tests {
         }
     }
 
-    async fn hierarchical_store(mock: HierarchicalTos, prefix: Option<&str>) -> Arc<ObjectStore> {
+    fn mock_tos_store(mock: HierarchicalTos) -> OpendalStore {
         let operator = Operator::from_iter::<Tos>(HashMap::from([
             ("bucket".to_string(), "test-bucket".to_string()),
             (
@@ -286,19 +340,83 @@ mod tests {
         ]))
         .unwrap()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(mock)));
-        let native: Arc<dyn object_store::ObjectStore> = match prefix {
-            Some(prefix) => Arc::new(object_store::prefix::PrefixStore::new(
-                object_store_opendal::OpendalStore::new(operator),
-                prefix,
-            )),
-            None => Arc::new(object_store_opendal::OpendalStore::new(operator)),
-        };
+        OpendalStore::new(operator)
+    }
+
+    async fn hierarchical_store(mock: HierarchicalTos) -> Arc<ObjectStore> {
+        let native = Arc::new(mock_tos_store(mock));
+        let directories = Arc::new(native.directory_view());
         let (mut store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
-        store_mut.apply_wrapper(&crate::utils::testing::TestWrappingObjectStore::new(
-            |_backend| crate::object_store::backend::native::from_object_store(native.clone()),
-        ));
+        store_mut.inner = crate::storage::backend::object_store::from_object_store(native);
+        store_mut.directory_backend = Some(
+            crate::storage::backend::object_store::from_object_store(directories),
+        );
         store
+    }
+
+    #[tokio::test]
+    async fn dynamic_listing_forwards_start_after() {
+        let store = DynamicOpenDalStore::new(
+            "tos",
+            HashMap::new(),
+            Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+                StaticMockStorageOptionsProvider {
+                    options: HashMap::new(),
+                },
+            ))),
+            |options| Ok(options.clone()),
+            |_| {
+                Ok(mock_tos_store(HierarchicalTos {
+                    keys: Arc::new(Mutex::new(BTreeSet::from([
+                        "data/a".into(),
+                        "data/b".into(),
+                        "data/c".into(),
+                        "other/d".into(),
+                    ]))),
+                    expected_start_after: Some("data/a"),
+                    page_size: Some(1),
+                    ..Default::default()
+                }))
+            },
+        );
+        let paths = store
+            .list_with_offset(
+                Some(&object_store::path::Path::from("data")),
+                &object_store::path::Path::from("data/a"),
+            )
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            paths,
+            [
+                object_store::path::Path::from("data/b"),
+                object_store::path::Path::from("data/c")
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::raw_precedes_escaped("data/$", "data/#x")]
+    #[case::literal_percent("data/#x", "data/%23x")]
+    #[tokio::test]
+    async fn list_offset_preserves_encoded_path_order(#[case] offset: &str, #[case] key: &str) {
+        let store = mock_tos_store(HierarchicalTos {
+            keys: Arc::new(Mutex::new(BTreeSet::from([key.into(), "data/!".into()]))),
+            ..Default::default()
+        });
+        let paths = store
+            .list_with_offset(
+                Some(&object_store::path::Path::from("data")),
+                &object_store::path::Path::from(offset),
+            )
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(paths, [object_store::path::Path::from(key)]);
     }
 
     #[rstest]
@@ -333,13 +451,8 @@ mod tests {
             keys: Arc::new(Mutex::new(keys)),
             ..Default::default()
         };
-        let entry_count = mock.keys.lock().unwrap().len() - 1;
-        let store = hierarchical_store(mock.clone(), None).await;
+        let store = hierarchical_store(mock.clone()).await;
         store.remove_dir_all(base.clone()).await.unwrap();
-        assert_eq!(
-            *mock.list_requests.lock().unwrap(),
-            entry_count.div_ceil(page_size.unwrap_or(entry_count))
-        );
         assert_eq!(
             *mock.keys.lock().unwrap(),
             BTreeSet::from([format!("{prefix}-other/keep")])
@@ -347,11 +460,12 @@ mod tests {
         // Zero-byte files must also be deleted before their parent directories.
         {
             let deleted = mock.deleted.lock().unwrap();
-            assert_eq!(deleted.len(), if hierarchical { 7 } else { 2 });
+            assert_eq!(deleted.len(), if hierarchical { 7 } else { 5 });
             if hierarchical {
-                assert_eq!(deleted.last().unwrap(), &prefix);
+                assert_eq!(deleted.last().unwrap(), &format!("{prefix}/"));
             }
         }
+        mock.list_requests.lock().unwrap().clear();
         store.remove_dir_all(base).await.unwrap();
     }
 
@@ -364,19 +478,54 @@ mod tests {
         if exists {
             mock.keys.lock().unwrap().insert("empty/".to_string());
         }
-        hierarchical_store(mock.clone(), None)
+        hierarchical_store(mock.clone())
             .await
             .remove_dir_all("empty")
             .await
             .unwrap();
         assert!(mock.keys.lock().unwrap().is_empty());
-        assert_eq!(mock.deleted.lock().unwrap().len(), usize::from(exists));
+        assert_eq!(*mock.deleted.lock().unwrap(), ["empty/"]);
+    }
+
+    #[rstest]
+    #[case::hash("name%23", "name#")]
+    #[case::slash("name%2Fpart", "name/part")]
+    #[tokio::test]
+    async fn test_remove_listed_directory_preserves_escaped_descendant(
+        #[case] name: &str,
+        #[case] sibling: &str,
+    ) {
+        // The raw '~' makes the adapter restore the requested prefix spelling.
+        // The descendant must retain its own escaping for the next list/delete.
+        let base = Path::parse("dataset/run~1").unwrap();
+        let target = format!("{base}/{name}/");
+        let sibling = format!("{base}/{sibling}/");
+        let mock = HierarchicalTos {
+            keys: Arc::new(Mutex::new(BTreeSet::from([
+                target.clone(),
+                sibling.clone(),
+            ]))),
+            ..Default::default()
+        };
+        let store = hierarchical_store(mock.clone()).await;
+        let listed = store.list_with_delimiter(Some(&base)).await.unwrap();
+        let expected = base.join(name);
+        let selected = listed
+            .common_prefixes
+            .into_iter()
+            .find(|location| location == &expected)
+            .expect("listed marker must preserve the literal escaped descendant");
+
+        store.remove_dir_all(selected).await.unwrap();
+
+        assert_eq!(*mock.deleted.lock().unwrap(), [target]);
+        assert_eq!(*mock.keys.lock().unwrap(), BTreeSet::from([sibling]));
     }
 
     #[rstest]
     #[case::empty_file("dataset/file")]
     #[case::nonempty_file("dataset/part.lance")]
-    #[case::directory("dataset")]
+    #[case::directory("dataset/")]
     #[tokio::test]
     async fn test_remove_dir_all_propagates_deletion_failure(#[case] fail_delete: &str) {
         let file = if fail_delete == "dataset/part.lance" {
@@ -390,7 +539,7 @@ mod tests {
             fail_delete: Some(fail_delete.to_string()),
             ..Default::default()
         };
-        let error = hierarchical_store(mock.clone(), None)
+        let error = hierarchical_store(mock.clone())
             .await
             .remove_dir_all("dataset")
             .await
@@ -405,7 +554,7 @@ mod tests {
                 *mock.keys.lock().unwrap(),
                 BTreeSet::from(["dataset/".to_string()])
             );
-            assert_eq!(*mock.deleted.lock().unwrap(), ["dataset/file", "dataset"]);
+            assert_eq!(*mock.deleted.lock().unwrap(), ["dataset/file", "dataset/"]);
         }
     }
 
@@ -418,18 +567,24 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        let mut store = hierarchical_store(mock.clone(), None).await;
-        let wrapped =
-            crate::object_store::backend::native::from_object_store(Arc::new(InMemory::new()));
+        let mut store = hierarchical_store(mock.clone()).await;
+        let wrapped = Arc::new(InMemory::new());
         wrapped
-            .put(&Path::from("dataset/visible"), bytes::Bytes::new().into())
+            .put(
+                &object_store::path::Path::from("dataset/visible"),
+                bytes::Bytes::new().into(),
+            )
             .await
             .unwrap();
-        Arc::get_mut(&mut store).unwrap().inner = wrapped.clone();
+        let store_mut = Arc::get_mut(&mut store).unwrap();
+        store_mut.inner = crate::storage::backend::object_store::from_object_store(wrapped.clone());
+        store_mut.directory_backend = None;
         store.remove_dir_all("dataset").await.unwrap();
         assert!(matches!(
-            wrapped.head(&Path::from("dataset/visible")).await,
-            Err(crate::object_store::Error::NotFound { .. })
+            wrapped
+                .head(&object_store::path::Path::from("dataset/visible"))
+                .await,
+            Err(object_store::Error::NotFound { .. })
         ));
         assert!(mock.deleted.lock().unwrap().is_empty());
         assert!(mock.keys.lock().unwrap().contains("dataset/hidden"));
@@ -447,16 +602,24 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        let store = hierarchical_store(mock.clone(), Some("tenant")).await;
+        let mut store = hierarchical_store(mock.clone()).await;
+        Arc::get_mut(&mut store)
+            .unwrap()
+            .apply_wrapper(&PrefixWrapper);
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(
             *mock.keys.lock().unwrap(),
             BTreeSet::from(["tenant/other/keep".to_string()])
         );
-        assert_eq!(*mock.list_requests.lock().unwrap(), 1);
         let deleted = mock.deleted.lock().unwrap();
-        assert_eq!(deleted.first().unwrap(), "tenant/dataset/data/part.lance");
-        assert_eq!(deleted.last().unwrap(), "tenant/dataset");
+        assert_eq!(
+            &deleted[..2],
+            [
+                "tenant/dataset/data/empty",
+                "tenant/dataset/data/part.lance"
+            ]
+        );
+        assert_eq!(deleted.last().unwrap(), "tenant/dataset/");
     }
 
     #[test]

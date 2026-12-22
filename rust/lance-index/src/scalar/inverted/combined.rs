@@ -24,6 +24,7 @@
 //! scoring for a top-k query without changing the top-k it returns; see
 //! [`combined_fields_search`].
 
+mod admitted;
 mod cursor;
 mod flat;
 mod maxscore;
@@ -37,9 +38,22 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_select::RowAddrTreeMap;
 
-pub use flat::flat_combined_fields_search_stream;
-pub use search::combined_fields_search;
-pub use stats::{CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer};
+#[doc(hidden)]
+pub use admitted::{
+    AdmittedCombinedFields, combined_fields_score_window_admitted,
+    combined_fields_score_window_admitted_with_residual,
+    combined_fields_score_windows_admitted_with_residual, prepare_combined_fields_admitted,
+    prepare_combined_fields_admitted_with_residual,
+};
+pub use flat::{
+    collect_flat_combined_field_stats, flat_combined_fields_search_stream,
+    flat_combined_fields_search_with_scorer_stream,
+};
+pub use search::{combined_fields_search, combined_fields_search_with_stable_row_ids};
+pub use stats::{
+    CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer,
+    build_combined_bm25_scorer_from_totals,
+};
 
 use super::index::InvertedIndex;
 use super::query::Tokens;
@@ -53,7 +67,9 @@ pub struct CombinedFieldColumn {
     pub weight: f32,
     /// Opened inverted-index segments for this column.
     pub indices: Vec<Arc<InvertedIndex>>,
-    /// Rows an overlay made stale, in the row-id domain index results use.
+    /// Rows an overlay made stale, in the domain `indices` store their
+    /// identifiers in (row addresses from
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` onward, row ids before it).
     ///
     /// The flat scan folds their current values into the corpus, so their old
     /// values are subtracted from `indices` to avoid counting them twice.
@@ -64,7 +80,8 @@ pub struct CombinedFieldColumn {
 /// Deduplicate the query tokens into the unique terms of the virtual field,
 /// preserving first-seen order. Duplicate terms collapse to one (mirrors the
 /// per-column `load_posting_lists` dedup), so each term is scored once.
-fn unique_terms(tokens: &Tokens) -> Vec<String> {
+#[doc(hidden)]
+pub fn unique_terms(tokens: &Tokens) -> Vec<String> {
     let mut terms = Vec::with_capacity(tokens.len());
     let mut seen = std::collections::HashSet::new();
     for token in tokens {

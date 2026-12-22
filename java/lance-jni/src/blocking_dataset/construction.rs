@@ -4,16 +4,17 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
+use crate::arrow_compat::{narrow_reader_for_lance, reject_java_narrow_decimals};
 use crate::block_on;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
-use crate::traits::{FromJString, IntoJava};
+use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec_to_rust};
 use crate::utils::{
     extract_base_store_params, extract_storage_options, extract_write_params, to_rust_map,
 };
 use arrow::array::RecordBatchReader;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -21,10 +22,11 @@ use arrow::record_batch::RecordBatchIterator;
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString, JValue};
 use jni::sys::{jboolean, jlong};
+use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, ReadParams, WriteParams};
+use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{ObjectStore, ObjectStoreParams};
 use lance::session::Session as LanceSession;
@@ -61,19 +63,20 @@ impl BlockingDataset {
     pub fn drop(uri: &str, storage_options: HashMap<String, String>) -> Result<()> {
         block_on(async move {
             let registry = Arc::new(ObjectStoreRegistry::default());
-            let storage_params = ObjectStoreParams {
+            let object_store_params = ObjectStoreParams {
                 storage_options_accessor: Some(Arc::new(
                     lance::io::StorageOptionsAccessor::with_static_options(storage_options),
                 )),
                 ..Default::default()
             };
-            let (storage, path) = ObjectStore::from_uri_and_params(registry, uri, &storage_params)
-                .await
-                .map_err(|e| Error::io_error(e.to_string()))?;
-            lance::dataset::validate_dataset_root_for_drop(&storage, &path)
+            let (object_store, path) =
+                ObjectStore::from_uri_and_params(registry, uri, &object_store_params)
+                    .await
+                    .map_err(|e| Error::io_error(e.to_string()))?;
+            lance::dataset::validate_dataset_root_for_drop(&object_store, &path)
                 .await
                 .map_err(|e| Error::input_error(e.to_string()))?;
-            storage
+            object_store
                 .remove_dir_all(path)
                 .await
                 .map_err(|e| Error::io_error(e.to_string()))
@@ -103,12 +106,12 @@ impl BlockingDataset {
         )?)
     }
 
-    pub fn write(
+    pub fn write<'a>(
         reader: impl RecordBatchReader + Send + 'static,
-        uri: &str,
+        dest: impl Into<WriteDestination<'a>>,
         params: Option<WriteParams>,
     ) -> Result<Self> {
-        let inner = block_on(Dataset::write(reader, uri, params))?;
+        let inner = block_on(Dataset::write(reader, dest, params))?;
         Ok(Self { inner })
     }
 
@@ -224,6 +227,7 @@ impl BlockingDataset {
 
 ///////////////////
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     mut env: JNIEnv<'local>,
     _obj: JObject,
@@ -234,6 +238,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     max_bytes_per_file: JObject,       // Optional<Long>
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
+    enable_table_uuid: jboolean,       // Assign a UUID on creation only
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -243,6 +248,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace_obj: JObject,                     // LanceNamespace (can be null)
+    table_id_obj: JObject,                      // List<String> (can be null)
+    namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -255,6 +264,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             max_bytes_per_file,
             mode,
             enable_stable_row_ids,
+            enable_table_uuid,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -264,6 +274,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             allow_external_blob_outside_bases,
             blob_pack_file_size_threshold,
             file_write_options,
+            namespace_obj,
+            table_id_obj,
+            namespace_client_managed_versioning != 0,
+            enable_namespace_storage_options != 0,
         )
     )
 }
@@ -278,6 +292,7 @@ fn inner_create_with_ffi_schema<'local>(
     max_bytes_per_file: JObject,       // Optional<Long>
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
+    enable_table_uuid: jboolean,       // Assign a UUID on creation only
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -287,10 +302,17 @@ fn inner_create_with_ffi_schema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace_obj: JObject,                     // LanceNamespace (can be null)
+    table_id_obj: JObject,                      // List<String> (can be null)
+    namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
 ) -> Result<JObject<'local>> {
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let schema = Schema::try_from(&c_schema)?;
+
+    // Create the namespace wrapper for commit handling and credential refresh (if provided)
+    let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;
 
     let reader = RecordBatchIterator::new(empty(), Arc::new(schema));
     create_dataset(
@@ -301,6 +323,7 @@ fn inner_create_with_ffi_schema<'local>(
         max_bytes_per_file,
         mode,
         enable_stable_row_ids,
+        enable_table_uuid,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -311,8 +334,10 @@ fn inner_create_with_ffi_schema<'local>(
         blob_pack_file_size_threshold,
         file_write_options,
         reader,
-        None,  // No namespace for schema-only creation
-        false, // No managed versioning for schema-only creation
+        false, // Schema only, no Java-produced data to narrow or reject
+        namespace_info,
+        namespace_client_managed_versioning,
+        enable_namespace_storage_options,
     )
 }
 
@@ -349,6 +374,78 @@ fn inner_native_migrate_manifest_paths_v2(env: &mut JNIEnv, java_dataset: JObjec
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAddBases(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    new_bases: JObject,              // List<BasePath>
+    transaction_properties: JObject, // Optional<Map<String, String>>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_add_bases(&mut env, java_dataset, new_bases, transaction_properties)
+    )
+}
+
+fn inner_native_add_bases(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    new_bases: JObject,
+    transaction_properties: JObject,
+) -> Result<()> {
+    let new_bases = import_vec_to_rust(env, &new_bases, |env, base| base.extract_object(env))?;
+    let transaction_properties = env.get_optional(&transaction_properties, |env, map_obj| {
+        let jmap = JMap::from_env(env, &map_obj)?;
+        to_rust_map(env, &jmap)
+    })?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    let new_dataset = block_on(
+        Arc::new(dataset_guard.inner.clone()).add_bases(new_bases, transaction_properties),
+    )?;
+    dataset_guard.inner = new_dataset;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToStableRowIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_migrate_to_stable_row_ids(&mut env, java_dataset)
+    )
+}
+
+fn inner_native_migrate_to_stable_row_ids(env: &mut JNIEnv, java_dataset: JObject) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.migrate_to_stable_row_ids())?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMigrateToNonReusableFieldIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_migrate_to_non_reusable_field_ids(&mut env, java_dataset)
+    )
+}
+
+fn inner_native_migrate_to_non_reusable_field_ids(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+) -> Result<()> {
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.migrate_to_non_reusable_field_ids())?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     mut env: JNIEnv<'local>,
@@ -360,6 +457,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     max_bytes_per_file: JObject,                   // Optional<Long>
     mode: JObject,                                 // Optional<String>
     enable_stable_row_ids: JObject,                // Optional<Boolean>
+    enable_table_uuid: jboolean,                   // Assign a UUID on creation only
     data_storage_version: JObject,                 // Optional<String>
     enable_v2_manifest_paths: JObject,             // Optional<Boolean>
     storage_options_obj: JObject,                  // Map<String, String>
@@ -372,9 +470,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     namespace_obj: JObject,                        // LanceNamespace (can be null)
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
 ) -> JObject<'local> {
-    ok_or_throw!(
-        env,
+    // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
+    let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
         inner_create_with_ffi_stream(
             &mut env,
             arrow_array_stream_addr,
@@ -384,6 +483,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             max_bytes_per_file,
             mode,
             enable_stable_row_ids,
+            enable_table_uuid,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -396,8 +496,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             namespace_obj,
             table_id_obj,
             namespace_client_managed_versioning != 0,
+            enable_namespace_storage_options != 0,
         )
-    )
+    });
+    ok_or_throw!(env, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,6 +512,7 @@ fn inner_create_with_ffi_stream<'local>(
     max_bytes_per_file: JObject,                // Optional<Long>
     mode: JObject,                              // Optional<String>
     enable_stable_row_ids: JObject,             // Optional<Boolean>
+    enable_table_uuid: jboolean,                // Assign a UUID on creation only
     data_storage_version: JObject,              // Optional<String>
     enable_v2_manifest_paths: JObject,          // Optional<Boolean>
     storage_options_obj: JObject,               // Map<String, String>
@@ -422,6 +525,7 @@ fn inner_create_with_ffi_stream<'local>(
     namespace_obj: JObject,                     // LanceNamespace (can be null)
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -437,6 +541,7 @@ fn inner_create_with_ffi_stream<'local>(
         max_bytes_per_file,
         mode,
         enable_stable_row_ids,
+        enable_table_uuid,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -447,16 +552,64 @@ fn inner_create_with_ffi_stream<'local>(
         blob_pack_file_size_threshold,
         file_write_options,
         reader,
+        true,
         namespace_info,
         namespace_client_managed_versioning,
+        enable_namespace_storage_options,
     )
+}
+
+type BoxedReader = Box<dyn RecordBatchReader + Send>;
+
+/// Resolves the stream a Java caller wants to write, before it reaches the Lance writer.
+///
+/// Arrow Java has no 32/64-bit decimal vector, so a Java stream never carries real
+/// Decimal32/64 data. For an append, Decimal128 columns that line up with a Decimal32/64 column
+/// of the existing dataset are narrowed to it. Every other mode, and an append that creates the
+/// dataset, rejects Decimal32/64 in the stream.
+///
+/// Returns the stream to write and, when the dataset exists, the handle to write into so it is
+/// not opened twice.
+fn prepare_java_stream(
+    reader: BoxedReader,
+    path: &str,
+    params: &WriteParams,
+) -> Result<(BoxedReader, Option<Arc<Dataset>>)> {
+    let source = reader.schema();
+    reject_java_narrow_decimals(&source)?;
+    if !matches!(params.mode, WriteMode::Append)
+        || !source
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Decimal128(..)))
+        // The URI writer checks that s3+ddb and a custom commit handler
+        // are mutually exclusive; the dataset-handle writer skips that check.
+        || (params.commit_handler.is_some() && path.starts_with("s3+ddb"))
+    {
+        return Ok((reader, None));
+    }
+
+    let existing = block_on(
+        DatasetBuilder::from_uri(path)
+            .with_write_params(params.clone())
+            .load(),
+    );
+    match existing {
+        Ok(dataset) => {
+            let target: Schema = dataset.schema().into();
+            let reader = narrow_reader_for_lance(reader, &target)?;
+            Ok((reader, Some(Arc::new(dataset))))
+        }
+        Err(LanceError::DatasetNotFound { .. } | LanceError::NotFound { .. }) => Ok((reader, None)),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Creates a dataset from a record batch reader.
 ///
-/// When `namespace_info` is provided, sets up the storage options provider for
-/// credential refresh. When `namespace_client_managed_versioning` is true, also sets up the
-/// commit handler for namespace-managed versioning.
+/// When `namespace_info` is provided and `enable_namespace_storage_options` is true, sets up the
+/// storage options provider for credential refresh. When `namespace_client_managed_versioning` is
+/// true, sets up the commit handler for namespace-managed versioning.
 #[allow(clippy::too_many_arguments)]
 fn create_dataset<'local>(
     env: &mut JNIEnv<'local>,
@@ -466,6 +619,7 @@ fn create_dataset<'local>(
     max_bytes_per_file: JObject,
     mode: JObject,
     enable_stable_row_ids: JObject,
+    enable_table_uuid: jboolean, // Assign a UUID on creation only
     data_storage_version: JObject,
     enable_v2_manifest_paths: JObject,
     storage_options_obj: JObject,
@@ -476,8 +630,10 @@ fn create_dataset<'local>(
     blob_pack_file_size_threshold: JObject,
     file_write_options: JObject,
     reader: impl RecordBatchReader + Send + 'static,
+    is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     namespace_client_managed_versioning: bool,
+    enable_namespace_storage_options: bool,
 ) -> Result<JObject<'local>> {
     let path_str = path.extract(env)?;
 
@@ -499,6 +655,8 @@ fn create_dataset<'local>(
         &file_write_options,
     )?;
 
+    write_params.enable_table_uuid = enable_table_uuid != 0;
+
     // Set up namespace commit handler and storage options provider if namespace is provided
     if let Some((namespace, table_id)) = namespace_info {
         // Set up commit handler only if namespace manages versioning
@@ -514,32 +672,43 @@ fn create_dataset<'local>(
             write_params.commit_handler = Some(commit_handler);
         }
 
-        // Set up storage options provider for credential refresh
-        let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
-            LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
-        );
+        // Set up storage options provider for credential refresh only when requested
+        if enable_namespace_storage_options {
+            let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
+            );
 
-        // Get existing storage options to combine with provider
-        let storage_options: HashMap<String, String> =
-            extract_storage_options(env, &storage_options_obj)?;
+            // Get existing storage options to combine with provider
+            let storage_options: HashMap<String, String> =
+                extract_storage_options(env, &storage_options_obj)?;
 
-        let accessor = if storage_options.is_empty() {
-            Arc::new(lance::io::StorageOptionsAccessor::with_provider(provider))
-        } else {
-            Arc::new(
-                lance::io::StorageOptionsAccessor::with_initial_and_provider(
-                    storage_options,
-                    provider,
-                ),
-            )
-        };
-        write_params.store_params = Some(ObjectStoreParams {
-            storage_options_accessor: Some(accessor),
-            ..Default::default()
-        });
+            let accessor = if storage_options.is_empty() {
+                Arc::new(lance::io::StorageOptionsAccessor::with_provider(provider))
+            } else {
+                Arc::new(
+                    lance::io::StorageOptionsAccessor::with_initial_and_provider(
+                        storage_options,
+                        provider,
+                    ),
+                )
+            };
+            let existing_params = write_params.store_params.take().unwrap_or_default();
+            write_params.store_params = Some(ObjectStoreParams {
+                storage_options_accessor: Some(accessor),
+                ..existing_params
+            });
+        }
     }
 
-    let dataset = BlockingDataset::write(reader, &path_str, Some(write_params))?;
+    let dataset = if is_java_stream {
+        let (reader, existing) = prepare_java_stream(Box::new(reader), &path_str, &write_params)?;
+        match existing {
+            Some(existing) => BlockingDataset::write(reader, existing, Some(write_params))?,
+            None => BlockingDataset::write(reader, &path_str, Some(write_params))?,
+        }
+    } else {
+        BlockingDataset::write(reader, &path_str, Some(write_params))?
+    };
     dataset.into_java(env)
 }
 
@@ -650,7 +819,7 @@ fn inner_open_native<'local>(
     namespace_client_managed_versioning: bool, // Whether namespace manages versioning
 ) -> Result<JObject<'local>> {
     let path_str: String = path.extract(env)?;
-    let version = env.get_u64_opt(&version_obj)?;
+    let version = env.get_u64_bits_opt(&version_obj)?;
     // ReadOptions.Builder rejects setting both, so at most one of them is present.
     let reference = env
         .get_optional(&ref_obj, |env, jref| transform_jref_to_ref(jref, env))?
@@ -697,4 +866,29 @@ fn inner_open_native<'local>(
         namespace_client_managed_versioning,
     )?;
     dataset.into_java(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::Field;
+    use lance_table::io::commit::RenameCommitHandler;
+
+    #[test]
+    fn append_with_conflicting_commit_handlers_leaves_validation_to_uri_writer() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "amount",
+            DataType::Decimal128(18, 2),
+            true,
+        )]));
+        let reader = Box::new(RecordBatchIterator::new(std::iter::empty(), schema));
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            ..Default::default()
+        };
+        // An incomplete URI makes an early dataset open fail without network I/O.
+        let (_, existing) = prepare_java_stream(reader, "s3+ddb://", &params).unwrap();
+        assert!(existing.is_none());
+    }
 }

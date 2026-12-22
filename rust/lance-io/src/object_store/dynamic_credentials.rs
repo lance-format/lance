@@ -6,12 +6,15 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use ::object_store::CredentialProvider;
-use async_trait::async_trait;
 use lance_core::error::{Error, Result};
-use object_store::Result as ObjectStoreResult;
+use lance_derive::async_trait;
+use object_store::{CredentialProvider, Result as ObjectStoreResult};
 
-use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use crate::object_store::StorageOptionsAccessor;
+#[cfg(any(test, feature = "aws"))]
+use crate::object_store::StorageOptionsProvider;
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+use crate::object_store::storage_options::find_option;
 
 #[cfg(feature = "aws")]
 use object_store::aws::AwsCredential as ObjectStoreAwsCredential;
@@ -58,10 +61,12 @@ impl<T> NamespaceCredentialsProvider<T> {
         }
     }
 
+    #[cfg(any(test, feature = "aws"))]
     pub fn from_provider(provider: Arc<dyn StorageOptionsProvider>) -> Self {
         Self::new(Arc::new(StorageOptionsAccessor::with_provider(provider)))
     }
 
+    #[cfg(feature = "aws")]
     pub fn from_provider_with_initial(
         provider: Arc<dyn StorageOptionsProvider>,
         initial_options: HashMap<String, String>,
@@ -168,24 +173,16 @@ impl TryFrom<DynamicCredentials> for ObjectStoreAwsCredential {
     type Error = Error;
 
     fn try_from(credentials: DynamicCredentials) -> Result<Self> {
-        let key_id = credentials
-            .0
-            .get("aws_access_key_id")
-            .or_else(|| credentials.0.get("access_key_id"))
-            .cloned();
-        let secret_key = credentials
-            .0
-            .get("aws_secret_access_key")
-            .or_else(|| credentials.0.get("secret_access_key"))
-            .cloned();
-        let token = credentials
-            .0
-            .get("aws_session_token")
-            .or_else(|| credentials.0.get("aws_token"))
-            .or_else(|| credentials.0.get("aws_security_token"))
-            .or_else(|| credentials.0.get("session_token"))
-            .or_else(|| credentials.0.get("token"))
-            .cloned();
+        let find = |spellings: &[&str]| find_option(&credentials.0, spellings).cloned();
+        let key_id = find(&["aws_access_key_id", "access_key_id"]);
+        let secret_key = find(&["aws_secret_access_key", "secret_access_key"]);
+        let token = find(&[
+            "aws_session_token",
+            "aws_token",
+            "aws_security_token",
+            "session_token",
+            "token",
+        ]);
 
         match (key_id, secret_key) {
             (Some(key_id), Some(secret_key)) => Ok(Self {
@@ -203,34 +200,28 @@ impl TryFrom<DynamicCredentials> for AzureCredential {
     type Error = Error;
 
     fn try_from(credentials: DynamicCredentials) -> Result<Self> {
-        if let Some(sas) = credentials
-            .0
-            .get("azure_storage_sas_token")
-            .or_else(|| credentials.0.get("azure_storage_sas_key"))
-            .or_else(|| credentials.0.get("sas_token"))
-            .or_else(|| credentials.0.get("sas_key"))
-        {
+        let find = |spellings: &[&str]| find_option(&credentials.0, spellings);
+        if let Some(sas) = find(&[
+            "azure_storage_sas_token",
+            "azure_storage_sas_key",
+            "sas_token",
+            "sas_key",
+        ]) {
             return Ok(Self::SASToken(split_azure_sas(sas)?));
         }
 
-        if let Some(token) = credentials
-            .0
-            .get("azure_storage_token")
-            .or_else(|| credentials.0.get("bearer_token"))
-            .or_else(|| credentials.0.get("token"))
-        {
+        if let Some(token) = find(&["azure_storage_token", "bearer_token", "token"]) {
             return Ok(Self::BearerToken(token.clone()));
         }
 
-        if let Some(access_key) = credentials
-            .0
-            .get("azure_storage_account_key")
-            .or_else(|| credentials.0.get("azure_storage_access_key"))
-            .or_else(|| credentials.0.get("azure_storage_master_key"))
-            .or_else(|| credentials.0.get("access_key"))
-            .or_else(|| credentials.0.get("master_key"))
-            .or_else(|| credentials.0.get("account_key"))
-        {
+        if let Some(access_key) = find(&[
+            "azure_storage_account_key",
+            "azure_storage_access_key",
+            "azure_storage_master_key",
+            "access_key",
+            "master_key",
+            "account_key",
+        ]) {
             return Ok(Self::AccessKey(
                 AzureAccessKey::try_new(access_key).map_err(|source| {
                     Error::invalid_input(format!("Invalid Azure access key: {source}"))
@@ -247,9 +238,7 @@ impl TryFrom<DynamicCredentials> for GcpCredential {
     type Error = Error;
 
     fn try_from(credentials: DynamicCredentials) -> Result<Self> {
-        let bearer = credentials
-            .0
-            .get("google_storage_token")
+        let bearer = find_option(&credentials.0, &["google_storage_token"])
             .cloned()
             .ok_or_else(|| missing_dynamic_credential("GCP"))?;
 
@@ -262,8 +251,112 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use rstest::rstest;
+
     use super::*;
+    use crate::object_store::BaseScopedStorageOptionsProvider;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
+
+    /// The credentials base 1 gets when `scoped` overrides `shared` for it.
+    async fn base_1_credential<T>(shared: &[(&str, &str)], scoped: &[(&str, &str)]) -> Arc<T>
+    where
+        T: TryFrom<DynamicCredentials, Error = Error> + fmt::Debug + Send + Sync + 'static,
+    {
+        let shared = shared.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let scoped = scoped
+            .iter()
+            .map(|(k, v)| (format!("base_1.{k}"), v.to_string()));
+        let parent = StorageOptionsAccessor::with_static_options(shared.chain(scoped).collect());
+        let provider = BaseScopedStorageOptionsProvider::new(Arc::new(parent), Some(1));
+        NamespaceCredentialsProvider::<T>::from_provider(Arc::new(provider))
+            .get_credential()
+            .await
+            .expect("base credentials should convert")
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::canonical("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")]
+    #[case::short("ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TOKEN")]
+    #[case::mixed_case("Access_Key_Id", "Aws_Secret_Access_Key", "Session_Token")]
+    #[tokio::test]
+    async fn test_scoped_aws_credentials_in_any_case(
+        #[case] key_id: &str,
+        #[case] secret: &str,
+        #[case] token: &str,
+    ) {
+        let shared = [
+            ("aws_access_key_id", "shared"),
+            ("aws_secret_access_key", "shared"),
+            ("aws_session_token", "shared"),
+        ];
+        let scoped = [(key_id, "id"), (secret, "secret"), (token, "token")];
+        let credential = base_1_credential::<ObjectStoreAwsCredential>(&shared, &scoped).await;
+        assert_eq!(credential.key_id, "id");
+        assert_eq!(credential.secret_key, "secret");
+        assert_eq!(credential.token.as_deref(), Some("token"));
+    }
+
+    /// `aws_security_token` is read as the session token too, so a scoped token
+    /// must replace it, and a scoped `aws_security_token` must replace the shared
+    /// token.
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::shared_security_token("AWS_SECURITY_TOKEN", "session_token")]
+    #[case::scoped_security_token("aws_session_token", "aws_security_token")]
+    #[tokio::test]
+    async fn test_scoped_aws_token_replaces_security_token(
+        #[case] shared_token: &str,
+        #[case] scoped_token: &str,
+    ) {
+        let shared = [
+            ("aws_access_key_id", "shared"),
+            ("aws_secret_access_key", "shared"),
+            (shared_token, "shared"),
+        ];
+        let scoped = [
+            ("aws_access_key_id", "id"),
+            ("aws_secret_access_key", "secret"),
+            (scoped_token, "token"),
+        ];
+        let credential = base_1_credential::<ObjectStoreAwsCredential>(&shared, &scoped).await;
+        assert_eq!(credential.key_id, "id");
+        assert_eq!(credential.token.as_deref(), Some("token"));
+    }
+
+    #[cfg(feature = "azure")]
+    #[rstest]
+    #[case::sas("azure_storage_sas_token", "AZURE_STORAGE_SAS_KEY", "sig=base1")]
+    #[case::bearer("azure_storage_token", "BEARER_TOKEN", "base1")]
+    #[case::access_key("azure_storage_account_key", "ACCOUNT_KEY", "YmFzZTE=")]
+    #[tokio::test]
+    async fn test_scoped_azure_credentials_in_any_case(
+        #[case] shared_key: &str,
+        #[case] scoped_key: &str,
+        #[case] value: &str,
+    ) {
+        let shared = [(shared_key, "c2hhcmVk")];
+        let credential =
+            base_1_credential::<AzureCredential>(&shared, &[(scoped_key, value)]).await;
+        match credential.as_ref() {
+            AzureCredential::SASToken(pairs) => {
+                assert_eq!(pairs, &[("sig".to_string(), "base1".to_string())])
+            }
+            AzureCredential::BearerToken(token) => assert_eq!(token, value),
+            AzureCredential::AccessKey(key) => {
+                assert_eq!(key, &AzureAccessKey::try_new(value).unwrap())
+            }
+        }
+    }
+
+    #[cfg(feature = "gcp")]
+    #[tokio::test]
+    async fn test_scoped_gcp_credentials_in_any_case() {
+        let shared = [("google_storage_token", "shared")];
+        let scoped = [("GOOGLE_STORAGE_TOKEN", "base1")];
+        let credential = base_1_credential::<GcpCredential>(&shared, &scoped).await;
+        assert_eq!(credential.bearer, "base1");
+    }
 
     #[cfg(feature = "aws")]
     #[tokio::test]

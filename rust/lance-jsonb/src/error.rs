@@ -8,6 +8,8 @@ use core::fmt::Display;
 use serde::de;
 use serde::ser;
 
+use crate::constants::MAX_NESTING_DEPTH;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ParseErrorCode {
     InvalidEOF,
@@ -29,6 +31,7 @@ pub enum ParseErrorCode {
     ObjectDuplicateKey(String),
     ObjectKeyInvalidNumber,
     ObjectKeyInvalidCharacter,
+    RecursionLimitExceeded,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -69,6 +72,10 @@ impl Display for ParseErrorCode {
             Self::ObjectKeyInvalidCharacter => {
                 f.write_str("object attribute name cannot be invalid character")
             }
+            Self::RecursionLimitExceeded => write!(
+                f,
+                "recursion limit exceeded (maximum JSONB conversion depth of {MAX_NESTING_DEPTH})"
+            ),
         }
     }
 }

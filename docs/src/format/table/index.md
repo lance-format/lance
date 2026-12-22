@@ -56,6 +56,32 @@ The manifest also has a `config` map for table-level configuration. Keys prefixe
 to recognize and honor them. See the [Table Config Specification](table_config.md) for
 the full list of known `lance.` configuration keys and their meanings.
 
+### Table UUID
+
+`table_uuid` is an optional, persistent identifier for a table, independent of its
+location and version.
+
+Table UUIDs are opt-in at creation. When enabled, writers must generate a new random
+UUID for the first committed manifest. The nil UUID is invalid. Readers must accept
+any non-nil UUID.
+
+The manifest must contain `table_uuid` if and only if the [writer flag](versioning.md)
+`FLAG_TABLE_UUID` is set. Bit 26 of `reader_feature_flags` must be clear.
+
+All subsequent versions and branches must preserve the UUID or its absence.
+Shallow and deep clones inherit whether the feature is enabled. Each enabled clone
+must generate its own random UUID.
+
+If a writer observes that the latest manifest's `table_uuid` differs from that of
+the version the transaction read, including when exactly one is absent, it must
+reject the commit.
+
+A restore must preserve the current table's UUID or its absence. It must fail
+if the target has a UUID and the current table has a different UUID or none. Otherwise a manifest left by a previous table at the same location could be restored under the new table's identity.
+
+Two absent UUIDs do not establish table identity.
+This specification does not yet define how to add a UUID to an existing table.
+
 ## Schema & Fields
 
 The schema of the table is written as a series of fields, plus a schema metadata map.
@@ -208,10 +234,29 @@ and read any metadata the footer references outside the hinted range.
 ## Deletion Files
 
 Deletion files (a.k.a. deletion vectors) track deleted rows without rewriting data files.
-Each fragment can have at most one deletion file per version.
+Each fragment can have at most one deletion file per version. Files live under the dataset
+root selected by `base_id` (or the current dataset root when `base_id` is unset).
+
+A deletion vector can be stored in three ways, and `path` and `inline` cannot both be set.
+
+When `path` and `inline` are unset, the file path is derived from the fragment metadata as
+`{root}/_deletions/{fragment_id}-{read_version}-{id}.{extension}` (requires `FLAG_DELETION_FILES`).
+Because `fragment_id` is part of the filename, a fragment with a derived deletion file cannot be
+assigned a different `fragment_id` at commit time.
+
+When `DeletionFile.path` is set, the file is at `{root}/{path}`. The path must be a normalized relative
+object path under `_deletions/` (no leading or trailing `/`, and no empty, `.`, or `..` segments). Its
+extension must match `file_type`, using `.arrow` for the Arrow IPC format and `.bin` for the Roaring bitmap
+format. Because the path does not depend on `fragment_id`, it stays valid if the fragment is renumbered.
+Each new deletion file is written to a new, unique path (for example, derived from a UUID), so existing
+files are never overwritten. Setting `path` requires `FLAG_DELETION_FILE_PATHS` (`2^21`) in both reader and
+writer feature flags, and the writer flag remains set on subsequent versions.
+
+When `DeletionFile.inline` is set, the deletion vector is stored directly in the manifest as a
+Roaring bitmap with no external file (requires `FLAG_INLINE_DELETIONS`).
 
 Deletion files support two storage formats.
-The Arrow IPC format (`.arrow` extension) stores a flat Int32Array of deleted row offsets and is efficient for sparse deletions.
+The Arrow IPC format (`.arrow` extension) stores a flat UInt32Array of deleted row offsets and is efficient for sparse deletions.
 The Roaring Bitmap format (`.bin` extension) stores a compressed roaring bitmap and is efficient for dense deletions.
 Readers must filter rows whose offsets appear in the deletion file for the fragment.
 

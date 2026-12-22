@@ -7,16 +7,34 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_io::object_store::ObjectStoreParams;
 use uuid::Uuid;
 
 use super::backpressure::BackpressureController;
-use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry};
+use crate::dataset::mem_wal::MemWalWriterBuilder;
+use crate::dataset::mem_wal::hnsw::BuildParams;
+use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry, mem_wal_hnsw_default};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::session::Session;
+
+/// Upper bound on [`ShardWriterConfig::max_wal_flush_interval`].
+///
+/// **CRITICAL INVARIANT:** This ceiling MUST remain strictly lower than
+/// base-table cleanup's MemWAL watermark margin
+/// (`crate::dataset::cleanup::mem_wal::CLOCK_SKEW_MARGIN`, currently 5 minutes),
+/// leaving enough headroom for writer/storage clock skew and WAL upload latency.
+///
+/// Base-table cleanup protects uncompacted `_blobs/` payloads by computing a
+/// watermark from the oldest live SSTable or unflushed WAL entry minus
+/// `CLOCK_SKEW_MARGIN`. A payload uploaded to `_blobs/` before its referencing
+/// WAL entry is persisted is only protected if WAL persistence completes within
+/// `CLOCK_SKEW_MARGIN`; raising this limit to or above `CLOCK_SKEW_MARGIN`
+/// would allow cleanup to delete live in-flight `_blobs/` payloads.
+/// A compile-time assertion in `dataset::cleanup::mem_wal` enforces this bound.
+pub const MAX_WAL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Configuration for a shard writer.
 #[derive(Debug, Clone)]
@@ -57,6 +75,13 @@ pub struct ShardWriterConfig {
     /// WAL buffer will be flushed after this duration even if size threshold
     /// hasn't been reached. This ensures bounded data loss window in non-durable mode
     /// and prevents accumulating too much data before flushing to object storage.
+    ///
+    /// Must not exceed [`MAX_WAL_FLUSH_INTERVAL`] (60s), which MUST stay well
+    /// below base-table `_blobs/` cleanup's `CLOCK_SKEW_MARGIN` (5 minutes) so
+    /// WAL persistence completes within the cleanup watermark margin after any
+    /// `_blobs/` upload. `None` and a zero duration would disable the flush
+    /// timer and leave that delay unbounded, so `ShardWriter::open` rejects
+    /// both.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
@@ -94,12 +119,14 @@ pub struct ShardWriterConfig {
 
     /// Batch size for parallel HEAD requests when scanning for manifest versions.
     ///
+    /// Must be positive so a stale version hint can be advanced.
     /// Higher values scan faster but use more parallel requests.
     /// Default: 2
     pub manifest_scan_batch_size: usize,
 
     /// Maximum unflushed bytes before applying backpressure.
     ///
+    /// Must be positive with the built-in backpressure controller, including in WAL-only mode.
     /// When total unflushed data (active memtable + frozen memtables) exceeds this,
     /// new writes will block until some data is flushed to storage.
     /// This prevents unbounded memory growth during write spikes.
@@ -206,7 +233,7 @@ pub struct ShardWriterConfig {
     pub observer: Option<Arc<dyn WalObserver>>,
 
     /// Store params the base dataset was opened with, reused for the flusher's
-    /// opens + writes (base + generations). Injected by `mem_wal_writer`; set
+    /// opens + writes (base + generations). Injected by the dataset; set
     /// these to the params of the dataset at `base_uri`, not to params bound to
     /// some other path — generation URIs are derived from them.
     /// Default: `None` (open by URI alone).
@@ -232,8 +259,19 @@ pub struct ShardWriterConfig {
 
 impl Default for ShardWriterConfig {
     fn default() -> Self {
+        Self::new(Uuid::new_v4())
+    }
+}
+
+impl ShardWriterConfig {
+    /// Create a new configuration with the given shard ID.
+    pub fn new(shard_id: Uuid) -> Self {
+        Self::new_with_registry(shard_id, MemIndexRegistry::default())
+    }
+
+    pub(crate) fn new_with_registry(shard_id: Uuid, mem_index_registry: MemIndexRegistry) -> Self {
         Self {
-            shard_id: Uuid::new_v4(),
+            shard_id,
             dir_id: String::new(),
             shard_spec_id: 0,
             durable_write: true,
@@ -252,7 +290,7 @@ impl Default for ShardWriterConfig {
             enable_memtable: true,
             hnsw_params: HashMap::new(),
             index_overrides: HashMap::new(),
-            mem_index_registry: MemIndexRegistry::default(),
+            mem_index_registry,
             warmer: None,
             observer: None,
             store_params: None,
@@ -260,15 +298,63 @@ impl Default for ShardWriterConfig {
             backpressure: None,
         }
     }
-}
 
-impl ShardWriterConfig {
-    /// Create a new configuration with the given shard ID.
-    pub fn new(shard_id: Uuid) -> Self {
-        Self {
-            shard_id,
-            ..Default::default()
+    /// Check the effective settings before committing defaults or claiming a shard.
+    pub(in crate::dataset::mem_wal) fn validate(&self) -> Result<()> {
+        // Both modes rely on the ticker for small puts. Without it a durable put
+        // can hang and unflushed blob payloads can outlive the cleanup margin.
+        let Some(interval) = self.max_wal_flush_interval.filter(|d| !d.is_zero()) else {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({:?}) must be a positive duration: with no \
+                 flush ticker nothing bounds how long a put waits for its WAL append",
+                self.max_wal_flush_interval,
+            )));
+        };
+        if interval > MAX_WAL_FLUSH_INTERVAL {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({MAX_WAL_FLUSH_INTERVAL:?}): \
+                 it must remain strictly lower than base-table cleanup's MemWAL CLOCK_SKEW_MARGIN",
+            )));
         }
+
+        if self.manifest_scan_batch_size == 0 {
+            return Err(Error::invalid_input(
+                "manifest_scan_batch_size must be greater than zero, got 0",
+            ));
+        }
+        // The WAL-only queue also waits for usage to fall strictly below this budget.
+        if self.backpressure.is_none() && self.max_unflushed_memtable_bytes == 0 {
+            return Err(Error::invalid_input(
+                "max_unflushed_memtable_bytes must be greater than zero, got 0",
+            ));
+        }
+
+        if !self.enable_memtable {
+            return Ok(());
+        }
+        if self.max_memtable_batches == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_batches must be greater than zero, got 0",
+            ));
+        }
+        if self.max_memtable_rows == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_rows must be greater than zero, got 0",
+            ));
+        }
+        // The built-in controller reserves this much headroom for rows in
+        // addition to the index reservation, even before the first put.
+        if self.backpressure.is_none() && self.max_memtable_size == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_size must be greater than zero, got 0",
+            ));
+        }
+        for (name, params) in &self.hnsw_params {
+            BuildParams::from(params).validate().map_err(|err| {
+                Error::invalid_input(format!("Invalid HNSW parameters for index '{name}': {err}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Set the shard spec ID.
@@ -289,7 +375,7 @@ impl ShardWriterConfig {
         self
     }
 
-    /// Set maximum flush interval.
+    /// Set maximum flush interval (must not exceed [`MAX_WAL_FLUSH_INTERVAL`]).
     pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
         self.max_wal_flush_interval = Some(interval);
         self
@@ -409,5 +495,281 @@ impl ShardWriterConfig {
     ) -> Self {
         self.hnsw_params.insert(index_name.into(), params);
         self
+    }
+}
+
+impl MemWalWriterBuilder<'_> {
+    /// Override the WAL flush interval. Omit this call to inherit the interval.
+    /// The interval must be positive and at most [`MAX_WAL_FLUSH_INTERVAL`].
+    pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
+        self.options.max_wal_flush_interval = Some(Some(interval));
+        self
+    }
+}
+
+// Keep the sparse fields, full snapshots and override precedence in sync.
+macro_rules! writer_options {
+    ($($field:ident: $ty:ty $(=> $setter:ident)?),* $(,)?) => {
+        /// Tunables shared by table initialization and individual writers.
+        ///
+        /// Omitted fields inherit the table setting, falling back to the built-in
+        /// [`ShardWriterConfig`] value. Set `stats_log_interval` to `Some(None)`
+        /// to disable stats logging. The WAL flush interval must remain positive.
+        /// HNSW overrides replace one index at a time.
+        ///
+        /// ```
+        /// use lance::dataset::mem_wal::WriterOptions;
+        /// let options = WriterOptions {
+        ///     max_memtable_rows: Some(50_000),
+        ///     stats_log_interval: Some(None),
+        ///     ..Default::default()
+        /// };
+        /// ```
+        #[derive(Debug, Default, Clone, PartialEq)]
+        pub struct WriterOptions {
+            $(
+                #[doc = concat!("See [`ShardWriterConfig::", stringify!($field), "`].")]
+                pub $field: Option<$ty>,
+            )*
+            /// See [`ShardWriterConfig::hnsw_params`].
+            pub hnsw_params: HashMap<String, HnswBuildParams>,
+        }
+
+        /// Capture only tunables, excluding shard identity and runtime services.
+        impl From<ShardWriterConfig> for WriterOptions {
+            fn from(config: ShardWriterConfig) -> Self {
+                Self {
+                    $($field: Some(config.$field),)*
+                    hnsw_params: config.hnsw_params,
+                }
+            }
+        }
+
+        impl MemWalWriterBuilder<'_> {
+            /// Merge per-writer options. Later calls override only the supplied fields.
+            pub fn with_options(mut self, options: WriterOptions) -> Self {
+                $(self.options.$field = options.$field.or(self.options.$field);)*
+                self.options.hnsw_params.extend(options.hnsw_params);
+                self
+            }
+
+            $($(
+                #[doc = concat!("Override [`ShardWriterConfig::", stringify!($field), "`] for this writer.")]
+                pub fn $setter(mut self, value: $ty) -> Self {
+                    self.options.$field = Some(value);
+                    self
+                }
+            )?)*
+        }
+
+        impl WriterOptions {
+            pub(crate) fn resolve(self, mut config: ShardWriterConfig) -> ShardWriterConfig {
+                config.hnsw_params.extend(self.hnsw_params);
+                ShardWriterConfig {
+                    $($field: self.$field.unwrap_or(config.$field),)*
+                    ..config
+                }
+            }
+        }
+    };
+}
+
+writer_options! {
+    durable_write: bool => with_durable_write,
+    max_wal_buffer_size: usize => with_max_wal_buffer_size,
+    max_wal_flush_interval: Option<Duration>,
+    max_wal_persist_retries: usize => with_max_wal_persist_retries,
+    wal_persist_retry_base_delay: Duration => with_wal_persist_retry_base_delay,
+    max_memtable_size: usize => with_max_memtable_size,
+    max_memtable_rows: usize => with_max_memtable_rows,
+    max_memtable_batches: usize => with_max_memtable_batches,
+    manifest_scan_batch_size: usize => with_manifest_scan_batch_size,
+    max_unflushed_memtable_bytes: usize => with_max_unflushed_memtable_bytes,
+    backpressure_log_interval: Duration => with_backpressure_log_interval,
+    stats_log_interval: Option<Duration> => with_stats_log_interval,
+    frozen_memtable_grace: Duration => with_frozen_memtable_grace,
+    enable_memtable: bool => with_enable_memtable,
+}
+
+impl WriterOptions {
+    /// Fill omitted fields for APIs that persist a complete settings snapshot.
+    pub fn with_builtin_defaults(self) -> Self {
+        self.resolve(ShardWriterConfig::default()).into()
+    }
+
+    pub(crate) fn record(self, defaults: &mut HashMap<String, Result<String>>) {
+        if let Some(value) = self.durable_write {
+            defaults.insert("durable_write".into(), Ok(value.to_string()));
+        }
+        if let Some(value) = self.enable_memtable {
+            defaults.insert("enable_memtable".into(), Ok(value.to_string()));
+        }
+        for (key, value) in [
+            ("max_wal_buffer_size", self.max_wal_buffer_size),
+            ("max_wal_persist_retries", self.max_wal_persist_retries),
+            ("max_memtable_size", self.max_memtable_size),
+            ("max_memtable_rows", self.max_memtable_rows),
+            ("max_memtable_batches", self.max_memtable_batches),
+            ("manifest_scan_batch_size", self.manifest_scan_batch_size),
+            (
+                "max_unflushed_memtable_bytes",
+                self.max_unflushed_memtable_bytes,
+            ),
+        ] {
+            if let Some(value) = value {
+                defaults.insert(key.into(), Ok(value.to_string()));
+            }
+        }
+        for (key, value) in [
+            (
+                "wal_persist_retry_base_delay_ms",
+                self.wal_persist_retry_base_delay.map(Some),
+            ),
+            (
+                "backpressure_log_interval_ms",
+                self.backpressure_log_interval.map(Some),
+            ),
+            (
+                "frozen_memtable_grace_ms",
+                self.frozen_memtable_grace.map(Some),
+            ),
+            ("max_wal_flush_interval_ms", self.max_wal_flush_interval),
+            ("stats_log_interval_ms", self.stats_log_interval),
+        ] {
+            if let Some(interval) = value {
+                let encoded = match interval {
+                    Some(duration) => encode_millis(key, duration),
+                    None => Ok("none".into()),
+                };
+                defaults.insert(key.into(), encoded);
+            }
+        }
+        for (index_name, params) in self.hnsw_params {
+            for (field, value) in [
+                ("num_edges", params.m.to_string()),
+                ("ef_construction", params.ef_construction.to_string()),
+                ("max_level", params.max_level.to_string()),
+                (
+                    "prefetch_distance",
+                    params
+                        .prefetch_distance
+                        .map_or_else(|| "none".into(), |distance| distance.to_string()),
+                ),
+            ] {
+                defaults.insert(format!("hnsw.{index_name}.{field}"), Ok(value));
+            }
+        }
+    }
+}
+
+fn encode_millis(key: &str, duration: Duration) -> Result<String> {
+    let millis = duration.as_millis();
+    if millis > u64::MAX as u128 || !duration.subsec_nanos().is_multiple_of(1_000_000) {
+        return Err(Error::invalid_input(format!(
+            "MemWAL writer default {key}={duration:?} must be exactly representable in whole milliseconds (u64)"
+        )));
+    }
+    Ok(millis.to_string())
+}
+
+fn parse_default<T: std::str::FromStr>(key: &str, value: &str) -> Result<T> {
+    value
+        .parse()
+        .map_err(|_| Error::invalid_input(format!("Invalid MemWAL writer default {key}='{value}'")))
+}
+
+fn parse_millis(key: &str, value: &str) -> Result<Duration> {
+    Ok(Duration::from_millis(parse_default(key, value)?))
+}
+
+fn optional_interval(key: &str, value: &str) -> Result<Option<Duration>> {
+    if value == "none" {
+        Ok(None)
+    } else {
+        parse_millis(key, value).map(Some)
+    }
+}
+
+impl ShardWriterConfig {
+    pub(crate) const DEFAULTS_VERSION_KEY: &'static str = "lance:writer_defaults_version";
+
+    pub(crate) fn apply_table_defaults(
+        &mut self,
+        defaults: &HashMap<String, String>,
+        include_unversioned: bool,
+    ) -> Result<()> {
+        // Older initializers persisted the settings but never applied them.
+        // In particular, upgrading must not silently disable durable writes.
+        match defaults.get(Self::DEFAULTS_VERSION_KEY).map(String::as_str) {
+            None if !include_unversioned => return Ok(()),
+            None | Some("1") => {}
+            Some(version) => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported MemWAL writer defaults version '{version}'"
+                )));
+            }
+        }
+
+        for (key, value) in defaults {
+            match key.as_str() {
+                "durable_write" => self.durable_write = parse_default(key, value)?,
+                "max_wal_buffer_size" => self.max_wal_buffer_size = parse_default(key, value)?,
+                "max_wal_flush_interval_ms" => {
+                    self.max_wal_flush_interval = optional_interval(key, value)?
+                }
+                "max_wal_persist_retries" => {
+                    self.max_wal_persist_retries = parse_default(key, value)?
+                }
+                "wal_persist_retry_base_delay_ms" => {
+                    self.wal_persist_retry_base_delay = parse_millis(key, value)?
+                }
+                "max_memtable_size" => self.max_memtable_size = parse_default(key, value)?,
+                "max_memtable_rows" => self.max_memtable_rows = parse_default(key, value)?,
+                "max_memtable_batches" => self.max_memtable_batches = parse_default(key, value)?,
+                "manifest_scan_batch_size" => {
+                    self.manifest_scan_batch_size = parse_default(key, value)?
+                }
+                "max_unflushed_memtable_bytes" => {
+                    self.max_unflushed_memtable_bytes = parse_default(key, value)?
+                }
+                "backpressure_log_interval_ms" => {
+                    self.backpressure_log_interval = parse_millis(key, value)?
+                }
+                "stats_log_interval_ms" => self.stats_log_interval = optional_interval(key, value)?,
+                "frozen_memtable_grace_ms" => {
+                    self.frozen_memtable_grace = parse_millis(key, value)?
+                }
+                "enable_memtable" => self.enable_memtable = parse_default(key, value)?,
+                _ => {
+                    // Index names may contain dots. Leave unrelated custom keys alone.
+                    let Some((index, field)) =
+                        key.strip_prefix("hnsw.").and_then(|s| s.rsplit_once('.'))
+                    else {
+                        continue;
+                    };
+                    // An explicit plugin override replaces the entire table entry.
+                    // WriterOptions are merged later, so two explicit overrides still conflict.
+                    if self.index_overrides.contains_key(index) {
+                        continue;
+                    }
+                    let params = self.hnsw_params.entry(index.to_owned());
+                    let params = || params.or_insert_with(mem_wal_hnsw_default);
+                    match field {
+                        "num_edges" => params().m = parse_default(key, value)?,
+                        "ef_construction" => params().ef_construction = parse_default(key, value)?,
+                        "max_level" => params().max_level = parse_default(key, value)?,
+                        "prefetch_distance" => {
+                            params().prefetch_distance = if value == "none" {
+                                None
+                            } else {
+                                Some(parse_default(key, value)?)
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

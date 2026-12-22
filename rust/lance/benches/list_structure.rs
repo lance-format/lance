@@ -350,7 +350,7 @@ async fn main() -> Result<()> {
     match Args::parse().command {
         Command::Inspect { uri } => {
             let dataset = Dataset::open(&uri).await?;
-            let store = dataset.storage(None).await?;
+            let store = dataset.object_store(None).await?;
             let scheduler =
                 ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
             let mut files = Vec::new();
@@ -447,7 +447,7 @@ async fn main() -> Result<()> {
                 );
             }
             let dataset = Arc::new(Dataset::open(&uri).await?);
-            let store = dataset.storage(None).await?;
+            let store = dataset.object_store(None).await?;
             let peak_after_open = peak_rss_bytes()?;
             for iteration in 0..iterations {
                 store.io_stats_incremental();
@@ -492,7 +492,7 @@ async fn main() -> Result<()> {
 fn layout_name(encoding: &PageEncoding) -> Result<&'static str> {
     let layout = match encoding {
         PageEncoding::Legacy(_) => return Ok("array"),
-        PageEncoding::Structural(layout) => Cow::Borrowed(layout),
+        PageEncoding::Structural(layout) => Cow::Borrowed(layout.as_ref()),
         PageEncoding::Planar(layout) if layout.sparse().is_some() => return Ok("sparse"),
         PageEncoding::Planar(layout) => Cow::Owned(layout.dense_execution_layout()?),
     };

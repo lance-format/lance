@@ -2,6 +2,7 @@ nav:
   - index.md
   - Maintainers: maintainers.md
   - PMC: pmc.md
+  - Contributor Roster: contributors.md
   - Communication: communication.md
   - Voting: voting.md
   - Contributing: contributing.md

@@ -7,9 +7,8 @@
 
 use std::sync::Arc;
 
-use arrow_array::FixedSizeListArray;
-use arrow_schema::SchemaRef;
-use arrow_schema::SortOptions;
+use arrow_array::{Array, FixedSizeListArray};
+use arrow_schema::{DataType, SchemaRef, SortOptions};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -20,18 +19,25 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use tracing::instrument;
 
 use crate::dataset::Dataset;
-use crate::io::exec::TakeExec;
+use crate::dataset::scanner::Scanner;
+use crate::index::DatasetIndexExt;
+use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::details::vector_index_distance_scales;
+use crate::io::exec::knn::scale_distance;
+use crate::io::exec::{AddRowAddrExec, TakeExec};
 
+use super::block_list::GenMembership;
 use super::collector::LsmDataSourceCollector;
-use super::data_source::LsmDataSource;
+use super::data_source::{LsmDataSource, LsmGeneration};
+use super::exec::{PkBlockFilterExec, SearchRefillExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
-    DISTANCE_COLUMN, build_scanner_projection, canonical_output_schema, null_columns,
-    project_to_canonical, scale_distance, validate_projection_names, wants_row_id,
+    DISTANCE_COLUMN, SystemColumns, build_scanner_projection, canonical_output_schema,
+    null_columns, project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::session::Session;
@@ -52,16 +58,43 @@ impl ProbeBounds {
     }
 }
 
+enum KnnCandidates {
+    /// Cross-generation shadowing was filtered before choosing the candidates.
+    Prefiltered,
+    /// The source sets its candidate budget to its row count, so refill cannot widen it.
+    FullSourceBudget,
+    /// The source may return more candidates when requested.
+    Bounded,
+}
+
+fn prefilter_shadowed_flat_knn(
+    scanner: &mut Scanner,
+    pk_columns: Vec<String>,
+    blocked: &[GenMembership],
+) {
+    let blocked = blocked.to_vec();
+    scanner.with_flat_knn_prefilter(pk_columns.clone(), move |input| {
+        Arc::new(PkBlockFilterExec::new(
+            input,
+            pk_columns.clone(),
+            blocked.clone(),
+            0,
+        ))
+    });
+}
+
 /// Plans vector search queries over LSM data.
 ///
 /// Each source is independently newest-per-PK before the union — the active
 /// memtable via exact brute-force KNN when PK rewrites or a filter require it
 /// (append-only active data can still use HNSW),
 /// SSTables via their within-generation deletion vector — and the
-/// cross-generation block-list ([`super::exec::PkBlockFilterExec`]) drops any
-/// PK superseded by a newer generation. So each PK reaches the union from
-/// exactly one source and a distance-ordered merge yields the global top-k; no
-/// cross-source dedup is needed.
+/// cross-generation block-list drops any PK superseded by a newer generation.
+/// By default, a wholly flat dataset scan filters shadowed rows before
+/// scoring. A bounded search can refill when shadowed rows exhaust its
+/// candidates. An explicit over-fetch factor fixes that candidate budget.
+/// Each PK reaches the union from exactly one source, and a distance-ordered
+/// merge yields the global top-k.
 ///
 /// # Query Plan Structure
 ///
@@ -76,25 +109,30 @@ impl ProbeBounds {
 ///               MemTableBruteForceVectorExec or VectorIndexExec: active memtable KNN
 ///         ProjectionExec (canonical output schema)
 ///           ProjectionExec (null_columns _rowid)
-///             PkBlockFilterExec: block-list                   (SSTable)
+///             VectorRefillExec / PkBlockFilterExec: block-list (SSTable)
 ///               ProjectionExec (_distance rescaled, unrefined only)
-///                 KNNExec: SSTable gen N, fetch=ceil(k*overfetch) (fast_search)[.refine()?]
+///                 KNNExec: SSTable gen N (indexed or flat)
 ///         … one per SSTable gen …
 ///         ProjectionExec (canonical output schema)
-///           PkBlockFilterExec: block-list                     (base)
-///             KNNExec: base table, k (fast_search)[.refine()?]
+///           Base KNN (shadowing prefilter for flat scans,
+///                     refill or bounded filtering for ANN)
 /// ```
 ///
 /// # Index-Only Search (fast_search)
 ///
-/// For base table and SSTables we use `fast_search()` to only
-/// search indexed data. This is correct because:
-/// - Each SSTable has its own vector index built during flush.
-/// - The active memtable covers any unindexed data.
-/// - Searching unindexed data in base/SSTable would be redundant.
+/// The base table is searched with `fast_search()` — index-only — when its
+/// vector index is usable for the query (matching column and metric) and covers
+/// every fragment of the base; otherwise the arm forces the scanner's flat KNN,
+/// which reports exact distances, rescaled to the plan's scale. Each SSTable is
+/// searched without `fast_search()`, so its scanner plans the indexed fragments
+/// and the flat fallback together. `fast_search()` over a source without a
+/// usable, covering index returns nothing for the rows it cannot see, so gating
+/// it is what keeps an unindexed base or generation visible instead of silently
+/// dropping its rows.
+#[derive(Clone)]
 pub struct LsmVectorSearchPlanner {
     /// Data source collector.
-    collector: LsmDataSourceCollector,
+    collector: Arc<LsmDataSourceCollector>,
     /// Primary key column names (used by within-source dedup and block-list).
     pk_columns: Vec<String>,
     /// Schema of the base table.
@@ -136,6 +174,7 @@ pub struct LsmVectorSearchPlanner {
     refine_factor: Option<u32>,
     /// See [`Self::with_distance_scale`].
     distance_scale: f32,
+    system_columns: SystemColumns,
 }
 
 /// Multiple of the exact distance a flushed generation's `IVF_HNSW_SQ` index
@@ -165,24 +204,78 @@ fn sstable_distance_scale(distance_type: lance_linalg::distance::DistanceType) -
     }
 }
 
-/// Whether `dataset` holds an index the scanner would answer a `distance_type`
-/// search on `column` with. Mirrors the scanner's own choice: keyed on the
-/// column, a known type, and a compatible metric. A generation without one is
-/// searched flat, which reports exact rather than index-scaled distances.
-async fn has_usable_vector_index(
+/// Name of the index the scanner would answer a `distance_type` search on
+/// `column` with. For cosine, resolve missing metric details the same way as
+/// the scanner so the scale follows the index the scanner will use. `None` means the
+/// scanner has nothing to select and searches flat, which reports exact rather
+/// than index-scaled distances.
+async fn usable_vector_index(
     dataset: &Dataset,
     column: &str,
     distance_type: lance_linalg::distance::DistanceType,
-) -> Result<bool> {
-    use crate::index::DatasetIndexExt;
-
+) -> Result<Option<String>> {
     let column_id = dataset.schema().field_id(column)?;
-    Ok(dataset.load_indices().await?.iter().any(|index| {
+    let indices = dataset.load_indices().await?;
+    for index in indices.iter().filter(|index| {
         index.fields.first() == Some(&column_id)
             && crate::index::segment::index_type_is_known(index)
-            && crate::index::vector::details::metric_type_from_index_metadata(index)
-                .is_none_or(|metric| metric == distance_type)
-    }))
+            && (distance_type != lance_linalg::distance::DistanceType::Cosine
+                || crate::index::segment::segment_may_be_vector(index))
+    }) {
+        let metric = match crate::index::vector::details::metric_type_from_index_metadata(index) {
+            None if distance_type == lance_linalg::distance::DistanceType::Cosine => Some(
+                dataset
+                    .open_vector_index(
+                        column,
+                        &index.uuid,
+                        &lance_index::metrics::NoOpMetricsCollector,
+                    )
+                    .await?
+                    .metric_type(),
+            ),
+            metric => metric,
+        };
+        if metric.is_none_or(|metric| metric == distance_type) {
+            return Ok(Some(index.name.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the segments of index `name` cover every fragment of `dataset`.
+///
+/// Coverage, not the mere existence of an index on the column, is what
+/// `fast_search` needs: it searches indexed data only, so a segment that covers
+/// no fragment — a `train(false)` build, or a quantizer that could not train
+/// yet — makes the scanner reject the index outright, and a fragment appended
+/// after the build sits outside every segment. Either way `fast_search` returns
+/// nothing for those rows. A pre-0.8 segment carries no coverage bitmap, and the
+/// scanner reads unknown coverage as full coverage; this does the same, so those
+/// writers keep the index they always got.
+async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<bool> {
+    let unknown_coverage = dataset
+        .load_indices_by_name(name)
+        .await?
+        .iter()
+        .any(|segment| segment.fragment_bitmap.is_none());
+    if unknown_coverage {
+        return Ok(true);
+    }
+    Ok(dataset.unindexed_fragments(name).await?.is_empty())
+}
+
+/// Whether the scanner converts this index's approximate cosine scores.
+async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
+    let segments = dataset.load_indices_by_name(name).await?;
+    let types = dataset
+        .vector_index_types_for_segments(column, &segments)
+        .await?;
+    let (_, output_scale) = vector_index_distance_scales(
+        lance_linalg::distance::DistanceType::Cosine,
+        types,
+        &segments,
+    );
+    Ok(output_scale != 1.0)
 }
 
 impl LsmVectorSearchPlanner {
@@ -203,7 +296,7 @@ impl LsmVectorSearchPlanner {
         distance_type: lance_linalg::distance::DistanceType,
     ) -> Self {
         Self {
-            collector,
+            collector: Arc::new(collector),
             pk_columns,
             identity_schema: base_schema.clone(),
             base_schema,
@@ -219,6 +312,7 @@ impl LsmVectorSearchPlanner {
             ef: None,
             refine_factor: None,
             distance_scale: 1.0,
+            system_columns: SystemColumns::default(),
         }
     }
 
@@ -227,6 +321,11 @@ impl LsmVectorSearchPlanner {
     /// normal filtered vector scan over base ∪ SSTables ∪ in-memory data.
     pub fn with_filter(mut self, filter: Option<Expr>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    pub(super) fn with_system_columns(mut self, columns: SystemColumns) -> Self {
+        self.system_columns = columns;
         self
     }
 
@@ -269,8 +368,7 @@ impl LsmVectorSearchPlanner {
     }
 
     /// Report unrefined distances, and take the distance range, as `scale`
-    /// times the exact distance. Cosine SQ/PQ indexes report `2 * (1 - cos)`,
-    /// so `2.0` matches such a base. Ignored when refining; defaults to `1.0`.
+    /// times the exact distance. Ignored when refining; defaults to `1.0`.
     pub fn with_distance_scale(mut self, scale: f32) -> Self {
         self.distance_scale = scale;
         self
@@ -376,7 +474,7 @@ impl LsmVectorSearchPlanner {
             ProbeBounds::exact(nprobes),
             projection,
             refine_base_table,
-            overfetch_factor,
+            Some(overfetch_factor),
         )
         .await
     }
@@ -389,7 +487,7 @@ impl LsmVectorSearchPlanner {
         probe_bounds: ProbeBounds,
         projection: Option<&[String]>,
         refine_base_table: bool,
-        overfetch_factor: f64,
+        overfetch_factor: Option<f64>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if k == 0 {
             return Err(Error::invalid_input("k must be positive".to_string()));
@@ -412,16 +510,39 @@ impl LsmVectorSearchPlanner {
                 "minimum_nprobes ({minimum_nprobes}) must not exceed maximum_nprobes ({maximum_nprobes})"
             )));
         }
+        if query_vector.is_empty() {
+            return Err(Error::invalid_input(
+                "query vector must have non-zero length".to_string(),
+            ));
+        }
+        super::validate_query_non_null(query_vector)?;
+        // The dataset scanner also casts Float32 queries to the column dtype.
+        // Do it before the shared eligibility check so all tiers see the same
+        // key, including values that overflow or round to zero in Float16.
+        let coerced;
+        let query_vector = if let Ok(field) = self.base_schema.field_with_name(&self.vector_column)
+            && let DataType::FixedSizeList(item, dim) = field.data_type()
+            && item.data_type() == &DataType::Float16
+        {
+            coerced = super::coerce_f16_fsl_query(query_vector, *dim)?;
+            &coerced
+        } else {
+            query_vector
+        };
 
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
         validate_projection_names(projection, &self.base_schema, &[DISTANCE_COLUMN])?;
         // The block-list is the sole cross-generation dedup mechanism, so it
         // runs unconditionally; `overfetch_factor` only tunes the over-fetch
         // multiple for blocked sources.
-        let overfetch_factor = super::validate_overfetch_factor(overfetch_factor)?;
+        let overfetch_factor = overfetch_factor
+            .map(super::validate_overfetch_factor)
+            .transpose()?;
 
-        if sources.is_empty() {
-            return self.empty_plan(projection);
+        if sources.is_empty() || eligible_fsl_mask(query_vector, self.distance_type)?.is_some() {
+            return Ok(self
+                .system_columns
+                .tag_generation(self.empty_plan(projection)?, LsmGeneration::BASE_TABLE));
         }
 
         // Per-source PK block sets (`NEWER(G)`; base = union of all gens).
@@ -434,12 +555,7 @@ impl LsmVectorSearchPlanner {
         ))
         .await?;
 
-        let canonical_schema = canonical_output_schema(
-            projection,
-            &self.base_schema,
-            &self.pk_columns,
-            true, // include _distance — KNN always produces it
-        )?;
+        let canonical_schema = self.canonical_schema(projection)?;
 
         // The merge needs every arm on one scale. A blocked base over-fetches
         // approximate candidates, so it refines.
@@ -451,80 +567,100 @@ impl LsmVectorSearchPlanner {
             .refine_factor
             .or_else(|| (refine_base_table || (has_base && !block_lists.is_empty())).then_some(1));
 
-        // Stage per-source over-fetch decisions, then build every KNN plan
-        // concurrently — the builds are independent and a sequential loop was
-        // the dominant serial planning cost at multiple generations.
-        let arm_inputs: Vec<_> = sources
-            .iter()
-            .map(|source| {
+        let refill_planner =
+            (overfetch_factor.is_none() && !block_lists.is_empty() && !self.pk_columns.is_empty())
+                .then(|| Arc::new(self.clone()));
+        // Build each independent source concurrently. Type erasure keeps the
+        // Send proof from traversing each source's scanner planning future.
+        let knn_plans = futures::future::try_join_all(sources.into_iter().map(|source| {
+            let canonical_schema = &canonical_schema;
+            let refill_planner = refill_planner.as_ref();
+            let blocked = block_lists
+                .get(&(source.shard_id(), source.generation()))
+                .filter(|_| !self.pk_columns.is_empty());
+            Box::pin(async move {
                 let generation = source.generation();
-                let is_base = matches!(source, LsmDataSource::BaseTable { .. });
-                let is_active = matches!(source, LsmDataSource::ActiveMemTable { .. });
-                // Over-fetch when the post-source block-list can drop
-                // candidates. Active memtable PK recency is handled inside the
-                // exact brute-force exec before top-k, so it does not need
-                // source over-fetch.
-                let blocked = block_lists.get(&(source.shard_id(), generation));
-                let fetch_k = if blocked.is_some() && !self.pk_columns.is_empty() {
-                    ((k as f64) * overfetch_factor).ceil() as usize
-                } else {
-                    k
+                let base = match &source {
+                    LsmDataSource::BaseTable { dataset } => Some(dataset.clone()),
+                    _ => None,
                 };
-                (source, is_base, is_active, blocked, fetch_k)
-            })
-            .collect();
-        // Type-erased, not merely boxed: the `Send` proof recurses through a
-        // boxed future's concrete type but stops at a trait object, and an arm
-        // resolves a generation's schema before it searches.
-        let built =
-            futures::future::try_join_all(arm_inputs.iter().map(|(source, _, _, _, fetch_k)| {
-                let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
-                    Box::pin(self.build_knn_plan(
-                        source,
-                        query_vector,
-                        k,
-                        *fetch_k,
-                        probe_bounds,
-                        projection,
-                        refine_factor,
-                    ));
-                arm
-            }))
-            .await?;
-
-        let mut knn_plans = Vec::new();
-        for ((_, is_base, _, blocked, _), knn) in arm_inputs.iter().zip(built) {
-            let is_base = *is_base;
-            let blocked = *blocked;
-            // Make each source independently newest-per-PK before the union:
-            //  * active: append-only memtables can use HNSW directly; once a
-            //    PK rewrite is observed, `MemTableBruteForceVectorExec` drops
-            //    superseded versions before the top-k cut.
-            //  * SSTable/base: drop cross-gen superseded rows via the
-            //    block-list (within-gen is handled by the SSTable DV).
-            let knn = match blocked {
-                Some(_) if self.pk_columns.is_empty() => knn,
-                Some(set) => Arc::new(super::exec::PkBlockFilterExec::new(
-                    knn,
-                    self.pk_columns.clone(),
-                    set.clone(),
+                let fetch_k = match (blocked, overfetch_factor) {
+                    (Some(_), Some(factor)) => ((k as f64) * factor).ceil() as usize,
+                    _ => k,
+                };
+                let flat_prefilter = blocked
+                    .filter(|_| refill_planner.is_some())
+                    .map(Vec::as_slice);
+                let (first, candidates) = Box::pin(self.build_knn_plan(
+                    &source,
+                    query_vector,
                     k,
-                )) as Arc<dyn ExecutionPlan>,
-                None => knn,
-            };
-            // Lance's `fast_search()` and the active scan both produce a
-            // per-source `_rowid` that would collide with base row ids in the
-            // canonical output, so NULL it on non-base arms. The base arm keeps
-            // its real `_rowid` to drive the post-rerank take.
-            let after_null = if is_base {
-                knn
-            } else {
-                null_columns(knn, &[lance_core::ROW_ID])?
-            };
-            // Normalize each source to the canonical output schema.
-            let normalized = project_to_canonical(after_null, &canonical_schema)?;
-            knn_plans.push(normalized);
-        }
+                    fetch_k,
+                    probe_bounds,
+                    projection,
+                    refine_factor,
+                    flat_prefilter,
+                ))
+                .await?;
+                let knn: Arc<dyn ExecutionPlan> = match (blocked, candidates, refill_planner) {
+                    (None, _, _) | (_, KnnCandidates::Prefiltered, _) => first,
+                    (Some(blocked), KnnCandidates::Bounded, Some(planner)) => {
+                        // Keep the collected dataset version or memtable prefix
+                        // and the same memberships for every candidate budget.
+                        let planner = planner.clone();
+                        let source = Arc::new(source);
+                        let query = query_vector.clone();
+                        let projection = projection.map(Arc::<[String]>::from);
+                        Arc::new(SearchRefillExec::new(
+                            "VectorRefillExec",
+                            first,
+                            move |budget| {
+                                let (planner, source) = (planner.clone(), source.clone());
+                                let (query, projection) = (query.clone(), projection.clone());
+                                Box::pin(async move {
+                                    let (plan, _) = Box::pin(planner.build_knn_plan(
+                                        &source,
+                                        &query,
+                                        k,
+                                        budget,
+                                        probe_bounds,
+                                        projection.as_deref(),
+                                        refine_factor,
+                                        None,
+                                    ))
+                                    .await?;
+                                    Ok(plan)
+                                })
+                            },
+                            k,
+                            self.pk_columns.clone(),
+                            blocked.clone(),
+                        ))
+                    }
+                    (Some(blocked), _, _) => Arc::new(PkBlockFilterExec::new(
+                        first,
+                        self.pk_columns.clone(),
+                        blocked.clone(),
+                        overfetch_factor.map_or(0, |_| k),
+                    )),
+                };
+                let knn = match base {
+                    // Flat KNN carries the address. ANN exposes a row ID, which
+                    // must be resolved in the searched snapshot after refill.
+                    Some(dataset)
+                        if canonical_schema.column_with_name(ROW_ADDR).is_some()
+                            && knn.schema().column_with_name(ROW_ADDR).is_none() =>
+                    {
+                        Arc::new(AddRowAddrExec::try_new(knn, dataset, 0)?)
+                    }
+                    Some(_) => knn,
+                    None => null_columns(knn, &[ROW_ID, ROW_ADDR])?,
+                };
+                let plan = project_to_canonical(knn, canonical_schema)?;
+                Ok(self.system_columns.tag_generation(plan, generation))
+            }) as futures::future::BoxFuture<'_, Result<_>>
+        }))
+        .await?;
 
         // No cross-source dedup needed (see struct doc): SortExec(per partition)
         // + SortPreservingMerge does the p-way distance-ordered top-k merge.
@@ -581,7 +717,13 @@ impl LsmVectorSearchPlanner {
             let cols = build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
             let output_projection = dataset
                 .empty_projection()
-                .union_columns(cols, OnMissing::Ignore)?;
+                .union_columns(cols, OnMissing::Ignore)?
+                // A generated tag can share the name of an unprojected storage
+                // field. Only the pre-tag projection describes carried data.
+                .subtract_arrow_schema(&canonical_schema, OnMissing::Ignore)?;
+            if !output_projection.has_data_fields() {
+                return Ok(merged_sorted);
+            }
             let coalesced: Arc<dyn ExecutionPlan> =
                 Arc::new(CoalesceBatchesExec::new(merged_sorted.clone(), 8192));
             if let Some(take_plan) =
@@ -595,7 +737,6 @@ impl LsmVectorSearchPlanner {
             merged_sorted
         };
 
-        // Under-fetch is warned per-source inside `PkBlockFilterExec`.
         Ok(result)
     }
 
@@ -611,7 +752,8 @@ impl LsmVectorSearchPlanner {
         probe_bounds: ProbeBounds,
         projection: Option<&[String]>,
         refine_factor: Option<u32>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        flat_prefilter: Option<&[GenMembership]>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, KnnCandidates)> {
         match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
@@ -630,16 +772,45 @@ impl LsmVectorSearchPlanner {
                     scanner.filter_expr(filter.clone());
                     scanner.prefilter(true);
                 }
-                // Only the base produces a meaningful `_rowid`. `_rowaddr`
-                // can't be combined with `fast_search()` — the IVF index
-                // doesn't preserve it and `TakeExec` refuses to insert it
-                // post-search — so it stays NULL across all arms.
-                if wants_row_id(projection) {
-                    scanner.with_row_id();
-                }
                 let query_arr = single_query_array(query_vector);
                 scanner.nearest(&self.vector_column, query_arr.as_ref(), k)?;
-                scanner.distance_range(self.distance_range.0, self.distance_range.1);
+                // The base may have no vector index on the column, one whose
+                // metric differs from the query's, or one that misses part of the
+                // base: `fast_search` returns nothing for the rows it cannot see,
+                // so search the base flat instead. Translate normalized cosine
+                // and flat scans from their metric's units to the plan scale.
+                let index_name =
+                    usable_vector_index(dataset, &self.vector_column, self.distance_type).await?;
+                let indexed = match index_name.as_deref() {
+                    Some(name) => index_covers_all_fragments(dataset, name).await?,
+                    None => false,
+                };
+                let return_address =
+                    self.system_columns.row_address || wants_row_address(projection);
+                if wants_row_id(projection) || (indexed && return_address) {
+                    scanner.with_row_id();
+                }
+                if !indexed && return_address {
+                    scanner.with_row_address();
+                }
+                let normalized_cosine = if indexed
+                    && refine_factor.is_none()
+                    && self.distance_type == lance_linalg::distance::DistanceType::Cosine
+                    && let Some(name) = index_name.as_deref()
+                {
+                    scanner_normalizes_cosine(dataset, &self.vector_column, name).await?
+                } else {
+                    false
+                };
+                let scale = if !indexed || normalized_cosine {
+                    self.arm_scale(refine_factor, 1.0)
+                } else {
+                    1.0
+                };
+                scanner.distance_range(
+                    self.distance_range.0.map(|lower| lower / scale),
+                    self.distance_range.1.map(|upper| upper / scale),
+                );
                 if let Some(minimum_nprobes) = probe_bounds.minimum_nprobes {
                     scanner.minimum_nprobes(minimum_nprobes);
                 }
@@ -650,12 +821,27 @@ impl LsmVectorSearchPlanner {
                 if let Some(ef) = indexed_arm_ef(self.ef, requested_k, k, refine_factor) {
                     scanner.ef(ef);
                 }
-                // Memtables cover unindexed rows; only search indexed data here.
-                scanner.fast_search();
-                if let Some(refine_factor) = refine_factor {
-                    scanner.refine(refine_factor);
+                if indexed {
+                    scanner.fast_search();
+                    if let Some(refine_factor) = refine_factor {
+                        scanner.refine(refine_factor);
+                    }
+                } else {
+                    // `nearest` would still pick that index and leave the gap to
+                    // the scanner's own flat fallback, so the arm's exact-distance
+                    // contract (and the scale it reports on) would depend on what
+                    // the scanner happens to reconcile.
+                    scanner.use_index(false);
                 }
-                scanner.create_plan().await
+                let candidates = match flat_prefilter {
+                    Some(blocked) if !indexed => {
+                        prefilter_shadowed_flat_knn(&mut scanner, self.pk_columns.clone(), blocked);
+                        KnnCandidates::Prefiltered
+                    }
+                    _ => KnnCandidates::Bounded,
+                };
+                let plan = wrap_knn_vector_distance_exec(scanner.create_plan().await?)?;
+                Ok((scale_distance(plan, scale)?, candidates))
             }
             LsmDataSource::SsTable { path, .. } => {
                 let dataset = open_sstable(
@@ -684,7 +870,7 @@ impl LsmVectorSearchPlanner {
                 let Some(vector_column) = generation.stored_name(&self.vector_column) else {
                     // The table dropped the column the search names, so this
                     // generation has no candidates to offer.
-                    return self.empty_plan(projection);
+                    return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
                 };
                 let vector_column = vector_column.to_string();
                 // A predicate this generation cannot answer as written runs
@@ -729,12 +915,21 @@ impl LsmVectorSearchPlanner {
                 scanner.nearest(&vector_column, query_arr.as_ref(), k)?;
                 // A generation flushed while the column was not maintained has
                 // no index on it, so the scanner searches it flat.
-                let indexed =
-                    has_usable_vector_index(&dataset, &vector_column, self.distance_type).await?;
-                let native_scale = if indexed {
-                    sstable_distance_scale(self.distance_type)
-                } else {
-                    1.0
+                let index_name =
+                    usable_vector_index(&dataset, &vector_column, self.distance_type).await?;
+                let indexed = index_name.is_some();
+                let native_scale = match index_name.as_deref() {
+                    None => 1.0,
+                    Some(name)
+                        if refine_factor.is_none()
+                            && self.distance_type
+                                == lance_linalg::distance::DistanceType::Cosine
+                            && scanner_normalizes_cosine(&dataset, &vector_column, name)
+                                .await? =>
+                    {
+                        1.0
+                    }
+                    Some(_) => sstable_distance_scale(self.distance_type),
                 };
                 let scale = self.arm_scale(refine_factor, native_scale);
                 scanner.distance_range(
@@ -754,11 +949,25 @@ impl LsmVectorSearchPlanner {
                 if indexed && let Some(refine_factor) = refine_factor {
                     scanner.refine(refine_factor);
                 }
+                let candidates = match flat_prefilter {
+                    Some(blocked) if !indexed => {
+                        prefilter_shadowed_flat_knn(
+                            &mut scanner,
+                            generation.stored_pk_columns()?,
+                            blocked,
+                        );
+                        KnnCandidates::Prefiltered
+                    }
+                    _ if above.is_some() => KnnCandidates::FullSourceBudget,
+                    _ => KnnCandidates::Bounded,
+                };
                 // Boxed for the reason the scan planner's arm gives: a
                 // generation resolves its own schema before scanning, and
                 // the inlined future is too deep for the `Send` proof.
-                let plan = scale_distance(Box::pin(scanner.create_plan()).await?, scale)?;
-                generation.reconcile_above(plan, &above)
+                let raw_plan =
+                    wrap_knn_vector_distance_exec(Box::pin(scanner.create_plan()).await?)?;
+                let plan = scale_distance(raw_plan, scale)?;
+                Ok((generation.reconcile_above(plan, &above)?, candidates))
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -795,7 +1004,9 @@ impl LsmVectorSearchPlanner {
                     Some(generation) => match generation.stored_name(&self.vector_column) {
                         Some(stored) => stored.to_string(),
                         // Created before the searched column existed: no candidates.
-                        None => return self.empty_plan(projection),
+                        None => {
+                            return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
+                        }
                     },
                     None => self.vector_column.clone(),
                 };
@@ -849,20 +1060,35 @@ impl LsmVectorSearchPlanner {
                     scanner.ef(ef);
                 }
                 let plan = scale_distance(Box::pin(scanner.create_plan()).await?, scale)?;
-                match generation {
+                let plan = match generation {
                     Some(generation) => generation.reconcile_above(plan, &above),
                     None => Ok(plan),
-                }
+                }?;
+                let candidates = if above.is_some() {
+                    KnnCandidates::FullSourceBudget
+                } else {
+                    KnnCandidates::Bounded
+                };
+                Ok((plan, candidates))
             }
         }
     }
 
-    /// Create an empty execution plan with the canonical KNN output schema.
+    fn canonical_schema(&self, projection: Option<&[String]>) -> Result<SchemaRef> {
+        self.system_columns
+            .append_row_address(canonical_output_schema(
+                projection,
+                &self.base_schema,
+                &self.pk_columns,
+                true,
+            )?)
+    }
+
+    /// Empty source before tagging with its generation.
     fn empty_plan(&self, projection: Option<&[String]>) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::empty::EmptyExec;
 
-        let schema =
-            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, true)?;
+        let schema = self.canonical_schema(projection)?;
         Ok(Arc::new(EmptyExec::new(schema)))
     }
 }
@@ -883,6 +1109,10 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
     }
 }
 
+mod eligibility;
+pub use eligibility::eligible_fsl_mask;
+use eligibility::wrap_knn_vector_distance_exec;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +1121,10 @@ mod tests {
         BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, builder::FixedSizeListBuilder,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::{physical_plan::collect, prelude::SessionContext};
+    use lance_arrow::{RecordBatchExt, SchemaExt};
+    use lance_datafusion::exec::collect_execution_metrics;
+    use lance_datafusion::utils::{PARTITIONS_SEARCHED_METRIC, ROWS_SCANNED_METRIC};
     use std::collections::HashMap;
 
     fn create_vector_schema() -> Arc<ArrowSchema> {
@@ -1110,7 +1344,7 @@ mod tests {
                 },
                 None,
                 false,
-                1.0,
+                Some(1.0),
             )
             .await
             .unwrap_err();
@@ -1129,7 +1363,7 @@ mod tests {
                 },
                 None,
                 false,
-                1.0,
+                Some(1.0),
             )
             .await
             .unwrap_err();
@@ -1351,9 +1585,8 @@ mod tests {
             "output schema is missing `_distance` column. Got: {:?}",
             out_cols
         );
-        // Internal columns must not leak: `_rowid` (added by Lance's fast_search
-        // in the base/SSTable arms) and `_memtable_gen` (added by the LSM merge
-        // when bloom filters are present) are bookkeeping, not API.
+        // Ranking should not add unrequested metadata to the output.
+        assert!(out_schema.column_with_name(ROW_ADDR).is_none());
         assert!(
             out_schema.field_with_name("_rowid").is_err(),
             "`_rowid` leaked into output: {:?}",
@@ -1390,15 +1623,21 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::flat_update(false, Some([10.0; 4]), false)]
+    #[case::indexed_delete(true, None, true)]
     #[tokio::test]
-    async fn test_vector_search_active_tombstone_masks_base_hit() {
+    async fn test_vector_search_refills_shadowed_base_hit(
+        #[case] indexed: bool,
+        #[case] new_vector: Option<[f32; 4]>,
+        #[case] tombstone: bool,
+    ) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::SessionContext;
-        use futures::TryStreamExt;
         use lance_index::IndexType;
 
         let base_schema = create_vector_schema();
@@ -1413,57 +1652,59 @@ mod tests {
             vec![batch_rows(&base_schema, &[(1, q), (2, near)])],
         )
         .await;
-        let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
-        base_dataset
-            .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
-        let base_dataset = Arc::new(base_dataset);
+        if indexed {
+            let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
+            base_dataset
+                .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+        }
 
-        let active_tombstone = tombstone_vector_batch(&mem_schema, &[(1, None, true)]);
+        let update = tombstone_vector_batch(&mem_schema, &[(1, new_vector, tombstone)]);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
         index_store.enable_pk_index(&[("id".to_string(), 0)]);
-        let (_, row_offset, batch_position) = batch_store.append(active_tombstone.clone()).unwrap();
+        let (_, row_offset, batch_position) = batch_store.append(update.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&active_tombstone, row_offset, Some(batch_position))
+            .insert_with_batch_position(&update, row_offset, Some(batch_position))
             .unwrap();
-        let index_store = Arc::new(index_store);
-
-        let collector = LsmDataSourceCollector::new(base_dataset, vec![]).with_in_memory_memtables(
-            uuid::Uuid::new_v4(),
-            InMemoryMemTables {
-                active: InMemoryMemTableRef {
-                    batch_store,
-                    index_store,
-                    schema: mem_schema,
-                    generation: 1,
-                },
-                frozen: vec![],
-            },
-        );
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            base_schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
-        );
 
         let query = create_query_vector();
-        let plan = planner
-            .plan_search(&query, 1, 1, None, false, 2.0)
+        let plan = LsmScanner::new(Arc::new(base_dataset), vec![], vec!["id".to_string()])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(index_store),
+                        schema: mem_schema,
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            )
+            .nearest("vector", &query, 1)
+            .unwrap()
+            .with_row_address()
+            .create_plan()
             .await
             .unwrap();
-        let stream = plan.execute(0, SessionContext::new().task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let rows = collect_id_dist(&batches);
 
-        assert_eq!(rows.len(), 1, "expected one backfilled hit, got {rows:?}");
+        let hits = collect(plan.clone(), SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        let rows = collect_id_dist(&hits);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 2);
         assert_eq!(
-            rows[0].0, 2,
-            "active tombstone for id=1 must block the older base vector hit; got {rows:?}"
+            hits[0][ROW_ADDR].as_ref(),
+            &arrow_array::UInt64Array::from(vec![1])
         );
+        if !indexed {
+            let mut metrics = Default::default();
+            collect_execution_metrics(plan.as_ref(), &mut metrics);
+            assert_eq!(metrics.all_counts.get(ROWS_SCANNED_METRIC), Some(&2));
+        }
     }
 
     /// A prefilter on a vector search must restrict the KNN to rows matching the
@@ -1481,8 +1722,9 @@ mod tests {
         let schema = create_vector_schema();
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
-        // Base rows are far from the query and unindexed, so `fast_search`
-        // contributes nothing; the test isolates the memtable prefilter.
+        // Base rows are far from the query and unindexed, so they are
+        // searched flat; they pass `id >= 2` and rank behind every memtable
+        // row, which still isolates the memtable prefilter for the top slots.
         let base_dataset = Arc::new(
             create_dataset(&base_uri, vec![create_test_batch(&schema, &[100, 200])]).await,
         );
@@ -1562,8 +1804,9 @@ mod tests {
         sorted.sort();
         assert_eq!(
             sorted,
-            vec![2, 3],
-            "prefilter must drop id=0 and id=1 (nearer but failing `id >= 2`)"
+            vec![2, 3, 100, 200],
+            "prefilter must drop id=0 and id=1 (nearer but failing `id >= 2`); \
+             the unindexed base rows pass the filter and are searched flat"
         );
     }
 
@@ -1590,8 +1833,9 @@ mod tests {
         let schema = create_vector_schema();
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
-        // Base rows are far and unindexed, so `fast_search` contributes nothing;
-        // the test isolates the memtable arms.
+        // Base rows are unindexed, so they are searched flat. They are far from
+        // the query, so they rank behind the memtable rows at k=2 and fail the
+        // upper bound, which isolates the memtable arms.
         let base_dataset = Arc::new(
             create_dataset(&base_uri, vec![create_test_batch(&schema, &[100, 200])]).await,
         );
@@ -1838,15 +2082,17 @@ mod tests {
     /// The SSTable arm must also apply the filter as a true prefilter, and that
     /// prefiltered candidate set must compose with cross-generation block-list
     /// filtering plus over-fetch. Gen 1's closest predicate-matching row (id=3)
-    /// is superseded by gen 2; with over-fetch, gen 1 should still contribute
+    /// is superseded by gen 2; a refill lets gen 1 still contribute
     /// the next live predicate match (id=4).
+    #[rstest::rstest]
+    #[case::stored_filter(false)]
+    #[case::deferred_filter(true)]
     #[tokio::test]
-    async fn test_vector_search_sstable_prefilter_composes_with_block_list() {
+    async fn test_vector_search_sstable_prefilter_composes_with_block_list(#[case] deferred: bool) {
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::{SessionContext, col, lit};
-        use futures::TryStreamExt;
         use lance_index::IndexType;
 
         let schema = create_vector_schema();
@@ -1871,44 +2117,55 @@ mod tests {
             .await
             .unwrap();
 
-        // Gen 2: newer id=3 shadows gen 1's close copy but is far from query.
         let gen2_uri = format!("{}/_mem_wal/{}/gen_2", base_uri, shard_id);
-        let mut gen2 = create_dataset(&gen2_uri, vec![batch_rows(&schema, &[(3, far)])]).await;
-        gen2.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
+        let (schema, filter, expected) = if deferred {
+            // Gen 1 lacks the new column, so its search exhausts the source
+            // before the SQL filter. Gen 2 shadows every row in gen 1.
+            let new_field = Field::new("epoch", DataType::Int32, true);
+            let gen2 = batch_rows(&schema, &[(1, far), (3, far), (4, far)])
+                .try_with_column(new_field, Arc::new(Int32Array::from(vec![1; 3])))
+                .unwrap();
+            let schema = gen2.schema();
+            create_dataset(&gen2_uri, vec![gen2]).await;
+            (schema, "epoch IS NULL", Vec::new())
+        } else {
+            // Gen 2 shadows gen 1's close id=3 copy.
+            let mut gen2 = create_dataset(&gen2_uri, vec![batch_rows(&schema, &[(3, far)])]).await;
+            gen2.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+            (schema, "id >= 3", vec![4])
+        };
 
         let snapshot = ShardSnapshot::new(shard_id)
             .with_current_generation(3)
             .with_sstable(1, "gen_1".to_string())
             .with_sstable(2, "gen_2".to_string());
-        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![snapshot]);
-
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
-        )
-        .with_filter(Some(col("id").gt_eq(lit(3i32))));
 
         let query = create_query_vector();
-        let plan = planner
-            .plan_search(&query, 1, 1, None, false, 2.0)
+        let plan =
+            LsmScanner::without_base_table(schema, base_uri, vec![snapshot], vec!["id".into()])
+                .filter(filter)
+                .unwrap()
+                .nearest("vector", &query, 1)
+                .unwrap()
+                .nprobes(1)
+                .create_plan()
+                .await
+                .unwrap();
+        let hits = collect(plan.clone(), SessionContext::new().task_ctx())
             .await
             .unwrap();
-        let ctx = SessionContext::new();
-        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let rows = collect_id_dist(&batches);
-
-        assert_eq!(rows.len(), 1, "expected one result, got {:?}", rows);
-        assert_eq!(
-            rows[0].0, 4,
-            "SSTable prefilter should return live id=4 after stale id=3 is blocked; got {:?}",
-            rows
-        );
+        let ids: Vec<i32> = collect_id_dist(&hits)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, expected);
+        if deferred {
+            let mut metrics = Default::default();
+            collect_execution_metrics(plan.as_ref(), &mut metrics);
+            assert_eq!(metrics.all_counts.get(PARTITIONS_SEARCHED_METRIC), Some(&1));
+        }
     }
 
     /// An in-memtable update whose *newest* version fails the prefilter must
@@ -1962,9 +2219,10 @@ mod tests {
             .unwrap()
         };
 
-        // Base is unindexed, so `fast_search` contributes nothing; the test
-        // isolates the active-memtable dedup-before-filter behavior. Use a
-        // non-conflicting id to avoid any PK confusion.
+        // The base holds a single far 'active' row: the unindexed base is
+        // searched flat, making it the filter's only legitimate match, so a
+        // leaked pk=5 would show up as a second row. (Use a non-conflicting
+        // id to avoid any PK confusion.)
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
         let mut fb = FixedSizeListBuilder::new(Float32Builder::new(), 4);
@@ -2032,11 +2290,14 @@ mod tests {
         let ctx = SessionContext::new();
         let stream = plan.execute(0, ctx.task_ctx()).unwrap();
         let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let rows = collect_id_dist(&batches);
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
         assert_eq!(
-            total, 0,
+            ids,
+            vec![999],
             "pk=5's current version is 'archived' and must be excluded; a stale \
-             'active' older version must not leak (filter evaluated on newest)"
+             'active' older version must not leak (filter evaluated on newest). \
+             Only the base's own far 'active' row may match."
         );
     }
 
@@ -2727,37 +2988,48 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::indexed(true)]
+    #[case::flat(false)]
     #[tokio::test]
-    async fn test_vector_search_system_columns_real_only_for_base() {
-        // Covers three properties of the per-source system columns:
-        //   1. base-hit `_rowid`/`_rowaddr` carry real values
-        //   2. SSTable arm runs without erroring
-        //   3. `_rowaddr` symmetry with `_rowid` (same code path, both are
-        //      surfaced when requested and NULL'd outside the base arm)
+    async fn test_vector_search_system_columns_real_only_for_base(#[case] indexed: bool) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
         use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::SessionContext;
-        use futures::TryStreamExt;
+        use arrow_array::UInt64Array;
+        use lance_core::utils::address::RowAddress;
         use lance_index::IndexType;
 
         let schema = create_vector_schema();
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
 
-        // Base: id=1 (vector closest to query). Index it so fast_search
-        // returns it.
-        let base_batch = create_test_batch(&schema, &[1]);
-        let mut base_dataset = create_dataset(&base_uri, vec![base_batch]).await;
+        // The nearest base row is in fragment 1, so its stable row ID (1)
+        // cannot accidentally satisfy the physical address assertion.
+        let base_batch = create_test_batch(&schema, &[99, 1]);
+        let reader = RecordBatchIterator::new([Ok(base_batch)], schema.clone());
+        let mut base_dataset = Dataset::write(
+            reader,
+            &base_uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
-        base_dataset
-            .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
-        let base_dataset = Arc::new(base_dataset);
+        if indexed {
+            base_dataset
+                .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+        }
 
         // SSTable: id=2 (a separate Lance dataset under
         // {base_uri}/_mem_wal/{shard}/gen_1) with its own vector index.
@@ -2793,87 +3065,108 @@ mod tests {
             .with_current_generation(2)
             .with_sstable(1, "gen_1".to_string());
 
-        let collector = LsmDataSourceCollector::new(base_dataset, vec![shard_snapshot])
-            .with_in_memory_memtables(
-                shard_id,
-                InMemoryMemTables {
-                    active: InMemoryMemTableRef {
-                        batch_store,
-                        index_store,
-                        schema: schema.clone(),
-                        generation: 2,
-                    },
-                    frozen: vec![],
+        let scanner = LsmScanner::new(
+            Arc::new(base_dataset),
+            vec![shard_snapshot],
+            vec!["id".into()],
+        )
+        .with_in_memory_memtables(
+            shard_id,
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store,
+                    index_store,
+                    schema: schema.clone(),
+                    generation: 2,
                 },
-            );
-
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
+                frozen: vec![],
+            },
         );
 
-        // Project both system columns alongside data columns.
-        let query = create_query_vector();
-        let projection = vec![
-            "id".to_string(),
-            "_rowid".to_string(),
-            "_rowaddr".to_string(),
-            "vector".to_string(),
-        ];
-        let plan = planner
-            .plan_search(&query, 3, 1, Some(&projection), false, 1.0)
+        let batch = scanner
+            .project(&["id", "_rowid"])
+            .unwrap()
+            .with_row_address()
+            .with_memtable_gen()
+            .nearest("vector", create_query_vector().value(0).as_ref(), 3)
+            .unwrap()
+            .try_into_batch()
             .await
-            .expect("planner should produce a plan");
+            .unwrap();
+        assert_eq!(
+            batch.schema().field_names(),
+            ["id", "_rowid", "_distance", "_rowaddr", "_memtable_gen"]
+        );
+        assert_eq!(batch["id"].as_ref(), &Int32Array::from(vec![1, 2, 3]));
+        assert_eq!(
+            batch["_rowid"].as_ref(),
+            &UInt64Array::from(vec![Some(1), None, None])
+        );
+        let address = u64::from(RowAddress::new_from_parts(1, 0));
+        assert_eq!(
+            batch["_rowaddr"].as_ref(),
+            &UInt64Array::from(vec![Some(address), None, None])
+        );
+        assert_eq!(
+            batch["_memtable_gen"].as_ref(),
+            &UInt64Array::from(vec![0, 1, 2])
+        );
+    }
 
-        let ctx = SessionContext::new();
-        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
-        // Top-3 over 3 ids, one per source. All should appear.
-        assert_eq!(total, 3, "expected one row per source");
+    #[tokio::test]
+    async fn test_vector_search_stored_generation_column() {
+        use crate::dataset::mem_wal::scanner::LsmScanner;
+        use arrow_array::UInt64Array;
 
-        // Group by id → (rowid_null, rowaddr_null).
-        let mut seen: std::collections::HashMap<i32, (bool, bool)> =
-            std::collections::HashMap::new();
-        for batch in &batches {
-            let ids = batch
-                .column_by_name("id")
+        let data = create_test_batch(&create_vector_schema(), &[1, 2])
+            .try_with_column(
+                Field::new("_memtable_gen", DataType::Int32, false),
+                Arc::new(Int32Array::from(vec![42, 43])),
+            )
+            .unwrap();
+        let base = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let scan = || {
+            LsmScanner::new(base.clone(), vec![], vec!["id".into()])
+                .nearest("vector", create_query_vector().value(0).as_ref(), 1)
                 .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let rowid = batch.column_by_name("_rowid").unwrap();
-            let rowaddr = batch.column_by_name("_rowaddr").unwrap();
-            for i in 0..batch.num_rows() {
-                seen.insert(ids.value(i), (rowid.is_null(i), rowaddr.is_null(i)));
-            }
-        }
-
-        // id=1 (base): `_rowid` real (the index produces it). `_rowaddr` is
-        // always NULL across vector_search — Lance's `fast_search()` can't
-        // be combined with `with_row_address()`.
-        let (rid_null, raddr_null) = seen.get(&1).expect("base row id=1 missing");
-        assert!(
-            !rid_null,
-            "base row `_rowid` must be real (Lance row id), got NULL"
+                .filter("_memtable_gen = 43")
+                .unwrap()
+                .with_memtable_gen()
+        };
+        let stored = scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            stored.schema().field_names(),
+            ["id", "vector", "_memtable_gen", "_distance"]
         );
-        assert!(
-            raddr_null,
-            "`_rowaddr` is incompatible with vector_search's fast_search; must be NULL"
+        assert_eq!(
+            stored["_memtable_gen"].as_ref(),
+            &Int32Array::from(vec![43])
         );
 
-        // id=2 (SSTable): both NULL — per-source values would collide with base.
-        let (rid_null, raddr_null) = seen.get(&2).expect("SSTable row id=2 missing");
-        assert!(rid_null, "SSTable row `_rowid` must be NULL");
-        assert!(raddr_null, "SSTable row `_rowaddr` must be NULL");
-
-        // id=3 (active): both NULL — BatchStore position is not a Lance row id.
-        let (rid_null, raddr_null) = seen.get(&3).expect("active row id=3 missing");
-        assert!(rid_null, "active row `_rowid` must be NULL");
-        assert!(raddr_null, "active row `_rowaddr` must be NULL");
+        let tagged = scan()
+            .project(&["_rowaddr"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            tagged.schema().field_names(),
+            ["_rowaddr", "id", "_distance", "_memtable_gen"]
+        );
+        assert_eq!(
+            tagged["_memtable_gen"].as_ref(),
+            &UInt64Array::from(vec![0])
+        );
+        assert_eq!(tagged["_rowaddr"].as_ref(), &UInt64Array::from(vec![1]));
+        assert_eq!(tagged["id"].as_ref(), &Int32Array::from(vec![2]));
     }
 
     #[tokio::test]
@@ -2891,7 +3184,11 @@ mod tests {
             schema,
             "vector".to_string(),
             lance_linalg::distance::DistanceType::L2,
-        );
+        )
+        .with_system_columns(SystemColumns {
+            row_address: true,
+            memtable_gen: true,
+        });
 
         let projection = vec![
             "_rowid".to_string(),
@@ -2918,6 +3215,7 @@ mod tests {
                 "_rowaddr".to_string(),
                 "id".to_string(),        // PK auto-appended
                 "_distance".to_string(), // always-on for KNN
+                "_memtable_gen".to_string(),
             ],
             "empty KNN plan must honor user position for system cols and append PK + _distance"
         );
@@ -3440,6 +3738,349 @@ mod tests {
         .unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::zone_map_only(false)]
+    #[case::zone_map_and_ivf_flat(true)]
+    #[tokio::test]
+    async fn test_cosine_mem_wal_skips_zone_map_on_vector_column(#[case] with_ivf: bool) {
+        use crate::index::vector::VectorIndexParams;
+        use arrow_array::Float32Array;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::{
+            IndexType,
+            scalar::{BuiltinIndexType, ScalarIndexParams},
+        };
+        use lance_linalg::distance::DistanceType;
+
+        let schema = create_vector_schema();
+        let rows = batch_rows(&schema, &[(1, [0.0, 1.0, 0.0, 0.0])]);
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        base.create_index(
+            &["vector"],
+            IndexType::ZoneMap,
+            Some("vector_zones".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            false,
+        )
+        .await
+        .unwrap();
+        let appended = batch_rows(&schema, &[(2, [0.8, 0.6, 0.0, 0.0])]);
+        base.append(
+            RecordBatchIterator::new([Ok(appended)], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        if with_ivf {
+            base.create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_ann".into()),
+                &VectorIndexParams::ivf_flat(1, DistanceType::Cosine),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        let query = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 0.0]),
+            4,
+        )
+        .unwrap();
+        let flat = base
+            .scan()
+            .nearest("vector", single_query_array(&query).as_ref(), 1)
+            .unwrap()
+            .distance_metric(DistanceType::Cosine)
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected = collect_id_dist(&[flat]);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].0, 2);
+        assert!((expected[0].1 - 0.2).abs() < 1e-6);
+
+        let plan = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".into()],
+            schema,
+            "vector".into(),
+            DistanceType::Cosine,
+        )
+        .plan_search(&query, 1, 1, None, false, 1.0)
+        .await
+        .unwrap();
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert_eq!(plan_text.contains("ANNSubIndex:"), with_ivf, "{plan_text}");
+        let batches = plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = collect_id_dist(&batches);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].0, expected[0].0);
+        assert!((actual[0].1 - expected[0].1).abs() < 1e-6);
+    }
+
+    #[rstest::rstest]
+    #[case::rq(false)]
+    #[case::sq(true)]
+    #[tokio::test]
+    async fn test_cosine_scanner_mem_wal_indexed_base_matches_active_arm(#[case] use_sq: bool) {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+        use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
+        use arrow_array::{ArrayRef, Float32Array};
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::{
+            IndexType,
+            vector::{
+                bq::{RQBuildParams, RQRotationType},
+                ivf::IvfBuildParams,
+                sq::builder::SQBuildParams,
+            },
+        };
+        use lance_linalg::distance::DistanceType;
+
+        const DIM: usize = 32;
+        let vectors = |coordinates: &[f32]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(coordinates.iter().flat_map(|&x| {
+                    let mut vector = [0.0; DIM];
+                    vector[0] = x;
+                    vector[1] = (1.0 - x * x).sqrt();
+                    vector
+                })),
+                DIM as i32,
+            )
+            .unwrap()
+        };
+        let batch = |ids: [i32; 2], coordinates: &[f32]| {
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef),
+                ("vector", Arc::new(vectors(coordinates))),
+            ])
+            .unwrap()
+        };
+        let base_rows = batch([1, 3], &[1.0, 0.59]);
+        let schema = base_rows.schema();
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(base_rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+        let params = if use_sq {
+            VectorIndexParams::with_ivf_sq_params(
+                DistanceType::Cosine,
+                ivf,
+                SQBuildParams::default(),
+            )
+        } else {
+            VectorIndexParams::with_ivf_rq_params(
+                DistanceType::Cosine,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            )
+        };
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(2));
+        let active_rows = batch([2, 4], &[0.65, 0.35]);
+        batch_store.append(active_rows.clone()).unwrap();
+        let index_store = IndexStore::new();
+        index_store
+            .insert_with_batch_position(&active_rows, 0, Some(0))
+            .unwrap();
+        // An active arm with no PK lookup keeps the base in approximate
+        // mode. A nonempty PK lookup would cause the planner to refine it.
+        let active = InMemoryMemTableRef {
+            batch_store,
+            index_store: Arc::new(index_store),
+            schema: schema.clone(),
+            generation: 1,
+        };
+        let base = Arc::new(base);
+        let query = vectors(&[1.0]);
+        for scale in [1.0, 2.0] {
+            for range in [(None, None), (Some(0.30 * scale), Some(0.50 * scale))] {
+                let collector = LsmDataSourceCollector::new(base.clone(), vec![])
+                    .with_in_memory_memtables(
+                        uuid::Uuid::new_v4(),
+                        InMemoryMemTables {
+                            active: active.clone(),
+                            frozen: vec![],
+                        },
+                    );
+                let plan = LsmVectorSearchPlanner::new(
+                    collector,
+                    vec!["id".to_string()],
+                    schema.clone(),
+                    "vector".to_string(),
+                    DistanceType::Cosine,
+                )
+                .with_distance_scale(scale)
+                .with_distance_range(range.0, range.1)
+                .plan_search(&query, 4, 1, None, false, 1.0)
+                .await
+                .unwrap();
+                let batches: Vec<RecordBatch> = plan
+                    .execute(0, SessionContext::new().task_ctx())
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let rows = collect_id_dist(&batches);
+                let all = [(1, 0.0), (2, 0.35), (3, 0.41), (4, 0.65)];
+                let expected = if range.0.is_some() {
+                    &all[1..3]
+                } else {
+                    &all[..]
+                };
+                assert_eq!(
+                    rows.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    expected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    "scale={scale}, range={range:?}, rows={rows:?}",
+                );
+                for ((id, distance), (_, exact)) in rows.into_iter().zip(expected) {
+                    assert!(
+                        (distance - exact * scale).abs() < 0.01 * scale,
+                        "scale={scale}, id={id}, distance={distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::xtr_hnsw_sq(false)]
+    #[case::warp_rq(true)]
+    #[tokio::test]
+    async fn test_mem_wal_multivector_cosine_preserves_arm_scale(#[case] use_rq: bool) {
+        use arrow_array::{Array, ArrayRef, Float32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::IndexType;
+        use lance_index::vector::{
+            bq::{RQBuildParams, RQRotationType},
+            hnsw::builder::HnswBuildParams,
+            ivf::IvfBuildParams,
+            sq::builder::SQBuildParams,
+        };
+        use lance_linalg::distance::DistanceType;
+
+        use crate::index::vector::VectorIndexParams;
+
+        const DIM: usize = 32;
+        let vectors = |cosines: &[f32]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(cosines.iter().flat_map(|&x| {
+                    let mut vector = [0.0; DIM];
+                    vector[0] = x;
+                    vector[1] = (1.0 - x * x).sqrt();
+                    vector
+                })),
+                DIM as i32,
+            )
+            .unwrap()
+        };
+        let tokens = Arc::new(vectors(&[1.0, 0.9, 0.6]));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            tokens,
+            None,
+        );
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("vector", Arc::new(docs) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = rows.schema();
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let metric = DistanceType::Cosine;
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+        let params = if use_rq {
+            VectorIndexParams::with_ivf_rq_params(
+                metric,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            )
+        } else {
+            VectorIndexParams::with_ivf_hnsw_sq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                SQBuildParams::default(),
+            )
+        };
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let query = vectors(&[1.0]);
+        let planner = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".to_string()],
+            schema,
+            "vector".to_string(),
+            metric,
+        )
+        .with_distance_scale(2.0);
+        let (planner, expected): (_, &[(i32, f32)]) = if use_rq {
+            (
+                planner.with_distance_range(Some(0.7), Some(0.9)),
+                &[(2, 0.8)],
+            )
+        } else {
+            (planner, &[(0, 0.0), (1, 0.2), (2, 0.8)])
+        };
+        let plan = planner
+            .plan_search(&query, 3, 1, None, false, 1.0)
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let scores = collect_id_dist(&batches);
+        assert_eq!(scores.len(), expected.len(), "{scores:?}");
+        for ((id, distance), &(expected_id, expected_distance)) in scores.into_iter().zip(expected)
+        {
+            assert_eq!(id, expected_id);
+            assert!((distance - expected_distance).abs() < 0.02);
+        }
+    }
+
     /// Collect (id, distance) pairs from a KNN result stream.
     fn collect_id_dist(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
         let mut rows = Vec::new();
@@ -3567,8 +4208,7 @@ mod tests {
         );
     }
 
-    /// SSTable `IVF_HNSW_SQ` reports cosine as `2 * (1 - cos)` and the memtable
-    /// reports it exactly; both must land on the requested scale.
+    /// The SSTable and active memtable must share the requested cosine scale.
     #[tokio::test]
     async fn test_vector_search_cosine_arms_share_one_scale() {
         use crate::dataset::mem_wal::index::IndexStore;
@@ -3684,7 +4324,7 @@ mod tests {
         assert_on_scale(
             &search(2.0, None, (None, None)).await,
             2.0,
-            "SQ/PQ base scale",
+            "caller-declared scale",
         );
         // Refining reports exact distances whatever the scale.
         assert_on_scale(&search(2.0, Some(1), (None, None)).await, 1.0, "refined");
@@ -3781,6 +4421,204 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_vector_search_base_without_vector_index_is_searched_flat() {
+        // A base with no vector index usable for the query (none on the
+        // column, or one with another metric): `fast_search` over it returned
+        // an EmptyExec and its rows silently vanished from every vector search.
+        use crate::index::DatasetIndexExt;
+        use crate::index::loading::DatasetIndexInternalExt;
+        use crate::index::vector::VectorIndexParams;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_index::IndexType;
+        use lance_linalg::distance::DistanceType;
+
+        let at = |cos_distance: f32, norm: f32| {
+            let cos = 1.0 - cos_distance;
+            [norm * cos, norm * (1.0 - cos * cos).sqrt(), 0.0, 0.0]
+        };
+        let query = {
+            use arrow_array::builder::Float32Builder;
+            let mut builder = FixedSizeListBuilder::new(Float32Builder::new(), 4);
+            builder.values().append_slice(&[1.0, 0.0, 0.0, 0.0]);
+            builder.append(true);
+            builder.finish()
+        };
+        let expected = [(1, 0.05), (2, 0.4)];
+        let cosine_index = VectorIndexParams::ivf_flat(1, DistanceType::Cosine);
+
+        let schema = create_vector_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+        let mut rows = vec![(1, at(0.05, 3.0)), (2, at(0.4, 2.0))];
+        rows.extend((10..=20).map(|id| (id, at(1.9, 1.0))));
+        let mut base_dataset = create_dataset(&base_uri, vec![batch_rows(&schema, &rows)]).await;
+
+        let search =
+            |base_dataset: &Dataset, scale: f32, refine: Option<u32>, upper: Option<f32>| {
+                let planner = LsmVectorSearchPlanner::new(
+                    LsmDataSourceCollector::new(Arc::new(base_dataset.clone()), vec![]),
+                    vec!["id".to_string()],
+                    schema.clone(),
+                    "vector".to_string(),
+                    DistanceType::Cosine,
+                )
+                .with_distance_scale(scale)
+                .with_refine_factor(refine)
+                .with_distance_range(None, upper);
+                let query = query.clone();
+                async move {
+                    let plan = planner
+                        .plan_search(&query, 2, 1, None, false, 1.0)
+                        .await
+                        .unwrap();
+                    let batches: Vec<RecordBatch> = plan
+                        .execute(0, SessionContext::new().task_ctx())
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                    collect_id_dist(&batches)
+                }
+            };
+        // Exact top-k the searched base must return, and the ids an upper bound
+        // of 0.5 on the 2x scale (exact distance 0.25) leaves at k=2.
+        let check = async |what: &str,
+                           base_dataset: &Dataset,
+                           expected: [(i32, f32); 2],
+                           bound_ids: Vec<i32>| {
+            // Flat distances are exact, rescaled to the plan's scale; a refined
+            // plan reports exact distances.
+            for (scale, refine, reported) in
+                [(1.0, None, 1.0), (2.0, None, 2.0), (2.0, Some(1), 1.0)]
+            {
+                let rows = search(base_dataset, scale, refine, None).await;
+                let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+                let want: Vec<i32> = expected.iter().map(|(id, _)| *id).collect();
+                assert_eq!(
+                    ids, want,
+                    "{what}, scale={scale} refine={refine:?}: got {rows:?}"
+                );
+                for ((id, distance), (_, exact)) in rows.iter().zip(expected) {
+                    assert!(
+                        (distance - exact * reported).abs() < 1e-4,
+                        "{what}, scale={scale} refine={refine:?}: id={id} reported \
+                             {distance}, expected {}",
+                        exact * reported
+                    );
+                }
+            }
+            // The range is given on the plan's scale, so an upper bound is
+            // divided by the same factor as the distances are multiplied by.
+            let rows = search(base_dataset, 2.0, None, Some(0.5)).await;
+            let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+            assert_eq!(
+                ids, bound_ids,
+                "{what}, bounded on the 2x scale: got {rows:?}"
+            );
+        };
+
+        check("unindexed base", &base_dataset, expected, vec![1]).await;
+
+        // An index whose metric differs from the query's is not usable either;
+        // the arm must fall back to flat instead of returning nothing.
+        let l2_index = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        base_dataset
+            .create_index(&["vector"], IndexType::Vector, None, &l2_index, true)
+            .await
+            .unwrap();
+        check(
+            "metric-mismatched base index",
+            &base_dataset,
+            expected,
+            vec![1],
+        )
+        .await;
+
+        // A built index that covered no rows — a `train(false)` build, or a
+        // quantizer that could not train yet — declares the column, a known type
+        // and a matching metric, so metadata alone calls it usable. `fast_search`
+        // over it still returns nothing: the scanner rejects a segment covering no
+        // fragment, and the base's rows vanished.
+        let definition_only_uri = format!("{}/definition_only", temp_dir.path().to_str().unwrap());
+        let mut definition_only =
+            create_dataset(&definition_only_uri, vec![batch_rows(&schema, &rows)]).await;
+        definition_only
+            .create_index_builder(&["vector"], IndexType::Vector, &cosine_index)
+            .name("vector_idx".to_string())
+            .train(false)
+            .await
+            .unwrap();
+        assert!(
+            definition_only
+                .load_indices_by_name("vector_idx")
+                .await
+                .unwrap()[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .is_empty(),
+            "a `train(false)` build must cover no rows"
+        );
+        check(
+            "definition-only matching index",
+            &definition_only,
+            expected,
+            vec![1],
+        )
+        .await;
+
+        // An index that covers only the fragments it was built over. The row
+        // appended afterwards is nearer than every indexed row, so a search that
+        // skips it lands on the wrong top-k.
+        let appended_uri = format!("{}/appended", temp_dir.path().to_str().unwrap());
+        let mut appended = create_dataset(&appended_uri, vec![batch_rows(&schema, &rows)]).await;
+        appended
+            .create_index(&["vector"], IndexType::Vector, None, &cosine_index, true)
+            .await
+            .unwrap();
+        let appended_batch = batch_rows(&schema, &[(3, at(0.01, 1.0))]);
+        let appended_schema = appended_batch.schema();
+        appended
+            .append(
+                RecordBatchIterator::new(vec![Ok(appended_batch)], appended_schema),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            appended
+                .unindexed_fragments("vector_idx")
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the appended fragment must be outside the index's coverage"
+        );
+        check(
+            "base with an uncovered appended fragment",
+            &appended,
+            [(3, 0.01), (1, 0.05)],
+            vec![3, 1],
+        )
+        .await;
+
+        // A usable index already reports on the plan's scale, so an indexed
+        // base is never rescaled.
+        base_dataset
+            .create_index(&["vector"], IndexType::Vector, None, &cosine_index, true)
+            .await
+            .unwrap();
+        let native = search(&base_dataset, 1.0, None, None).await;
+        let on_2x_scale = search(&base_dataset, 2.0, None, None).await;
+        assert_eq!(native.len(), 2, "indexed base: got {native:?}");
+        assert_eq!(
+            on_2x_scale, native,
+            "an indexed base must report the index's distances unchanged"
+        );
     }
 
     #[tokio::test]

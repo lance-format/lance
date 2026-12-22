@@ -7,27 +7,27 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tracing::{
     AUDIT_MODE_CREATE, AUDIT_MODE_DELETE, AUDIT_TYPE_MANIFEST, TRACE_FILE_AUDIT,
 };
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectMeta;
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
-use lance_io::object_store::{Error as ObjectStoreError, path::Path};
+use lance_io::storage::{Error as StorageError, ObjectMeta, Path};
 use log::warn;
 use tracing::info;
 
 use super::{
-    MANIFEST_EXTENSION, ManifestLocation, ManifestNamingScheme, current_manifest_path,
-    default_resolve_version, make_staging_manifest_path, write_version_hint,
+    MANIFEST_EXTENSION, ManifestLocation, ManifestNamingScheme, ManifestSuffixRead,
+    PrefetchedManifestTail, current_manifest_path, default_resolve_version,
+    make_staging_manifest_path, read_manifest_suffix, write_version_hint,
 };
-use crate::format::{IndexMetadata, Manifest, Transaction};
+use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
 use crate::io::commit::{
-    CommitError, CommitHandler, PredecessorIdentity, default_list_manifest_locations,
-    default_list_manifest_locations_since,
+    CommitError, CommitHandler, PredecessorIdentity, VersionTagResolver,
+    default_list_manifest_locations, default_list_manifest_locations_since,
 };
 
 /// Copy `staging_path` to the canonical manifest path for `version`, point
@@ -39,13 +39,14 @@ pub async fn finalize_staged<S: ExternalManifestStore + ?Sized>(
     version: u64,
     staging_path: &Path,
     size: u64,
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     naming_scheme: ManifestNamingScheme,
 ) -> Result<ManifestLocation> {
     // Step 2: Copy staging to final path
     let final_path = naming_scheme.manifest_path(base_path, version);
     let final_e_tag =
-        copy_or_verify_final_manifest(storage, staging_path, &final_path, version, size).await?;
+        copy_or_verify_final_manifest(object_store, staging_path, &final_path, version, size)
+            .await?;
 
     let location = ManifestLocation {
         version,
@@ -80,9 +81,9 @@ pub async fn finalize_staged<S: ExternalManifestStore + ?Sized>(
     }
 
     // Step 4: Delete staging manifest
-    match storage.delete(staging_path).await {
+    match object_store.delete(staging_path).await {
         Ok(_) => {}
-        Err(error) if error.is_not_found() => {}
+        Err(Error::NotFound { .. }) => {}
         Err(error) => {
             // Staging is no longer authoritative after the canonical
             // object and final index entry exist. Its deletion is garbage
@@ -159,6 +160,11 @@ pub enum Reservation {
 
 #[async_trait]
 pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
+    /// Catalog behind [`CommitHandler::version_tag_resolver`], if this store manages tags.
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
+    }
+
     /// Get the manifest path for a given base_uri and version
     async fn get(&self, base_uri: &str, version: u64) -> Result<String>;
 
@@ -168,49 +174,32 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
         version: u64,
     ) -> Result<ManifestLocation> {
         let path = self.get(base_uri, version).await?;
-        let path = Path::parse(&path).map_err(|e| Error::invalid_input(e.to_string()))?;
-        let naming_scheme = detect_naming_scheme_from_path(&path)?;
-        Ok(ManifestLocation {
-            version,
-            path,
-            size: None,
-            naming_scheme,
-            e_tag: None,
-            identity: None,
-            last_modified: None,
-        })
+        ManifestLocation::from_external_path(version, &path)
     }
 
     /// Get the latest version of a dataset at the base_uri, and the path to the manifest.
     /// The path is provided as an optimization. The path is deterministic based on
     /// the version and the store should not customize it.
+    ///
+    /// Implementations must return only the latest attached version
+    /// (`!is_detached_version(version)`), returning `Ok(None)` when only detached
+    /// versions exist.
     async fn get_latest_version(&self, base_uri: &str) -> Result<Option<(u64, String)>>;
 
     /// Get the latest manifest location for a given base_uri.
     ///
     /// By default, this calls get_latest_version.  Impls should
     /// override this method if they store both the location and size
-    /// of the latest manifest.
+    /// of the latest manifest. Implementations must exclude detached versions
+    /// and return `Ok(None)` when only detached versions exist.
     async fn get_latest_manifest_location(
         &self,
         base_uri: &str,
     ) -> Result<Option<ManifestLocation>> {
-        self.get_latest_version(base_uri).await.and_then(|res| {
-            res.map(|(version, uri)| {
-                let path = Path::parse(&uri).map_err(|e| Error::invalid_input(e.to_string()))?;
-                let naming_scheme = detect_naming_scheme_from_path(&path)?;
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size: None,
-                    naming_scheme,
-                    e_tag: None,
-                    identity: None,
-                    last_modified: None,
-                })
-            })
+        self.get_latest_version(base_uri)
+            .await?
+            .map(|(version, path)| ManifestLocation::from_external_path(version, &path))
             .transpose()
-        })
     }
 
     /// Put the manifest to the external store.
@@ -229,7 +218,7 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
         staging_path: &Path,
         size: u64,
         _e_tag: Option<String>,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<ManifestLocation> {
         // Default implementation: staging-based workflow
@@ -254,7 +243,7 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
             version,
             staging_path,
             size,
-            storage,
+            object_store,
             naming_scheme,
         )
         .await
@@ -268,7 +257,7 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
         version: u64,
         staging_path: &Path,
         size: u64,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<ManifestLocation> {
         finalize_staged(
@@ -277,7 +266,7 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
             version,
             staging_path,
             size,
-            storage,
+            object_store,
             naming_scheme,
         )
         .await
@@ -297,9 +286,11 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     }
 
     /// Every committed record with version `> since` (all of them for `None`),
-    /// each a final location carrying its identity. A store that supports
-    /// predecessor conditions must implement this: its conditioned manifests
-    /// are not discoverable by listing the object store. `None` otherwise.
+    /// each a final location. Commit catch-up windows (`Some(since)`) exclude
+    /// detached versions. Stores supporting predecessor conditions must
+    /// return their records with identities. Stores exposing a version tag
+    /// resolver must supply the commit window (`Some(since)`). For full
+    /// inventories and unmanaged stores, `None` falls back to listing storage.
     async fn list_versions(
         &self,
         _base_uri: &str,
@@ -397,19 +388,19 @@ pub(crate) fn detect_naming_scheme_from_path(path: &Path) -> Result<ManifestNami
 /// manifest. Any ETag returned by that required HEAD is merely the current
 /// object's opaque generation metadata.
 async fn copy_or_verify_final_manifest(
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     staging_path: &Path,
     final_path: &Path,
     version: u64,
     selected_size: u64,
 ) -> Result<Option<String>> {
-    match storage
+    match object_store
         .copy_with_size(staging_path, final_path, selected_size)
         .await
     {
         Ok(()) => {
             info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_MANIFEST, path = final_path.as_ref());
-            let final_meta = storage.stat(final_path).await?;
+            let final_meta = object_store.stat(final_path).await?;
             if final_meta.size != selected_size {
                 return Err(Error::corrupt_file(
                     final_path.clone(),
@@ -421,7 +412,7 @@ async fn copy_or_verify_final_manifest(
             }
             Ok(final_meta.e_tag)
         }
-        Err(ObjectStoreError::NotFound { .. }) => match storage.stat(final_path).await {
+        Err(StorageError::NotFound { .. }) => match object_store.stat(final_path).await {
             Ok(final_meta) if final_meta.size == selected_size => Ok(final_meta.e_tag),
             Ok(final_meta) => Err(Error::corrupt_file(
                 final_path.clone(),
@@ -445,61 +436,142 @@ pub struct ExternalManifestCommitHandler {
 }
 
 impl ExternalManifestCommitHandler {
-    async fn verify_finalized_manifest_location(
-        &self,
+    fn check_manifest_size(location: &ManifestLocation, expected: u64, actual: u64) -> Result<()> {
+        if actual != expected {
+            return Err(Error::corrupt_file(
+                location.path.clone(),
+                format!(
+                    "Manifest size mismatch for version {}: external store expected {expected}, object store returned {actual}",
+                    location.version
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_verified_metadata(
+        location: ManifestLocation,
+        meta: ObjectMeta,
+    ) -> Result<ManifestLocation> {
+        if let Some(expected) = location.size {
+            Self::check_manifest_size(&location, expected, meta.size)?;
+        }
+        // A registry ETag can predate an equivalent COPY. Only the live
+        // object's generation is useful for separating cache entries.
+        Ok(ManifestLocation {
+            size: Some(meta.size),
+            e_tag: meta.e_tag,
+            last_modified: None,
+            ..location
+        })
+    }
+
+    // Only canonical keys can move between the V1 and V2 naming schemes.
+    // A different key can hold unrelated bytes of the same length.
+    async fn resolve_migrated_manifest(
         base_path: &Path,
         location: ManifestLocation,
-        storage: &ObjectStore,
-    ) -> std::result::Result<ManifestLocation, Error> {
-        match storage.stat(&location.path).await {
-            Ok(ObjectMeta { size, e_tag, .. }) => {
-                let ManifestLocation {
-                    version,
-                    path,
-                    size: expected_size,
-                    naming_scheme,
-                    e_tag: _,
-                    identity,
-                    ..
-                } = location;
+        object_store: &ObjectStore,
+    ) -> Result<ManifestLocation> {
+        let version = location.version;
+        if location.path != ManifestNamingScheme::V1.manifest_path(base_path, version)
+            && location.path != ManifestNamingScheme::V2.manifest_path(base_path, version)
+        {
+            return Err(Error::corrupt_file(
+                location.path,
+                format!("Registered manifest for version {version} is missing"),
+            ));
+        }
 
-                let size = match expected_size {
-                    Some(expected_size) if expected_size != size => {
-                        return Err(Error::corrupt_file(
-                            path,
-                            format!(
-                                "Manifest size mismatch for version {}: external store expected {}, object store returned {}",
-                                version, expected_size, size
-                            ),
-                        ));
-                    }
-                    Some(expected_size) => Some(expected_size),
-                    None => Some(size),
-                };
+        let observed = default_resolve_version(base_path, version, object_store).await?;
+        if let Some(expected) = location.size {
+            // V1 fallback can return a path without size or generation. Probe it
+            // for validation, retaining its uncached read semantics.
+            let actual = match observed.size {
+                Some(size) => size,
+                None => match object_store.stat(&observed.path).await {
+                    Ok(meta) => meta.size,
+                    // The registry still claims this version. Existence probes
+                    // use the location, and opening its bytes reports the loss.
+                    Err(StorageError::NotFound { .. }) => return Ok(observed),
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            Self::check_manifest_size(&observed, expected, actual)?;
+        }
+        Ok(observed)
+    }
 
-                // Ignore any ETag returned by the external index. It may be a
-                // legacy value published after a later equivalent COPY and is
-                // therefore neither a safe generation fence nor content proof.
-                // The HEAD result is the canonical object's current generation
-                // and is returned only as an ephemeral cache discriminator.
-
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size,
-                    naming_scheme,
-                    e_tag,
-                    identity,
-                    last_modified: None,
-                })
-            }
-            Err(ObjectStoreError::NotFound { .. }) => {
-                // The external store may hold a stale finalized V2 path while
-                // the object store still has the manifest at the V1 location.
-                default_resolve_version(base_path, location.version, storage).await
+    async fn verify_finalized_manifest_location(
+        base_path: &Path,
+        location: ManifestLocation,
+        object_store: &ObjectStore,
+    ) -> Result<ManifestLocation> {
+        match object_store.stat(&location.path).await {
+            Ok(meta) => Self::with_verified_metadata(location, meta),
+            Err(StorageError::NotFound { .. }) => {
+                Self::resolve_migrated_manifest(base_path, location, object_store).await
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn verify_finalized_manifest_location_with_tail(
+        &self,
+        base_path: &Path,
+        location: ManifestLocation,
+        object_store: &ObjectStore,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let expected_size = location.size;
+        match read_manifest_suffix(object_store, &location.path).await? {
+            ManifestSuffixRead::Ok { meta, bytes } => Ok((
+                Self::with_verified_metadata(location, meta)?,
+                Some(PrefetchedManifestTail {
+                    bytes,
+                    expected_size,
+                }),
+            )),
+            ManifestSuffixRead::NotFound { .. } => {
+                let observed =
+                    Self::resolve_migrated_manifest(base_path, location, object_store).await?;
+                Ok((observed, None))
+            }
+            ManifestSuffixRead::Fallback => {
+                let observed =
+                    Self::verify_finalized_manifest_location(base_path, location, object_store)
+                        .await?;
+                Ok((observed, None))
+            }
+        }
+    }
+
+    /// Another finalizer may have removed the staged path after the list.
+    /// Use the exact key now registered for that version.
+    async fn refresh_staged_location(
+        &self,
+        base: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+    ) -> Result<ManifestLocation> {
+        let mut location = self
+            .external_manifest_store
+            .get_manifest_location(base.as_ref(), version)
+            .await?;
+        if location.identity.is_none()
+            && location.path.extension() == Some(MANIFEST_EXTENSION)
+            && let Some(expected) = location.size
+        {
+            match object_store.stat(&location.path).await {
+                Ok(meta) => Self::check_manifest_size(&location, expected, meta.size)?,
+                Err(StorageError::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            // The cache key omits the physical path. Even a live ETag may match
+            // an object at a different key, so read the refreshed path afresh.
+            location.size = None;
+            location.e_tag = None;
+        }
+        Ok(location)
     }
 
     /// Recording the staging path in the external store reserves the version
@@ -572,7 +644,7 @@ impl ExternalManifestCommitHandler {
         // step 3: delete the staging manifest
         match store.delete(staging_manifest_path).await {
             Ok(_) => {}
-            Err(error) if error.is_not_found() => {}
+            Err(Error::NotFound { .. }) => {}
             Err(error) => {
                 warn!(
                     "Failed to delete finalized staging manifest '{}': {}",
@@ -585,15 +657,59 @@ impl ExternalManifestCommitHandler {
 
         Ok(location)
     }
+
+    async fn fallback_unboarded_version(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+    ) -> Result<ManifestLocation> {
+        let path = default_resolve_version(base_path, version, object_store)
+            .await
+            .map_err(|_| Error::not_found(format!("{}@{}", base_path, version)))?
+            .path;
+        match object_store.stat(&path).await {
+            Ok(ObjectMeta { size, e_tag, .. }) => {
+                if !is_detached_version(version) {
+                    let res = self
+                        .external_manifest_store
+                        .put_if_not_exists(base_path.as_ref(), version, path.as_ref(), size, None)
+                        .await;
+                    if let Err(e) = res {
+                        warn!(
+                            "could not update external manifest store during load, with error: {}",
+                            e
+                        );
+                    }
+                }
+                let naming_scheme = detect_naming_scheme_from_path(&path)?;
+                Ok(ManifestLocation {
+                    version,
+                    path,
+                    size: Some(size),
+                    naming_scheme,
+                    e_tag,
+                    identity: None,
+                    last_modified: None,
+                })
+            }
+            Err(StorageError::NotFound { .. }) => Err(Error::not_found(path.to_string())),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 #[async_trait]
 impl CommitHandler for ExternalManifestCommitHandler {
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        self.external_manifest_store.version_tag_resolver()
+    }
+
     async fn version_exists(
         &self,
         base_path: &Path,
         version: u64,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<bool> {
         match self
@@ -604,9 +720,9 @@ impl CommitHandler for ExternalManifestCommitHandler {
             Ok(_) => Ok(true),
             Err(Error::NotFound { .. }) => {
                 let path = naming_scheme.manifest_path(base_path, version);
-                match storage.stat(&path).await {
+                match object_store.stat(&path).await {
                     Ok(_) => Ok(true),
-                    Err(ObjectStoreError::NotFound { .. }) => Ok(false),
+                    Err(StorageError::NotFound { .. }) => Ok(false),
                     Err(e) => Err(e.into()),
                 }
             }
@@ -619,7 +735,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         base_path: &Path,
         version: u64,
         path: &Path,
-        _storage: &ObjectStore,
+        _object_store: &ObjectStore,
     ) -> Result<bool> {
         match self
             .external_manifest_store
@@ -635,8 +751,19 @@ impl CommitHandler for ExternalManifestCommitHandler {
     async fn resolve_latest_location(
         &self,
         base_path: &Path,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
     ) -> std::result::Result<ManifestLocation, Error> {
+        self.resolve_latest_location_with_tail(base_path, object_store, &|_| false)
+            .await
+            .map(|(location, _)| location)
+    }
+
+    async fn resolve_latest_location_with_tail(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let location = self
             .external_manifest_store
             .get_latest_manifest_location(base_path.as_ref())
@@ -644,13 +771,35 @@ impl CommitHandler for ExternalManifestCommitHandler {
 
         match location {
             Some(location) => {
+                if is_detached_version(location.version) {
+                    return Err(Error::invalid_input(format!(
+                        "External manifest store returned detached version {} as latest version for {}; \
+                         detached versions cannot be the latest version",
+                        location.version, base_path
+                    )));
+                }
                 if location.identity.is_some() {
-                    return recorded_as_final(location, storage).await;
+                    return recorded_as_final(location, object_store)
+                        .await
+                        .map(|loc| (loc, None));
                 }
                 if location.path.extension() == Some(MANIFEST_EXTENSION) {
-                    return self
-                        .verify_finalized_manifest_location(base_path, location, storage)
-                        .await;
+                    if should_fetch_tail(location.version) {
+                        return self
+                            .verify_finalized_manifest_location_with_tail(
+                                base_path,
+                                location,
+                                object_store,
+                            )
+                            .await;
+                    }
+                    return Self::verify_finalized_manifest_location(
+                        base_path,
+                        location,
+                        object_store,
+                    )
+                    .await
+                    .map(|loc| (loc, None));
                 }
 
                 let ManifestLocation {
@@ -666,29 +815,29 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 let size = if let Some(size) = size {
                     size
                 } else {
-                    match storage.stat(&path).await {
+                    match object_store.stat(&path).await {
                         Ok(meta) => meta.size,
-                        Err(ObjectStoreError::NotFound { .. }) => {
-                            // there may be other threads that have finished executing finalize_manifest.
-                            let new_location = self
-                                .external_manifest_store
-                                .get_manifest_location(base_path.as_ref(), version)
-                                .await?;
-                            return Ok(new_location);
+                        Err(StorageError::NotFound { .. }) => {
+                            return self
+                                .refresh_staged_location(base_path, version, object_store)
+                                .await
+                                .map(|loc| (loc, None));
                         }
                         Err(e) => return Err(e.into()),
                     }
                 };
 
                 let mut final_location = self
-                    .finalize_manifest(base_path, &path, version, size, storage, naming_scheme)
+                    .finalize_manifest(base_path, &path, version, size, object_store, naming_scheme)
                     .await?;
                 final_location.identity = identity;
-                Ok(final_location)
+                Ok((final_location, None))
             }
             // Dataset not found in the external store, this could be because the dataset did not
             // use external store for commit before. In this case, we search for the latest manifest
-            None => current_manifest_path(storage, base_path).await,
+            None => current_manifest_path(object_store, base_path)
+                .await
+                .map(|loc| (loc, None)),
         }
     }
 
@@ -696,7 +845,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         &self,
         base_path: &Path,
         version: u64,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
     ) -> std::result::Result<ManifestLocation, Error> {
         let location_res = self
             .external_manifest_store
@@ -707,65 +856,27 @@ impl CommitHandler for ExternalManifestCommitHandler {
             Ok(p) => p,
             // not board external manifest yet, direct to object store
             Err(Error::NotFound { .. }) => {
-                let path = default_resolve_version(base_path, version, storage)
-                    .await
-                    .map_err(|_| Error::not_found(format!("{}@{}", base_path, version)))?
-                    .path;
-                match storage.stat(&path).await {
-                    Ok(ObjectMeta { size, e_tag, .. }) => {
-                        let res = self
-                            .external_manifest_store
-                            .put_if_not_exists(
-                                base_path.as_ref(),
-                                version,
-                                path.as_ref(),
-                                size,
-                                None,
-                            )
-                            .await;
-                        if let Err(e) = res {
-                            warn!(
-                                "could not update external manifest store during load, with error: {}",
-                                e
-                            );
-                        }
-                        let naming_scheme =
-                            ManifestNamingScheme::detect_scheme_staging(path.filename().unwrap());
-                        return Ok(ManifestLocation {
-                            version,
-                            path,
-                            size: Some(size),
-                            naming_scheme,
-                            e_tag,
-                            identity: None,
-                            last_modified: None,
-                        });
-                    }
-                    Err(ObjectStoreError::NotFound { .. }) => {
-                        return Err(Error::not_found(path.to_string()));
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                return self
+                    .fallback_unboarded_version(base_path, version, object_store)
+                    .await;
             }
             Err(e) => return Err(e),
         };
 
         if location.identity.is_some() {
-            return recorded_as_final(location, storage).await;
+            return recorded_as_final(location, object_store).await;
         }
         if location.path.extension() == Some(MANIFEST_EXTENSION) {
-            return self
-                .verify_finalized_manifest_location(base_path, location, storage)
+            return Self::verify_finalized_manifest_location(base_path, location, object_store)
                 .await;
         }
 
-        let naming_scheme =
-            ManifestNamingScheme::detect_scheme_staging(location.path.filename().unwrap());
+        let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
 
         let size = if let Some(size) = location.size {
             size
         } else {
-            let meta = storage.stat(&location.path).await?;
+            let meta = object_store.stat(&location.path).await?;
             meta.size
         };
 
@@ -775,7 +886,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 &location.path,
                 version,
                 size,
-                storage,
+                object_store,
                 naming_scheme,
             )
             .await?;
@@ -783,10 +894,74 @@ impl CommitHandler for ExternalManifestCommitHandler {
         Ok(final_location)
     }
 
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        if !fetch_tail {
+            let location = self
+                .resolve_version_location(base_path, version, object_store)
+                .await?;
+            return Ok((location, None));
+        }
+
+        let location_res = self
+            .external_manifest_store
+            .get_manifest_location(base_path.as_ref(), version)
+            .await;
+
+        let location = match location_res {
+            Ok(p) => p,
+            Err(Error::NotFound { .. }) => {
+                let location = self
+                    .fallback_unboarded_version(base_path, version, object_store)
+                    .await?;
+                return Ok((location, None));
+            }
+            Err(e) => return Err(e),
+        };
+
+        if location.identity.is_some() {
+            return recorded_as_final(location, object_store)
+                .await
+                .map(|loc| (loc, None));
+        }
+        if location.path.extension() == Some(MANIFEST_EXTENSION) {
+            return self
+                .verify_finalized_manifest_location_with_tail(base_path, location, object_store)
+                .await;
+        }
+
+        let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
+
+        let size = if let Some(size) = location.size {
+            size
+        } else {
+            let meta = object_store.stat(&location.path).await?;
+            meta.size
+        };
+
+        let mut final_location = self
+            .finalize_manifest(
+                base_path,
+                &location.path,
+                version,
+                size,
+                object_store,
+                naming_scheme,
+            )
+            .await?;
+        final_location.identity = location.identity;
+        Ok((final_location, None))
+    }
+
     async fn resolve_identity(
         &self,
         base_path: &Path,
-        _storage: &ObjectStore,
+        _object_store: &ObjectStore,
         version: u64,
     ) -> Result<Option<PredecessorIdentity>> {
         Ok(self
@@ -799,7 +974,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
     fn list_manifest_locations<'a>(
         &self,
         base_path: &Path,
-        storage: &'a ObjectStore,
+        object_store: &'a ObjectStore,
         sorted_descending: bool,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         let store = self.external_manifest_store.clone();
@@ -814,7 +989,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 }
                 None => Ok(default_list_manifest_locations(
                     &base_path,
-                    storage,
+                    object_store,
                     sorted_descending,
                 )),
             }
@@ -826,7 +1001,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
     fn list_manifest_locations_since<'a>(
         &self,
         base_path: &Path,
-        storage: &'a ObjectStore,
+        object_store: &'a ObjectStore,
         since_version: u64,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         let store = self.external_manifest_store.clone();
@@ -837,13 +1012,35 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 .await?
             {
                 Some(mut locations) => {
-                    locations.retain(|l| l.version > since_version);
+                    locations
+                        .retain(|l| l.version > since_version && !is_detached_version(l.version));
                     locations.sort_by_key(|l| std::cmp::Reverse(l.version));
-                    Ok::<_, Error>(futures::stream::iter(locations.into_iter().map(Ok)).boxed())
+                    // A catalog ETag can predate a copy or a V1/V2 migration.
+                    // Keep the newest entry first even when probes finish out of order.
+                    let verified = futures::stream::iter(locations)
+                        .map(move |location| {
+                            let base = base_path.clone();
+                            async move {
+                                if location.identity.is_some() {
+                                    return Ok(location);
+                                }
+                                Self::verify_finalized_manifest_location(
+                                    &base,
+                                    location,
+                                    object_store,
+                                )
+                                .await
+                            }
+                        })
+                        .buffered(object_store.io_parallelism().max(1));
+                    Ok::<_, Error>(verified.boxed())
                 }
+                None if store.version_tag_resolver().is_some() => Err(Error::not_supported_source(
+                    "A managed external store must list registered manifest locations".into(),
+                )),
                 None => Ok(default_list_manifest_locations_since(
                     &base_path,
-                    storage,
+                    object_store,
                     since_version,
                 )),
             }
@@ -857,7 +1054,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         manifest_writer: super::ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -869,7 +1066,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         let path = naming_scheme.manifest_path(base_path, manifest.version);
         let staging_path = make_staging_manifest_path(&path)?;
         let write_res =
-            manifest_writer(storage, manifest, indices, &staging_path, transaction).await?;
+            manifest_writer(object_store, manifest, indices, &staging_path, transaction).await?;
 
         // step 2 & 3: Put the manifest to external store
         let result = self
@@ -880,18 +1077,24 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 &staging_path,
                 write_res.size as u64,
                 write_res.e_tag,
-                storage,
+                object_store,
                 naming_scheme,
             )
             .await;
 
         match result {
             Ok(location) => {
-                write_version_hint(storage, base_path, manifest.version).await;
+                write_version_hint(object_store, base_path, manifest.version).await;
                 Ok(location)
             }
             Err(error) => Err(self
-                .lose_or_retain(base_path, manifest.version, &staging_path, storage, error)
+                .lose_or_retain(
+                    base_path,
+                    manifest.version,
+                    &staging_path,
+                    object_store,
+                    error,
+                )
                 .await),
         }
     }
@@ -916,7 +1119,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
     async fn resolve_latest_identity(
         &self,
         base_path: &Path,
-        _storage: &ObjectStore,
+        _object_store: &ObjectStore,
     ) -> Result<Option<PredecessorIdentity>> {
         let Some((version, _)) = self
             .external_manifest_store
@@ -925,6 +1128,12 @@ impl CommitHandler for ExternalManifestCommitHandler {
         else {
             return Ok(None);
         };
+        if is_detached_version(version) {
+            return Err(Error::invalid_input(format!(
+                "External manifest store returned detached version {version} as latest version for {base_path}; \
+                 detached versions cannot be the latest version"
+            )));
+        }
         Ok(self
             .external_manifest_store
             .get_identity(base_path.as_ref(), version)
@@ -937,7 +1146,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         manifest_writer: super::ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -948,7 +1157,8 @@ impl CommitHandler for ExternalManifestCommitHandler {
         // recreated dataset would share is never written.
         let path =
             make_staging_manifest_path(&naming_scheme.manifest_path(base_path, manifest.version))?;
-        let write_res = manifest_writer(storage, manifest, indices, &path, transaction).await?;
+        let write_res =
+            manifest_writer(object_store, manifest, indices, &path, transaction).await?;
         let size = write_res.size as u64;
 
         let reserved = self
@@ -963,7 +1173,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
             .await;
         match reserved {
             Ok(Reservation::Reserved { identity }) => {
-                write_version_hint(storage, base_path, manifest.version).await;
+                write_version_hint(object_store, base_path, manifest.version).await;
                 Ok(ManifestLocation {
                     version: manifest.version,
                     path,
@@ -976,7 +1186,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
             }
             Ok(Reservation::PredecessorChanged) => {
                 // Nothing was recorded, so the object is ours to drop.
-                delete_staging(storage, &path, "refused").await;
+                delete_staging(object_store, &path, "refused").await;
                 Err(CommitError::OtherError(
                     lance_core::error::PrerequisiteFailedSnafu {
                         message: format!(
@@ -992,7 +1202,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                     base_path,
                     manifest.version,
                     &path,
-                    storage,
+                    object_store,
                     Error::commit_conflict_source(
                         manifest.version,
                         "manifest already exists".into(),
@@ -1000,7 +1210,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 )
                 .await),
             Err(error) => Err(self
-                .lose_or_retain(base_path, manifest.version, &path, storage, error)
+                .lose_or_retain(base_path, manifest.version, &path, object_store, error)
                 .await),
         }
     }
@@ -1014,7 +1224,7 @@ impl ExternalManifestCommitHandler {
         base_path: &Path,
         version: u64,
         staging_path: &Path,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         error: Error,
     ) -> CommitError {
         let recorded_location = self
@@ -1022,7 +1232,7 @@ impl ExternalManifestCommitHandler {
             .get_manifest_location(base_path.as_ref(), version)
             .await;
         if matches!(&recorded_location, Ok(location) if location.path != *staging_path) {
-            delete_staging(storage, staging_path, "losing").await;
+            delete_staging(object_store, staging_path, "losing").await;
             return CommitError::CommitConflict;
         }
         warn!(
@@ -1038,20 +1248,20 @@ impl ExternalManifestCommitHandler {
 /// never repaired onto the canonical path.
 async fn recorded_as_final(
     mut location: ManifestLocation,
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
 ) -> Result<ManifestLocation> {
     if location.size.is_none() {
-        location.size = Some(storage.stat(&location.path).await?.size);
+        location.size = Some(object_store.stat(&location.path).await?.size);
     }
     Ok(location)
 }
 
-async fn delete_staging(storage: &ObjectStore, staging_path: &Path, why: &str) {
-    match storage.delete(staging_path).await {
+async fn delete_staging(object_store: &ObjectStore, staging_path: &Path, why: &str) {
+    match object_store.delete(staging_path).await {
         Ok(()) => {
             info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_MANIFEST, path = staging_path.as_ref());
         }
-        Err(error) if error.is_not_found() => {}
+        Err(Error::NotFound { .. }) => {}
         Err(delete_error) => {
             warn!(
                 "Failed to delete {} staging manifest '{}': {}",
@@ -1063,15 +1273,16 @@ async fn delete_staging(storage: &ObjectStore, staging_path: &Path, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use bytes::Bytes;
     use lance_core::datatypes::Schema;
     use lance_file::version::LanceFileVersion;
-    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+    use lance_io::storage::PutPayload;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use tokio::sync::Notify;
 
     use super::*;
@@ -1166,7 +1377,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|((stored_base, _), _)| stored_base == base_uri)
+                .filter(|((stored_base, version), _)| {
+                    stored_base == base_uri && !is_detached_version(*version)
+                })
                 .max_by_key(|((_, version), _)| *version)
                 .map(|((_, version), manifest)| (*version, manifest.path.clone())))
         }
@@ -1244,24 +1457,91 @@ mod tests {
         )
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn missing_registered_manifest_cannot_use_a_same_named_object(
+        #[values(true, false)] latest: bool,
+        #[values(true, false)] fetch_tail: bool,
+    ) {
+        let base = Path::from("dataset");
+        let canonical = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        let registered = ManifestNamingScheme::V2.manifest_path(&base.clone().join("catalog"), 1);
+        let registry = Arc::new(TestExternalManifestStore::new(false));
+        registry
+            .put_if_not_exists(base.as_ref(), 1, registered.as_ref(), 4, None)
+            .await
+            .unwrap();
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: registry,
+        };
+        let mut objects = ObjectStore::memory();
+        objects
+            .put_payload(&canonical, b"old!".as_slice().into())
+            .await
+            .unwrap();
+        let mut policy = ProxyBackendPolicy::new();
+        let expected = registered.clone();
+        policy.set_before_policy(
+            "only the registered key",
+            Arc::new(move |_, path| {
+                assert_eq!(path, &expected);
+                Ok(())
+            }),
+        );
+        let policy = Arc::new(Mutex::new(policy));
+        objects.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(ProxyBackend::new(backend, policy.clone()))
+        }));
+        let resolve = || async {
+            if latest {
+                handler
+                    .resolve_latest_location_with_tail(&base, &objects, &|_| fetch_tail)
+                    .await
+            } else {
+                handler
+                    .resolve_version_location_with_tail(&base, 1, &objects, fetch_tail)
+                    .await
+            }
+        };
+        let err = resolve().await.unwrap_err();
+        assert!(
+            matches!(&err, Error::CorruptFile { path, .. } if path == &registered),
+            "{err}"
+        );
+        assert!(err.to_string().contains("version 1"), "{err}");
+
+        objects
+            .put_payload(&registered, b"new!".as_slice().into())
+            .await
+            .unwrap();
+        let (location, tail) = resolve().await.unwrap();
+        assert_eq!(location.path, registered);
+        assert_eq!(location.size, Some(4));
+        assert_eq!(
+            location.e_tag,
+            objects.stat(&registered).await.unwrap().e_tag
+        );
+        assert_eq!(
+            tail.as_ref().map(|t| t.bytes.as_ref()),
+            fetch_tail.then_some(b"new!".as_slice())
+        );
+    }
+
     #[tokio::test]
     async fn test_finalized_manifest_ignores_legacy_external_store_etag() {
         let external_store = Arc::new(TestExternalManifestStore::new(false));
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
-        storage
-            .put_payload(
-                &final_path,
-                lance_io::object_store::PutPayload::from_static(b"manifest"),
-            )
+        object_store
+            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
             .await
             .unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
 
         external_store
             .put_if_not_exists(
@@ -1275,7 +1555,7 @@ mod tests {
             .unwrap();
 
         let resolved = handler
-            .resolve_version_location(&base_path, 1, &storage)
+            .resolve_version_location(&base_path, 1, &object_store)
             .await
             .expect("a legacy external-store ETag must not override object storage");
         assert_eq!(resolved.path, final_path);
@@ -1289,18 +1569,15 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
-        storage
-            .put_payload(
-                &final_path,
-                lance_io::object_store::PutPayload::from_static(b"manifest"),
-            )
+        object_store
+            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
             .await
             .unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
         external_store
             .put_if_not_exists(
                 base_path.as_ref(),
@@ -1313,7 +1590,7 @@ mod tests {
             .unwrap();
 
         let resolved = handler
-            .resolve_version_location(&base_path, 1, &storage)
+            .resolve_version_location(&base_path, 1, &object_store)
             .await
             .expect("an absent external-store ETag must opt out of comparison");
         assert_eq!(resolved.path, final_path);
@@ -1327,7 +1604,7 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let mut manifest = test_manifest();
 
@@ -1336,14 +1613,14 @@ mod tests {
                 &mut manifest,
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
             )
             .await
             .expect("the default store should finalize the selected manifest");
-        let original = storage.stat(&committed.path).await.unwrap();
+        let original = object_store.stat(&committed.path).await.unwrap();
         assert_eq!(committed.e_tag, original.e_tag);
 
         let indexed = external_store
@@ -1352,19 +1629,19 @@ mod tests {
             .unwrap();
         assert_eq!(indexed.e_tag, None);
 
-        storage
+        object_store
             .put_payload(
                 &committed.path,
-                lance_io::object_store::PutPayload::from(vec![0_u8; original.size as usize]),
+                PutPayload::from(vec![0_u8; original.size as usize]),
             )
             .await
             .unwrap();
 
-        let replacement = storage.stat(&committed.path).await.unwrap();
+        let replacement = object_store.stat(&committed.path).await.unwrap();
         assert_ne!(replacement.e_tag, original.e_tag);
 
         let resolved = handler
-            .resolve_version_location(&base_path, committed.version, &storage)
+            .resolve_version_location(&base_path, committed.version, &object_store)
             .await
             .expect("the external index must not reject a new physical generation");
         assert_eq!(resolved.e_tag, replacement.e_tag);
@@ -1376,18 +1653,18 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let version = 1;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let staging_path = make_staging_manifest_path(&final_path).unwrap();
         let manifest_bytes = Bytes::from_static(b"immutable manifest bytes");
 
-        storage
+        object_store
             .put_payload(&staging_path, manifest_bytes.clone().into())
             .await
             .unwrap();
-        let staging_meta = storage.stat(&staging_path).await.unwrap();
+        let staging_meta = object_store.stat(&staging_path).await.unwrap();
         external_store
             .put_if_not_exists(
                 base_path.as_ref(),
@@ -1400,10 +1677,10 @@ mod tests {
             .unwrap();
 
         let finalized = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .expect("a reader should finalize the selected staging manifest");
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
         assert_eq!(finalized.e_tag, final_meta.e_tag);
 
         let indexed = external_store
@@ -1419,22 +1696,19 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let version = 1;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
 
-        storage
-            .put_payload(
-                &final_path,
-                lance_io::object_store::PutPayload::from_static(b"manifest"),
-            )
+        object_store
+            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
             .await
             .unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
 
         let resolved = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .expect("an existing manifest should be indexed during onboarding");
         assert_eq!(resolved.e_tag, final_meta.e_tag);
@@ -1452,18 +1726,15 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
-        storage
-            .put_payload(
-                &final_path,
-                lance_io::object_store::PutPayload::from_static(b"manifest"),
-            )
+        object_store
+            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
             .await
             .unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
         external_store
             .put_if_not_exists(
                 base_path.as_ref(),
@@ -1476,7 +1747,7 @@ mod tests {
             .unwrap();
 
         let error = handler
-            .resolve_version_location(&base_path, 1, &storage)
+            .resolve_version_location(&base_path, 1, &object_store)
             .await
             .expect_err("copies of the selected staging object must preserve its size");
         assert!(matches!(error, Error::CorruptFile { .. }));
@@ -1489,7 +1760,7 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let mut manifest = test_manifest();
         let version = manifest.version;
@@ -1500,7 +1771,7 @@ mod tests {
                 &mut manifest,
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -1512,7 +1783,7 @@ mod tests {
             committed.e_tag.is_some(),
             "the caller must retain the canonical generation even when index repair fails"
         );
-        storage
+        object_store
             .stat(&final_path)
             .await
             .expect("the canonical manifest is the durable commit point");
@@ -1522,13 +1793,13 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(pending.path, final_path);
-        storage
+        object_store
             .stat(&pending.path)
             .await
             .expect("staging must remain until the external index is repaired");
 
         let repaired = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .expect("a reader must be able to repair the pending external index");
         assert_eq!(repaired.path, final_path);
@@ -1546,11 +1817,11 @@ mod tests {
             indexed.e_tag, None,
             "the repaired index must not retain a physical object generation"
         );
-        let staging_error = storage
+        let staging_error = object_store
             .stat(&pending.path)
             .await
             .expect_err("repair should garbage-collect the retained staging object");
-        assert!(matches!(staging_error, ObjectStoreError::NotFound { .. }));
+        assert!(matches!(staging_error, StorageError::NotFound { .. }));
     }
 
     #[tokio::test]
@@ -1559,20 +1830,20 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let version = 1;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let staging_path = make_staging_manifest_path(&final_path).unwrap();
         let manifest_bytes = Bytes::from_static(b"immutable manifest bytes");
 
-        storage
+        object_store
             .put_payload(&staging_path, manifest_bytes.clone().into())
             .await
             .unwrap();
-        let staging_meta = storage.stat(&staging_path).await.unwrap();
+        let staging_meta = object_store.stat(&staging_path).await.unwrap();
 
-        let writer_store = storage.clone();
+        let writer_store = object_store.clone();
         let writer_external_store = external_store.clone();
         let writer_base_path = base_path.clone();
         let writer_staging_path = staging_path.clone();
@@ -1598,7 +1869,7 @@ mod tests {
         .await
         .expect("the direct finalizer should pause after COPY");
 
-        let first_generation = storage.stat(&final_path).await.unwrap();
+        let first_generation = object_store.stat(&final_path).await.unwrap();
         let reservation = external_store
             .get_manifest_location(base_path.as_ref(), version)
             .await
@@ -1614,14 +1885,14 @@ mod tests {
         // index. Both copies have exactly the same bytes; only their physical
         // object generations differ.
         let reader_location = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .unwrap();
 
         external_store.release_first_final_publish.notify_one();
         let writer_location = writer.await.unwrap().unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
-        let final_bytes = storage
+        let final_meta = object_store.stat(&final_path).await.unwrap();
+        let final_bytes = object_store
             .read_object(&final_path)
             .await
             .unwrap()
@@ -1648,7 +1919,7 @@ mod tests {
         );
 
         let resolved = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .expect("the finalized manifest must remain readable after the race");
         assert_eq!(resolved.e_tag, final_meta.e_tag);
@@ -1660,7 +1931,7 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let mut manifest = test_manifest();
 
@@ -1669,7 +1940,7 @@ mod tests {
                 &mut manifest,
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -1679,17 +1950,17 @@ mod tests {
         assert!(matches!(commit_error, CommitError::CommitConflict));
 
         let staging_path = Path::from(external_store.get("dataset", 1).await.unwrap());
-        storage.stat(&staging_path).await.unwrap();
+        object_store.stat(&staging_path).await.unwrap();
 
         let resolved = handler
-            .resolve_version_location(&base_path, 1, &storage)
+            .resolve_version_location(&base_path, 1, &object_store)
             .await
             .expect("the retained staging manifest must allow finalization");
         assert_eq!(
             resolved.path,
             ManifestNamingScheme::V2.manifest_path(&base_path, 1)
         );
-        storage.stat(&resolved.path).await.unwrap();
+        object_store.stat(&resolved.path).await.unwrap();
     }
 
     #[tokio::test]
@@ -1698,7 +1969,7 @@ mod tests {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: external_store.clone(),
         };
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         let mut manifest = test_manifest();
         let version = manifest.version;
@@ -1709,7 +1980,7 @@ mod tests {
                 &mut manifest,
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -1717,7 +1988,7 @@ mod tests {
             .await
             .expect("the generic workflow should commit the canonical manifest");
         assert_eq!(committed.path, final_path);
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
         assert_eq!(
             committed.e_tag, final_meta.e_tag,
             "the freshly committed Dataset needs the observed generation for cache separation"
@@ -1736,18 +2007,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_missing_staging_verifies_existing_final_manifest() {
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let staging_path = Path::from("dataset/_versions/1.manifest-missing");
         let final_path = Path::from("dataset/_versions/1.manifest");
         let manifest_bytes = Bytes::from_static(b"immutable manifest bytes");
-        storage
+        object_store
             .put_payload(&final_path, manifest_bytes.clone().into())
             .await
             .unwrap();
-        let final_meta = storage.stat(&final_path).await.unwrap();
+        let final_meta = object_store.stat(&final_path).await.unwrap();
 
         let recovered_e_tag = copy_or_verify_final_manifest(
-            &storage,
+            &object_store,
             &staging_path,
             &final_path,
             1,
@@ -1761,11 +2032,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_missing_staging_rejects_missing_final_manifest() {
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let staging_path = Path::from("dataset/_versions/1.manifest-missing");
         let final_path = Path::from("dataset/_versions/1.manifest");
 
-        let error = copy_or_verify_final_manifest(&storage, &staging_path, &final_path, 1, 42)
+        let error = copy_or_verify_final_manifest(&object_store, &staging_path, &final_path, 1, 42)
             .await
             .expect_err("missing staging and canonical objects cannot establish a commit");
 
@@ -1775,15 +2046,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_missing_staging_rejects_wrong_final_size() {
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let staging_path = Path::from("dataset/_versions/1.manifest-missing");
         let final_path = Path::from("dataset/_versions/1.manifest");
-        storage
+        object_store
             .put_payload(&final_path, Bytes::from_static(b"wrong size").into())
             .await
             .unwrap();
 
-        let error = copy_or_verify_final_manifest(&storage, &staging_path, &final_path, 1, 42)
+        let error = copy_or_verify_final_manifest(&object_store, &staging_path, &final_path, 1, 42)
             .await
             .expect_err("a same-path object with the wrong size is not the selected manifest");
 
@@ -1801,7 +2072,7 @@ mod tests {
             external_manifest_store: external_store.clone(),
         };
 
-        let mut storage = ObjectStore::memory();
+        let mut object_store = ObjectStore::memory();
         let fail_next_copy = Arc::new(AtomicBool::new(true));
         let failed_copy_source = Arc::new(Mutex::new(None));
         let mut policy = ProxyBackendPolicy::new();
@@ -1818,9 +2089,10 @@ mod tests {
             }),
         );
         let policy = Arc::new(Mutex::new(policy));
-        storage.apply_wrapper(&lance_io::utils::testing::TestWrappingObjectStore::new(
-            |backend| Arc::new(ProxyBackend::new(backend, policy.clone())),
-        ));
+        let policy_for_wrapper = policy.clone();
+        object_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(ProxyBackend::new(backend, policy_for_wrapper.clone()))
+        }));
 
         let base_path = Path::from("dataset");
         let mut manifest = test_manifest();
@@ -1832,7 +2104,7 @@ mod tests {
                 &mut manifest,
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -1855,23 +2127,23 @@ mod tests {
             .clone()
             .expect("the failure must be injected at copy(staging, canonical)");
         assert_eq!(recorded_location.path, staging_path);
-        storage
+        object_store
             .stat(&staging_path)
             .await
             .expect("the winning staging manifest must be retained");
 
-        let canonical_error = storage
+        let canonical_error = object_store
             .stat(&canonical_path)
             .await
             .expect_err("copy failed before creating the canonical manifest");
         assert!(
-            matches!(canonical_error, ObjectStoreError::NotFound { .. }),
+            matches!(canonical_error, StorageError::NotFound { .. }),
             "unexpected canonical manifest error: {canonical_error}"
         );
 
         policy.lock().unwrap().clear_before_policy("fail-copy-once");
         let resolved = handler
-            .resolve_version_location(&base_path, version, &storage)
+            .resolve_version_location(&base_path, version, &object_store)
             .await
             .expect("the retained staging manifest must allow finalization");
         assert_eq!(resolved.path, canonical_path);
@@ -1881,17 +2153,17 @@ mod tests {
             .await
             .expect("the external store must publish the canonical location");
         assert_eq!(finalized_location.path, canonical_path);
-        storage
+        object_store
             .stat(&canonical_path)
             .await
             .expect("the canonical manifest must exist after finalization");
 
-        let staging_error = storage
+        let staging_error = object_store
             .stat(&staging_path)
             .await
             .expect_err("successful finalization must clean up the staging manifest");
         assert!(
-            matches!(staging_error, ObjectStoreError::NotFound { .. }),
+            matches!(staging_error, StorageError::NotFound { .. }),
             "unexpected staging manifest error: {staging_error}"
         );
     }
@@ -1982,6 +2254,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
+                .filter(|(version, _)| !is_detached_version(**version))
                 .max_by_key(|(version, _)| **version)
                 .map(|(version, row)| (*version, row.0.clone())))
         }
@@ -2123,14 +2396,14 @@ mod tests {
         PredecessorIdentity,
     ) {
         let handler = store.handler();
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let base_path = Path::from("dataset");
         handler
             .commit(
                 &mut test_manifest(),
                 None,
                 &base_path,
-                &storage,
+                &object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -2138,17 +2411,17 @@ mod tests {
             .await
             .unwrap();
         let predecessor = handler
-            .resolve_latest_identity(&base_path, &storage)
+            .resolve_latest_identity(&base_path, &object_store)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(predecessor.version, 1);
-        (handler, storage, base_path, predecessor)
+        (handler, object_store, base_path, predecessor)
     }
 
     async fn commit_after_v2(
         handler: &ExternalManifestCommitHandler,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         base_path: &Path,
         predecessor: &PredecessorIdentity,
     ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -2159,7 +2432,7 @@ mod tests {
                 &mut manifest,
                 None,
                 base_path,
-                storage,
+                object_store,
                 write_manifest_file_to_path,
                 ManifestNamingScheme::V2,
                 None,
@@ -2168,9 +2441,9 @@ mod tests {
             .await
     }
 
-    async fn versions_dir_files(storage: &ObjectStore, base_path: &Path) -> Vec<String> {
-        let mut files: Vec<String> = storage
-            .list(Some(base_path.clone().join(VERSIONS_DIR)))
+    async fn versions_dir_files(object_store: &ObjectStore, base_path: &Path) -> Vec<String> {
+        let mut files: Vec<String> = object_store
+            .list_objects(Some(&base_path.clone().join(VERSIONS_DIR)))
             .map_ok(|meta| meta.location.filename().unwrap().to_string())
             .try_collect()
             .await
@@ -2182,8 +2455,8 @@ mod tests {
     #[tokio::test]
     async fn test_a_conditioned_commit_lands_under_its_minted_identity() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
-        let location = commit_after_v2(&handler, &storage, &base_path, &predecessor)
+        let (handler, object_store, base_path, predecessor) = identified_fixture(&store).await;
+        let location = commit_after_v2(&handler, &object_store, &base_path, &predecessor)
             .await
             .unwrap();
         // Published at a staging name: invisible to object-store listing,
@@ -2195,35 +2468,35 @@ mod tests {
         assert!(location.identity.is_some());
         assert_eq!(location.identity, store.identity_of(2));
         let resolved = handler
-            .resolve_latest_location(&base_path, &storage)
+            .resolve_latest_location(&base_path, &object_store)
             .await
             .unwrap();
         assert_eq!(resolved.path, location.path);
         assert_eq!(resolved.identity, location.identity);
         // The store, not the object store, is the history.
         assert_eq!(
-            listed_versions(&handler, &storage, &base_path).await,
+            listed_versions(&handler, &object_store, &base_path).await,
             vec![2, 1]
         );
         let since: Vec<u64> = handler
-            .list_manifest_locations_since(&base_path, &storage, 1)
+            .list_manifest_locations_since(&base_path, &object_store, 1)
             .map_ok(|l| l.version)
             .try_collect()
             .await
             .unwrap();
         assert_eq!(since, vec![2]);
-        assert_eq!(versions_dir_files(&storage, &base_path).await.len(), 2);
+        assert_eq!(versions_dir_files(&object_store, &base_path).await.len(), 2);
     }
 
     #[tokio::test]
     async fn test_a_changed_predecessor_is_refused_without_publishing() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, _) = identified_fixture(&store).await;
+        let (handler, object_store, base_path, _) = identified_fixture(&store).await;
         let stale = PredecessorIdentity {
             version: 1,
             identity: "identity-from-a-dropped-dataset".to_string(),
         };
-        let err = commit_after_v2(&handler, &storage, &base_path, &stale)
+        let err = commit_after_v2(&handler, &object_store, &base_path, &stale)
             .await
             .unwrap_err();
         assert!(
@@ -2235,7 +2508,7 @@ mod tests {
         );
         assert!(store.identity_of(2).is_none());
         assert_eq!(
-            versions_dir_files(&storage, &base_path).await,
+            versions_dir_files(&object_store, &base_path).await,
             v2_names(&[1])
         );
     }
@@ -2243,17 +2516,17 @@ mod tests {
     #[tokio::test]
     async fn test_a_taken_version_is_a_conflict() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
+        let (handler, object_store, base_path, predecessor) = identified_fixture(&store).await;
         store
             .put_if_not_exists("dataset", 2, &v2_path(2), 1, None)
             .await
             .unwrap();
-        let err = commit_after_v2(&handler, &storage, &base_path, &predecessor)
+        let err = commit_after_v2(&handler, &object_store, &base_path, &predecessor)
             .await
             .unwrap_err();
         assert!(matches!(err, CommitError::CommitConflict), "{err:?}");
         assert_eq!(
-            versions_dir_files(&storage, &base_path).await,
+            versions_dir_files(&object_store, &base_path).await,
             v2_names(&[1])
         );
     }
@@ -2263,9 +2536,9 @@ mod tests {
     #[tokio::test]
     async fn test_a_recreation_before_publication_is_refused() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
+        let (handler, object_store, base_path, predecessor) = identified_fixture(&store).await;
         store.recreate();
-        let err = commit_after_v2(&handler, &storage, &base_path, &predecessor)
+        let err = commit_after_v2(&handler, &object_store, &base_path, &predecessor)
             .await
             .unwrap_err();
         assert!(
@@ -2276,17 +2549,17 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(
-            versions_dir_files(&storage, &base_path).await,
+            versions_dir_files(&object_store, &base_path).await,
             v2_names(&[1])
         );
     }
     async fn listed_versions(
         handler: &ExternalManifestCommitHandler,
-        storage: &ObjectStore,
+        object_store: &ObjectStore,
         base_path: &Path,
     ) -> Vec<u64> {
         handler
-            .list_manifest_locations(base_path, storage, true)
+            .list_manifest_locations(base_path, object_store, true)
             .map_ok(|l| l.version)
             .try_collect()
             .await
@@ -2298,13 +2571,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_a_cancelled_reservation_publishes_nothing() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
+        let (handler, object_store, base_path, predecessor) = identified_fixture(&store).await;
         store.hold_next_reservation.store(true, Ordering::SeqCst);
         let task = {
-            let (handler, storage, base_path) =
-                (store.handler(), storage.clone(), base_path.clone());
+            let (handler, object_store, base_path) =
+                (store.handler(), object_store.clone(), base_path.clone());
             tokio::spawn(async move {
-                commit_after_v2(&handler, &storage, &base_path, &predecessor).await
+                commit_after_v2(&handler, &object_store, &base_path, &predecessor).await
             })
         };
         tokio::time::timeout(
@@ -2318,12 +2591,12 @@ mod tests {
 
         assert!(store.identity_of(2).is_none());
         assert_eq!(
-            listed_versions(&handler, &storage, &base_path).await,
+            listed_versions(&handler, &object_store, &base_path).await,
             vec![1]
         );
         // The orphaned object is on the object store, but not as a version.
-        assert_eq!(versions_dir_files(&storage, &base_path).await.len(), 2);
-        let raw: Vec<u64> = default_list_manifest_locations(&base_path, &storage, true)
+        assert_eq!(versions_dir_files(&object_store, &base_path).await.len(), 2);
+        let raw: Vec<u64> = default_list_manifest_locations(&base_path, &object_store, true)
             .map_ok(|l| l.version)
             .try_collect()
             .await
@@ -2335,8 +2608,8 @@ mod tests {
     #[tokio::test]
     async fn test_forgetting_a_version_retires_only_that_record() {
         let store = Arc::new(IdentifiedStore::default());
-        let (handler, storage, base_path, predecessor) = identified_fixture(&store).await;
-        commit_after_v2(&handler, &storage, &base_path, &predecessor)
+        let (handler, object_store, base_path, predecessor) = identified_fixture(&store).await;
+        commit_after_v2(&handler, &object_store, &base_path, &predecessor)
             .await
             .unwrap();
         handler
@@ -2344,7 +2617,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            listed_versions(&handler, &storage, &base_path).await,
+            listed_versions(&handler, &object_store, &base_path).await,
             vec![2, 1]
         );
         let identity = store.identity_of(1).unwrap();
@@ -2357,7 +2630,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            listed_versions(&handler, &storage, &base_path).await,
+            listed_versions(&handler, &object_store, &base_path).await,
             vec![2]
         );
     }
@@ -2407,5 +2680,90 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn detached_commit_keeps_latest_attached_and_resolves_20_digit_detached() {
+        let store = Arc::new(TestExternalManifestStore::new(false));
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: store.clone(),
+        };
+        let objects = ObjectStore::memory();
+        let base = Path::from("dataset");
+        let v_det: u64 = 10_000_000_000_000_000_007;
+        assert!(crate::format::is_detached_version(v_det) && v_det.to_string().len() == 20);
+        for version in [1_u64, v_det] {
+            let mut m = test_manifest();
+            m.version = version;
+            handler
+                .commit(
+                    &mut m,
+                    None,
+                    &base,
+                    &objects,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            handler
+                .resolve_latest_location(&base, &objects)
+                .await
+                .unwrap()
+                .version,
+            1
+        );
+        let resolved = handler
+            .resolve_version_location(&base, v_det, &objects)
+            .await
+            .unwrap();
+        assert_eq!(
+            (resolved.version, resolved.naming_scheme),
+            (v_det, ManifestNamingScheme::V2)
+        );
+
+        // Unfinalized staged detached manifest resolves as V2 via both entry points.
+        for (offset, with_tail) in [(2_u64, false), (4_u64, true)] {
+            let v_staged = v_det + offset;
+            let final_path = ManifestNamingScheme::V2.manifest_path(&base, v_staged);
+            let staging = make_staging_manifest_path(&final_path).unwrap();
+            objects
+                .put_payload(&staging, b"det!".as_slice().into())
+                .await
+                .unwrap();
+            store
+                .put_if_not_exists(base.as_ref(), v_staged, staging.as_ref(), 4, None)
+                .await
+                .unwrap();
+            let loc = handler
+                .resolve_version_location_with_tail(&base, v_staged, &objects, with_tail)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(
+                (loc.path, loc.naming_scheme),
+                (final_path, ManifestNamingScheme::V2)
+            );
+        }
+
+        // Unboarded detached manifest resolves as V2 without writing to the store.
+        let v_unboarded = v_det + 6;
+        let path = ManifestNamingScheme::V2.manifest_path(&base, v_unboarded);
+        objects
+            .put_payload(&path, b"det!".as_slice().into())
+            .await
+            .unwrap();
+        let loc = handler
+            .resolve_version_location(&base, v_unboarded, &objects)
+            .await
+            .unwrap();
+        assert_eq!(loc.naming_scheme, ManifestNamingScheme::V2);
+        assert!(matches!(
+            store.get(base.as_ref(), v_unboarded).await,
+            Err(Error::NotFound { .. })
+        ));
     }
 }

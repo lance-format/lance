@@ -12,8 +12,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
-use lance_core::storage::path::Path;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use uuid::Uuid;
 
 use super::super::test_support::*;
@@ -291,12 +291,10 @@ mod evolve {
         .unwrap();
         let shard_id = Uuid::new_v4();
         let writer = dataset
-            .mem_wal_writer(
-                shard_id,
-                ShardWriterConfig::new(shard_id)
-                    .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
-                    .with_frozen_memtable_grace(std::time::Duration::from_secs(3600)),
-            )
+            .mem_wal_writer_builder(shard_id)
+            .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
+            .with_frozen_memtable_grace(std::time::Duration::from_secs(3600))
+            .open()
             .await
             .unwrap();
         (dataset, writer, shard_id, schema)
@@ -720,12 +718,10 @@ mod evolve {
             .unwrap();
         let shard_id = Uuid::new_v4();
         let writer = dataset
-            .mem_wal_writer(
-                shard_id,
-                ShardWriterConfig::new(shard_id)
-                    .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
-                    .with_frozen_memtable_grace(std::time::Duration::from_secs(3600)),
-            )
+            .mem_wal_writer_builder(shard_id)
+            .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
+            .with_frozen_memtable_grace(std::time::Duration::from_secs(3600))
+            .open()
             .await
             .unwrap();
         // Filler rows, sorting below every filter, give each memtable a match

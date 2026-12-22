@@ -11,26 +11,20 @@ use arrow_array::{FixedSizeListArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField};
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::{RecordBatchExt, SchemaExt};
-use lance_core::storage::path::Path;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_file::versions as file_versions;
-use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
 use lance_file::writer::FileWriterOptions;
 use lance_index::vector::PART_ID_COLUMN;
 use lance_index::vector::pq::ProductQuantizer;
-use lance_index::vector::quantizer::Quantizer;
 use lance_index::vector::{ivf::storage::IvfModel, transform::Transformer};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStreamAdapter;
-use lance_table::io::manifest::ManifestDescribing;
 use log::info;
 use tracing::instrument;
 
-use lance_core::{Error, ROW_ID, Result, traits::DatasetTakeRows};
-use lance_index::vector::{
-    hnsw::{HnswMetadata, builder::HnswBuildParams},
-    ivf::shuffler::shuffle_dataset,
-};
+use lance_core::{Error, ROW_ID, Result};
+use lance_index::vector::ivf::shuffler::shuffle_dataset;
 use lance_io::{stream::RecordBatchStream, traits::Writer};
 use lance_linalg::distance::{DistanceType, MetricType};
 
@@ -38,8 +32,6 @@ use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::index::dataset_format_version;
 use crate::index::vector::ivf::io::write_pq_partitions;
-
-use super::io::write_hnsw_quantization_index_partitions;
 
 /// Build specific partitions of IVF index.
 ///
@@ -239,72 +231,4 @@ pub async fn write_vector_storage(
     }
     writer.finish().await?;
     Ok(())
-}
-
-/// Build specific partitions of IVF index.
-///
-///
-#[allow(clippy::too_many_arguments)]
-#[instrument(level = "debug", skip(writer, auxiliary_writer, data, ivf, quantizer))]
-pub(super) async fn build_hnsw_partitions(
-    dataset: Arc<dyn DatasetTakeRows>,
-    writer: &mut V1FileWriter<ManifestDescribing>,
-    auxiliary_writer: Option<&mut V1FileWriter<ManifestDescribing>>,
-    data: impl RecordBatchStream + Unpin + 'static,
-    column: &str,
-    ivf: &mut IvfModel,
-    quantizer: Quantizer,
-    metric_type: MetricType,
-    hnsw_params: &HnswBuildParams,
-    part_range: Range<u32>,
-    precomputed_partitions: Option<HashMap<u64, u32>>,
-    shuffle_partition_batches: usize,
-    shuffle_partition_concurrency: usize,
-    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
-) -> Result<(Vec<HnswMetadata>, IvfModel)> {
-    let schema = data.schema();
-    if schema.column_with_name(column).is_none() {
-        return Err(Error::schema(format!(
-            "column {} does not exist in data stream",
-            column
-        )));
-    }
-    if schema.column_with_name(ROW_ID).is_none() {
-        return Err(Error::schema(
-            "ROW ID is not set when building index partitions".to_string(),
-        ));
-    }
-
-    let ivf_model = lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
-        ivf.centroids.clone().unwrap(),
-        metric_type,
-        column,
-        quantizer.clone(),
-        Some(part_range),
-    )?;
-
-    let stream = shuffle_dataset(
-        data,
-        ivf_model.into(),
-        precomputed_partitions,
-        ivf.num_partitions() as u32,
-        shuffle_partition_batches,
-        shuffle_partition_concurrency,
-        precomputed_shuffle_buffers,
-    )
-    .await?;
-
-    write_hnsw_quantization_index_partitions(
-        dataset,
-        column,
-        metric_type,
-        hnsw_params,
-        writer,
-        auxiliary_writer,
-        ivf,
-        quantizer,
-        Some(stream),
-        None,
-    )
-    .await
 }

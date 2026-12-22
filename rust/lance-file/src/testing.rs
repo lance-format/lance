@@ -21,17 +21,18 @@ use crate::{versions, writer::FileWriterOptions};
 
 pub struct FsFixture {
     pub tmp_path: TempObjFile,
-    pub storage: Arc<ObjectStore>,
+    pub object_store: Arc<ObjectStore>,
     pub scheduler: Arc<ScanScheduler>,
 }
 
 impl Default for FsFixture {
     fn default() -> Self {
         let tmp_path = TempObjFile::default();
-        let storage = Arc::new(ObjectStore::local());
-        let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::default_for_testing());
+        let object_store = Arc::new(ObjectStore::local());
+        let scheduler =
+            ScanScheduler::new(object_store.clone(), SchedulerConfig::default_for_testing());
         Self {
-            storage,
+            object_store,
             tmp_path,
             scheduler,
         }
@@ -50,7 +51,7 @@ pub async fn write_lance_file(
     version: ConcreteFileVersion,
     options: FileWriterOptions,
 ) -> WrittenFile {
-    let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
+    let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
 
     let lance_schema = lance_core::datatypes::Schema::try_from(data.schema().as_ref()).unwrap();
 
@@ -78,25 +79,33 @@ pub fn test_cache() -> Arc<LanceCache> {
     Arc::new(LanceCache::with_capacity(128 * 1024 * 1024))
 }
 
-pub async fn read_lance_file(
+pub async fn open_lance_file(
     fs: &FsFixture,
     decoder_middleware: Arc<DecoderPlugins>,
-    filter: FilterExpression,
-) -> Vec<RecordBatch> {
+    options: FileReaderOptions,
+) -> FileReader {
     let file_scheduler = fs
         .scheduler
         .open_file(&fs.tmp_path, &CachedFileSize::unknown())
         .await
         .unwrap();
-    let file_reader = FileReader::try_open(
+    FileReader::try_open(
         file_scheduler,
         None,
         decoder_middleware,
         &test_cache(),
-        FileReaderOptions::default(),
+        options,
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+pub async fn read_lance_file(
+    fs: &FsFixture,
+    decoder_middleware: Arc<DecoderPlugins>,
+    filter: FilterExpression,
+) -> Vec<RecordBatch> {
+    let file_reader = open_lance_file(fs, decoder_middleware, FileReaderOptions::default()).await;
 
     let schema = file_reader.schema();
     assert_eq!(schema.metadata.get("foo").unwrap(), "bar");

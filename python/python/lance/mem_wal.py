@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -31,6 +31,7 @@ from .lance import (
     _ShardSnapshot,
     _ShardWriter,
 )
+from .query import FullTextQuery
 from .types import _coerce_reader
 
 if TYPE_CHECKING:
@@ -156,10 +157,31 @@ class ShardSnapshot:
     def __init__(self, shard_id: str) -> None:
         self._raw = _ShardSnapshot(shard_id)
 
+    @classmethod
+    def _from_raw(cls, raw: _ShardSnapshot) -> "ShardSnapshot":
+        snapshot = cls.__new__(cls)
+        snapshot._raw = raw
+        return snapshot
+
     @property
     def shard_id(self) -> str:
         """UUID string for this shard."""
         return self._raw.shard_id
+
+    @property
+    def spec_id(self) -> int:
+        """Sharding spec ID, 0 for a manually created shard."""
+        return self._raw.spec_id
+
+    @property
+    def current_generation(self) -> int:
+        """Generation the shard's next flush will write."""
+        return self._raw.current_generation
+
+    @property
+    def sstables(self) -> List[Tuple[int, str]]:
+        """The SSTables as ``(generation, path)`` pairs."""
+        return self._raw.sstables
 
     def with_spec_id(self, spec_id: int) -> "ShardSnapshot":
         """Set the sharding spec ID."""
@@ -204,8 +226,22 @@ class ShardWriter:
         """UUID string for this writer's shard."""
         return self._raw.shard_id
 
-    def put(self, data, *, schema: Optional[pa.Schema] = None) -> None:
+    def put(
+        self,
+        data,
+        *,
+        schema: Optional[pa.Schema] = None,
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
         """Write data to the MemWAL.
+
+        Input is buffered for one atomic write. Reading stops at the first batch
+        that exceeds ``max_bytes`` or the writer's ``max_memtable_rows`` or
+        ``max_memtable_batches`` limit.
+        Limit errors, reader errors, and interrupts during input buffering write
+        nothing. A WAL error or interrupt after submission may leave the write
+        applied; this method does not split input into partial writes.
+        Exceptions raised by Python readers propagate to the caller.
 
         Parameters
         ----------
@@ -215,19 +251,41 @@ class ShardWriter:
             DataFrame, etc.
         schema : pa.Schema, optional
             Schema hint, needed when *data* is a generator.
+        max_bytes : int, default 268435456 (256 MiB)
+            Positive byte budget for owned Arrow array memory and batch
+            structures. Batches whose buffers already exceed the remaining
+            budget are rejected before copying. Accepted batches are copied,
+            including nested and dictionary buffers, to release foreign owners
+            such as NumPy views. The final check counts the owned allocation.
+            Peak input memory can exceed the budget by one incoming batch and
+            its copy. The budget excludes the writer's WAL, memtables, and indices.
 
         Raises
         ------
         IOError
-            On WAL flush failure.
-        RuntimeError
-            If the writer has already been closed.
+            If an input limit is exceeded, WAL flush fails, or the writer has
+            already been closed.
+
+        Examples
+        --------
+        ::
+
+            with dataset.mem_wal_writer(shard_id) as writer:
+                writer.put(reader, max_bytes=64 * 1024 * 1024)
         """
         reader = _coerce_reader(data, schema)
-        self._raw.put(reader)
+        self._raw.put(reader, max_bytes=max_bytes)
 
-    def delete(self, keys, *, schema: Optional[pa.Schema] = None) -> None:
+    def delete(
+        self,
+        keys,
+        *,
+        schema: Optional[pa.Schema] = None,
+        max_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
         """Delete rows by primary key from the MemWAL.
+
+        Uses the same atomic input buffering and failure semantics as :meth:`put`.
 
         Parameters
         ----------
@@ -237,14 +295,17 @@ class ShardWriter:
             the Rust core delete path.
         schema : pa.Schema, optional
             Schema hint, needed when *keys* is a generator.
+        max_bytes : int, default 268435456 (256 MiB)
+            Positive input byte budget, measured as in :meth:`put`, including
+            any non-key columns supplied by the reader. Reading stops on the
+            first batch exceeding this budget, ``max_memtable_rows``, or
+            ``max_memtable_batches``. Nothing is deleted in that case.
 
         Raises
         ------
         IOError
-            If delete validation fails, WAL flush fails, or the writer has
-            already been closed. Delete validation is centralized in Rust and
-            includes checks for primary-key metadata and tombstone-compatible
-            nullable non-key columns.
+            If an input limit is exceeded, delete validation or WAL flush fails,
+            or the writer has already been closed.
 
         Examples
         --------
@@ -254,13 +315,62 @@ class ShardWriter:
                 writer.delete(pa.table({"id": [42]}))
         """
         reader = _coerce_reader(keys, schema)
-        self._raw.delete(reader)
+        self._raw.delete(reader, max_bytes=max_bytes)
+
+    def flush(self) -> None:
+        """Publish pending writes to this shard without closing the writer.
+
+        A durable :meth:`put` waits for the WAL. Call ``flush()`` when another
+        reader needs to see those writes through :meth:`LsmScanner.latest`.
+        This freezes the active MemTable and waits for it and any previously
+        frozen MemTables to be published as SSTables. Writes to the next
+        MemTable can proceed while this call waits. The wait has no timeout
+        and can continue indefinitely if SSTable writes keep retrying.
+
+        This does not merge SSTables into the base dataset. Frequent calls
+        can create many small SSTables.
+
+        Raises
+        ------
+        IOError
+            If the writer is closed, fenced by another writer, in WAL-only
+            mode, or reports a terminal flush failure.
+
+        Examples
+        --------
+        ::
+
+            with dataset.mem_wal_writer(shard_id) as writer:
+                writer.put(batch)
+                writer.flush()
+                rows = LsmScanner.latest(dataset).to_table()
+                writer.put(next_batch)
+        """
+        self._raw.flush()
 
     def close(self) -> None:
         """Flush and close the writer.
 
-        After ``close()``, calling :meth:`put` raises an error.
-        Automatically called when used as a context manager.
+        After ``close()`` returns, or raises ``IOError`` because a flush failed or
+        an earlier ``close()`` was interrupted after it began closing the writer,
+        calling :meth:`put` raises an error.
+
+        Leaving a ``with`` block closes the writer the same way. If the block is
+        exiting on an exception, an error recorded by an earlier ``close()`` is not
+        raised, and a failed flush replaces the propagating exception only if that
+        exception is an ``Exception``, ``SystemExit`` or ``GeneratorExit``, so
+        ``KeyboardInterrupt``, ``asyncio.CancelledError`` and other ``BaseException``
+        keep propagating. Call ``close()`` afterwards to see an error that was not
+        raised.
+
+        Raises
+        ------
+        IOError
+            If the flush fails, or an earlier ``close()`` failed or was interrupted
+            after it began closing the writer. A ``close()`` interrupted before that
+            leaves the writer as it was. Either way the interrupted call raises the
+            signal handler's exception, ``KeyboardInterrupt`` for Ctrl-C; call
+            ``close()`` again, which either closes the writer or raises ``IOError``.
         """
         self._raw.close()
 
@@ -314,8 +424,7 @@ class ShardWriter:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        self.close()
-        return False
+        return self._raw.__exit__(exc_type, exc_val, exc_tb)
 
 
 class LsmScanner:
@@ -325,9 +434,10 @@ class LsmScanner:
     each row across base table, SSTables, and the active MemTable.
 
     Obtain an instance from `ShardWriter.lsm_scanner` (includes
-    active MemTable) or `LsmScanner.from_snapshots` (SSTables only).
+    active MemTable), `LsmScanner.latest` (every flushed SSTable) or
+    `LsmScanner.from_snapshots` (the given SSTables).
 
-    The builder methods (`project`, `filter`, `limit`)
+    The builder methods (`project`, `filter`, `full_text_search`, `limit`)
     return ``self`` for chaining.
 
     Examples
@@ -360,6 +470,23 @@ class LsmScanner:
         raw = _LsmScanner.from_snapshots(dataset._ds, [s._raw for s in shard_snapshots])
         return LsmScanner(raw)
 
+    @staticmethod
+    def latest(dataset: "LanceDataset") -> "LsmScanner":
+        """Create a scanner over the dataset and every flushed SSTable.
+
+        The SSTables come from the latest manifest of each MemWAL shard, as
+        `LanceDataset.mem_wal_shard_snapshots` returns them, so a reader that
+        has only the dataset sees the rows every writer has flushed. Rows
+        still in a writer's MemTable are not included; use
+        `ShardWriter.lsm_scanner` for those.
+
+        Parameters
+        ----------
+        dataset : LanceDataset
+            The base dataset to scan. It must have an unenforced primary key.
+        """
+        return LsmScanner(_LsmScanner.latest(dataset._ds))
+
     def project(self, columns: List[str]) -> "LsmScanner":
         """Select specific columns to return."""
         self._raw = self._raw.project(columns)
@@ -370,6 +497,45 @@ class LsmScanner:
         self._raw = self._raw.filter(expr)
         return self
 
+    def full_text_search(self, query: FullTextQuery) -> "LsmScanner":
+        """Find rows matching a full-text query across all LSM levels.
+
+        The query names the columns to search. Each source (the base table,
+        an SSTable, or an active or frozen MemTable) computes BM25 scores
+        using its own term statistics. The scanner merges hits by descending
+        ``_score``, so their order can change after a flush or compaction.
+
+        In-memory MemTables do not support :class:`~lance.query.CombinedFieldsQuery`,
+        including when it appears inside a compound query.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            The full-text query to execute, such as
+            :class:`~lance.query.MatchQuery`.
+
+        Returns
+        -------
+        LsmScanner
+            This scanner, for chaining.
+
+        Examples
+        --------
+        ::
+
+            from lance.query import MatchQuery
+
+            table = scanner.full_text_search(
+                MatchQuery("user", "code")
+            ).to_table()
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError(
+                f"full_text_search expects a FullTextQuery, got {type(query).__name__}"
+            )
+        self._raw = self._raw.full_text_search(query.inner)
+        return self
+
     def limit(
         self, n: Optional[int] = None, offset: Optional[int] = None
     ) -> "LsmScanner":
@@ -378,12 +544,15 @@ class LsmScanner:
         return self
 
     def with_row_address(self) -> "LsmScanner":
-        """Include the ``_rowaddr`` internal column in results."""
+        """Include ``_rowaddr``, the base row address or null for a MemWAL row."""
         self._raw = self._raw.with_row_address()
         return self
 
     def with_memtable_gen(self) -> "LsmScanner":
-        """Include the ``_memtable_gen`` internal column in results."""
+        """Include the source generation (zero for the base) as ``_memtable_gen``.
+
+        If the projection includes a data field with this name, it keeps its value.
+        """
         self._raw = self._raw.with_memtable_gen()
         return self
 
@@ -556,18 +725,13 @@ class LsmVectorSearchPlanner:
         distance_type: Optional[str] = None,
         filter: Optional[str] = None,
     ) -> None:
-        kwargs = {}
-        if pk_columns is not None:
-            kwargs["pk_columns"] = pk_columns
-        if distance_type is not None:
-            kwargs["distance_type"] = distance_type
-        if filter is not None:
-            kwargs["filter"] = filter
         self._raw = _LsmVectorSearchPlanner(
             dataset._ds,
             [s._raw for s in shard_snapshots],
             vector_column,
-            **kwargs,
+            pk_columns=pk_columns,
+            distance_type=distance_type,
+            filter=filter,
         )
 
     def plan_search(

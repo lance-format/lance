@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router, ServiceExt,
     body::Bytes,
-    extract::{FromRequest, Path, Query, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, RawQuery, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{CONTENT_TYPE, RETRY_AFTER},
@@ -32,6 +32,11 @@ use lance_core::{Error, Result};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::*;
+
+/// Default [`RestAdapter::with_max_request_body_size`]: large enough for the
+/// Arrow IPC batches sent to the data-upload endpoints, while still bounding
+/// per-request memory.
+const DEFAULT_MAX_REQUEST_BODY_SIZE: usize = 512 * 1024 * 1024;
 
 /// Configuration for the REST server
 #[derive(Debug, Clone)]
@@ -55,12 +60,24 @@ impl Default for RestAdapterConfig {
 pub struct RestAdapter {
     backend: Arc<dyn LanceNamespace>,
     config: RestAdapterConfig,
+    max_request_body_size: usize,
 }
 
 impl RestAdapter {
     /// Create a new REST server with the given backend namespace
     pub fn new(backend: Arc<dyn LanceNamespace>, config: RestAdapterConfig) -> Self {
-        Self { backend, config }
+        Self {
+            backend,
+            config,
+            max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+        }
+    }
+
+    /// Set the largest request body the server accepts, in bytes (512 MiB by
+    /// default). Larger requests are rejected before the backend runs.
+    pub fn with_max_request_body_size(mut self, max_request_body_size: usize) -> Self {
+        self.max_request_body_size = max_request_body_size;
+        self
     }
 
     /// Build the Axum router with all REST API routes
@@ -169,6 +186,9 @@ impl RestAdapter {
             .route("/v1/table", get(list_all_tables))
             .layer(axum::middleware::map_response(rejection_to_error_response))
             .layer(TraceLayer::new_for_http())
+            // axum caps request bodies at 2 MiB by default, which rejects the
+            // Arrow IPC payloads of the data-upload endpoints.
+            .layer(DefaultBodyLimit::max(self.max_request_body_size))
             .with_state(self.backend.clone())
     }
 
@@ -400,6 +420,14 @@ fn error_to_response(err: Error) -> Response {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(resp)).into_response()
             }
         }
+        // An operation the backend does not implement, such as a trait
+        // default, so a client can tell it apart from a failure.
+        Error::NotSupported { source, .. } => error_to_response(
+            NamespaceError::Unsupported {
+                message: source.to_string(),
+            }
+            .into(),
+        ),
         _ => {
             let mut resp = ErrorResponse::new(18);
             resp.error = Some(err.to_string());
@@ -1737,6 +1765,30 @@ mod tests {
         );
     }
 
+    /// The status and error code a client receives for `err`.
+    async fn status_and_code(err: Error) -> (StatusCode, i64) {
+        let response = error_to_response(err);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_i64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_not_supported_is_not_an_internal_error() {
+        assert_eq!(
+            status_and_code(Error::not_supported("list_tables not implemented")).await,
+            (StatusCode::NOT_ACCEPTABLE, 0)
+        );
+        // Any other error the backend raises is still an internal one.
+        assert_eq!(
+            status_and_code(Error::io("disk failed")).await,
+            (StatusCode::INTERNAL_SERVER_ERROR, 18)
+        );
+    }
+
     // ============================================================================
     // Integration Tests
     // ============================================================================
@@ -1850,7 +1902,7 @@ mod tests {
 
         macro_rules! forward {
             ($($method:ident($request:ty $(, $data:ident)?) -> $response:ty $(= $answer:expr)?;)*) => {
-                #[async_trait::async_trait]
+                #[lance_derive::async_trait]
                 impl LanceNamespace for RecordingNamespace {
                     $(
                         async fn $method(
@@ -1972,6 +2024,45 @@ mod tests {
                 vec![
                     Arc::new(Int32Array::from(vec![1, 2, 3])),
                     Arc::new(StringArray::from(vec!["alice", "bob", "charlie"])),
+                ],
+            )
+            .unwrap();
+
+            let mut buffer = Vec::new();
+            {
+                let mut writer = StreamWriter::try_new(&mut buffer, &batch.schema()).unwrap();
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+            }
+
+            Bytes::from(buffer)
+        }
+
+        /// Rows of payload created by [`create_large_arrow_data`].
+        const LARGE_TABLE_ROWS: usize = 48;
+
+        /// Helper to create Arrow IPC data larger than axum's 2 MiB default
+        /// body limit, as real dataset uploads through the data-upload
+        /// endpoints are.
+        fn create_large_arrow_data() -> Bytes {
+            use arrow::array::{Int32Array, StringArray};
+            use arrow::datatypes::{DataType, Field, Schema};
+            use arrow::ipc::writer::StreamWriter;
+            use arrow::record_batch::RecordBatch;
+
+            let schema = Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", DataType::Utf8, false),
+            ]);
+
+            let payload = "x".repeat(64 * 1024);
+            let batch = RecordBatch::try_new(
+                Arc::new(schema),
+                vec![
+                    Arc::new(Int32Array::from_iter(0..LARGE_TABLE_ROWS as i32)),
+                    Arc::new(StringArray::from_iter(
+                        (0..LARGE_TABLE_ROWS).map(|i| Some(format!("{i:05}-{payload}"))),
+                    )),
                 ],
             )
             .unwrap();
@@ -2230,6 +2321,88 @@ mod tests {
                 Some(1),
                 "Initial table version should be 1"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_create_table_upload_exceeds_axum_default_body_limit() {
+            let fixture = RestServerFixture::new().await;
+            let table_data = create_large_arrow_data();
+            assert!(
+                table_data.len() > 2 * 1024 * 1024,
+                "fixture must exceed axum's 2 MiB default body limit, is {} bytes",
+                table_data.len()
+            );
+
+            let create_ns_req = CreateNamespaceRequest {
+                id: Some(vec!["test_namespace".to_string()]),
+                ..Default::default()
+            };
+            fixture
+                .namespace
+                .create_namespace(create_ns_req)
+                .await
+                .unwrap();
+
+            let table_id = vec!["test_namespace".to_string(), "large_table".to_string()];
+            let create_table_req = CreateTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("Create".to_string()),
+                ..Default::default()
+            };
+
+            // The router must raise axum's 2 MiB default body limit: the
+            // data-upload endpoints exist to receive Arrow IPC payloads
+            // larger than that.
+            let result = fixture
+                .namespace
+                .create_table(create_table_req, table_data)
+                .await;
+            assert!(
+                result.is_ok(),
+                "upload over 2 MiB must be accepted: {:?}",
+                result.err()
+            );
+
+            // The uploaded table must be readable back through the same stack.
+            let count = fixture
+                .namespace
+                .count_table_rows(CountTableRowsRequest {
+                    id: Some(table_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(count, LARGE_TABLE_ROWS as i64);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_body_over_configured_limit_is_rejected() {
+            // A body over the configured limit is rejected before the
+            // backend runs.
+            let recorder = Arc::new(RecordingNamespace::default());
+            let config = RestAdapterConfig {
+                port: 0,
+                ..Default::default()
+            };
+            let server = RestAdapter::new(recorder.clone(), config).with_max_request_body_size(16);
+            let server_handle = server.start().await.unwrap();
+
+            let response = reqwest::Client::new()
+                .post(format!(
+                    "http://127.0.0.1:{}/v1/table/test_namespace$test_table/create",
+                    server_handle.port()
+                ))
+                .header(CONTENT_TYPE, "application/vnd.apache.arrow.stream")
+                .body(create_test_arrow_data().to_vec())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(
+                recorder.received("create_table").is_null(),
+                "rejected upload must not reach the backend"
+            );
+            server_handle.shutdown();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2999,6 +3172,54 @@ mod tests {
                 "Error should be 'Root namespace cannot be dropped', got: {}",
                 err_msg
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_ids_with_spaces_round_trip() {
+            let fixture = RestServerFixture::new().await;
+
+            let ns_id = vec!["my ns".to_string()];
+            fixture
+                .namespace
+                .create_namespace(CreateNamespaceRequest {
+                    id: Some(ns_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let table_id = vec!["my ns".to_string(), "my table".to_string()];
+            fixture
+                .namespace
+                .create_table(
+                    CreateTableRequest {
+                        id: Some(table_id.clone()),
+                        ..Default::default()
+                    },
+                    create_test_arrow_data(),
+                )
+                .await
+                .unwrap();
+
+            let tables = fixture
+                .namespace
+                .list_tables(ListTablesRequest {
+                    id: Some(ns_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(tables.tables, vec!["my table".to_string()]);
+
+            let described = fixture
+                .namespace
+                .describe_table(DescribeTableRequest {
+                    id: Some(table_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(described.location.is_some());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4296,6 +4517,55 @@ mod tests {
             assert_eq!(scan_ids(&tag_open).await, vec![1, 2, 3]);
 
             fixture.server_handle.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_reference_pages_over_rest() -> Result<()> {
+            let fixture = RestServerFixture::new().await;
+            let ns = &fixture.namespace;
+            let id = Some(vec!["refs".to_string()]);
+            ns.create_table(
+                CreateTableRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                },
+                create_test_arrow_data(),
+            )
+            .await?;
+            for name in ["界", "é"] {
+                let mut tag = CreateTableTagRequest::new(name.into(), 1);
+                tag.id = id.clone();
+                ns.create_table_tag(tag).await?;
+                ns.create_table_branch(CreateTableBranchRequest {
+                    id: id.clone(),
+                    name: format!("feature/{name}"),
+                    ..Default::default()
+                })
+                .await?;
+            }
+            let mut tags = ListTableTagsRequest {
+                id: id.clone(),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut branches = ListTableBranchesRequest {
+                id,
+                limit: Some(1),
+                ..Default::default()
+            };
+            for name in ["é", "界"] {
+                let page = ns.list_table_tags(tags.clone()).await?;
+                assert_eq!(page.tags.len(), 1);
+                assert_eq!(page.tags[name].version, 1);
+                tags.page_token = page.page_token;
+                let page = ns.list_table_branches(branches.clone()).await?;
+                assert_eq!(page.branches.len(), 1);
+                assert_eq!(page.branches[&format!("feature/{name}")].parent_version, 1);
+                branches.page_token = page.page_token;
+            }
+            assert!(tags.page_token.is_none() && branches.page_token.is_none());
+            fixture.server_handle.shutdown();
+            Ok(())
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

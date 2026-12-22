@@ -29,6 +29,7 @@ use lance_index::scalar::{BuiltinIndexType, SargableQuery, ScalarIndexParams};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_io::utils::tracking_store::IoStats;
+use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 use lance_table::format::{DataFile, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -240,7 +241,7 @@ async fn assert_index_matches_scan_with(
 }
 
 fn io(dataset: &Dataset) -> IoStats {
-    dataset.storage.io_stats_incremental()
+    dataset.table_state.object_store.io_stats_incremental()
 }
 
 async fn open_data_file(dataset: &Dataset, file: &DataFile) -> FileReader {
@@ -249,8 +250,8 @@ async fn open_data_file(dataset: &Dataset, file: &DataFile) -> FileReader {
         .unwrap()
         .join(file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.storage.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.storage),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
     let file_scheduler = scheduler
         .open_file(&path, &CachedFileSize::unknown())
@@ -260,7 +261,10 @@ async fn open_data_file(dataset: &Dataset, file: &DataFile) -> FileReader {
         file_scheduler,
         None,
         Default::default(),
-        &dataset.metadata_cache.file_metadata_cache(&path),
+        &dataset
+            .table_state
+            .metadata_cache
+            .file_metadata_cache(&path),
         FileReaderOptions::default(),
     )
     .await
@@ -1154,25 +1158,26 @@ async fn test_two_zone_maps_on_one_column_share_the_finer_seed() {
     }
 }
 
-/// A rebuild over a subset (two segments merged) goes through the
-/// metadata-aware builder: a scanned fragment keeps its configured
-/// boundaries up to its deleted tail, a fully seed-covered deleted fragment
-/// keeps its physical zones, fragments outside the request get no zones,
-/// and the committed coverage is exactly the request.
+/// A bounded optimize over two incompatible segments falls back to one
+/// rebuild through the metadata-aware builder. A scanned fragment keeps its
+/// configured boundaries up to its deleted tail, a fully seed-covered deleted
+/// fragment keeps its physical zones, and fragments outside the request get no
+/// zones. The committed coverage is exactly the request.
 #[tokio::test]
 async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
     let dir = TempStrDir::default();
     let mut dataset = seeded_dataset(dir.as_str(), 64, 1, true).await;
     // Fragment 1 (64-row seeds, crossing a 1,000-row boundary) loses its
-    // physical tail, so the rebuild scans it whole; fragment 2 is appended
-    // under the 1,000-row index, so its seed fits and it is reused whole.
+    // physical tail, so the rebuild scans it whole. Fragment 2 is appended
+    // under the 1,000-row index, so its seed fits the rebuild even though
+    // its segment was built with 2,000-row zones.
     dataset
         .delete(&format!("id >= {} AND id < {}", 2 * N - 1000, 2 * N))
         .await
         .unwrap();
     // Three segments: fragment 0 (replace), fragment 1 (append mode), then
-    // fragment 2 appended and indexed in append mode; merging the trailing
-    // two is a rebuild over {1, 2} with fragment 0 outside the request.
+    // fragment 2 indexed with a different zone size. The incompatible trailing
+    // two require a rebuild over {1, 2}, with fragment 0 outside the request.
     create_index(
         &mut dataset,
         "val",
@@ -1185,16 +1190,28 @@ async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
         .await
         .unwrap();
     append(&mut dataset, 2 * N..3 * N).await;
+    let params = zone_map_params(2000, true, true);
+    let segment = CreateIndexBuilder::new(&mut dataset, &["val"], IndexType::ZoneMap, &params)
+        .name(index_name("val"))
+        .replace(true)
+        .fragments(vec![2])
+        .execute_uncommitted()
+        .await
+        .unwrap();
     dataset
-        .optimize_indices(&OptimizeOptions::new().num_indices_to_merge(Some(0)))
+        .commit_existing_index_segments(&index_name("val"), "val", vec![segment])
         .await
         .unwrap();
     assert_eq!(index_metadata(&dataset, "val").await.len(), 3);
+    let options = OptimizeOptions::merge(2).max_rows_per_segment(Some(ROWS_PER_FILE as u64));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].old_segments.len(), 3);
+    assert!(plan.tasks[0].fragments.is_empty());
     let (_, reports) = with_reports(async {
-        dataset
-            .optimize_indices(&OptimizeOptions::new().num_indices_to_merge(Some(2)))
-            .await
-            .unwrap();
+        dataset.optimize_indices(&options).await.unwrap();
     })
     .await;
     let report = reports.last().unwrap();
@@ -1244,11 +1261,23 @@ async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
 async fn test_float_nan_queries_match_scan_after_seed_reuse() {
     let dir = TempStrDir::default();
     let mut dataset = write(dir.as_str(), 0..N).await;
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_VERSION_KEY, "1")])
+        .await
+        .unwrap();
     create_index(&mut dataset, "x", &zone_map_params(8, true, true), None).await;
     append(&mut dataset, N..2 * N).await;
     append(&mut dataset, 2 * N..3 * N).await;
     dataset.drop_index(&index_name("x")).await.unwrap();
-    create_index(&mut dataset, "x", &zone_map_params(20000, true, true), None).await;
+    let (_, reports) = with_reports(create_index(
+        &mut dataset,
+        "x",
+        &zone_map_params(20000, true, true),
+        None,
+    ))
+    .await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].reused_fragments, vec![1, 2]);
     assert_index_matches_scan(
         &dataset,
         &[
@@ -1433,6 +1462,8 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions() {
         files: Some(index_files_to_table(vec![index_file])),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     dataset
         .commit_existing_index_segments(&index_name("val"), "val", vec![segment])
@@ -1481,7 +1512,7 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions() {
 async fn test_seed_collector_policy_lookup_cost() {
     use lance_file::version::ConcreteFileVersion;
 
-    use crate::dataset::write::seeds::SeedCollector;
+    use crate::dataset::write::seeds::collect_write_seeds;
 
     async fn index_requests(dataset: &Dataset) -> usize {
         io(dataset)
@@ -1492,14 +1523,9 @@ async fn test_seed_collector_policy_lookup_cost() {
     }
     async fn writers_and_requests(dataset: &Dataset) -> (usize, usize) {
         io(dataset);
-        let collector = SeedCollector::for_write(
-            ConcreteFileVersion::V2_0,
-            Some(dataset),
-            dataset.schema(),
-            true,
-        )
-        .await
-        .unwrap();
+        let collector = collect_write_seeds(ConcreteFileVersion::V2_0, dataset, dataset.schema())
+            .await
+            .unwrap();
         (collector.len(), index_requests(dataset).await)
     }
 
@@ -1638,7 +1664,7 @@ impl Drop for ReadGuard<'_> {
 
 #[derive(Debug)]
 struct SlowReads {
-    target: Arc<dyn lance_io::object_store::StorageBackend>,
+    target: Arc<dyn lance_io::storage::StorageBackend>,
     watch: Arc<ReadWatch>,
 }
 
@@ -1648,51 +1674,39 @@ impl std::fmt::Display for SlowReads {
     }
 }
 
-#[async_trait::async_trait]
-impl lance_io::object_store::StorageBackend for SlowReads {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: lance_io::object_store::PaginatedListOptions,
-    ) -> lance_io::object_store::Result<lance_io::object_store::PaginatedListResult> {
-        let _ = (prefix, options);
-        Err(lance_io::object_store::Error::NotSupported {
-            source: "native pagination is unavailable".into(),
-        })
-    }
-
+#[lance_derive::async_trait]
+impl lance_io::storage::StorageBackend for SlowReads {
     async fn put_opts(
         &self,
-        location: &lance_core::storage::path::Path,
-        bytes: lance_io::object_store::PutPayload,
-        opts: lance_io::object_store::PutOptions,
-    ) -> lance_io::object_store::Result<lance_io::object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        bytes: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.target.put_opts(location, bytes, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &lance_core::storage::path::Path,
-        opts: lance_io::object_store::PutMultipartOptions,
-    ) -> lance_io::object_store::Result<Box<dyn lance_io::object_store::backend::MultipartUpload>>
-    {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.target.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &lance_core::storage::path::Path,
-        options: lance_io::object_store::GetOptions,
-    ) -> lance_io::object_store::Result<lance_io::object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         let _read = self.watch.enter().await;
         self.target.get_opts(location, options).await
     }
 
     async fn get_ranges(
         &self,
-        location: &lance_core::storage::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> lance_io::object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         let _read = self.watch.enter().await;
         self.target.get_ranges(location, ranges).await
     }
@@ -1701,75 +1715,73 @@ impl lance_io::object_store::StorageBackend for SlowReads {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            lance_io::object_store::Result<lance_core::storage::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<
-        'static,
-        lance_io::object_store::Result<lance_core::storage::path::Path>,
-    > {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.target.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&lance_core::storage::path::Path>,
-    ) -> futures::stream::BoxStream<
-        'static,
-        lance_io::object_store::Result<lance_io::object_store::ObjectMeta>,
-    > {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&lance_core::storage::path::Path>,
-    ) -> lance_io::object_store::Result<lance_io::object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &lance_core::storage::path::Path,
-        to: &lance_core::storage::path::Path,
-        opts: lance_io::object_store::CopyOptions,
-    ) -> lance_io::object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &lance_core::storage::path::Path,
-        to: &lance_core::storage::path::Path,
-        opts: lance_io::object_store::RenameOptions,
-    ) -> lance_io::object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.rename_opts(from, to, opts).await
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&lance_core::storage::path::Path>,
-        offset: &lance_core::storage::path::Path,
-    ) -> futures::stream::BoxStream<
-        'static,
-        lance_io::object_store::Result<lance_io::object_store::ObjectMeta>,
-    > {
-        let offset = offset.clone();
-        futures::StreamExt::boxed(futures::TryStreamExt::try_filter(
-            self.list(prefix),
-            move |meta| std::future::ready(meta.location > offset),
-        ))
     }
 }
 
 #[derive(Debug)]
 struct SlowReadsWrapper(Arc<ReadWatch>);
 
-impl lance_io::object_store::WrappingObjectStore for SlowReadsWrapper {
+impl lance_io::storage::BackendWrapper for SlowReadsWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        target: Arc<dyn lance_io::object_store::StorageBackend>,
-    ) -> Arc<dyn lance_io::object_store::StorageBackend> {
+        target: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(SlowReads {
             target,
             watch: self.0.clone(),
@@ -1789,8 +1801,9 @@ async fn test_harvest_reads_are_bounded_and_concurrent() {
         backend_wrappers: vec![Arc::new(SlowReadsWrapper(watch.clone()))],
         ..Default::default()
     };
-    // Use an in-memory backend and disable metadata caching so every harvest
-    // reads its footer through the observation wrapper.
+    // An in-memory store, so data-file reads go through the `object_store`
+    // layer the wrapper counts (local files are read directly), and a
+    // session without a metadata cache, so every harvest reads its footer.
     let session = Arc::new(crate::session::Session::new(
         0,
         0,
@@ -1841,7 +1854,7 @@ async fn test_harvest_reads_are_bounded_and_concurrent() {
         "{} concurrent harvests for a concurrency of {concurrency}",
         report.max_concurrent_harvests
     );
-    // ObjectStore-level concurrency is reported separately: one harvest can
+    // Storage-level concurrency is reported separately: one harvest can
     // issue several reads, so only the overlap itself is asserted.
     let max_reads_in_flight = watch.max_in_flight.load(Ordering::SeqCst);
     assert!(
@@ -1890,6 +1903,10 @@ async fn test_binary_copy_bitmap_provenance(
 ) {
     let dir = TempStrDir::default();
     let mut dataset = write(dir.as_str(), 0..N).await;
+    dataset
+        .update_config([(ZONE_WRITE_SEEDS_VERSION_KEY, "1")])
+        .await
+        .unwrap();
     create_index(
         &mut dataset,
         "val",

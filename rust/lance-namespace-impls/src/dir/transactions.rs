@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance_core::Result;
-use lance_core::storage::path::Path;
-use lance_io::object_store::Error as StorageError;
+use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Path;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTransactionResponse;
 
@@ -141,9 +142,11 @@ impl DirectoryNamespace {
     }
 
     /// When transaction_id is not parseable as a version number (i.e. it's a UUID),
-    /// find_transaction iterates through every version in reverse, reading each
-    /// transaction file from storage. For tables with many versions this will
-    /// be extremely slow — each iteration is a separate I/O call.
+    /// find_transaction searches every version from newest to oldest, reading each
+    /// transaction from storage. Callers often look up a recent transaction, so
+    /// the search reads one version, then as many more as it has already read,
+    /// doubling up to the store's I/O parallelism. A match therefore reads fewer
+    /// than twice the versions a serial search would.
     pub(super) async fn find_transaction(
         &self,
         dataset: &Dataset,
@@ -178,21 +181,37 @@ impl DirectoryNamespace {
             })
         })?;
 
-        for version in versions.into_iter().rev() {
-            if let Some(transaction) = dataset
-                .read_transaction_by_version(version.version)
+        let read = |version: u64| async move {
+            let transaction = dataset
+                .read_transaction_by_version(version)
                 .await
                 .map_err(|e| {
                     lance_core::Error::from(NamespaceError::Internal {
                         message: format!(
                             "Failed to read transaction for version {} while resolving '{}': {}",
-                            version.version, id, e
+                            version, id, e
                         ),
                     })
-                })?
-                && transaction.uuid == id
-            {
-                return Ok((version.version, transaction));
+                })?;
+            Ok::<_, lance_core::Error>((version, transaction))
+        };
+        let max_window = dataset.object_store(None).await?.io_parallelism();
+        let mut versions = versions.into_iter().rev().map(|version| version.version);
+        let mut num_searched = 0;
+        loop {
+            let window = num_searched.clamp(1, max_window);
+            let round: Vec<u64> = versions.by_ref().take(window).collect();
+            if round.is_empty() {
+                break;
+            }
+            num_searched += round.len();
+            let mut transactions = stream::iter(round).map(read).buffered(window);
+            while let Some((version, transaction)) = transactions.try_next().await? {
+                if let Some(transaction) = transaction
+                    && transaction.uuid == id
+                {
+                    return Ok((version, transaction));
+                }
             }
         }
 
@@ -208,7 +227,7 @@ impl DirectoryNamespace {
     const TRANSACTION_ALTERATIONS_DIR: &'static str = "_alter_transactions";
 
     fn transaction_alteration_path(&self, table_uri: &str, txn_uuid: &str) -> Result<Path> {
-        let table_path = self.storage_path_from_uri(table_uri)?;
+        let table_path = self.object_store_path_from_uri(table_uri)?;
         Ok(table_path
             .join(Self::TRANSACTION_ALTERATIONS_DIR)
             .join(format!("{}.json", txn_uuid).as_str()))
@@ -220,7 +239,7 @@ impl DirectoryNamespace {
         txn_uuid: &str,
     ) -> Result<Option<TransactionAlteration>> {
         let path = self.transaction_alteration_path(table_uri, txn_uuid)?;
-        match self.storage.read_object(&path).await {
+        match self.object_store.read_object(&path).await {
             Ok(get_result) => {
                 let bytes = get_result.bytes().await.map_err(|e| {
                     lance_core::Error::from(NamespaceError::Internal {
@@ -240,7 +259,7 @@ impl DirectoryNamespace {
                 })?;
                 Ok(Some(alteration))
             }
-            Err(StorageError::NotFound { .. }) => Ok(None),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
             Err(e) => Err(lance_core::Error::from(NamespaceError::Internal {
                 message: format!(
                     "Failed to load alter_transaction sidecar for '{}': {}",
@@ -265,7 +284,7 @@ impl DirectoryNamespace {
                 ),
             })
         })?;
-        self.storage
+        self.object_store
             .put_payload(&path, bytes.into())
             .await
             .map_err(|e| {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::arrow_compat::{reject_java_narrow_decimals, widen_stream_for_java};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::FromJString;
@@ -71,8 +72,10 @@ fn inner_into_batch_records(
         query.into_stream().await
     })?;
 
-    let ffi_stream =
-        to_ffi_arrow_array_stream(DatasetRecordBatchStream::new(stream), RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(
+        widen_stream_for_java(DatasetRecordBatchStream::new(stream)),
+        RT.handle().clone(),
+    )?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
@@ -114,6 +117,7 @@ fn sql_builder(
     for (name, addr) in names.into_iter().zip(addrs) {
         let stream_ptr = addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr)? };
+        reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         let mut batches = Vec::new();
         for batch in reader {
             batches.push(batch.map_err(|e| Error::input_error(e.to_string()))?);

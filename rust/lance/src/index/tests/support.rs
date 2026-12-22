@@ -21,7 +21,8 @@ pub async fn write_vector_segment_metadata(
         .join(uuid.to_string())
         .join(INDEX_FILE_NAME);
     dataset
-        .storage
+        .table_state
+        .object_store
         .as_ref()
         .put(&index_path, payload)
         .await
@@ -44,6 +45,8 @@ pub async fn write_vector_segment_metadata(
         }]),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -312,6 +315,11 @@ pub async fn assert_merge_preserves_covering(
         vec![carried_field_id],
         "merge_segments must neither drop the covering declaration nor \
          produce an uncommittable one"
+    );
+    assert!(
+        !merged.requires_independent_contract(),
+        "merge_segments must keep the suffix layout; a truncated `fields` \
+         would commit as keys-only and fence older readers out of the table"
     );
 }
 
@@ -729,7 +737,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.fragment_bitmap.as_ref().clone());
+    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
@@ -812,8 +820,8 @@ pub async fn dataset_with_an_index_from_a_newer_build(uri: &str, index_name: &st
 /// Indices the manifest itself carries, bypassing the usable-index filter.
 pub async fn raw_manifest_indices(dataset: &Dataset) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.storage,
-        &dataset.manifest_location,
+        &dataset.table_state.object_store,
+        &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
     .await
@@ -865,7 +873,7 @@ impl RequestIndexStoreWrapper {
                 if path.as_ref().contains(&index_path) {
                     policy_requests.lock().unwrap().push(method.to_owned());
                     if policy_revoked.load(Ordering::Relaxed) {
-                        return Err(lance_io::object_store::Error::Generic {
+                        return Err(lance_io::storage::Error::Generic {
                             store: "RequestIndexStoreWrapper",
                             source: "request credentials have been revoked".into(),
                         }
@@ -883,12 +891,66 @@ impl RequestIndexStoreWrapper {
     }
 }
 
-impl WrappingObjectStore for RequestIndexStoreWrapper {
+impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn lance_io::object_store::StorageBackend>,
-    ) -> Arc<dyn lance_io::object_store::StorageBackend> {
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+}
+
+pub async fn write_btree_table(
+    uri: &str,
+    indexed: &[&str],
+    params: Option<WriteParams>,
+) -> Dataset {
+    let data = gen_batch()
+        .col("a", array::step::<Int32Type>())
+        .col("b", array::step::<Int32Type>())
+        .col("c", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(20), BatchCount::from(1));
+    let mut dataset = Dataset::write(data, uri, params).await.unwrap();
+    for column in indexed {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+}
+
+pub fn redeclare_covering(
+    dataset: &Dataset,
+    plain: &IndexMetadata,
+    fields: Vec<i32>,
+    covering_fields: Vec<i32>,
+) -> Transaction {
+    Transaction::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![IndexMetadata {
+                fields,
+                covering_fields,
+                ..plain.clone()
+            }],
+            removed_indices: vec![plain.clone()],
+        },
+        None,
+    )
+}
+
+pub fn covering_bits(dataset: &Dataset) -> (u64, u64) {
+    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    (
+        dataset.manifest.reader_feature_flags & covering,
+        dataset.manifest.writer_feature_flags & covering,
+    )
 }

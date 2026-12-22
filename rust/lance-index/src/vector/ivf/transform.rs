@@ -16,8 +16,9 @@ use tracing::instrument;
 use lance_arrow::RecordBatchExt;
 use lance_core::Result;
 use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::l2::F32L2Kernel;
 
-use crate::vector::kmeans::compute_partitions_arrow_array;
+use crate::vector::kmeans::compute_partitions_arrow_array_with_l2;
 use crate::vector::transform::Transformer;
 use crate::vector::utils::SimpleIndex;
 use crate::vector::{CENTROID_DIST_COLUMN, CENTROID_DIST_FIELD, LOSS_METADATA_KEY, PART_ID_FIELD};
@@ -41,6 +42,7 @@ pub struct PartitionTransformer {
     output_column: String,
     with_distance: bool,
     index: Option<SimpleIndex>,
+    f32_l2: F32L2Kernel,
 }
 
 impl PartitionTransformer {
@@ -49,10 +51,25 @@ impl PartitionTransformer {
         distance_type: DistanceType,
         input_column: impl AsRef<str>,
     ) -> Self {
-        let index = SimpleIndex::may_train_index(
+        Self::new_with_l2(
+            centroids,
+            distance_type,
+            input_column,
+            F32L2Kernel::Standard,
+        )
+    }
+
+    pub(super) fn new_with_l2(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        input_column: impl AsRef<str>,
+        f32_l2: F32L2Kernel,
+    ) -> Self {
+        let index = SimpleIndex::may_train_index_with_l2(
             centroids.values().clone(),
             centroids.value_length() as usize,
             distance_type,
+            f32_l2,
         )
         .unwrap();
 
@@ -63,6 +80,7 @@ impl PartitionTransformer {
             output_column: PART_ID_COLUMN.to_owned(),
             with_distance: false,
             index,
+            f32_l2,
         }
     }
 
@@ -146,17 +164,29 @@ impl Transformer for PartitionTransformer {
         let fsl = self.input_vectors(&batch)?;
 
         let (part_ids, dists) = match &self.index {
-            Some(index) => fsl
-                .iter()
-                .map(|vec| match vec {
-                    Some(v) => {
-                        let (id, dist) = index.search(v).unwrap();
-                        (Some(id), Some(dist))
-                    }
-                    None => (None, None),
-                })
-                .unzip(),
-            None => compute_partitions_arrow_array(&self.centroids, fsl, self.distance_type)?,
+            Some(index) => {
+                // One visited set for the batch: the HNSW's shared pool, taken
+                // from and returned to on every search, is contended by every
+                // thread transforming a batch.
+                let mut visited = index.visited_generator();
+                fsl.iter()
+                    .map(|vec| match vec {
+                        Some(v) => {
+                            let (id, dist) = index.search(v, &mut visited)?;
+                            Ok((Some(id), Some(dist)))
+                        }
+                        None => Ok((None, None)),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .unzip()
+            }
+            None => compute_partitions_arrow_array_with_l2(
+                &self.centroids,
+                fsl,
+                self.distance_type,
+                self.f32_l2,
+            )?,
         };
         let loss = dists
             .iter()
@@ -225,11 +255,44 @@ impl Transformer for PartitionFilter {
 mod tests {
     use super::*;
 
-    use arrow_array::{Int32Array, cast::AsArray};
+    use arrow_array::{ArrayRef, Int32Array, cast::AsArray, types::Float32Type};
     use arrow_schema::{DataType, Field, Schema};
     use lance_arrow::FixedSizeListArrayExt;
 
     const VECTOR_COLUMN: &str = "v";
+
+    #[test]
+    fn hnsw_build_assignment_uses_its_pair_reduction() {
+        let mut centroid = [1.0; 128];
+        centroid[0] = 4096.0;
+        let query = [0.0; 128];
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(centroid.to_vec()), 128)
+                .unwrap();
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(query.to_vec()), 128)
+                .unwrap();
+        let batch =
+            RecordBatch::try_from_iter([(VECTOR_COLUMN, Arc::new(vectors) as ArrayRef)]).unwrap();
+        for kernel in [F32L2Kernel::FourAccumulators, F32L2Kernel::Standard] {
+            let transform = PartitionTransformer::new_with_l2(
+                centroids.clone(),
+                DistanceType::L2,
+                VECTOR_COLUMN,
+                kernel,
+            )
+            .with_distance(true);
+            let result = transform.transform(&batch).unwrap();
+            let distances = result
+                .column_by_name(CENTROID_DIST_COLUMN)
+                .unwrap()
+                .as_primitive::<Float32Type>();
+            assert_eq!(
+                distances.value(0).to_bits(),
+                kernel.pair()(&centroid, &query).to_bits()
+            );
+        }
+    }
 
     /// Two centroids far enough apart that assignment is unambiguous regardless
     /// of accumulation precision.

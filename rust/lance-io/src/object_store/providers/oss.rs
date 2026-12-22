@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::object_store::BackendConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::object_store::StorageBackend;
+use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Oss};
 use url::Url;
 
@@ -17,7 +16,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct OssStoreProvider;
@@ -101,19 +100,22 @@ impl OssStoreProvider {
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Oss>(storage_options.0)
             .map_err(|e| Error::invalid_input(format!("Failed to create OSS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, max_retries);
-
-        Ok(OpendalStore::new(operator))
+        Ok(finish_opendal_store(operator, max_retries))
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Oss,
+        ))
+    }
     async fn new_backend(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+    ) -> Result<super::BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
@@ -121,41 +123,47 @@ impl ObjectStoreProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn StorageBackend> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("oss:{}", base_path),
-                        base_options,
-                        accessor,
-                        Self::normalize_oss_config,
-                        Self::build_oss_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("oss:{}", base_path),
+                    base_options,
+                    accessor,
+                    Self::normalize_oss_config,
+                    Self::build_oss_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_oss_store(Self::normalize_oss_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
-        Ok(BackendConfig {
-            store_prefix: None,
-            scheme: "oss".to_string(),
-            backend: inner,
-            local_dir_operations: None,
-            local_fsync: false,
-            direct_local_io: false,
-            local_io: crate::object_store::LocalIo::Backend,
-            is_local: false,
-            is_remote: true,
-            max_single_copy_size: None,
-            block_size,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-        })
+        let mut url = base_path;
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(inner),
+            "oss",
+        );
+        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
+            directory_store,
+        ));
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&url, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        config.opendal_path_encoding = true;
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Oss);
+        Ok(config)
     }
 }
 

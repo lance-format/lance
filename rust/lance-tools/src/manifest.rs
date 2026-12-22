@@ -4,17 +4,19 @@
 use crate::cli::LanceTableManifestArgs;
 use chrono::{DateTime, Utc};
 use lance_core::Result;
-use lance_core::storage::path::Path;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::{
-    FLAG_BASE_PATHS, FLAG_COVERED_INDEX_METADATA, FLAG_DELETION_FILES,
+    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
+    FLAG_DECIMAL32_AND_DECIMAL64, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES,
     FLAG_DISABLE_TRANSACTION_FILE, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INLINE_DELETIONS,
-    FLAG_MANAGED_BLOBS, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_OBJECT_METADATA, FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS,
-    FLAG_TABLE_CONFIG, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-    FLAG_USE_V2_FORMAT_DEPRECATED, FLAG_ZONE_WRITE_SEEDS,
+    FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
+    FLAG_INLINE_DELETIONS, FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS,
+    FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
+    FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG,
+    FLAG_TABLE_UUID, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
+    FLAG_ZONE_WRITE_SEEDS,
 };
 use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::{
@@ -67,7 +69,7 @@ enum TransactionSource {
 }
 
 struct ManifestSource {
-    storage: Arc<ObjectStore>,
+    object_store: Arc<ObjectStore>,
     manifest_path: Path,
     dataset_base: Option<Path>,
 }
@@ -76,18 +78,18 @@ impl LanceToolManifest {
     async fn open(args: &LanceTableManifestArgs) -> Result<Self> {
         let source = resolve_manifest_source(&args.source).await?;
         let raw_manifest =
-            read_manifest_proto(&source.storage, &source.manifest_path, None).await?;
+            read_manifest_proto(&source.object_store, &source.manifest_path, None).await?;
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
         let manifest = Manifest::try_from(raw_manifest)?;
         let indices = load_indices(
-            &source.storage,
+            &source.object_store,
             &source.manifest_path,
             manifest.index_section,
         )
         .await;
         let transaction = load_transaction(
-            &source.storage,
+            &source.object_store,
             &source.manifest_path,
             source.dataset_base.as_ref(),
             &manifest,
@@ -107,10 +109,10 @@ impl LanceToolManifest {
 }
 
 async fn resolve_manifest_source(source: &str) -> Result<ManifestSource> {
-    let (storage, path) = crate::util::get_storage_and_path(&source.to_string()).await?;
+    let (object_store, path) = crate::util::get_object_store_and_path(&source.to_string()).await?;
     let dataset_base = infer_dataset_base_from_manifest_path(&path);
     Ok(ManifestSource {
-        storage,
+        object_store,
         manifest_path: path,
         dataset_base,
     })
@@ -145,14 +147,14 @@ fn path_from_parts(parts: &[String]) -> Path {
 }
 
 async fn load_indices(
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     manifest_path: &Path,
     index_section: Option<usize>,
 ) -> OptionalSection<Vec<IndexView>> {
     let Some(index_section) = index_section else {
         return OptionalSection::NotPresent;
     };
-    match read_section::<pb::IndexSection>(storage, manifest_path, index_section).await {
+    match read_section::<pb::IndexSection>(object_store, manifest_path, index_section).await {
         Ok(section) => OptionalSection::Loaded(
             section
                 .indices
@@ -168,13 +170,13 @@ async fn load_indices(
 }
 
 async fn load_transaction(
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     manifest_path: &Path,
     dataset_base: Option<&Path>,
     manifest: &Manifest,
 ) -> OptionalSection<TransactionView> {
     if let Some(position) = manifest.transaction_section {
-        match read_section::<pb::Transaction>(storage, manifest_path, position).await {
+        match read_section::<pb::Transaction>(object_store, manifest_path, position).await {
             Ok(transaction) => OptionalSection::Loaded(TransactionView {
                 source: TransactionSource::Inline { position },
                 transaction,
@@ -192,7 +194,7 @@ async fn load_transaction(
             .clone()
             .join(TRANSACTIONS_DIR)
             .join(transaction_file.as_str());
-        match read_external_transaction(storage, &path).await {
+        match read_external_transaction(object_store, &path).await {
             Ok(transaction) => OptionalSection::Loaded(TransactionView {
                 source: TransactionSource::External { path },
                 transaction,
@@ -205,26 +207,23 @@ async fn load_transaction(
 }
 
 async fn read_external_transaction(
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     path: &Path,
 ) -> std::result::Result<pb::Transaction, String> {
-    let result = storage
-        .read_object(path)
+    let data = object_store
+        .read_one_all(path)
         .await
         .map_err(|error| format!("failed to read external transaction {path}: {error}"))?;
-    let data = result.bytes().await.map_err(|error| {
-        format!("failed to read bytes for external transaction {path}: {error}")
-    })?;
     pb::Transaction::decode(data)
         .map_err(|error| format!("failed to decode external transaction {path}: {error}"))
 }
 
 async fn read_section<M: Message + Default>(
-    storage: &ObjectStore,
+    object_store: &ObjectStore,
     manifest_path: &Path,
     position: usize,
 ) -> Result<M> {
-    let reader = storage.open(manifest_path).await?;
+    let reader = object_store.open(manifest_path).await?;
     read_message(reader.as_ref(), position).await
 }
 
@@ -1345,6 +1344,12 @@ fn format_feature_flags(flags: u64) -> String {
         (FLAG_OBJECT_METADATA, "object_metadata"),
         (FLAG_ROW_ADDR_INDICES, "row_addr_indices"),
         (FLAG_INLINE_DELETIONS, "inline_deletions"),
+        (FLAG_LOCAL_FRAGMENT_ALIASES, "local_fragment_aliases"),
+        (FLAG_DELETION_FILE_PATHS, "deletion_file_paths"),
+        (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
+        (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
+        (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
+        (FLAG_TABLE_UUID, "table_uuid"),
     ];
     let mut names = known_flags
         .iter()
@@ -1561,13 +1566,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_external_transaction_error_includes_path() {
-        let storage = ObjectStore::memory();
+        let object_store = ObjectStore::memory();
         let mut manifest = empty_manifest();
         manifest.transaction_file = Some("1.txn".to_string());
         let manifest_path = Path::from("dataset/_versions/1.manifest");
 
         let transaction = load_transaction(
-            &storage,
+            &object_store,
             &manifest_path,
             Some(&Path::from("dataset")),
             &manifest,
@@ -1621,6 +1626,12 @@ mod tests {
             (FLAG_OBJECT_METADATA, "object_metadata"),
             (FLAG_ROW_ADDR_INDICES, "row_addr_indices"),
             (FLAG_INLINE_DELETIONS, "inline_deletions"),
+            (FLAG_LOCAL_FRAGMENT_ALIASES, "local_fragment_aliases"),
+            (FLAG_DELETION_FILE_PATHS, "deletion_file_paths"),
+            (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
+            (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
+            (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
+            (FLAG_TABLE_UUID, "table_uuid"),
         ];
         let rendered = format_feature_flags(FLAG_UNKNOWN - 1);
         for (_, name) in known_flags {

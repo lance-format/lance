@@ -43,7 +43,9 @@ use tokio_stream::wrappers::IntervalStream;
 
 use super::Dataset;
 use super::cleanup::calculate_duration;
-use super::version_retention::{ProtectedVersions, thin_to_one_per};
+use super::version_retention::{
+    ProtectedVersions, RetentionTags, ensure_storage_cleanup_supported, thin_to_one_per,
+};
 use crate::{Error, Result};
 
 /// Smallest bucket width [`ExpireVersionsPolicy::keep_one_per`] accepts.
@@ -223,11 +225,17 @@ pub async fn plan_expire_versions(
         )));
     }
 
-    let protected = ProtectedVersions::resolve(dataset).await?;
+    let tags = RetentionTags::resolve(dataset).await?;
+    let protected = ProtectedVersions::from_tags(dataset, &tags).await?;
 
-    let locations: Vec<ManifestLocation> = dataset
-        .commit_handler
-        .list_manifest_locations(&dataset.base, &dataset.storage, false)
+    let listed = dataset.table_state.commit_handler.list_manifest_locations(
+        &dataset.table_state.base,
+        &dataset.table_state.object_store,
+        false,
+    );
+    let locations: Vec<ManifestLocation> = tags
+        .include_manifests(dataset.manifest.branch.as_deref(), listed)
+        .try_filter(|location| std::future::ready(!is_detached_version(location.version)))
         .try_collect()
         .await?;
 
@@ -258,9 +266,24 @@ pub async fn plan_expire_versions(
         ..protected
     };
 
-    let (expirable, retained): (Vec<_>, Vec<_>) = locations
-        .into_iter()
-        .partition(|l| !protected.contains(l.version) && policy.is_expirable(l));
+    let mut expirable = Vec::new();
+    let mut retained = Vec::new();
+    for location in locations {
+        if policy.is_expirable(&location)
+            && !protected.contains(location.version)
+            && !tags
+                .protects_file(
+                    &dataset.table_state.object_store,
+                    &location.path,
+                    location.size,
+                )
+                .await?
+        {
+            expirable.push(location);
+        } else {
+            retained.push(location);
+        }
+    }
 
     let tagged_but_kept: Vec<u64> = {
         let mut v: Vec<u64> = protected
@@ -310,9 +333,16 @@ pub async fn plan_expire_versions(
     let mut versions: Vec<u64> = to_delete.iter().map(|l| l.version).collect();
     versions.sort_unstable();
 
+    let mut counted_pins = HashSet::new();
+    let retained_count = retained
+        .iter()
+        .filter(|location| {
+            !protected.tagged.contains(&location.version) || counted_pins.insert(location.version)
+        })
+        .count();
     let stats = ExpireVersionsStats {
         versions_removed: to_delete.len() as u64,
-        versions_retained: (retained.len() + thinned_back.len()) as u64,
+        versions_retained: (retained_count + thinned_back.len()) as u64,
         bytes_removed: to_delete.iter().filter_map(|l| l.size).sum(),
         failed_deletes: 0,
     };
@@ -345,6 +375,9 @@ pub async fn explain_expire_versions(
 ///
 /// Never removes the newest version, a tagged version on the current branch, or a version
 /// a branch is rooted at.
+///
+/// If the namespace cannot guarantee that deleting a manifest retires the
+/// version, nonempty plans return `NotSupported`. See [`explain_expire_versions`].
 pub async fn expire_versions(
     dataset: &Dataset,
     policy: ExpireVersionsPolicy,
@@ -353,6 +386,7 @@ pub async fn expire_versions(
     if to_delete.is_empty() {
         return Ok(plan.stats);
     }
+    ensure_storage_cleanup_supported(dataset)?;
 
     let identities: HashMap<u64, String> = to_delete
         .iter()
@@ -380,7 +414,7 @@ pub async fn expire_versions(
         source.boxed()
     };
 
-    let store = &dataset.storage;
+    let store = &dataset.table_state.object_store;
     paced
         .map(|location| async move {
             let location = location?;
@@ -393,7 +427,7 @@ pub async fn expire_versions(
             };
             Ok::<_, Error>((location, outcome))
         })
-        .buffer_unordered(dataset.storage.io_parallelism())
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_for_each(|(location, outcome)| {
             let mut stats = stats.lock().unwrap();
             match outcome {
@@ -434,8 +468,9 @@ pub async fn expire_versions(
             continue;
         }
         dataset
+            .table_state
             .commit_handler
-            .forget_version(&dataset.base, *version, identity)
+            .forget_version(&dataset.table_state.base, *version, identity)
             .await?;
     }
 
@@ -444,16 +479,16 @@ pub async fn expire_versions(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use all_asserts::assert_gt;
     use arrow_array::{RecordBatch, RecordBatchIterator, UInt32Array};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
     use super::*;
     use crate::dataset::{CommitBuilder, DeleteBuilder, WriteParams};
-    use crate::utils::test::FailingProxyStore;
 
     /// A dataset at version `versions`, each version an overwrite.
     async fn dataset_with_versions(uri: &str, versions: u32) -> Dataset {
@@ -489,8 +524,13 @@ mod tests {
 
     async fn version_count(dataset: &Dataset) -> usize {
         dataset
+            .table_state
             .commit_handler
-            .list_manifest_locations(&dataset.base, &dataset.storage, false)
+            .list_manifest_locations(
+                &dataset.table_state.base,
+                &dataset.table_state.object_store,
+                false,
+            )
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -544,11 +584,29 @@ mod tests {
         let uri = TempStrDir::default();
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let before = version_count(&dataset).await;
-        lance_table::io::commit::write_version_hint(&dataset.storage, &dataset.base, 3).await;
+        lance_table::io::commit::write_version_hint(
+            &dataset.table_state.object_store,
+            &dataset.table_state.base,
+            3,
+        )
+        .await;
 
-        let wrapper = FailingProxyStore::new();
-        wrapper.fail_when("get_opts", "latest_version_hint.json", "hint unavailable");
-        Arc::make_mut(&mut dataset.storage).apply_wrapper(&wrapper);
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
+        policy.lock().unwrap().set_before_policy(
+            "fail_hint_read",
+            Arc::new(|method, path| {
+                if method == "get_opts" && path.filename() == Some("latest_version_hint.json") {
+                    Err(Error::internal("hint unavailable".to_string()))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let error = expire_versions(
             &dataset,
@@ -636,8 +694,13 @@ mod tests {
         // Versions 1, 3, 4 go; 2 is tagged and 5 is latest.
         assert_eq!(stats.versions_removed, 3);
         let surviving = dataset
+            .table_state
             .commit_handler
-            .list_manifest_locations(&dataset.base, &dataset.storage, false)
+            .list_manifest_locations(
+                &dataset.table_state.base,
+                &dataset.table_state.object_store,
+                false,
+            )
             .map_ok(|l| l.version)
             .try_collect::<HashSet<_>>()
             .await
@@ -675,13 +738,28 @@ mod tests {
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let data_before = count_data_files(&dataset).await;
 
-        let wrapper = FailingProxyStore::new();
-        wrapper.fail_when(
-            "get_opts",
-            ".manifest",
-            "expiry unexpectedly read a manifest",
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
+        policy.lock().unwrap().set_before_policy(
+            "reject_manifest_reads",
+            Arc::new(|method, path| {
+                if method == "get_opts"
+                    && path
+                        .filename()
+                        .is_some_and(|filename| filename.ends_with(".manifest"))
+                {
+                    Err(Error::internal(format!(
+                        "expiry unexpectedly read manifest {path}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }),
         );
-        Arc::make_mut(&mut dataset.storage).apply_wrapper(&wrapper);
+        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let stats = expire_versions(
             &dataset,
@@ -702,8 +780,9 @@ mod tests {
 
     async fn count_data_files(dataset: &Dataset) -> usize {
         dataset
-            .storage
-            .read_dir_all(&dataset.base.clone().join("data"), None)
+            .table_state
+            .object_store
+            .read_dir_all(&dataset.table_state.base.clone().join("data"), None)
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -736,7 +815,12 @@ mod tests {
 
         // Pin the hint below the latest so the guard has something to protect that the
         // ordinary "never remove the latest" rule would not already cover.
-        lance_table::io::commit::write_version_hint(&dataset.storage, &dataset.base, 3).await;
+        lance_table::io::commit::write_version_hint(
+            &dataset.table_state.object_store,
+            &dataset.table_state.base,
+            3,
+        )
+        .await;
 
         let plan = explain_expire_versions(
             &dataset,
@@ -789,7 +873,10 @@ mod tests {
         let main_before = version_count(&dataset).await;
 
         let branch = dataset.create_branch("feature", 4u64, None).await.unwrap();
-        assert_ne!(branch.base, dataset.base, "a branch has its own path");
+        assert_ne!(
+            branch.table_state.base, dataset.table_state.base,
+            "a branch has its own path"
+        );
 
         let stats = expire_versions(
             &branch,

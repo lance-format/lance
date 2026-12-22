@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, QuickCacheBackend,
 };
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 /// pulled from the posting file so we can assert that the stats path is
 /// O(1) in num_unique_tokens.
 #[derive(Debug, Default)]
-struct PostingMetadataCounter {
+pub(super) struct PostingMetadataCounter {
+    docs_opened: AtomicUsize,
     rows_read: std::sync::atomic::AtomicUsize,
     metadata_rows_read: std::sync::atomic::AtomicUsize,
     posting_rows_read: std::sync::atomic::AtomicUsize,
@@ -29,7 +31,7 @@ impl PostingMetadataCounter {
         self.metadata_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
-    fn posting_rows_read(&self) -> usize {
+    pub(super) fn posting_rows_read(&self) -> usize {
         self.posting_rows_read
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -125,10 +127,10 @@ impl IndexReader for CountingPostingReader {
 }
 
 #[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn IndexStore>,
-    posting_file: String,
-    counter: Arc<PostingMetadataCounter>,
+pub(super) struct CountingStore {
+    pub(super) inner: Arc<dyn IndexStore>,
+    pub(super) posting_file: String,
+    pub(super) counter: Arc<PostingMetadataCounter>,
 }
 
 impl DeepSizeOf for CountingStore {
@@ -175,6 +177,9 @@ impl IndexStore for CountingStore {
         self.inner.new_index_file(name, schema).await
     }
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        if name == doc_file_path(0) {
+            self.counter.docs_opened.fetch_add(1, Ordering::Relaxed);
+        }
         let reader = self.inner.open_index_file(name).await?;
         if name == self.posting_file {
             Ok(Arc::new(CountingPostingReader {
@@ -347,7 +352,7 @@ async fn load_counted_v3_index(
             Utf8,
             ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
         ),
-        (ROW_ID, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
+        (ROW_ADDR, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let params = InvertedIndexParams::default()
@@ -1271,14 +1276,19 @@ async fn test_default_posting_read_keeps_read_ahead_group() {
 }
 
 #[rstest::rstest]
-#[case::dense_alternatives(4, [0, 0], 1, 4, 1)]
-#[case::sparse_alternatives(8, [0, 0], 1, 8, 1)]
-#[case::dense_terms(4, [0, 1], 1, 4, 2)]
-#[case::sparse_terms(8, [0, 1], 2, 2, 2)]
+// OR scores same-position expansions as separate postings; AND still merges
+// them into one. Both must keep the coalesced group read.
+#[case::dense_alternatives_or(4, [0, 0], Operator::Or, 1, 4, 2)]
+#[case::dense_alternatives_and(4, [0, 0], Operator::And, 1, 4, 1)]
+#[case::sparse_alternatives_or(8, [0, 0], Operator::Or, 1, 8, 2)]
+#[case::sparse_alternatives_and(8, [0, 0], Operator::And, 1, 8, 1)]
+#[case::dense_terms(4, [0, 1], Operator::Or, 1, 4, 2)]
+#[case::sparse_terms(8, [0, 1], Operator::Or, 2, 2, 2)]
 #[tokio::test]
 async fn test_cache_aware_same_group_expansions_bound_read_amplification(
     #[case] group_size: u32,
     #[case] positions: [u32; 2],
+    #[case] operator: Operator,
     #[case] expected_reads: usize,
     #[case] expected_rows: usize,
     #[case] expected_postings: usize,
@@ -1303,7 +1313,7 @@ async fn test_cache_aware_same_group_expansions_bound_read_amplification(
         .load_posting_lists_with_policy(
             &tokens,
             &FtsSearchParams::new(),
-            Operator::Or,
+            operator,
             &scorer,
             &metrics,
             PostingLoadOptions::cache_aware_exact(),
@@ -1519,11 +1529,190 @@ async fn test_packed_group_charges_retained_arrow_allocations() {
         .iter()
         .map(|array| array.get_array_memory_size())
         .sum();
+    // All 16 postings in this fixture are single-block (df=1), so the group
+    // retains zero per-token multi-block slabs and only the bounded lazy
+    // single-block impact cache capacity when impacts are present.
+    assert!(packed.multi_block_states.is_none());
+    assert_eq!(packed.first_docs_state_capacity_bytes, 0);
+    let expected_single_block_impact_capacity = if reader.has_impacts {
+        SingleBlockImpactCache::capacity_bytes(16)
+    } else {
+        0
+    };
+    assert_eq!(
+        packed.impact_state_capacity_bytes,
+        expected_single_block_impact_capacity
+    );
     let expected = std::mem::size_of::<PostingListGroup>()
         + arrow_bytes
-        + packed.first_docs_state_capacity_bytes
-        + packed.impact_state_capacity_bytes;
+        + expected_single_block_impact_capacity;
     assert_eq!(group.as_ref().deep_size_of(), expected);
+}
+
+#[tokio::test]
+async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently() {
+    use super::super::cache::PackedMultiBlockStates;
+    use crate::scalar::inverted::impact::ImpactScoreCache;
+    use std::mem::size_of;
+    use std::sync::OnceLock;
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    builder.tokens.get_or_add("multi");
+    for i in 0..3 {
+        builder.tokens.get_or_add(&format!("rare_{i}"));
+    }
+    for _ in 0..4 {
+        builder.posting_lists.push(PostingListBuilder::new(false));
+    }
+    let multi_docs = LEGACY_BLOCK_SIZE as u32 + 10;
+    for doc_id in 0..multi_docs {
+        builder.posting_lists[0].add(doc_id, PositionRecorder::Count((doc_id % 4) + 1));
+        builder.docs.append(2000 + doc_id as u64, (doc_id % 11) + 1);
+    }
+    for i in 0..3u32 {
+        builder.posting_lists[i as usize + 1].add(i, PositionRecorder::Count(1));
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(multi_docs as usize);
+    posting_reader
+        .prewarm_posting_lists(false, 1)
+        .await
+        .unwrap();
+
+    let (start, end) = posting_reader.group_range_for_token(0).unwrap();
+    let group = posting_reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            posting_reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    let PostingListGroupStorage::Packed(packed) = &group.storage else {
+        panic!("expected packed group");
+    };
+    let multi = packed
+        .multi_block_states
+        .as_ref()
+        .expect("mixed group must allocate multi_block_states for the 2-block slot");
+    assert_eq!(multi.slots.as_ref(), &[0]);
+    assert!(multi.first_docs[0].get().is_none());
+    assert!(multi.impacts.as_ref().unwrap()[0].get().is_none());
+
+    // Warm both first_docs and keyed ImpactBounds on the multi-block slot.
+    let (max_score, length) = posting_reader.bulk_metadata_for_token(0);
+    let PostingList::Compressed(posting) =
+        group.posting_list(0, max_score, length).unwrap().unwrap()
+    else {
+        panic!("expected compressed posting");
+    };
+    assert_eq!(posting.block_first_docs().len(), 2);
+    let impacts = posting.impacts.as_ref().expect("modern group has impacts");
+    let scorer = MemBM25Scorer::new(
+        10_000,
+        multi_docs as usize,
+        HashMap::from([(String::from("multi"), multi_docs as usize)]),
+    );
+    let mut score_cache = ImpactScoreCache::default();
+    let bound = impacts.global_max_doc_weight_cached(&scorer, &mut score_cache);
+    assert!(bound.is_finite() && bound > 0.0);
+
+    // Independently derive expected capacity charges (1 multi-block slot with
+    // 2 posting blocks -> 3 impact entries; 3 single-block slots share one
+    // bounded lazy SingleBlockImpactCache of capacity 3).
+    let expected_first_docs_capacity = 2 * size_of::<usize>()
+        + size_of::<PackedMultiBlockStates>()
+        + size_of::<u32>()
+        + 2 * size_of::<usize>()
+        + size_of::<OnceLock<Box<[u32]>>>()
+        + 2 * size_of::<u32>();
+    let expected_impact_capacity = size_of::<OnceLock<ImpactSkipData>>()
+        + ImpactSkipData::derived_cache_bytes_for_entries(3)
+        + SingleBlockImpactCache::capacity_bytes(3);
+    assert!(
+        !packed
+            .single_block_impact_cache
+            .as_ref()
+            .expect("mixed group with single-block slots has bounded cache")
+            .is_initialized(),
+        "prewarm must not eagerly allocate the single-block impact cache"
+    );
+    let arrow_bytes: usize = packed
+        .batch
+        .columns()
+        .iter()
+        .map(|array| array.get_array_memory_size())
+        .sum();
+    assert_eq!(
+        packed.first_docs_state_capacity_bytes,
+        expected_first_docs_capacity
+    );
+    assert_eq!(packed.impact_state_capacity_bytes, expected_impact_capacity);
+    assert_eq!(
+        group.as_ref().deep_size_of(),
+        size_of::<PostingListGroup>()
+            + arrow_bytes
+            + expected_first_docs_capacity
+            + expected_impact_capacity
+    );
+
+    // CacheCodec roundtrip must reconstruct identical compact multi-block accounting.
+    let codec = lance_core::cache::CacheCodec::from_impl::<PostingListGroup>();
+    let mut encoded = Vec::new();
+    let any_group: Arc<dyn std::any::Any + Send + Sync> = group.clone();
+    codec.serialize(&any_group, &mut encoded).unwrap();
+    let restored = codec
+        .deserialize(&bytes::Bytes::from(encoded))
+        .hit()
+        .unwrap()
+        .downcast::<PostingListGroup>()
+        .unwrap();
+    let PostingListGroupStorage::Packed(restored_packed) = &restored.storage else {
+        panic!("expected packed restored group");
+    };
+    assert_eq!(
+        restored_packed
+            .multi_block_states
+            .as_ref()
+            .unwrap()
+            .slots
+            .as_ref(),
+        &[0]
+    );
+    assert_eq!(
+        restored_packed.first_docs_state_capacity_bytes,
+        expected_first_docs_capacity
+    );
+    assert_eq!(
+        restored_packed.impact_state_capacity_bytes,
+        expected_impact_capacity
+    );
+    let mut ctx = lance_core::deepsize::Context::new();
+    let restored_arrow_bytes: usize = restored_packed
+        .batch
+        .columns()
+        .iter()
+        .map(|array| super::super::cache::retained_cache_bytes(array.as_ref(), &mut ctx))
+        .sum();
+    assert_eq!(
+        restored.as_ref().deep_size_of(),
+        size_of::<PostingListGroup>()
+            + restored_arrow_bytes
+            + expected_first_docs_capacity
+            + expected_impact_capacity
+    );
 }
 
 #[test]
@@ -1658,9 +1847,746 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
     );
 
     // The `Positions` cache wrapper must report the same slice-aware size.
-    let wrapped = Positions(storage).deep_size_of();
+    let wrapped = Positions::new(storage).deep_size_of();
     assert!(
         wrapped < full_backing / 4,
         "Positions deep_size_of {wrapped}B must not count the {full_backing}B shared buffer"
+    );
+}
+
+#[rstest::rstest]
+#[case::tokens_10(10)]
+#[case::tokens_1000(1000)]
+#[tokio::test]
+async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
+    let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
+    assert_eq!(counter.read_range_calls(), 1);
+    assert_eq!(counter.rows_read(), 1);
+    assert_eq!(counter.metadata_rows_read(), 1);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+}
+
+#[rstest::rstest]
+#[case::empty(true)]
+#[case::multiple_partitions(false)]
+#[tokio::test]
+async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
+    let directory = TempObjDir::default();
+    let store = LanceIndexStore::new(
+        ObjectStore::local().into(),
+        directory.clone(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let format = TokenSetFormat::default();
+    let partitions = [
+        (1, vec![2], vec!["shared"], vec![vec![(0, 2)]]),
+        (
+            2,
+            vec![2, 1],
+            vec!["other", "shared"],
+            vec![vec![(0, 1), (1, 1)], vec![(0, 1)]],
+        ),
+    ];
+    let partitions = partitions.into_iter().filter(|_| !is_empty);
+    let mut ids = Vec::new();
+    for (id, docs, tokens, postings) in partitions {
+        ids.push(id);
+        let mut builder = InnerBuilder::new(id, false, format);
+        for (row, len) in docs.into_iter().enumerate() {
+            builder.docs.append(row as u64, len);
+        }
+        for (token, docs) in tokens.into_iter().zip(postings) {
+            builder.tokens.get_or_add(token);
+            let mut list = PostingListBuilder::new(false);
+            for (doc, count) in docs {
+                list.add(doc, PositionRecorder::Count(count));
+            }
+            builder.posting_lists.push(list);
+        }
+        builder.write(&store).await.unwrap();
+    }
+    let mut writer = store
+        .new_index_file(METADATA_FILE, Arc::new(Schema::empty()))
+        .await
+        .unwrap();
+    writer
+        .finish_with_metadata(HashMap::from([
+            (
+                "partitions".to_owned(),
+                serde_json::to_string(&ids).unwrap(),
+            ),
+            (
+                "params".to_owned(),
+                serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+            ),
+            (TOKEN_SET_FORMAT_KEY.to_owned(), format.to_string()),
+        ]))
+        .await
+        .unwrap();
+
+    let corpus = read_inverted_scan_summary(&store).await.unwrap();
+    if is_empty {
+        assert_eq!(corpus.num_documents, 0);
+        assert_eq!(corpus.vocab_size, Some(0));
+        assert_eq!(corpus.total_postings, Some(0));
+        assert_eq!(corpus.avg_document_length, None);
+        let frequencies = read_inverted_term_frequencies(&store, &["missing"])
+            .await
+            .unwrap();
+        assert_eq!(frequencies, [Some(0)]);
+        return;
+    }
+    assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));
+    assert_eq!(corpus.num_documents, 3);
+    assert_eq!(corpus.vocab_size, Some(2));
+    assert_eq!(corpus.total_postings, Some(4));
+    assert_eq!(corpus.avg_document_length, Some(5.0 / 3.0));
+    let frequencies = read_inverted_term_frequencies(&store, &["other", "shared", "missing"])
+        .await
+        .unwrap();
+    assert_eq!(frequencies, [Some(2), Some(2), Some(0)]);
+}
+
+#[derive(Debug, Default)]
+struct LifecycleRecorder {
+    requests: std::sync::atomic::AtomicU64,
+    iops: std::sync::atomic::AtomicU64,
+    bytes_read: std::sync::atomic::AtomicU64,
+    started: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+}
+
+impl lance_core::utils::io_stats::IoStatsRecorder for LifecycleRecorder {
+    fn record_request(&self, ranges: &[std::ops::Range<u64>]) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.iops.fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        self.bytes_read.fetch_add(
+            ranges.iter().map(|r| r.end - r.start).sum(),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn records_read_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn record_read_started(&self, _queue_time: std::time::Duration) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_read_completed(&self, _read_time: std::time::Duration) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct IoMetricsCollector {
+    io: lance_io::scheduler::IoStats,
+    local: LocalMetricsCollector,
+}
+
+impl IoMetricsCollector {
+    fn with_recorder(recorder: Arc<LifecycleRecorder>) -> Self {
+        Self {
+            io: lance_io::scheduler::IoStats::with_recorder(recorder),
+            local: LocalMetricsCollector::default(),
+        }
+    }
+}
+
+impl MetricsCollector for IoMetricsCollector {
+    fn record_parts_loaded(&self, num_parts: usize) {
+        self.local.record_parts_loaded(num_parts);
+    }
+    fn record_index_loads(&self, num_indexes: usize) {
+        self.local.record_index_loads(num_indexes);
+    }
+    fn record_comparisons(&self, num_comparisons: usize) {
+        self.local.record_comparisons(num_comparisons);
+    }
+    fn record_index_cache_hits(&self, num_hits: usize) {
+        self.local.record_index_cache_hits(num_hits);
+    }
+    fn record_index_cache_misses(&self, num_misses: usize) {
+        self.local.record_index_cache_misses(num_misses);
+    }
+    fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+        Some(self.io.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stats() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build a v2 inverted index with positions so posting, metadata, and
+    // position reads all go through `CurrentIndexReader`.
+    let mut builder = InnerBuilder::new(0, true, TokenSetFormat::default());
+    for token_idx in 0..8usize {
+        builder.tokens.get_or_add(&format!("tok_{token_idx}"));
+        let mut pl = PostingListBuilder::new(true);
+        // Vary posting counts so different tokens read different payload sizes.
+        let doc_count = (token_idx + 1) * 4;
+        for doc_id in 0..doc_count {
+            pl.add(
+                doc_id as u32,
+                PositionRecorder::Position(smallvec::smallvec![doc_id as u32, (doc_id * 2) as u32]),
+            );
+        }
+        builder.posting_lists.push(pl);
+    }
+    for doc_id in 0..32u64 {
+        builder.docs.append(doc_id, 16);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    let posting_reader_handle = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    // Use `LanceCache::no_cache()` so concurrent queries against the exact same
+    // shared `PostingListReader` all hit storage and exercise per-query
+    // `IoStatsRecorder` isolation without cache singleflight sharing.
+    let no_cache = LanceCache::no_cache();
+    let shared_reader = PostingListReader::try_new(posting_reader_handle.clone(), &no_cache)
+        .await
+        .unwrap();
+
+    // Capture exact single-query baselines for A, B, and C against the exact same
+    // uncached initial state so concurrent execution can assert zero bleed.
+    let base_a = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_list(0, true, &base_a)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    let expect_a = base_a.io.snapshot();
+
+    let base_b = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_lens_for_tokens(&[1, 2], Some(&base_b as &dyn MetricsCollector))
+            .await
+            .unwrap(),
+        vec![8, 12]
+    );
+    let expect_b = base_b.io.snapshot();
+
+    let base_c = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_list(4, true, &base_c)
+            .await
+            .unwrap()
+            .len(),
+        20
+    );
+    let expect_c = base_c.io.snapshot();
+
+    let rec_a = Arc::new(LifecycleRecorder::default());
+    let rec_b = Arc::new(LifecycleRecorder::default());
+    let metrics_a = IoMetricsCollector::with_recorder(rec_a.clone());
+    let metrics_b = IoMetricsCollector::with_recorder(rec_b.clone());
+
+    let (posting_a, lens_b, posting_untracked) = tokio::join!(
+        shared_reader.posting_list(0, true, &metrics_a),
+        shared_reader.posting_lens_for_tokens(&[1, 2], Some(&metrics_b as &dyn MetricsCollector)),
+        shared_reader.posting_list(7, true, &NoOpMetricsCollector),
+    );
+    assert_eq!(posting_a.unwrap().len(), 4);
+    assert_eq!(lens_b.unwrap(), vec![8, 12]);
+    assert_eq!(posting_untracked.unwrap().len(), 32);
+
+    let snap_a = metrics_a.io.snapshot();
+    let snap_b = metrics_b.io.snapshot();
+    assert_eq!(snap_a.requests, expect_a.requests);
+    assert_eq!(snap_a.iops, expect_a.iops);
+    assert_eq!(snap_a.bytes_read, expect_a.bytes_read);
+    assert_eq!(rec_a.requests.load(Ordering::Relaxed), expect_a.requests);
+    assert_eq!(rec_a.iops.load(Ordering::Relaxed), expect_a.iops);
+    assert_eq!(
+        rec_a.bytes_read.load(Ordering::Relaxed),
+        expect_a.bytes_read
+    );
+    assert!(rec_a.started.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        rec_a.started.load(Ordering::Relaxed),
+        rec_a.completed.load(Ordering::Relaxed)
+    );
+
+    assert_eq!(snap_b.requests, expect_b.requests);
+    assert_eq!(snap_b.iops, expect_b.iops);
+    assert_eq!(snap_b.bytes_read, expect_b.bytes_read);
+    assert_eq!(rec_b.requests.load(Ordering::Relaxed), expect_b.requests);
+    assert_eq!(rec_b.iops.load(Ordering::Relaxed), expect_b.iops);
+    assert_eq!(
+        rec_b.bytes_read.load(Ordering::Relaxed),
+        expect_b.bytes_read
+    );
+    assert!(rec_b.started.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        rec_b.started.load(Ordering::Relaxed),
+        rec_b.completed.load(Ordering::Relaxed)
+    );
+    assert_ne!(snap_a.bytes_read, snap_b.bytes_read);
+
+    // Prewarm on a reader sharing the exact same underlying `CurrentIndexReader`
+    // concurrently with a foreground query on `shared_reader`: prewarm I/O must
+    // not leak into Query C (exact match against standalone baseline C).
+    let warm_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let warm_reader = PostingListReader::try_new(posting_reader_handle, &warm_cache)
+        .await
+        .unwrap();
+    let rec_c = Arc::new(LifecycleRecorder::default());
+    let metrics_c = IoMetricsCollector::with_recorder(rec_c.clone());
+    let (prewarm_res, query_c_res) = tokio::join!(
+        warm_reader.prewarm_posting_lists(true, 2),
+        shared_reader.posting_list(4, true, &metrics_c),
+    );
+    prewarm_res.unwrap();
+    assert_eq!(query_c_res.unwrap().len(), 20);
+
+    let snap_c = metrics_c.io.snapshot();
+    assert_eq!(snap_c.requests, expect_c.requests);
+    assert_eq!(snap_c.iops, expect_c.iops);
+    assert_eq!(snap_c.bytes_read, expect_c.bytes_read);
+    assert_eq!(rec_c.requests.load(Ordering::Relaxed), expect_c.requests);
+    assert_eq!(rec_c.iops.load(Ordering::Relaxed), expect_c.iops);
+    assert_eq!(
+        rec_c.bytes_read.load(Ordering::Relaxed),
+        expect_c.bytes_read
+    );
+
+    // Prewarm on `shared_reader` itself also must not mutate prior query recorders.
+    shared_reader.prewarm_posting_lists(true, 2).await.unwrap();
+    assert_eq!(metrics_a.io.snapshot().bytes_read, expect_a.bytes_read);
+    assert_eq!(metrics_b.io.snapshot().bytes_read, expect_b.bytes_read);
+    assert_eq!(metrics_c.io.snapshot().bytes_read, expect_c.bytes_read);
+
+    // Deferred `PostingReader` with cold metadata cache: the FIRST query must include
+    // the cold file-open metadata I/O, while a second identical query on the now-cached
+    // unbound handle records only its own posting read (strictly fewer bytes) and does
+    // not mutate Query D1's recorder.
+    let deferred_reader = shared_reader
+        .with_store_and_cache(store.clone(), posting_file_path(0), Some(&no_cache))
+        .unwrap();
+    let rec_d1 = Arc::new(LifecycleRecorder::default());
+    let metrics_d1 = IoMetricsCollector::with_recorder(rec_d1.clone());
+    assert_eq!(
+        deferred_reader
+            .posting_list(5, true, &metrics_d1)
+            .await
+            .unwrap()
+            .len(),
+        24
+    );
+    let snap_d1 = metrics_d1.io.snapshot();
+    assert_eq!(
+        rec_d1.bytes_read.load(Ordering::Relaxed),
+        snap_d1.bytes_read
+    );
+
+    let rec_d2 = Arc::new(LifecycleRecorder::default());
+    let metrics_d2 = IoMetricsCollector::with_recorder(rec_d2.clone());
+    assert_eq!(
+        deferred_reader
+            .posting_list(5, true, &metrics_d2)
+            .await
+            .unwrap()
+            .len(),
+        24
+    );
+    let snap_d2 = metrics_d2.io.snapshot();
+    assert_eq!(
+        rec_d2.bytes_read.load(Ordering::Relaxed),
+        snap_d2.bytes_read
+    );
+    assert!(
+        snap_d1.bytes_read > snap_d2.bytes_read,
+        "first deferred query should include cold metadata open I/O: first={}, second={}",
+        snap_d1.bytes_read,
+        snap_d2.bytes_read
+    );
+    assert_eq!(
+        metrics_d1.io.snapshot().bytes_read,
+        snap_d1.bytes_read,
+        "second query must not leak I/O into the first query's open recorder"
+    );
+
+    let untracked = deferred_reader.reader.for_query(None).await.unwrap();
+    let posting = untracked
+        .read_range(6..7, Some(&[POSTING_COL]))
+        .await
+        .unwrap();
+    assert_eq!(posting.num_rows(), 1);
+    assert_eq!(metrics_d1.io.snapshot().iops, snap_d1.iops);
+    assert_eq!(metrics_d2.io.snapshot().iops, snap_d2.iops);
+
+    // A query served from `warm_reader`'s prewarmed cache records zero I/O.
+    let rec_warm = Arc::new(LifecycleRecorder::default());
+    let metrics_warm = IoMetricsCollector::with_recorder(rec_warm.clone());
+    let cached = warm_reader
+        .posting_list(0, true, &metrics_warm)
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 4);
+    assert_eq!(metrics_warm.io.snapshot().bytes_read, 0);
+    assert_eq!(metrics_warm.io.snapshot().iops, 0);
+    assert_eq!(rec_warm.bytes_read.load(Ordering::Relaxed), 0);
+    assert_eq!(rec_warm.started.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() {
+    use crate::scalar::inverted::InvertedIndexParams;
+    use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::index::InvertedIndex;
+    use crate::scalar::{ScalarIndex, TokenQuery};
+
+    let tempdir = lance_core::utils::tempfile::TempDir::default();
+    let (object_store, base_path) = ObjectStore::from_uri(&tempdir.path_str()).await.unwrap();
+    let store = Arc::new(LanceIndexStore::new(
+        object_store.clone(),
+        base_path,
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let tok_id = builder.tokens.get_or_add("alpha");
+    assert_eq!(tok_id, 0);
+    let mut pl = PostingListBuilder::new(false);
+    for doc_id in 0..16u32 {
+        pl.add(doc_id, PositionRecorder::Count(1));
+    }
+    builder.posting_lists.push(pl);
+    for doc_id in 0..16u64 {
+        builder.docs.append(doc_id, 8);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    // Write minimal index metadata so `InvertedIndex::load` opens the partition.
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&vec![0u64]).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut meta_writer = store
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+        .await
+        .unwrap();
+    meta_writer.finish_with_metadata(metadata).await.unwrap();
+
+    // 1. Warm postings AND document lengths, leaving ONLY `_rowaddr` cold:
+    //    an unfiltered BM25 query (`DocVisibility::All`) resolves row addresses
+    //    in `resolve_deferred_modern_candidates` and must attribute 100% of
+    //    those cold address-column bytes to the query recorder.
+    let addr_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let addr_index = InvertedIndex::load(store.clone(), None, &addr_cache)
+        .await
+        .unwrap();
+    addr_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let _ = addr_index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .lengths()
+        .await
+        .unwrap();
+    assert!(
+        addr_index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .cached_lengths()
+            .is_some(),
+        "lengths must already be resident before testing cold row-address resolution"
+    );
+    assert!(
+        !addr_index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .projection_resident(),
+        "row addresses must remain cold before the foreground query"
+    );
+
+    let sched_before_addrs = store.scheduler_stats();
+    let _ = object_store.io_stats_incremental();
+    let rec_cold_addrs = Arc::new(LifecycleRecorder::default());
+    let metrics_cold_addrs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_addrs.clone()));
+    let (doc_ids, _) = addr_index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text)),
+            Arc::new(FtsSearchParams::new()),
+            Operator::And,
+            Arc::new(NoFilter),
+            metrics_cold_addrs.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let sched_after_addrs = store.scheduler_stats();
+    let sched_delta_addrs = sched_after_addrs.bytes_read - sched_before_addrs.bytes_read;
+    let store_delta_addrs = object_store.io_stats_incremental();
+    assert_eq!(doc_ids.len(), 16);
+    assert!(
+        sched_delta_addrs > 0,
+        "cold row-address resolution must issue scheduler reads (store_delta={:?})",
+        store_delta_addrs
+    );
+    assert_eq!(
+        rec_cold_addrs.bytes_read.load(Ordering::Relaxed),
+        sched_delta_addrs,
+        "cold row-address bytes must match scheduler delta (store_delta={:?}, rec={:?})",
+        store_delta_addrs,
+        rec_cold_addrs
+    );
+    assert_eq!(
+        metrics_cold_addrs.io.snapshot().bytes_read,
+        sched_delta_addrs
+    );
+
+    // 2. Warm postings ONLY while leaving `docs.lance` (lengths & row IDs) cold:
+    //    a BM25 query must attribute all cold document-column reads to its recorder.
+    let cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let index = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    assert!(
+        index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .cached_lengths()
+            .is_none(),
+        "lengths must remain cold before the foreground query"
+    );
+
+    let sched_before_docs = store.scheduler_stats();
+    let rec_cold_docs = Arc::new(LifecycleRecorder::default());
+    let metrics_cold_docs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_docs.clone()));
+    let (doc_ids, _) = index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text)),
+            Arc::new(FtsSearchParams::new()),
+            Operator::And,
+            Arc::new(NoFilter),
+            metrics_cold_docs.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let sched_delta_docs = store.scheduler_stats().bytes_read - sched_before_docs.bytes_read;
+    assert_eq!(doc_ids.len(), 16);
+    assert!(sched_delta_docs > 0);
+    assert_eq!(
+        rec_cold_docs.bytes_read.load(Ordering::Relaxed),
+        sched_delta_docs,
+        "cold document lengths/row-id reads must match scheduler delta"
+    );
+
+    // 3. `ScalarIndex::search` (`TokenQuery::TokensContains`) must forward both
+    //    IO stats and index metrics to the caller's collector instead of dropping them.
+    let cold_cache = LanceCache::no_cache();
+    let cold_index = InvertedIndex::load(store.clone(), None, &cold_cache)
+        .await
+        .unwrap();
+    let sched_before_contains = store.scheduler_stats();
+    let rec_contains = Arc::new(LifecycleRecorder::default());
+    let metrics_contains = IoMetricsCollector::with_recorder(rec_contains.clone());
+    let res = cold_index
+        .search(
+            &TokenQuery::TokensContains("alpha".to_string()),
+            &metrics_contains,
+        )
+        .await
+        .unwrap();
+    let sched_delta_contains =
+        store.scheduler_stats().bytes_read - sched_before_contains.bytes_read;
+    assert_eq!(res.row_addrs().len(), Some(16));
+    assert!(sched_delta_contains > 0);
+    assert_eq!(
+        rec_contains.bytes_read.load(Ordering::Relaxed),
+        sched_delta_contains,
+        "TokensContains must forward all per-query IO bytes"
+    );
+    assert!(
+        metrics_contains.local.comparisons.load(Ordering::Relaxed) > 0,
+        "TokensContains must forward index metrics via record_into"
+    );
+
+    // 4. Single-column `compound_search` with prewarmed postings and cold
+    //    document columns must attribute both cold visibility/address and
+    //    cold length reads 1:1 to the query recorder.
+    let compound_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let compound_index = InvertedIndex::load(store.clone(), None, &compound_cache)
+        .await
+        .unwrap();
+    compound_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_compound = store.scheduler_stats();
+    let rec_compound = Arc::new(LifecycleRecorder::default());
+    let metrics_compound = Arc::new(IoMetricsCollector::with_recorder(rec_compound.clone()));
+    let compound_query = FtsQuery::Boolean(BooleanQuery::new(vec![(
+        Occur::Must,
+        FtsQuery::Match(MatchQuery::new("alpha".to_string())),
+    )]));
+    let (compound_ids, _) = crate::scalar::inverted::compound::compound_search(
+        &[compound_index],
+        &compound_query,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Arc::new(NoFilter),
+        metrics_compound.clone(),
+    )
+    .await
+    .unwrap();
+    let sched_delta_compound =
+        store.scheduler_stats().bytes_read - sched_before_compound.bytes_read;
+    assert_eq!(compound_ids.len(), 16);
+    assert!(sched_delta_compound > 0);
+    assert_eq!(
+        rec_compound.bytes_read.load(Ordering::Relaxed),
+        sched_delta_compound,
+        "single-column compound_search must attribute cold document reads 1:1"
+    );
+
+    // 5. Cross-column `cross_column_compound_search` with prewarmed postings
+    //    and cold document columns must attribute cold document reads 1:1.
+    let cross_cache_a = LanceCache::with_capacity(4 * 1024 * 1024);
+    let cross_cache_b = LanceCache::with_capacity(4 * 1024 * 1024);
+    let cross_index_a = InvertedIndex::load(store.clone(), None, &cross_cache_a)
+        .await
+        .unwrap();
+    let cross_index_b = InvertedIndex::load(store.clone(), None, &cross_cache_b)
+        .await
+        .unwrap();
+    cross_index_a.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    cross_index_b.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_cross = store.scheduler_stats();
+    let rec_cross = Arc::new(LifecycleRecorder::default());
+    let metrics_cross = Arc::new(IoMetricsCollector::with_recorder(rec_cross.clone()));
+    let cross_query = FtsQuery::Boolean(BooleanQuery::new(vec![
+        (
+            Occur::Should,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some("col_a".to_string())),
+            ),
+        ),
+        (
+            Occur::Should,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some("col_b".to_string())),
+            ),
+        ),
+    ]));
+    let (cross_ids, _) = crate::scalar::inverted::cross_column::cross_column_compound_search(
+        &[
+            ("col_a".to_string(), vec![cross_index_a]),
+            ("col_b".to_string(), vec![cross_index_b]),
+        ],
+        &cross_query,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Arc::new(NoFilter),
+        metrics_cross.clone(),
+    )
+    .await
+    .unwrap();
+    let sched_delta_cross = store.scheduler_stats().bytes_read - sched_before_cross.bytes_read;
+    assert_eq!(cross_ids.len(), 16);
+    assert!(sched_delta_cross > 0);
+    assert_eq!(
+        rec_cross.bytes_read.load(Ordering::Relaxed),
+        sched_delta_cross,
+        "cross_column_compound_search must attribute cold document reads 1:1"
+    );
+
+    // 6. `combined_fields_search` with prewarmed postings and cold document
+    //    columns must attribute cold `address_keyed` reads 1:1 to the recorder.
+    let combined_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let combined_index = InvertedIndex::load(store.clone(), None, &combined_cache)
+        .await
+        .unwrap();
+    combined_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_combined = store.scheduler_stats();
+    let rec_combined = Arc::new(LifecycleRecorder::default());
+    let metrics_combined = IoMetricsCollector::with_recorder(rec_combined.clone());
+    let combined_cols = vec![crate::scalar::inverted::CombinedFieldColumn {
+        column: "col_a".to_string(),
+        indices: vec![combined_index.clone()],
+        weight: 1.0,
+        stale_rows: None,
+    }];
+    let combined_tokens = Tokens::new(vec!["alpha".to_string()], DocType::Text);
+    let (total_tokens, num_rows, row_freqs) = combined_index
+        .bm25_row_stats_for_terms(&["alpha".to_string()], None, Some(&metrics_combined))
+        .await
+        .unwrap();
+    let combined_scorer = crate::scalar::inverted::CombinedFieldsBM25Scorer::new(
+        num_rows,
+        total_tokens as f32 / num_rows as f32,
+        HashMap::from([("alpha".to_string(), row_freqs[0])]),
+    );
+    let (combined_ids, _) = crate::scalar::inverted::combined_fields_search(
+        &combined_cols,
+        &combined_tokens,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Operator::Or,
+        &combined_scorer,
+        Arc::new(NoFilter),
+        &metrics_combined,
+    )
+    .await
+    .unwrap();
+    let sched_delta_combined =
+        store.scheduler_stats().bytes_read - sched_before_combined.bytes_read;
+    assert_eq!(combined_ids.len(), 16);
+    assert!(sched_delta_combined > 0);
+    assert_eq!(
+        rec_combined.bytes_read.load(Ordering::Relaxed),
+        sched_delta_combined,
+        "combined_fields_search must attribute cold address_keyed reads 1:1"
     );
 }

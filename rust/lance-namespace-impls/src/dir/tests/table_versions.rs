@@ -78,7 +78,7 @@ async fn test_table_version_tracking_disabled_no_managed_versioning() {
 }
 
 #[tokio::test]
-async fn test_list_table_versions() {
+async fn test_list_table_versions_pagination() {
     use arrow::array::{Int32Array, RecordBatchIterator};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
@@ -148,7 +148,11 @@ async fn test_list_table_versions() {
     // List versions - should have versions 1, 2, and 3
     let mut list_req = ListTableVersionsRequest::new();
     list_req.id = Some(table_id.clone());
-    let list_resp = namespace.list_table_versions(list_req).await.unwrap();
+    let list_resp = namespace
+        .list_table_versions(list_req.clone())
+        .await
+        .unwrap();
+    assert!(list_resp.page_token.is_none());
 
     assert_eq!(
         list_resp.versions.len(),
@@ -190,6 +194,35 @@ async fn test_list_table_versions() {
             "timestamp_millis should be set for version {}",
             expected_version
         );
+    }
+    list_req.limit = Some(1);
+    let first = namespace
+        .list_table_versions(list_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.versions, list_resp.versions[..1]);
+    assert_eq!(first.versions[0].version, 1);
+    list_req.page_token = Some(
+        first
+            .page_token
+            .expect("non-final page needs a continuation"),
+    );
+    list_req.limit = Some(2);
+    list_req.descending = Some(false);
+    let last = namespace
+        .list_table_versions(list_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(last.versions, list_resp.versions[1..]);
+    assert!(last.page_token.is_none());
+
+    for token in ["not-a-version", "-1", "01"] {
+        list_req.page_token = Some(token.into());
+        let err = namespace
+            .list_table_versions(list_req.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(mutation_error_code(err), ErrorCode::InvalidInput);
     }
 }
 
@@ -424,13 +457,13 @@ async fn test_create_table_version() {
         .await
         .unwrap();
 
-    // Use dataset's storage to find and copy the manifest
+    // Use dataset's object_store to find and copy the manifest
     let versions_path = dataset.versions_dir();
     let manifest_metas: Vec<_> = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .list(Some(versions_path.clone()))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -447,20 +480,17 @@ async fn test_create_table_version() {
 
     // Read the existing manifest data
     let manifest_data = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .read_object(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
-    // Write to a staging location using the dataset's storage
+    // Write to a staging location using the dataset's object_store
     let staging_path = dataset.versions_dir().join("staging_manifest");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(&staging_path, manifest_data.into())
@@ -487,7 +517,7 @@ async fn test_create_table_version() {
         .expect("response should contain version info");
     let version_2_path = Path::parse(&version_info.manifest_path).unwrap();
     let head_result = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .stat(&version_2_path)
@@ -500,7 +530,7 @@ async fn test_create_table_version() {
 
     // Verify the staging file has been deleted
     let staging_head_result = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .stat(&staging_path)
@@ -549,10 +579,10 @@ async fn test_create_table_version_idempotent() {
 
     let versions_path = dataset.versions_dir();
     let manifest_metas: Vec<_> = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .list(Some(versions_path.clone()))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -568,19 +598,16 @@ async fn test_create_table_version_idempotent() {
         .expect("No manifest file found");
 
     let manifest_data = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .read_object(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
     let staging_path = dataset.versions_dir().join("staging_manifest");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(&staging_path, manifest_data.clone().into())
@@ -598,7 +625,7 @@ async fn test_create_table_version_idempotent() {
     // Re-stage identical bytes (simulates Lance commit retry rewriting staging).
     let retry_staging = dataset.versions_dir().join("staging_manifest_retry");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(&retry_staging, manifest_data.into())
@@ -660,13 +687,13 @@ async fn test_create_table_version_conflict() {
         .await
         .unwrap();
 
-    // Use dataset's storage to find and copy the manifest
+    // Use dataset's object_store to find and copy the manifest
     let versions_path = dataset.versions_dir();
     let manifest_metas: Vec<_> = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .list(Some(versions_path.clone()))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -683,20 +710,17 @@ async fn test_create_table_version_conflict() {
 
     // Read the existing manifest data
     let manifest_data = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .read_object(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
-    // Write to a staging location using the dataset's storage
+    // Write to a staging location using the dataset's object_store
     let staging_path = dataset.versions_dir().join("staging_manifest");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(&staging_path, manifest_data.into())
@@ -727,7 +751,7 @@ async fn test_create_table_version_conflict() {
     // Different content for the same version number must conflict.
     let conflict_staging = dataset.versions_dir().join("staging_manifest_conflict");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(
@@ -752,9 +776,9 @@ async fn test_create_table_version_conflict() {
         "expected ConcurrentModification, got: {err}"
     );
 
-    // Verify version 2 still exists using the dataset's storage
+    // Verify version 2 still exists using the dataset's object_store
     let head_result = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .stat(&version_2_path)
@@ -803,10 +827,10 @@ async fn test_create_table_version_cas_rejects_gap() {
 
     let versions_path = dataset.versions_dir();
     let manifest_metas: Vec<_> = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .list(Some(versions_path.clone()))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -820,19 +844,16 @@ async fn test_create_table_version_cas_rejects_gap() {
         })
         .expect("No manifest file found");
     let manifest_data = dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
-        .read_object(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
     let staging_path = dataset.versions_dir().join("staging_gap");
     dataset
-        .storage(None)
+        .object_store(None)
         .await
         .unwrap()
         .put_payload(&staging_path, manifest_data.into())
@@ -863,24 +884,16 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await;
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 10).await; // main -> v2
-
     let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 10).await; // main -> v2
+
     let fork_version = main.version().version;
     assert_eq!(fork_version, 2);
-    let branch_uri = main
-        .create_branch("exp", fork_version, None)
-        .await
-        .unwrap()
-        .uri()
-        .to_string();
-
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
+    let branch_ds = main.create_branch("exp", fork_version, None).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
-    let store = branch_ds.storage(None).await.unwrap();
+    let store = branch_ds.object_store(None).await.unwrap();
     let manifests: Vec<_> = store
-        .list(Some(versions_dir.clone()))
+        .list_objects(Some(&versions_dir))
         .try_collect()
         .await
         .unwrap();
@@ -896,7 +909,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     // Confirm the branch object-store chain is empty (do not open the dataset:
     // with no manifests, Dataset::open would fail).
     let remaining_manifests = store
-        .list(Some(versions_dir.clone()))
+        .list_objects(Some(&versions_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -915,9 +928,9 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     // Stage bytes from a main manifest.
     let main_ds = open_dataset(&namespace, "users").await;
     let main_versions = main_ds.versions_dir();
-    let main_store = main_ds.storage(None).await.unwrap();
+    let main_store = main_ds.object_store(None).await.unwrap();
     let source_meta = main_store
-        .list(Some(main_versions.clone()))
+        .list(Some(main_versions))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -929,10 +942,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
         })
         .expect("main should have a manifest");
     let source_bytes = main_store
-        .read_object(&source_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&source_meta.location)
         .await
         .unwrap();
 

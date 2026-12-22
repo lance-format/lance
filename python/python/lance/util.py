@@ -33,6 +33,47 @@ if TYPE_CHECKING:
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
 
 
+def _check_take_indices(indices, name: str = "indices") -> None:
+    """Reject negative or null take indices before they reach the bindings."""
+    if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if indices.null_count:
+            raise ValueError(f"{name} must not contain nulls")
+        if pa.types.is_signed_integer(indices.type) and indices.null_count < len(
+            indices
+        ):
+            import pyarrow.compute as pc
+
+            smallest = pc.call_function("min", [indices]).as_py()
+            if smallest < 0:
+                raise ValueError(
+                    f"{name} must be non-negative integers, got {smallest}"
+                )
+        return
+    if _check_for_numpy(indices) and isinstance(indices, np.ndarray):
+        if np.issubdtype(indices.dtype, np.signedinteger) and indices.size:
+            smallest = indices.min()
+            if smallest < 0:
+                raise ValueError(
+                    f"{name} must be non-negative integers, got {smallest}"
+                )
+        return
+    if isinstance(indices, range):
+        # A range is monotonic, so its smallest value is its first or last.
+        if len(indices) and min(indices[0], indices[-1]) < 0:
+            smallest = min(indices[0], indices[-1])
+            raise ValueError(f"{name} must be non-negative integers, got {smallest}")
+        return
+    if isinstance(indices, (list, tuple)):
+        for i in indices:
+            if i is None:
+                raise ValueError(f"{name} must not contain nulls")
+            is_integer = isinstance(i, int) or (
+                _check_for_numpy(i) and isinstance(i, np.integer)
+            )
+            if is_integer and i < 0:
+                raise ValueError(f"{name} must be non-negative integers, got {i}")
+
+
 def _normalize_metric_type(metric_type: str) -> MetricType:
     normalized = metric_type.lower()
     if normalized == "euclidean":
@@ -58,7 +99,7 @@ def sanitize_ts(ts: ts_types) -> datetime:
         if ts is pd.NaT:
             raise ValueError("NaT is not a valid version timestamp")
         if isinstance(ts, pd.Timestamp):
-            return ts.to_pydatetime()
+            ts = ts.to_pydatetime()
     if isinstance(ts, datetime):
         return ts
     raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")
@@ -206,7 +247,10 @@ class KMeans:
     def predict(
         self, data: Union[pa.FixedSizeListArray, "pa.FixedShapeTensorArray", np.ndarray]
     ) -> pa.UInt32Array:
-        """Predict the cluster for each vector in the data."""
+        """Predict the cluster for each vector in the data.
+
+        A null vector or a vector with a null coordinate gets a null cluster ID.
+        """
         arr = self._to_fixed_size_list(data)
         return self._kmeans.predict(arr)
 
@@ -237,30 +281,62 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
-    data = dataset.to_table() if sample_size is None else dataset.sample(sample_size)
+    data = (
+        dataset.to_table(columns=[column])
+        if sample_size is None
+        else dataset.sample(sample_size, columns=[column])
+    )
     vecs = data[column].to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
+    metric = _index_metric(dataset, column)
 
     for vec in vecs:
-        if np.isnan(vec).any():
+        # Null and NaN vectors are not indexed, so they cannot be found.
+        if vec is None or np.isnan(vec).any():
             total -= 1
             continue
-        distance = dataset.to_table(
-            nearest={
-                "column": column,
-                "q": vec,
-                "k": 1,
-                "nprobes": 1,
-                "refine_factor": refine_factor,
-            }
-        )["_distance"].to_pylist()[0]
-        passes += 1 if abs(distance) < 1e-6 else 0
+        nearest = {
+            "column": column,
+            "q": vec,
+            "k": 1,
+            "nprobes": 1,
+            "refine_factor": refine_factor,
+        }
+        if metric is not None:
+            # Query the index whose metric the check below expects, when the
+            # column has indices with different metrics.
+            nearest["metric"] = metric
+        distances = dataset.to_table(columns=["_distance"], nearest=nearest)
+        distance = distances["_distance"][0].as_py()
+        if metric == "dot":
+            # The dot distance of a vector to itself is 1 - |v|^2, not 0, and
+            # a longer vector may be nearer still. Pass when the result is at
+            # least as near as the query vector itself. The engine computes
+            # float16 and bfloat16 distances in float32, so the reference does too.
+            vec32 = vec.astype(np.float32)
+            self_distance = 1.0 - float(np.dot(vec32, vec32))
+            tolerance = 1e-5 * max(1.0, abs(self_distance))
+            passes += 1 if distance <= self_distance + tolerance else 0
+        else:
+            passes += 1 if abs(distance) < 1e-6 else 0
 
+    if total == 0:
+        return
     if passes / total < pass_threshold:
         raise ValueError(
             f"Vector index failed sanity check, only {passes}/{total} passed"
         )
+
+
+def _index_metric(dataset, column: str) -> Optional[str]:
+    """Return the lower-case metric of the vector index on ``column``, if known."""
+    for index in dataset.describe_indices():
+        if column in index.field_names:
+            metric = (index.details or {}).get("metric_type")
+            if isinstance(metric, str):
+                return metric.lower()
+    return None
 
 
 class HNSW:

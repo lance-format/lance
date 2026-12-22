@@ -34,10 +34,8 @@ impl Tokenizer for WhitespaceTokenizer {
 
 impl WhitespaceTokenStream<'_> {
     fn search_token_end(&mut self) -> usize {
-        (&mut self.chars)
-            .filter(|(_, c)| c.is_ascii_whitespace())
-            .map(|(offset, _)| offset)
-            .next()
+        self.chars
+            .find_map(|(offset, c)| c.is_ascii_whitespace().then_some(offset))
             .unwrap_or(self.text.len())
     }
 }

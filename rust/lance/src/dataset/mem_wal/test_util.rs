@@ -13,18 +13,41 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use lance_core::storage::path::Path;
-use lance_io::object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result as OSResult,
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
-};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardManifestRenameFailure {
+    BeforePublish,
+    AfterPublish,
+}
 
-/// Knobs controlling injected write failures, shared with the test.
+#[derive(Debug)]
+struct HeadBarrier {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct GetBarrier {
+    request: HeldGet,
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum HeldGet {
+    RangeStart(u64),
+    FullObject(Path),
+}
+
+/// Knobs controlling injected failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
     /// Hold generation writes while later flushes are queued, then fail a
@@ -51,11 +74,40 @@ pub struct FailControls {
     put_paths: StdMutex<Vec<String>>,
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
+    next_head: StdMutex<Option<HeadBarrier>>,
+    get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
+    /// Hold only writes to the selected object path until released.
+    hold_write_path: StdMutex<Option<Path>>,
+    held_put: StdMutex<Option<HeldPut>>,
+    held_blob_put: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Fail the atomic rename to this exact shard manifest destination.
+    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
+    manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
+    /// Pause just the next `.blob` sidecar PUT before it writes to the inner store.
+    pub fn hold_next_blob_put(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_blob_put.lock().unwrap() = Some((entered, release));
+        (wait_for_put, release_put)
+    }
+
+    /// Pause just the next PUT to a path, so a competing writer can publish first.
+    pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_put.lock().unwrap() = Some(HeldPut {
+            path,
+            entered,
+            release,
+        });
+        (wait_for_put, release_put)
+    }
+
     pub fn fail_sstable_puts(&self, n: usize) {
         self.sstable_put_failures.store(n, Ordering::SeqCst);
     }
@@ -63,8 +115,12 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
+        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
+    }
+    pub fn hold_write_to(&self, path: Path) {
+        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -78,15 +134,16 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        if self.block_sstable_puts.load(Ordering::SeqCst) {
+        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
+        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
             released.await;
         }
         if self
             .sstable_put_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err(lance_io::object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "failing-test-store",
                 source: "injected SSTable write failure".into(),
             });
@@ -110,6 +167,15 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
+    }
+    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
+        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
+    }
+    pub fn clear_manifest_rename_failure(&self) {
+        self.manifest_rename_failure.lock().unwrap().take();
+    }
+    pub fn manifest_rename_failures(&self) -> usize {
+        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -143,87 +209,123 @@ impl FailControls {
             .any(|p| p.contains(needle))
     }
 
-    /// Number of backend reads, including failed requests.
-    pub fn read_count(&self) -> usize {
-        self.get_paths.lock().unwrap().len()
-    }
-
     /// Did any read land on a path containing `needle`? See [`Self::wrote_under`].
     pub fn read_under(&self, needle: &str) -> bool {
+        self.read_count_under(needle) != 0
+    }
+
+    pub(crate) fn read_count_under(&self, needle: &str) -> usize {
         self.get_paths
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains(needle))
+            .filter(|p| p.contains(needle))
+            .count()
+    }
+
+    pub(crate) fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
+        (entered, release)
+    }
+
+    pub(crate) fn hold_range_at(
+        &self,
+        start: u64,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::RangeStart(start))
+    }
+
+    pub(crate) fn hold_next_full_get(
+        &self,
+        path: Path,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::FullObject(path))
+    }
+
+    fn hold_get(&self, request: HeldGet) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.get_barriers.lock().unwrap().push(GetBarrier {
+            request,
+            started,
+            resume,
+        });
+        (entered, release)
     }
 }
 
-/// Wraps the inner store with [`FailingBackend`] at construction.
+/// Wraps the inner store with [`FailingObjectStore`] at construction.
 #[derive(Debug)]
 struct FailingWrapper {
     controls: Arc<FailControls>,
 }
 
-impl WrappingObjectStore for FailingWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn lance_io::object_store::StorageBackend>,
-    ) -> Arc<dyn lance_io::object_store::StorageBackend> {
-        Arc::new(FailingBackend {
+impl BackendWrapper for FailingWrapper {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(FailingObjectStore {
             inner: original,
             controls: self.controls.clone(),
         })
     }
 }
 
+#[derive(Debug)]
+struct HeldPut {
+    path: Path,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
 #[derive(Debug)]
-struct FailingBackend {
-    inner: Arc<dyn lance_io::object_store::StorageBackend>,
+struct FailingObjectStore {
+    inner: Arc<dyn StorageBackend>,
     controls: Arc<FailControls>,
 }
 
-impl FailingBackend {
+impl FailingObjectStore {
     /// WAL entries live under `.../wal/`; manifests (`.../manifest/`) are never
     /// failed so `ShardWriter::open`/`claim_epoch` still work.
     fn is_wal_entry(location: &Path) -> bool {
         location.as_ref().contains("/wal/")
     }
 
-    fn injected_error() -> lance_io::object_store::Error {
-        lance_io::object_store::Error::Generic {
+    fn injected_error() -> StorageError {
+        StorageError::Generic {
             store: "failing-test-store",
             source: "injected transient WAL put failure".to_string().into(),
         }
     }
 }
 
-impl Display for FailingBackend {
+impl Display for FailingObjectStore {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FailingBackend({})", self.inner)
+        write!(f, "FailingObjectStore({})", self.inner)
     }
 }
 
-#[async_trait::async_trait]
-impl lance_io::object_store::StorageBackend for FailingBackend {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: lance_io::object_store::PaginatedListOptions,
-    ) -> lance_io::object_store::Result<lance_io::object_store::PaginatedListResult> {
-        let _ = (prefix, options);
-        Err(lance_io::object_store::Error::NotSupported {
-            source: "native pagination is unavailable".into(),
-        })
-    }
-
+#[lance_derive::async_trait]
+impl StorageBackend for FailingObjectStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let held = {
+            let mut held = self.controls.held_put.lock().unwrap();
+            if held.as_ref().is_some_and(|hold| hold.path == *location) {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.entered.send(());
+            let _ = held.release.await;
+        }
         self.controls
             .put_paths
             .lock()
@@ -237,6 +339,11 @@ impl lance_io::object_store::StorageBackend for FailingBackend {
             self.controls
                 .blob_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            let held_blob = self.controls.held_blob_put.lock().unwrap().take();
+            if let Some((entered, release)) = held_blob {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             if self.controls.block_blob_puts.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -269,7 +376,7 @@ impl lance_io::object_store::StorageBackend for FailingBackend {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn lance_io::object_store::backend::MultipartUpload>> {
+    ) -> OSResult<Box<dyn MultipartUpload>> {
         // Data files (`*.lance`) are written multipart, not via `put_opts`.
         self.controls
             .put_paths
@@ -289,6 +396,32 @@ impl lance_io::object_store::StorageBackend for FailingBackend {
             .lock()
             .unwrap()
             .push(location.to_string());
+        if options.head {
+            let barrier = self.controls.next_head.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                let _ = barrier.resume.await;
+            }
+        }
+        if !options.head {
+            let barrier = {
+                let mut barriers = self.controls.get_barriers.lock().unwrap();
+                barriers
+                    .iter()
+                    .position(|barrier| match (&barrier.request, &options.range) {
+                        (HeldGet::RangeStart(start), Some(range)) => *start == range.start,
+                        (HeldGet::FullObject(path), None) => path == location,
+                        _ => false,
+                    })
+                    .map(|position| barriers.swap_remove(position))
+            };
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                if barrier.resume.await.unwrap_or(false) {
+                    return Err(Self::injected_error());
+                }
+            }
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -324,12 +457,40 @@ impl lance_io::object_store::StorageBackend for FailingBackend {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+        let failure = self
+            .controls
+            .manifest_rename_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(path, _)| path == to)
+            .map(|(_, failure)| *failure);
+        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
+            self.inner.rename_opts(from, to, opts).await?;
+        }
+        if failure.is_some() {
+            self.controls
+                .manifest_rename_failures
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(StorageError::Generic {
+                store: "failing-test-store",
+                source: "injected shard manifest rename failure".into(),
+            });
+        }
+        Ok(())
     }
 }
 
