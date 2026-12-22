@@ -19,6 +19,14 @@ import pyarrow.compute as pc
 import pytest
 from lance.vector import vec_to_table
 
+# PyArrow 16 and later write unsigned integers, large_string, large_binary,
+# date64, time32 and time64("ns") as types Lance can decode inside a struct or
+# list. Older versions cannot filter on such nested fields.
+requires_pyarrow_16 = pytest.mark.skipif(
+    int(pa.__version__.split(".")[0]) < 16,
+    reason="PyArrow < 16 cannot write these nested types to Substrait",
+)
+
 
 def create_table(nrows=100):
     intcol = pa.array(range(nrows))
@@ -542,18 +550,35 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
 @pytest.mark.parametrize(
     "expr",
     [
-        pytest.param(pc.field("meta", "name") == "b", id="large_string"),
-        pytest.param(pc.field("meta", "count") > 1, id="uint32"),
+        pytest.param(
+            pc.field("meta", "name") == "b",
+            id="large_string",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(
+            pc.field("meta", "count") > 1, id="uint32", marks=requires_pyarrow_16
+        ),
         pytest.param(
             pc.field("meta", "day") > pa.scalar(date(2024, 1, 1), pa.date64()),
             id="date64",
+            marks=requires_pyarrow_16,
         ),
         pytest.param(
             pc.field("meta", "inner", "key") == pa.scalar(b"y", pa.large_binary()),
             id="nested_large_binary",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(pc.field("meta", "id") == 2, id="int64_beside_large_string"),
+        pytest.param(
+            pc.field("meta", "inner", "level") > 1,
+            id="nested_int32_beside_large_binary",
         ),
         pytest.param(pc.field("meta").is_null(), id="struct_is_null"),
-        pytest.param(pc.field("tags").is_valid(), id="list_of_large_string"),
+        pytest.param(
+            pc.field("tags").is_valid(),
+            id="list_of_large_string",
+            marks=requires_pyarrow_16,
+        ),
     ],
 )
 def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
@@ -566,12 +591,19 @@ def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
         [
             ("embedding", pa.list_(pa.float32(), 2)),
             ("notes", pa.large_list(pa.large_string())),
+            ("id", pa.int64()),
             ("name", pa.large_string()),
             ("count", pa.uint32()),
             ("day", pa.date64()),
             (
                 "inner",
-                pa.struct([("wait", pa.duration("s")), ("key", pa.large_binary())]),
+                pa.struct(
+                    [
+                        ("wait", pa.duration("s")),
+                        ("key", pa.large_binary()),
+                        ("level", pa.int32()),
+                    ]
+                ),
             ),
         ]
     )
@@ -580,10 +612,11 @@ def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
         return {
             "embedding": [0.5, 1.5],
             "notes": [name],
+            "id": count,
             "name": name,
             "count": count,
             "day": date(2024, 1, day),
-            "inner": {"wait": timedelta(seconds=count), "key": key},
+            "inner": {"wait": timedelta(seconds=count), "key": key, "level": count},
         }
 
     table = pa.table(
@@ -611,6 +644,7 @@ def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
     assert ds.to_table()["id"].to_pylist() == kept
 
 
+@requires_pyarrow_16
 def test_duckdb_filter_on_polars_struct_field(tmp_path: Path):
     duckdb = pytest.importorskip("duckdb")
     pl = pytest.importorskip("polars")

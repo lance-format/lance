@@ -562,22 +562,27 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
             position += 8 if wire_type == 1 else 4
 
 
-def _substrait_bindable_field(field: pa.Field, index: int) -> pa.Field:
+def _substrait_bindable_field(
+    field: pa.Field, index: int, nested: bool = False
+) -> pa.Field:
     """Return *field*, or a placeholder in its position, for binding a filter.
 
     Inside a struct, only the fields that need a placeholder are replaced, so
-    filters can still name the other fields of the struct.
+    filters can still name the other fields of the struct. *nested* is True
+    for a field inside a struct.
     """
-    if not _needs_substrait_placeholder(field.type):
+    if not _needs_substrait_placeholder(field.type, nested):
         return field
     if pa.types.is_struct(field.type):
         # Field metadata does not affect a filter, and Substrait rejects it.
         children = [
-            _substrait_bindable_field(field.type.field(i).remove_metadata(), i)
+            _substrait_bindable_field(
+                field.type.field(i).remove_metadata(), i, nested=True
+            )
             for i in range(field.type.num_fields)
         ]
         struct_type = pa.struct(children)
-        if not _needs_substrait_placeholder(struct_type):
+        if not _needs_substrait_placeholder(struct_type, nested):
             return field.with_type(struct_type)
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
 
