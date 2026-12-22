@@ -133,6 +133,31 @@ pub fn common_fingerprint(indices: &[IndexMetadata]) -> Option<CoarseQuantizerFi
         .then_some(expected)
 }
 
+#[cfg(test)]
+pub async fn assert_stored_fingerprint(
+    dataset: &Dataset,
+    column: &str,
+) -> CoarseQuantizerFingerprint {
+    use crate::index::DatasetIndexExt;
+    use crate::index::loading::DatasetIndexInternalExt;
+    use lance_index::metrics::NoOpMetricsCollector;
+
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let segment = &indices[0];
+    let index = dataset
+        .open_vector_index(column, &segment.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let expected =
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()).unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(segment),
+        Some(expected)
+    );
+    expected
+}
+
 fn metric_tag(metric: DistanceType) -> u8 {
     match metric {
         DistanceType::L2 => 1,

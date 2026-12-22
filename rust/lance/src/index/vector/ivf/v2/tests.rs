@@ -39,7 +39,7 @@ use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
+use crate::index::vector::coarse_quantizer::assert_stored_fingerprint;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
@@ -5393,18 +5393,7 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
         .await
         .unwrap();
 
-    let logical = dataset
-        .open_logical_vector_index("vector", "vector_idx")
-        .await
-        .unwrap();
-    let (metadata, index) = logical.iter().next().unwrap();
-    let expected =
-        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()).unwrap();
-    assert_eq!(
-        CoarseQuantizerFingerprint::from_metadata(metadata),
-        Some(expected),
-        "distributed {expected_index_type} must preserve its final routing identity through merge"
-    );
+    assert_stored_fingerprint(&dataset, "vector").await;
 
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
@@ -5933,9 +5922,7 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let original_fingerprint =
-        CoarseQuantizerFingerprint::from_metadata(&dataset.load_indices().await.unwrap()[0])
-            .unwrap();
+    let original_fingerprint = assert_stored_fingerprint(&dataset, vector_column).await;
 
     let query = vectors.value(0);
     // delete half rows to trigger compact
@@ -5964,19 +5951,9 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
         .await
         .unwrap();
     let dataset = Dataset::open(test_uri).await.unwrap();
-    let indices = dataset.load_indices().await.unwrap();
-    assert_eq!(indices.len(), 1);
-    let index = dataset
-        .open_vector_index(vector_column, &indices[0].uuid, &NoOpMetricsCollector)
-        .await
-        .unwrap();
     assert_eq!(
-        CoarseQuantizerFingerprint::from_metadata(&indices[0]),
-        Some(original_fingerprint)
-    );
-    assert_eq!(
-        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()),
-        Some(original_fingerprint)
+        assert_stored_fingerprint(&dataset, vector_column).await,
+        original_fingerprint
     );
     // query again, the result should not include the deleted row
     let result = dataset.scan().try_into_batch().await.unwrap();
