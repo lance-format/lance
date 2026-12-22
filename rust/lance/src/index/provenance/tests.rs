@@ -3579,10 +3579,15 @@ async fn test_a_merged_rq_build_commits_without_reading_history(
     let latest = Dataset::open(&test_dir).await.unwrap();
     assert_eq!(latest.manifest.version, read.manifest.version + 20);
     latest.table_state.object_store.io_stats_incremental();
-    let unverified =
-        unverified_coverage_at_commit(&latest, &segment, Some(&read), Some(read.manifest.version), &[])
-            .await
-            .unwrap();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &segment,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(unverified.is_empty(), "{unverified:?}");
     assert_eq!(history_reads(&latest), 0);
 
@@ -3622,10 +3627,15 @@ async fn test_a_lone_rq_shard_merged_after_appends_commits_without_reading_histo
     append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 5).await;
     let latest = Dataset::open(&test_dir).await.unwrap();
     latest.table_state.object_store.io_stats_incremental();
-    let unverified =
-        unverified_coverage_at_commit(&latest, &merged, Some(&read), Some(read.manifest.version), &[])
-            .await
-            .unwrap();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &merged,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(unverified.is_empty(), "{unverified:?}");
     assert_eq!(history_reads(&latest), 0);
     read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
