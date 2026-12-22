@@ -505,18 +505,14 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
-        let coverage_before = source_segments
-            .iter()
-            .map(|segment| segment.fragment_bitmap.clone())
-            .collect::<Vec<_>>();
-        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
+        let coverage_withdrawn = if all_vector
+            || frag_reuse::TaggedHistory::find(self).await?.is_some()
+        {
             normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
-                .await?;
-        }
-        let coverage_withdrawn = source_segments
-            .iter()
-            .zip(&coverage_before)
-            .any(|(segment, before)| segment.fragment_bitmap != *before);
+                .await?
+        } else {
+            false
+        };
         let staged = if all_vector {
             None
         } else {

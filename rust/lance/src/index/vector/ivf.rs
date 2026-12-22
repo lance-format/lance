@@ -2713,17 +2713,12 @@ pub(crate) async fn merge_segments(
     // table with neither fragment reuse nor stable row ids.
     if merge_lone_segment
         && !dataset.manifest.uses_stable_row_ids()
-        && dataset
-            .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        && crate::index::loading::find_frag_reuse_index_meta(dataset)
             .await?
             .is_none()
     {
         let segment = segments.into_iter().next().unwrap();
-        let keep_fragments = segment
-            .fragment_bitmap
-            .clone()
-            .filter(|_| coverage_withdrawn);
-        return pack_row_major_rq_shard(dataset, segment, keep_fragments).await;
+        return pack_row_major_rq_shard(dataset, segment, coverage_withdrawn).await;
     }
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
@@ -2924,12 +2919,12 @@ async fn is_row_major_rq_shard(dataset: &Dataset, segment: &TableIndexMetadata) 
 }
 
 /// Packs a lone row-major RQ shard with the remapper that rewrites committed
-/// segments, so it gets their layout. Rows of fragments outside `keep_fragments`
-/// are dropped.
+/// segments, so it gets their layout. If coverage was withdrawn, rows outside
+/// the remaining coverage are dropped.
 async fn pack_row_major_rq_shard(
     dataset: &Dataset,
-    segment: TableIndexMetadata,
-    keep_fragments: Option<RoaringBitmap>,
+    mut segment: TableIndexMetadata,
+    coverage_withdrawn: bool,
 ) -> Result<TableIndexMetadata> {
     let field_id = *segment
         .fields
@@ -2939,24 +2934,18 @@ async fn pack_row_major_rq_shard(
     let index = dataset
         .open_vector_index_from_metadata(&column, &segment, &NoOpMetricsCollector)
         .await?;
+    let keep_fragments = segment
+        .fragment_bitmap
+        .as_ref()
+        .filter(|_| coverage_withdrawn);
     let uuid = Uuid::new_v4();
-    let files = super::builder::IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_remapper(
-        dataset.clone(),
-        column,
-        dataset.indices_dir().join(uuid.to_string()),
-        index,
-    )?
-    .remap_with(
-        RowAddrTranslator::sync(RowAddrRemap::empty()),
-        keep_fragments.as_ref(),
-    )
-    .await?;
-    Ok(TableIndexMetadata {
-        uuid,
-        files: Some(files),
-        created_at: Some(chrono::Utc::now()),
-        ..segment
-    })
+    let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
+    let files =
+        remap_index_file_v3(dataset, &uuid, index, &identity, column, keep_fragments).await?;
+    segment.uuid = uuid;
+    segment.files = Some(files);
+    segment.created_at = Some(chrono::Utc::now());
+    Ok(segment)
 }
 
 /// Merge the selected input segments into `final_dir`.
