@@ -1664,8 +1664,14 @@ async fn standalone_commit_does_not_cache_unreadable_index_timestamps() {
     assert!(error.to_string().contains("invalid created_at timestamp"));
 }
 
+#[rstest::rstest]
+#[case::multiple_segments(false, "multiple segments of index 'vector_index'")]
+#[case::routing_identity(true, lance_table::feature_flags::IVF_FINGERPRINT_KEY)]
 #[tokio::test]
-async fn standalone_refuses_multisegment_vector_validation_without_index_hook() {
+async fn standalone_refuses_vector_validation_without_index_hook(
+    #[case] fingerprint: bool,
+    #[case] expected: &str,
+) {
     let schema = ArrowSchema::new(vec![ArrowField::new(
         "vector",
         DataType::FixedSizeList(
@@ -1688,14 +1694,20 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         .await
         .unwrap();
     let version = table.version_id();
+    let mut new_indices = vec![opaque_segment("vector_index", Some(RoaringBitmap::new()))];
+    if fingerprint {
+        new_indices[0].metadata.insert(
+            lance_table::feature_flags::IVF_FINGERPRINT_KEY.into(),
+            "a".repeat(64),
+        );
+    } else {
+        new_indices.push(opaque_segment("vector_index", Some(RoaringBitmap::new())));
+    }
     let error = CommitBuilder::new(Arc::new(table.clone()))
         .execute(Transaction::new(
             version,
             Operation::CreateIndex {
-                new_indices: vec![
-                    opaque_segment("vector_index", Some(RoaringBitmap::new())),
-                    opaque_segment("vector_index", Some(RoaringBitmap::new())),
-                ],
+                new_indices,
                 removed_indices: vec![],
             },
             None,
@@ -1703,12 +1715,7 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("multiple segments of index 'vector_index'"),
-        "{error}"
-    );
+    assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 

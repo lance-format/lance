@@ -22,9 +22,9 @@ use crate::{
         scalar::build_scalar_index,
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
-            LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
-            build_empty_vector_index, build_filtered_vector_index, build_vector_index,
-            vector_index_version_for,
+            BuiltVectorSegment, LANCE_VECTOR_INDEX, StageParams, VectorIndexParams,
+            build_distributed_vector_index, build_empty_vector_index, build_filtered_vector_index,
+            build_vector_index, vector_index_version_for,
         },
     },
 };
@@ -477,6 +477,7 @@ fn execute_segment<'a>(
             Some(params) => crate::index::fts_covering::resolve(dataset, &params.covering_columns)?,
             None => vec![],
         };
+        let mut routing_fingerprint = None;
         let created_index = match (options.index_type, options.params.index_name()) {
             (
                 IndexType::Bitmap
@@ -601,12 +602,12 @@ fn execute_segment<'a>(
 
                 let effective_fragments =
                     effective_vector_fragments(dataset, options.fragments.as_deref());
-                let (files, built_target) = if train {
+                let built = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
                     if let Some(fragments) = effective_fragments.as_deref() {
                         if vector_params_have_precomputed_ivf(vec_params) {
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
+                            let (segment_uuid, output) = Box::pin(build_distributed_vector_index(
                                 dataset,
                                 column,
                                 vector_label,
@@ -618,9 +619,13 @@ fn execute_segment<'a>(
                             ))
                             .await?;
                             output_index_uuid = segment_uuid;
-                            (files, None)
+                            BuiltVectorSegment {
+                                files: output.summary.files,
+                                target_partition_size: None,
+                                coarse_quantizer_fingerprint: output.coarse_quantizer_fingerprint,
+                            }
                         } else {
-                            let built = Box::pin(build_filtered_vector_index(
+                            Box::pin(build_filtered_vector_index(
                                 dataset,
                                 column,
                                 vector_label,
@@ -630,11 +635,10 @@ fn execute_segment<'a>(
                                 fragments,
                                 progress.clone(),
                             ))
-                            .await?;
-                            (built.files, built.target_partition_size)
+                            .await?
                         }
                     } else {
-                        let built = Box::pin(build_vector_index(
+                        Box::pin(build_vector_index(
                             dataset,
                             column,
                             vector_label,
@@ -643,8 +647,7 @@ fn execute_segment<'a>(
                             fri,
                             progress.clone(),
                         ))
-                        .await?;
-                        (built.files, built.target_partition_size)
+                        .await?
                     }
                 } else {
                     let files = build_empty_vector_index(
@@ -655,12 +658,17 @@ fn execute_segment<'a>(
                         vec_params,
                     )
                     .await?;
-                    (files, None)
+                    BuiltVectorSegment {
+                        files,
+                        target_partition_size: None,
+                        coarse_quantizer_fingerprint: None,
+                    }
                 };
+                routing_fingerprint = built.coarse_quantizer_fingerprint;
                 (
-                    vector_index_details(vec_params, built_target),
+                    vector_index_details(vec_params, built.target_partition_size),
                     index_version,
-                    files,
+                    built.files,
                 )
             }
             (IndexType::Vector, name)
@@ -741,6 +749,9 @@ fn execute_segment<'a>(
         .with_files(created_index_files)
         .with_created_at(Some(chrono::Utc::now()))
         .with_minor_version(minor_version);
+        if let Some(fingerprint) = routing_fingerprint {
+            fingerprint.write(segment.metadata_mut());
+        }
         crate::index::fts_covering::record_build_segment(&mut segment, dataset).await?;
         Ok((segment, observed))
     }

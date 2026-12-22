@@ -261,6 +261,7 @@ impl CommitIndexHook for LanceCommitHook {
         }
         validate_committed_vector_segments(
             &dataset,
+            &self.local_built_indices,
             operation,
             candidate,
             indices,

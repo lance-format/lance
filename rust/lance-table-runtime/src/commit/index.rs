@@ -568,6 +568,20 @@ pub(super) async fn validate_new_segments(
     if let Operation::CreateIndex { new_indices, .. } = operation {
         validate_unhooked_index_coverage(table, new_indices, indices).await?;
     }
+    // A single unverified claim could become a routing representative later.
+    let key = lance_table::feature_flags::IVF_FINGERPRINT_KEY;
+    let has_claim = match operation {
+        Operation::CreateIndex { new_indices, .. } => new_indices.iter().any(|index| index.metadata.contains_key(key)),
+        Operation::CompositeOperation(composite) => composite.iter_actions().any(|action|
+            matches!(action, Action::AddIndexSegment(index) if index.parts().metadata.contains_key(key))
+        ),
+        _ => false,
+    };
+    if has_claim {
+        return Err(Error::not_supported(format!(
+            "Cannot validate {key} without a commit index hook"
+        )));
+    }
     let added_names: BTreeSet<_> = match operation {
         Operation::CreateIndex { new_indices, .. } => new_indices
             .iter()

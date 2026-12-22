@@ -39,6 +39,7 @@ use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
@@ -5312,6 +5313,10 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
     let mut dataset =
         write_dataset_from_batches_with_max_rows(&dataset_uri, schema, batches, max_rows_per_file)
             .await;
+    dataset
+        .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
 
     let fragments = dataset.get_fragments();
     assert!(fragments.len() >= 2);
@@ -5387,6 +5392,19 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
         .commit_existing_index_segments("vector_idx", "vector", vec![merged])
         .await
         .unwrap();
+
+    let logical = dataset
+        .open_logical_vector_index("vector", "vector_idx")
+        .await
+        .unwrap();
+    let (metadata, index) = logical.iter().next().unwrap();
+    let expected =
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()).unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(metadata),
+        Some(expected),
+        "distributed {expected_index_type} must preserve its final routing identity through merge"
+    );
 
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
@@ -5905,12 +5923,19 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
     let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range.clone()).await;
+    dataset
+        .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let original_fingerprint =
+        CoarseQuantizerFingerprint::from_metadata(&dataset.load_indices().await.unwrap()[0])
+            .unwrap();
 
     let query = vectors.value(0);
     // delete half rows to trigger compact
@@ -5938,6 +5963,21 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
+    let dataset = Dataset::open(test_uri).await.unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let index = dataset
+        .open_vector_index(vector_column, &indices[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(&indices[0]),
+        Some(original_fingerprint)
+    );
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()),
+        Some(original_fingerprint)
+    );
     // query again, the result should not include the deleted row
     let result = dataset.scan().try_into_batch().await.unwrap();
     let ids = result["id"].as_primitive::<UInt64Type>();
