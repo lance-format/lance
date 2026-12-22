@@ -428,6 +428,11 @@ scans rather than being loaded into memory first.</p>
 <td>Spill location and budget across all queries; <code>0</code> disables spilling. Each server spills into a locked directory of its own there and removes the directories stopped servers left (see <strong>Spill directories</strong> under <a href="#enabling-sql">Enabling SQL</a>).</td>
 </tr>
 <tr>
+<td><code>SQL_SPILL_COMPRESSION</code></td>
+<td><code>none</code></td>
+<td>Compression of spill files: <code>none</code>, <code>lz4</code> or <code>zstd</code>, the names <code>SQL_EXCHANGE_COMPRESSION</code> takes. Sorts, aggregations and sort-merge and nested-loop joins then usually write and read fewer bytes (a buffer that would not shrink is stored as it is), for the CPU time to compress and decompress them, and <code>SQL_SPILL_LIMIT_BYTES</code> counts their compressed bytes; repartitions still spill uncompressed. Each node applies its own setting, to its queries and to the tasks its worker runs for any query; unlike <code>SQL_EXCHANGE_COMPRESSION</code>, a query's owner does not choose it for the query's other nodes.</td>
+</tr>
+<tr>
 <td><code>SQL_INDEX_CACHE_BYTES</code> / <code>SQL_METADATA_CACHE_BYTES</code></td>
 <td>512 MiB / 256 MiB</td>
 <td>Lance caches shared by all queries.</td>
