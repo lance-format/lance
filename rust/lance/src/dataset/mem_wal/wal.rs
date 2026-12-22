@@ -29,7 +29,6 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::MemTableDataTarget;
 use super::manifest::ShardManifestStore;
 use super::util::{
     WatchableOnceCell, parse_bit_reversed_filename, shard_wal_path, wal_entry_filename,
@@ -54,23 +53,18 @@ pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
 /// The memtable generation an entry's batches belong to. Absent in WAL-only
 /// mode.
 pub const GENERATION_KEY: &str = "generation";
+/// Writer wall-clock time, in UTC millis, taken before any Blob v2 payload
+/// referenced by the entry was uploaded. Base-table cleanup and replay use it
+/// as a lower bound on the entry's `_blobs/` payloads.
+pub const OLDEST_WRITE_MILLIS_KEY: &str = "oldest_write_millis";
 
 /// Metadata keys a WAL entry carries about itself rather than about its batches.
 const RESERVED_ENTRY_KEYS: &[&str] = &[
     WRITER_EPOCH_KEY,
     GENERATION_KEY,
     FENCE_SENTINEL_KEY,
-    TARGET_GENERATION_KEY,
-    TARGET_GENERATION_DIR_KEY,
-    TARGET_DATA_FILE_KEY,
-    TARGET_CREATOR_EPOCH_KEY,
-    TARGET_BATCH_CAPACITY_KEY,
+    OLDEST_WRITE_MILLIS_KEY,
 ];
-const TARGET_GENERATION_KEY: &str = "mem_wal_target_generation";
-const TARGET_GENERATION_DIR_KEY: &str = "mem_wal_target_generation_dir";
-const TARGET_DATA_FILE_KEY: &str = "mem_wal_target_data_file";
-const TARGET_CREATOR_EPOCH_KEY: &str = "mem_wal_target_creator_epoch";
-const TARGET_BATCH_CAPACITY_KEY: &str = "mem_wal_target_batch_capacity";
 
 /// Marks a WAL entry as a data-less fence sentinel (observability only;
 /// replay skips sentinels via their empty batch list).
@@ -1050,10 +1044,11 @@ impl WalFlusher {
         let start = Instant::now();
         let append_result = self
             .wal_appender
-            .append_for_target(
+            .append_for_generation(
                 record_batches,
-                batch_store.target(),
                 Some(batch_store.generation()),
+                // Every committed batch was covered before it committed.
+                batch_store.oldest_write_millis().unwrap_or(0),
             )
             .await?;
         let wal_io_duration = start.elapsed();
@@ -1324,11 +1319,10 @@ pub struct WalReadEntry {
     /// writer and may therefore appear as an unacknowledged lower-epoch
     /// post-gap orphan after a predecessor crash.
     pub(crate) pipelined: bool,
-    pub(crate) target: Option<MemTableDataTarget>,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
-    /// WAL entry object modification time in UTC millis.
-    pub(crate) last_modified_millis: i64,
+    /// The entry's [`OLDEST_WRITE_MILLIS_KEY`], absent on older entries.
+    pub(crate) oldest_write_millis: Option<i64>,
     pub batches: Vec<RecordBatch>,
 }
 
@@ -1479,21 +1473,23 @@ impl WalAppender {
     /// If an in-flight PUT remains unconfirmed, including when the append is
     /// cancelled, reopen the appender before attempting another append.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> Result<WalAppendResult> {
-        self.append_for_target(batches, None, None).await
+        // WAL-only entries reference no Blob v2 uploads, so now is a valid bound.
+        let now = crate::utils::temporal::utc_now().timestamp_millis();
+        self.append_for_generation(batches, None, now).await
     }
 
-    pub(crate) async fn append_for_target(
+    pub(crate) async fn append_for_generation(
         &self,
         batches: Vec<RecordBatch>,
-        target: Option<&MemTableDataTarget>,
         generation: Option<u64>,
+        oldest_write_millis: i64,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
         let wal_data = Bytes::from(serialize_appender_batches(
             &batches,
             self.writer_epoch,
-            target,
             generation,
+            Some(oldest_write_millis),
         )?);
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
@@ -1513,6 +1509,11 @@ impl WalAppender {
     ///   so no out-of-order slot can silently skip or collide.
     /// - Lost-ack recovery (`AlreadyExists` after a retryable `Other` error)
     ///   verifies exact byte equality + `verify_writer_epoch` before succeeding.
+    /// - The entry must be durable by `deadline_millis` (wall clock): each
+    ///   attempt times out then, and none starts after it. The writer poisons
+    ///   instead, since base-table cleanup may delete the entry's Blob v2
+    ///   payloads after it. A PUT the store commits after its timeout is not
+    ///   covered.
     pub(crate) async fn put_encoded_at_position(
         &self,
         mut pos: u64,
@@ -1520,6 +1521,7 @@ impl WalAppender {
         num_batches: usize,
         num_rows: usize,
         allow_conflict_advance: bool,
+        deadline_millis: Option<i64>,
     ) -> Result<WalAppendResult> {
         let wal_bytes = wal_data.len();
         let position_overflow =
@@ -1527,9 +1529,34 @@ impl WalAppender {
 
         let mut conflicts = 0;
         let mut io_attempts = 0;
+        let missed_deadline = |pos: u64, io_attempts: usize| {
+            Error::writer_poisoned(format!(
+                "WAL entry for shard {} at position {pos} missed its Blob v2 upload deadline \
+                 after {io_attempts} retries; its payloads may be collected, reopen to replay",
+                self.shard_id
+            ))
+        };
         loop {
+            let time_left = match deadline_millis {
+                Some(deadline) => {
+                    let left = deadline
+                        .saturating_sub(crate::utils::temporal::utc_now().timestamp_millis());
+                    if left <= 0 {
+                        return Err(missed_deadline(pos, io_attempts));
+                    }
+                    Some(Duration::from_millis(left.unsigned_abs()))
+                }
+                None => None,
+            };
             let path = self.wal_entry_path(pos);
-            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+            let put = atomic_put(self.object_store.as_ref(), &path, wal_data.clone());
+            let outcome = match time_left {
+                Some(left) => tokio::time::timeout(left, put)
+                    .await
+                    .map_err(|_| missed_deadline(pos, io_attempts))?,
+                None => put.await,
+            };
+            match outcome {
                 Ok(()) => break,
                 Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
                     let matches = self.wal_entry_matches(&path, &wal_data).await;
@@ -2080,7 +2107,6 @@ impl WalTailer {
                 )));
             }
         };
-        let last_modified_millis = data.meta.last_modified.timestamp_millis();
         let bytes = data.bytes().await.map_err(|e| {
             Error::io(format!(
                 "failed to read WAL entry bytes at {} for shard {}: {}",
@@ -2088,21 +2114,20 @@ impl WalTailer {
             ))
         })?;
         let len = bytes.len() as u64;
-        self.decode_entry(entry_position, last_modified_millis, Cursor::new(bytes))
+        self.decode_entry(entry_position, Cursor::new(bytes))
             .map(|entry| Some((entry, len)))
     }
 
     fn decode_entry(
         &self,
         entry_position: u64,
-        last_modified_millis: i64,
         reader: impl std::io::Read,
     ) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
             pipelined,
-            target,
             generation,
+            oldest_write_millis,
             batches,
         } = deserialize_appender_batches(reader)?;
 
@@ -2114,9 +2139,8 @@ impl WalTailer {
             entry_position,
             writer_epoch,
             pipelined,
-            target,
             generation,
-            last_modified_millis,
+            oldest_write_millis,
             batches,
         })
     }
@@ -2367,16 +2391,16 @@ pub(super) fn estimate_ipc_bytes(batches: &[RecordBatch]) -> usize {
 pub(super) fn serialize_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
-    target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
 ) -> Result<Vec<u8>> {
     let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
     serialize_appender_batches_into(
         &mut buffer,
         batches,
         writer_epoch,
-        target,
         generation,
+        oldest_write_millis,
         false,
     )?;
     Ok(buffer)
@@ -2386,11 +2410,18 @@ pub(super) fn serialize_appender_batches(
 pub(super) fn serialize_pipelined_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
-    target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
 ) -> Result<Vec<u8>> {
     let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
-    serialize_appender_batches_into(&mut buffer, batches, writer_epoch, target, generation, true)?;
+    serialize_appender_batches_into(
+        &mut buffer,
+        batches,
+        writer_epoch,
+        generation,
+        oldest_write_millis,
+        true,
+    )?;
     Ok(buffer)
 }
 
@@ -2398,8 +2429,8 @@ pub(super) fn serialize_appender_batches_into(
     buffer: &mut Vec<u8>,
     batches: &[RecordBatch],
     writer_epoch: u64,
-    target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
     pipelined: bool,
 ) -> Result<()> {
     let schema = batches[0].schema();
@@ -2423,27 +2454,8 @@ pub(super) fn serialize_appender_batches_into(
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
     }
-    if let Some(target) = target {
-        metadata.insert(
-            TARGET_GENERATION_KEY.to_string(),
-            target.generation.to_string(),
-        );
-        metadata.insert(
-            TARGET_GENERATION_DIR_KEY.to_string(),
-            target.generation_dir.clone(),
-        );
-        metadata.insert(
-            TARGET_DATA_FILE_KEY.to_string(),
-            target.data_file_name.clone(),
-        );
-        metadata.insert(
-            TARGET_CREATOR_EPOCH_KEY.to_string(),
-            target.creator_epoch.to_string(),
-        );
-        metadata.insert(
-            TARGET_BATCH_CAPACITY_KEY.to_string(),
-            target.batch_capacity.to_string(),
-        );
+    if let Some(millis) = oldest_write_millis {
+        metadata.insert(OLDEST_WRITE_MILLIS_KEY.to_string(), millis.to_string());
     }
     let ipc_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
@@ -2496,8 +2508,8 @@ fn serialize_fence_sentinel(writer_epoch: u64) -> Result<Vec<u8>> {
 struct DecodedEntry {
     writer_epoch: u64,
     pipelined: bool,
-    target: Option<MemTableDataTarget>,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
     batches: Vec<RecordBatch>,
 }
 
@@ -2516,7 +2528,6 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
         ))
     })?;
     let pipelined = raw_writer_epoch.starts_with('0') && raw_writer_epoch.len() > 1;
-    let target = target_from_metadata(schema.metadata())?;
     let generation = schema
         .metadata()
         .get(GENERATION_KEY)
@@ -2529,14 +2540,11 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
             })
         })
         .transpose()?;
+    let oldest_write_millis = entry_oldest_write_millis(schema.metadata())?;
     let mut clean_metadata = schema.metadata().clone();
-    clean_metadata.remove(WRITER_EPOCH_KEY);
-    clean_metadata.remove(GENERATION_KEY);
-    clean_metadata.remove(TARGET_GENERATION_KEY);
-    clean_metadata.remove(TARGET_GENERATION_DIR_KEY);
-    clean_metadata.remove(TARGET_DATA_FILE_KEY);
-    clean_metadata.remove(TARGET_CREATOR_EPOCH_KEY);
-    clean_metadata.remove(TARGET_BATCH_CAPACITY_KEY);
+    for reserved in RESERVED_ENTRY_KEYS {
+        clean_metadata.remove(*reserved);
+    }
     let logical_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
         clean_metadata,
@@ -2552,51 +2560,46 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     Ok(DecodedEntry {
         writer_epoch,
         pipelined,
-        target,
         generation,
+        oldest_write_millis,
         batches,
     })
 }
 
-fn target_from_metadata(
+/// Parse [`OLDEST_WRITE_MILLIS_KEY`] from a WAL entry's schema metadata.
+fn entry_oldest_write_millis(
     metadata: &std::collections::HashMap<String, String>,
-) -> Result<Option<MemTableDataTarget>> {
-    let values = [
-        metadata.get(TARGET_GENERATION_KEY),
-        metadata.get(TARGET_GENERATION_DIR_KEY),
-        metadata.get(TARGET_DATA_FILE_KEY),
-        metadata.get(TARGET_CREATOR_EPOCH_KEY),
-        metadata.get(TARGET_BATCH_CAPACITY_KEY),
-    ];
-    if values.iter().all(|value| value.is_none()) {
-        return Ok(None);
+) -> Result<Option<i64>> {
+    metadata
+        .get(OLDEST_WRITE_MILLIS_KEY)
+        .map(|value| {
+            value.parse::<i64>().map_err(|e| {
+                Error::io(format!(
+                    "WAL entry has malformed {OLDEST_WRITE_MILLIS_KEY} metadata: {e}"
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// What a WAL entry's schema header says about the payloads it references.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EntryStamp {
+    /// A fence sentinel: no batches, so no payloads and no stamp.
+    Sentinel,
+    /// A data entry and its [`OLDEST_WRITE_MILLIS_KEY`], if it has one.
+    Data(Option<i64>),
+}
+
+/// Read only the schema header of a serialized WAL entry.
+pub fn read_entry_stamp(bytes: Bytes) -> Result<EntryStamp> {
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)
+        .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
+    let schema = reader.schema();
+    if schema.metadata().contains_key(FENCE_SENTINEL_KEY) {
+        return Ok(EntryStamp::Sentinel);
     }
-    if values.iter().any(|value| value.is_none()) {
-        return Err(Error::io(
-            "WAL entry has incomplete MemTable target metadata".to_string(),
-        ));
-    }
-    let generation = values[0]
-        .expect("checked above")
-        .parse::<u64>()
-        .map_err(|error| Error::io(format!("invalid WAL target generation: {error}")))?;
-    let creator_epoch = values[3]
-        .expect("checked above")
-        .parse::<u64>()
-        .map_err(|error| Error::io(format!("invalid WAL target creator epoch: {error}")))?;
-    let batch_capacity = values[4]
-        .expect("checked above")
-        .parse::<usize>()
-        .map_err(|error| Error::io(format!("invalid WAL target batch capacity: {error}")))?;
-    let target = MemTableDataTarget {
-        generation,
-        generation_dir: values[1].expect("checked above").clone(),
-        data_file_name: values[2].expect("checked above").clone(),
-        creator_epoch,
-        batch_capacity,
-    };
-    target.validate()?;
-    Ok(Some(target))
+    entry_oldest_write_millis(schema.metadata()).map(EntryStamp::Data)
 }
 
 enum AtomicPutError {
@@ -3863,15 +3866,26 @@ mod tests {
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
         assert!(!decoded.pipelined, "nor forge the pipelined marker");
-        assert_eq!(decoded.target, None, "nor hand it a blob payload directory");
         assert_eq!(
             decoded.batches.len(),
             1,
             "nor pass itself off as a fence sentinel, which carries no batches"
         );
 
-        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
-        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.oldest_write_millis, None);
+
+        let bytes = serialize_appender_batches(&[batch], 7, Some(4), Some(1_234)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes.clone())).unwrap();
         assert_eq!(decoded.generation, Some(4));
+        assert_eq!(decoded.oldest_write_millis, Some(1_234));
+        assert_eq!(
+            read_entry_stamp(bytes.into()).unwrap(),
+            EntryStamp::Data(Some(1_234))
+        );
+        let sentinel = serialize_fence_sentinel(7).unwrap();
+        assert_eq!(
+            read_entry_stamp(sentinel.into()).unwrap(),
+            EntryStamp::Sentinel
+        );
     }
 }

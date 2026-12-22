@@ -319,11 +319,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         Set the timeout used to limit retries.
 
-        This is the maximum time to spend on the operation before giving up. At
-        least one attempt will be made, regardless of how long it takes to complete.
-        Subsequent attempts will be cancelled once this timeout is reached. If
-        the timeout has been reached during the first attempt, the operation
-        will be cancelled immediately before making a second attempt.
+        The first attempt is always allowed to finish. If it uses the whole
+        budget, no further attempt is made. On later attempts the timeout limits
+        execution and backoff. Once a commit starts, it finishes and returns its
+        result even if the timeout expires.
 
         The default is 30 seconds.
         """

@@ -34,7 +34,7 @@ pub struct CommitBuilder<'a> {
 }
 
 pub use lance_table_runtime::commit::{
-    CommitArtifacts, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    CommitArtifacts, CommitDecision, CommitStats, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
 };
 
 impl<'a> CommitBuilder<'a> {
@@ -603,6 +603,22 @@ impl<'a> CommitBuilder<'a> {
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?
         };
         Ok(Dataset::from_committed_table(table, session))
+    }
+
+    /// [`Self::execute`], also returning what the conflict resolver counted for
+    /// this commit.
+    pub(crate) async fn execute_with_stats(
+        self,
+        transaction: Transaction,
+    ) -> Result<(Dataset, CommitStats)> {
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), None);
+        let (table, stats) =
+            Box::pin(inner.execute_with_lifecycle_and_stats(transaction, Some(hook.as_ref())))
+                .await?;
+        Ok((Dataset::from_committed_table(table, session), stats))
     }
 
     fn into_runtime(

@@ -140,8 +140,10 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod builder;
+pub(crate) mod compaction_model;
 pub(crate) mod compatibility;
 mod coreset_algo;
+pub(crate) mod descriptor;
 pub mod io;
 mod partition_serde;
 pub(crate) mod search_memory;
@@ -149,6 +151,7 @@ mod shape;
 mod streaming_hamming;
 pub mod v2;
 
+pub(crate) use compaction_model::{CompactionModelSnapshot, CompactionQuantizer};
 pub use compatibility::VectorQueryContract;
 pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
@@ -385,13 +388,13 @@ impl std::fmt::Debug for IVFIndex {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SegmentRebalanceCandidate {
-    segment_id: Uuid,
-    score: usize,
-    created_at_ms: i64,
+pub(super) struct SegmentRebalanceCandidate {
+    pub(super) segment_id: Uuid,
+    pub(super) score: usize,
+    pub(super) created_at_ms: i64,
 }
 
-fn candidate_is_better(
+pub(super) fn candidate_is_better(
     candidate: SegmentRebalanceCandidate,
     current_best: Option<SegmentRebalanceCandidate>,
 ) -> bool {
@@ -614,6 +617,7 @@ pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>)
 
 /// Partition a logical vector index into groups that remain acceptable to the
 /// distributed merger after compaction remaps their row addresses.
+#[cfg(test)]
 pub(crate) fn compaction_vector_segment_merge_groups(
     logical_index: &LogicalIvfView<'_>,
 ) -> Vec<Vec<Uuid>> {
@@ -689,7 +693,7 @@ fn validate_shared_vector_model(indices: &[Arc<dyn VectorIndex>], operation: &st
     }
 }
 
-fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
+pub(super) fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
     match (left, right) {
         (Quantizer::Flat(left), Quantizer::Flat(right)) => {
             left.metadata(None).dim == right.metadata(None).dim

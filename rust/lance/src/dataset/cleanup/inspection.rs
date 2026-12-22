@@ -779,8 +779,7 @@ impl<'a> CleanupTask<'a> {
         // that is still accepting writes. An older one with a different
         // `dir_id` belongs to a replaced or removed MemWAL, which can take no
         // new writes because `check_mem_wal_dir_id` rejects commits built for it.
-        let check_mem_wal =
-            !self.fast_path && version > self.read_version && !is_detached_version(version);
+        let check_mem_wal = version > self.read_version && !is_detached_version(version);
         Self::process_manifest(
             version,
             &indexes,

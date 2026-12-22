@@ -503,6 +503,8 @@ struct CommitAttemptState {
     /// Directories minted by this call, from the input transaction and every
     /// rebased transaction.
     uuids: HashSet<Uuid>,
+    /// Rows the committed Delete removed that no earlier version had removed.
+    newly_deleted_rows: Option<u64>,
     publication: ManifestPublication,
     #[cfg(feature = "metrics")]
     manifest_submissions: u32,
@@ -967,15 +969,46 @@ pub async fn check_versions_since_read(
     Ok(window.dataset)
 }
 
+/// Statistics a commit produces that only the conflict resolver can compute.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitStats {
+    /// For a Delete, the rows this commit removed that no earlier version had
+    /// removed. `None` when the transaction was not a Delete or no rebase ran;
+    /// in both cases the caller's own count already equals this value.
+    pub newly_deleted_rows: Option<u64>,
+}
+
 /// Attempt to commit a transaction, with retries and conflict resolution.
 pub async fn commit_transaction(
     dataset: &Table,
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
-    mut options: CommitTransactionOptions<'_>,
+    options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
+    let (manifest, location, _) = commit_transaction_with_stats(
+        dataset,
+        object_store,
+        commit_handler,
+        transaction,
+        options,
+        hooks,
+    )
+    .await?;
+    Ok((manifest, location))
+}
+
+/// [`commit_transaction`], also returning what the resolver counted while
+/// rebasing.
+pub async fn commit_transaction_with_stats(
+    dataset: &Table,
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    transaction: &Transaction,
+    mut options: CommitTransactionOptions<'_>,
+    hooks: CommitHooks<'_>,
+) -> Result<(Manifest, ManifestLocation, CommitStats)> {
     let reclaim = options.reclaim_on_loss;
     let publication = options.publication.take();
     let pending_guard = options.pending_data_uploads.clone();
@@ -1019,7 +1052,15 @@ pub async fn commit_transaction(
         metrics::histogram!("lance_manifest_commit_retries", "outcome" => outcome)
             .record(f64::from(attempt.manifest_submissions - 1));
     }
-    result
+    result.map(|(manifest, location)| {
+        (
+            manifest,
+            location,
+            CommitStats {
+                newly_deleted_rows: attempt.newly_deleted_rows,
+            },
+        )
+    })
 }
 
 fn log_manifest_retry_exhausted(
@@ -1273,7 +1314,14 @@ async fn commit_transaction_inner(
             if row_write && checked_since != read_version && !other_transactions.is_empty() {
                 rebase.recheck_fragment_removals(submitted_transaction);
             }
-            let (rebased, assembly) = rebase.finish_with_index_hook(&dataset, hooks.index).await?;
+            let (rebased, assembly, newly_deleted_rows) =
+                rebase.finish_with_stats(&dataset, hooks.index).await?;
+            // A later attempt can skip the deletion-vector merge once the
+            // rebased transaction already carries the merged file. Keep the
+            // count an earlier attempt computed instead of clearing it.
+            if newly_deleted_rows.is_some() {
+                attempt.newly_deleted_rows = newly_deleted_rows;
+            }
             transaction = rebased;
             // Restamping or trimming v0 fragment reuse history can spill details under a new UUID.
             attempt

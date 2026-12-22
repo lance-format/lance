@@ -797,6 +797,28 @@ fn local_file_uri(scheme: &str, path: &str) -> String {
     format!("{scheme}://{path_prefix}{path}")
 }
 
+/// Unit tests mock the clock at the Unix epoch, so every object a test writes
+/// looks newer than cleanup's run start and the upload deadline keeps it.
+/// Moving the clock a day past real time lets cleanup collect them.
+fn clock_past_blob_upload_deadline() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    MockClock::set_system_time(now + Duration::from_secs(86_400));
+}
+
+/// Freezes the write times a [`MockDatasetFixture`] records and moves the clock
+/// a day on, past the `_blobs/` upload deadline of every object written so far.
+fn age_past_blob_upload_deadline(fixture: &MockDatasetFixture) {
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("record_file_time");
+    MockClock::advance_system_time(Duration::from_secs(86_400));
+}
+
 fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
     CleanupPolicy {
         before_version: Some(version),
