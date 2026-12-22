@@ -607,7 +607,7 @@ mod tests {
         Arc::new(manifest)
     }
 
-    fn legacy_blob_manifest() -> Arc<Manifest> {
+    pub(super) fn legacy_blob_manifest() -> Arc<Manifest> {
         let mut metadata = HashMap::new();
         metadata.insert(BLOB_META_KEY.to_string(), "true".to_string());
         let arrow_schema = arrow_schema::Schema::new(vec![

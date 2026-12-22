@@ -134,7 +134,7 @@ impl StagedChanges {
 #[cfg(test)]
 mod tests {
     use super::super::rows::{RowChangePlan, RowChanges};
-    use super::super::tests::sample_manifest;
+    use super::super::tests::{legacy_blob_manifest, new_fragment, sample_manifest};
     use super::*;
     use crate::format::{DataStorageFormat, ManifestBuildConfig};
     use arrow_schema::{DataType, Field as ArrowField};
@@ -326,5 +326,25 @@ mod tests {
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
         assert!(error.to_string().contains("legacy"), "{error}");
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn test_drop_a_blob_column_promoted_in_the_transaction() {
+        let mut manifest = Arc::unwrap_or_clone(legacy_blob_manifest());
+        let mut other = column("other", DataType::Int32);
+        other.id = 1;
+        manifest.schema.fields.push(other);
+        let config = ManifestBuildConfig::default();
+        let mut changes = StagedChanges::new(Arc::new(manifest), Vec::new(), &config).unwrap();
+        let schema = changes.working_manifest().schema().clone();
+        let fragment = new_fragment("data/v22.lance", 1, ConcreteFileVersion::V2_2);
+        changes.stage_append(&schema, vec![fragment]).unwrap();
+
+        changes.stage_drop_columns(&["blob"]).unwrap();
+        assert_eq!(
+            changes.steps()[1].actions,
+            [Action::DropField(DropField::new(FieldRef::Committed(0)))]
+        );
+        assert_eq!(fields(&changes), [("other".to_string(), true)]);
     }
 }

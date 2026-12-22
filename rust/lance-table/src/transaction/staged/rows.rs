@@ -249,7 +249,7 @@ impl StagedChanges {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{new_fragment, sample_manifest};
+    use super::super::tests::{legacy_blob_manifest, new_fragment, sample_manifest};
     use super::*;
     use crate::format::{DeletionFileType, Manifest, ManifestBuildConfig};
     use crate::transaction::action::{Action, FieldRef};
@@ -480,5 +480,86 @@ mod tests {
         assert!(changes.is_empty());
         assert!(changes.decisions().is_empty());
         assert!(!changes.requires_original_version());
+    }
+
+    /// Decisions of `stage` on a table whose columns are `names`, with ids 0, 1, ...
+    fn decisions_on(names: &[&str], stage: fn(&mut StagedChanges)) -> Vec<StepDecisions> {
+        let mut schema = Schema::try_from(&ArrowSchema::new(
+            names
+                .iter()
+                .map(|name| ArrowField::new(*name, DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ))
+        .unwrap();
+        schema.set_field_id(None);
+        let mut manifest = Arc::unwrap_or_clone(sample_manifest(false, 1));
+        manifest.schema = schema;
+        let config = ManifestBuildConfig::default();
+        let mut changes = StagedChanges::new(Arc::new(manifest), Vec::new(), &config).unwrap();
+        stage(&mut changes);
+        changes.decisions().to_vec()
+    }
+
+    fn delete_reading_a_and_b(changes: &mut StagedChanges) {
+        let plan = RowChangePlan::delete(changes.working_manifest().schema(), ["a", "b"]);
+        changes.stage_row_changes(plan, Vec::new()).unwrap();
+    }
+
+    fn set_a_and_b(changes: &mut StagedChanges) {
+        let schema = changes.working_manifest().schema();
+        let plan = RowChangePlan::update(schema, [], ["a", "b"], []).unwrap();
+        changes.stage_row_changes(plan, Vec::new()).unwrap();
+    }
+
+    fn append_a_and_b(changes: &mut StagedChanges) {
+        let schema = changes.working_manifest().schema();
+        let written = schema.project(&["a", "b"]).unwrap();
+        changes.stage_append(&written, Vec::new()).unwrap();
+    }
+
+    #[rstest]
+    #[case::swapped_predicates(&["b", "a", "c"], delete_reading_a_and_b)]
+    #[case::swapped_set_targets(&["b", "a", "c"], set_a_and_b)]
+    #[case::swapped_append_input(&["b", "a", "c"], append_a_and_b)]
+    fn test_decisions_differ_when_names_swap_fields(
+        #[case] later: &[&str],
+        #[case] stage: fn(&mut StagedChanges),
+    ) {
+        let planned = decisions_on(&["a", "b", "c"], stage);
+        assert_ne!(decisions_on(later, stage), planned);
+        // Renaming a column that the step does not name is no change to it.
+        assert_eq!(decisions_on(&["a", "b", "renamed"], stage), planned);
+    }
+
+    #[test]
+    fn test_decisions_differ_when_a_rename_moves_the_unresolved_name() {
+        assert_ne!(
+            decisions_on(&["a", "c"], delete_reading_a_and_b),
+            decisions_on(&["b", "c"], delete_reading_a_and_b)
+        );
+    }
+
+    #[test]
+    fn test_update_after_a_blob_promotion_ignores_the_provisional_children() {
+        let config = ManifestBuildConfig::default();
+        let mut changes = StagedChanges::new(legacy_blob_manifest(), Vec::new(), &config).unwrap();
+        let schema = changes.working_manifest().schema().clone();
+        let fragment = new_fragment("data/v22.lance", 1, ConcreteFileVersion::V2_2);
+        changes.stage_append(&schema, vec![fragment]).unwrap();
+        let (promoted, _) = changes.built_manifest().unwrap();
+        assert!(!promoted.schema.fields[0].children.is_empty());
+
+        let update_blob = |changes: &mut StagedChanges, schema: &Schema| {
+            let plan = RowChangePlan::update(schema, [], [], []).unwrap();
+            changes.stage_row_changes(plan, Vec::new()).unwrap();
+            changes.decisions().last().cloned()
+        };
+        // The children get ids that depend on the version planned against, so
+        // recording them would make equal plans differ.
+        let before_promotion = update_blob(&mut changes, &schema);
+        assert_eq!(
+            update_blob(&mut changes, &promoted.schema),
+            before_promotion
+        );
     }
 }
