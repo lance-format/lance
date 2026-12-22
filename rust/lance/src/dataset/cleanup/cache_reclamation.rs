@@ -20,6 +20,14 @@ impl<'a> CleanupTask<'a> {
     /// dataset's metadata cache, and both [`RowIdIndexKey`] variants in the
     /// dataset's index cache.
     ///
+    /// Evicting [`ManifestTransactionKey`] entries is safe for a live handle
+    /// for the same reason. A commit rebase reads intermediate transactions
+    /// through the catch-up cache (`CatchUpTransactionKey`), which this does
+    /// not touch: it discovers intermediate versions by listing manifests
+    /// from storage, so a version cleanup deleted is absent from that
+    /// listing and its transaction is never requested, while any version
+    /// still listed survived cleanup and had no entries invalidated.
+    ///
     /// Index-metadata listings are deliberately not invalidated. An
     /// already-open handle can still commit an index over a version cleanup
     /// has deleted: the commit rebases through the conflict resolver, which
@@ -44,14 +52,14 @@ impl<'a> CleanupTask<'a> {
             let e_tag = location.e_tag.as_deref();
             state
                 .metadata_cache
-                .invalidate_key(&ManifestKey { version, e_tag })
+                .invalidate_with_key(&ManifestKey { version, e_tag })
                 .await;
             if let Some(key) = ManifestTransactionKey::new(&state.object_store, location) {
-                state.metadata_cache.invalidate_key(&key).await;
+                state.metadata_cache.invalidate_with_key(&key).await;
             }
             state
                 .metadata_cache
-                .invalidate_key(&RowAddrMaskKey {
+                .invalidate_with_key(&RowAddrMaskKey {
                     version,
                     e_tag,
                     restrict_hash: None,
@@ -62,7 +70,7 @@ impl<'a> CleanupTask<'a> {
             // this session populated, so both are invalidated.
             self.dataset
                 .index_cache
-                .invalidate_key(&RowIdIndexKey {
+                .invalidate_with_key(&RowIdIndexKey {
                     version,
                     with_deletions: true,
                     e_tag,
@@ -70,7 +78,7 @@ impl<'a> CleanupTask<'a> {
                 .await;
             self.dataset
                 .index_cache
-                .invalidate_key(&RowIdIndexKey {
+                .invalidate_with_key(&RowIdIndexKey {
                     version,
                     with_deletions: false,
                     e_tag,

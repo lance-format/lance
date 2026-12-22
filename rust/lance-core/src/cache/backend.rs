@@ -28,7 +28,8 @@
 //!   [`LanceCache::with_backend`](super::LanceCache::with_backend) followed by
 //!   [`LanceCache::with_key_prefix`](super::LanceCache::with_key_prefix);
 //! - replace `invalidate_prefix` with per-key
-//!   [`LanceCache::invalidate_key`](super::LanceCache::invalidate_key) calls
+//!   [`LanceCache::invalidate_with_key`](super::LanceCache::invalidate_with_key)
+//!   calls
 //!   for known keys, or with [`LanceCache::clear`](super::LanceCache::clear)
 //!   when clearing the shared backend is acceptable;
 //! - remove uses of `prefix`, `keys`, and session key-inventory methods; opaque
@@ -289,7 +290,7 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
 
     /// Remove a single entry by its exact physical key.
     ///
-    /// This is the only invalidation operation on this trait. Cache keys are
+    /// This is the only per-entry invalidation operation on this trait. Cache keys are
     /// one-way digests, so backends cannot match by logical prefix; callers
     /// that know which logical entries have become stale (for example, cleanup
     /// after it deletes a version's files) rebuild the exact

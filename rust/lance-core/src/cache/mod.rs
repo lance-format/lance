@@ -1667,11 +1667,11 @@ impl LanceCache {
     /// # async fn example() {
     /// let cache = LanceCache::with_capacity(1024);
     /// cache.insert_with_key(&ManifestKey(5), Arc::new(vec![1])).await;
-    /// cache.invalidate_key(&ManifestKey(5)).await;
+    /// cache.invalidate_with_key(&ManifestKey(5)).await;
     /// assert!(cache.get_with_key(&ManifestKey(5)).await.is_none());
     /// # }
     /// ```
-    pub async fn invalidate_key<K: CacheKey>(&self, cache_key: &K) {
+    pub async fn invalidate_with_key<K: CacheKey>(&self, cache_key: &K) {
         let key = self.sized_key(cache_key);
         self.state.backend.invalidate(&key).await;
     }
