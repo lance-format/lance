@@ -2248,7 +2248,15 @@ async fn test_projection_cache_distinguishes_schema_metadata() {
 async fn test_project_packed_struct_children(
     #[case] version: ConcreteFileVersion,
     #[case] has_strings: bool,
-    #[values(&["s.b"], &["s.a"], &["s.c", "id"], &["s.a", "s.c"], &["s"])] columns: &[&str],
+    #[values(
+        &["s.b"],
+        &["s.a"],
+        &["s.c", "id"],
+        &["s.a", "s.c"],
+        &["s.c", "s.b", "s.a"],
+        &["s"]
+    )]
+    columns: &[&str],
 ) {
     const NUM_ROWS: i32 = 100;
     let child = |base: i32| -> ArrayRef {
@@ -2263,9 +2271,10 @@ async fn test_project_packed_struct_children(
     };
     let children = [("a", child(1000)), ("b", child(2000)), ("c", child(3000))];
     let struct_of = |names: &[&str]| -> ArrayRef {
-        let (fields, arrays): (Vec<_>, Vec<_>) = children
+        // Children come back in the requested order, matched by name.
+        let (fields, arrays): (Vec<_>, Vec<_>) = names
             .iter()
-            .filter(|(name, _)| names.contains(name))
+            .map(|name| children.iter().find(|(child, _)| child == name).unwrap())
             .map(|(name, array)| {
                 (
                     Field::new(*name, array.data_type().clone(), false),
@@ -2461,4 +2470,95 @@ async fn test_project_packed_struct_after_historical_unpacked_struct(
         .unwrap();
     let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(actual.columns(), expected.columns());
+}
+
+/// In the v11 layout a packed struct is resolved by field id. A projection whose
+/// packed parent has an id the file does not know must be rejected rather than
+/// decoded by position, which would return `p.a` under the name `p.b`.
+#[rstest]
+#[tokio::test]
+async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_struct(
+    #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)] version: ConcreteFileVersion,
+) {
+    let make_struct = |name: &str, base: i32, packed: bool| {
+        let fields = ["a", "b"]
+            .iter()
+            .map(|name| Field::new(*name, DataType::Int32, false))
+            .collect::<Vec<_>>();
+        let arrays = (0..2)
+            .map(|i| Arc::new(Int32Array::from(vec![base + i, base + i + 10])) as ArrayRef)
+            .collect::<Vec<_>>();
+        let array = Arc::new(StructArray::new(fields.into(), arrays, None)) as ArrayRef;
+        let mut field = Field::new(name, array.data_type().clone(), false);
+        if packed {
+            field = field.with_metadata(HashMap::from([("packed".into(), "true".into())]));
+        }
+        (field, array)
+    };
+    let (fields, arrays): (Vec<_>, Vec<_>) =
+        [make_struct("s", 100, false), make_struct("p", 200, true)]
+            .into_iter()
+            .unzip();
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
+    let fs = FsFixture::default();
+    let written = write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let mut metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+    // Restore the flag v11 wrote while storing s.a and s.b separately.
+    Arc::make_mut(&mut metadata.file_schema).fields[0]
+        .metadata
+        .insert("packed".into(), "1".into());
+    let mut mapping = written
+        .field_id_mapping
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let mut schema = metadata.file_schema.project(&["p.b"]).unwrap();
+    // Keep the physical column of `p` but give the projected parent an id the
+    // file does not have.
+    let unknown_id = schema.max_field_id().unwrap() + 100;
+    let column = mapping[&(schema.fields[0].id as u32)];
+    mapping.insert(unknown_id as u32, column);
+    schema.fields[0].id = unknown_id;
+    let projection =
+        versions::reader_projection_from_field_ids(version, &schema, &mapping).unwrap();
+    let opened = FileReader::try_open_with_file_metadata(
+        Arc::new(crate::LanceEncodingsIo::new(scheduler)),
+        (*fs.tmp_path).clone(),
+        Some(projection),
+        Arc::<DecoderPlugins>::default(),
+        Arc::new(metadata),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await;
+    let result = match opened {
+        Err(err) => Err(err.to_string()),
+        Ok(reader) => match reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                16,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+        {
+            Err(err) => Err(err.to_string()),
+            Ok(stream) => stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|err| err.to_string()),
+        },
+    };
+    let err = result.expect_err("an unresolved packed struct must not decode by position");
+    assert!(err.contains("packed struct 'p'"), "unexpected error: {err}");
 }

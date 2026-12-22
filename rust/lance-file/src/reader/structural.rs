@@ -333,18 +333,30 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
-/// Whether `projected` leaves out children that `stored` has, at any depth.
-/// Equal child counts are not compared by name: a table can rename children
-/// after the file was written, and they still decode by position.
-fn omits_stored_children(projected: &Field, stored: &Field) -> bool {
+/// Whether decoding `stored` by position would not give `projected`: it leaves
+/// out children that `stored` has, or asks for them in another order, at any
+/// depth. Children that are not all stored under their names are compared by
+/// position: a table can rename children after the file was written, and they
+/// still decode by position.
+fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
     if projected.children.len() != stored.children.len() {
         return true;
     }
-    projected
+    let reordered = projected
         .children
         .iter()
         .zip(&stored.children)
-        .any(|(projected, stored)| omits_stored_children(projected, stored))
+        .any(|(projected, stored)| projected.name != stored.name)
+        && projected
+            .children
+            .iter()
+            .all(|child| stored.child(&child.name).is_some());
+    reordered
+        || projected
+            .children
+            .iter()
+            .zip(&stored.children)
+            .any(|(projected, stored)| needs_stored_children(projected, stored))
 }
 
 /// Whether every projected child exists under the same path in `stored`.
@@ -540,24 +552,35 @@ impl ReaderProjection {
                     }
                     field.children.clone_from(&stored.children);
                     expanded = true;
-                } else if field.is_packed_struct()
-                    && !field.is_blob()
-                    && let Some(stored) = if layout_matches {
+                } else if field.is_packed_struct() && !field.is_blob() {
+                    let stored = if layout_matches {
                         stored_fields.get(*index as usize).copied()
                     } else {
                         file_schema.field_by_id(field.id)
                     }
-                    .filter(|f| f.is_packed_struct() && !f.is_blob())
-                    && omits_stored_children(field, stored)
-                {
-                    if !selects_stored_children(field, stored) {
-                        return Err(Error::invalid_input(format!(
-                            "Projected children of packed struct '{}' do not match the children stored in physical column {index}",
-                            field.name
-                        )));
+                    .filter(|f| f.is_packed_struct() && !f.is_blob());
+                    match stored {
+                        Some(stored) if needs_stored_children(field, stored) => {
+                            if !selects_stored_children(field, stored) {
+                                return Err(Error::invalid_input(format!(
+                                    "Projected children of packed struct '{}' do not match the children stored in physical column {index}",
+                                    field.name
+                                )));
+                            }
+                            field.children.clone_from(&stored.children);
+                            expanded = true;
+                        }
+                        Some(_) => {}
+                        // Positions do not describe this file, so without the
+                        // stored field its children would decode by position.
+                        None if !layout_matches => {
+                            return Err(Error::invalid_input(format!(
+                                "Cannot find packed struct '{}' (field id {}) in the file schema to read its children",
+                                field.name, field.id
+                            )));
+                        }
+                        None => {}
                     }
-                    field.children.clone_from(&stored.children);
-                    expanded = true;
                 }
                 if recurse {
                     expanded |= expand(
