@@ -2544,3 +2544,124 @@ fn test_create_index_removal_vs_rewrite(
         );
     }
 }
+
+/// A widened segment has seen what it was built from, not what the widening
+/// writer read: an overlay committed between the two is masked by the read
+/// path only until a compaction folds it in, so the widening gives up the
+/// fragment that compaction removed.
+#[rstest::rstest]
+#[case::overlay_after_the_build(2, false)]
+#[case::overlay_seen_by_the_build(1, true)]
+#[tokio::test]
+async fn test_a_widening_withdraws_an_overlay_newer_than_its_segment(
+    #[case] overlay_version: u64,
+    #[case] kept: bool,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::{AdjustIndexCoverage, AdjustIndexCoverageParts};
+
+    let dataset = test_dataset(10, 2).await;
+    // Built over the version it commits on, so at version 1.
+    let uuid = uuid::Uuid::new_v4();
+    let dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(action_txn(vec![TxnAction::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: "by_i".into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                minor_version: 0,
+                covered_fragments: Some(vec![ActionRef::Committed(0)]),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+            })
+            .unwrap(),
+        )]))
+        .await
+        .unwrap();
+
+    let mut read = dataset.manifest.as_ref().clone();
+    read.version = 5;
+    Arc::make_mut(&mut read.fragments)[1]
+        .overlays
+        .push(DataOverlayFile {
+            data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+            committed_version: overlay_version,
+        });
+    let read = Arc::new(read);
+    let mut latest = read.as_ref().clone();
+    latest.version = 6;
+    latest.fragments = Arc::new(latest.fragments[..1].to_vec());
+    let latest = Arc::new(latest);
+    let compaction = action_txn(vec![
+        TxnAction::RemoveFragment(RemoveFragment::new_unchecked(
+            ActionRef::Committed(1),
+            false,
+        )),
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })),
+    ]);
+    let widening = Transaction::new_from_version(
+        5,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "widen",
+            vec![TxnAction::AdjustIndexCoverage(
+                AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                    uuid,
+                    name: "by_i".into(),
+                    add_fragments: vec![ActionRef::Committed(1)],
+                    // An addition must come with a removal to be built.
+                    remove_fragments: vec![0],
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: vec![],
+                })
+                .unwrap(),
+            )],
+        )])),
+    );
+
+    let mut rebase = TransactionRebase::try_new(&dataset, widening, None)
+        .await
+        .unwrap();
+    rebase.load_current_lineage(&dataset).await.unwrap();
+    rebase.record_history(CommittedHistory::of(vec![read.clone(), latest.clone()]).unwrap());
+    rebase
+        .check_txns(&read, &latest, &[(6, &compaction)])
+        .unwrap();
+    rebase.repair_index_coverage();
+
+    let Operation::CompositeOperation(set) = &rebase.transaction.operation else {
+        panic!("expected an action set");
+    };
+    let added: Vec<ActionRef> = set
+        .iter_actions()
+        .filter_map(|action| match action {
+            TxnAction::AdjustIndexCoverage(adjust) => Some(adjust.parts().add_fragments.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let expected = if kept {
+        vec![ActionRef::Committed(1)]
+    } else {
+        vec![]
+    };
+    assert_eq!(added, expected);
+}
