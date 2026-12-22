@@ -3653,3 +3653,281 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
         unselected.uuid
     );
 }
+
+#[tokio::test]
+async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim: i32 = 32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let make_batch = |start: i32, count: i32| {
+        let ids = Int32Array::from_iter_values(start..start + count);
+        let vals: Vec<f32> = (0..(count as usize * dim as usize))
+            .map(|i| (((start as usize * 13 + i * 29) % 251) as f32) * 0.01)
+            .collect();
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap()
+    };
+
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, 256))], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_pq_params(
+        MetricType::L2,
+        IvfBuildParams::new(2),
+        PQBuildParams {
+            num_sub_vectors: 8,
+            num_bits: 8,
+            max_iters: 10,
+            ..Default::default()
+        },
+    );
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    for seg_i in 1..3i32 {
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(seg_i * 300, 32))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    // Add an unindexed fragment for end-to-end append() / merge(1) tests.
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(900, 32))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Seed persistent disk tier of `PersistentTierCacheBackend` for all 3 segments.
+    let backend = Arc::new(PersistentTierCacheBackend::default());
+    let warm_session = Arc::new(Session::with_cache_backends(
+        CacheSpec::Backend(backend.clone()),
+        CacheSpec::Size(0),
+        Default::default(),
+    ));
+    let warm_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(warm_session),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segs.len(), 3);
+    for seg in &segs {
+        let _ = warm_ds
+            .open_vector_index("vector", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    }
+    let ivf_state_type_id = <IvfIndexStateCacheKey<'_> as lance_core::cache::CacheKey>::codec()
+        .expect("IvfIndexStateCacheKey must define a persistent codec")
+        .type_id();
+    assert_eq!(backend.disk_entries_for_type(ivf_state_type_id), 3);
+
+    // Force every segment onto the Tier-2 fallback path by marking auxiliary.idx
+    // metadata_size_hint > MAX_COMPAT_METADATA_BYTES (8 MiB), simulating an
+    // oversized inline PQ schema.
+    let oversized_hint = std::num::NonZeroU64::new(9 * 1024 * 1024);
+    let forced_fallback_segs: Vec<_> = segs
+        .iter()
+        .cloned()
+        .map(|mut seg| {
+            if let Some(files) = seg.files.as_mut() {
+                for f in files {
+                    if f.path == INDEX_AUXILIARY_FILE_NAME {
+                        f.file_metadata_size_bytes = oversized_hint;
+                    }
+                }
+            }
+            seg
+        })
+        .collect();
+    let forced_refs: Vec<&_> = forced_fallback_segs.iter().collect();
+
+    // Helper to open a fresh dataset with cold-RAM/warm-disk index_cache and a
+    // clean, nonzero 16 MiB metadata_cache.
+    let open_cold_ram_nonzero_meta = || {
+        let backend = backend.clone();
+        let uri = uri.to_string();
+        async move {
+            backend.evict_ram();
+            backend.reset_counters();
+            let session = Arc::new(Session::with_cache_backends(
+                CacheSpec::Backend(backend),
+                CacheSpec::Size(16 * 1024 * 1024),
+                Default::default(),
+            ));
+            Arc::new(
+                DatasetBuilder::from_uri(&uri)
+                    .with_read_params(ReadParams {
+                        session: Some(session),
+                        ..Default::default()
+                    })
+                    .load()
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+
+    let assert_segments_not_cached = |ds: Arc<Dataset>, check_segs: Vec<IndexMetadata>| async move {
+        for seg in &check_segs {
+            let store = ds.object_store_for_index(seg).await.unwrap();
+            let seg_dir = ds.indice_files_dir(seg).unwrap().join(seg.uuid.to_string());
+            let idx_path = seg_dir.clone().join(INDEX_FILE_NAME);
+            let aux_path = seg_dir.join(INDEX_AUXILIARY_FILE_NAME);
+            let state_key =
+                IvfIndexStateCacheKey::new(&seg.uuid, &store.store_prefix, idx_path.as_ref());
+            assert!(
+                !ds.index_cache.peek_resident_with_key(&state_key).await,
+                "forced fallback must not promote/admit IvfIndexState into RAM for {}",
+                seg.uuid
+            );
+            assert!(
+                ds.table_state
+                    .metadata_cache
+                    .with_key_prefix(idx_path.as_ref())
+                    .get_resident_with_key(&crate::index::vector::ivf::v2::FileMetadataCacheKey)
+                    .await
+                    .is_none(),
+                "forced fallback must not admit index.idx metadata into metadata_cache for {}",
+                seg.uuid
+            );
+            assert!(
+                ds.table_state
+                    .metadata_cache
+                    .with_key_prefix(aux_path.as_ref())
+                    .get_resident_with_key(&crate::index::vector::ivf::v2::FileMetadataCacheKey)
+                    .await
+                    .is_none(),
+                "forced fallback must not admit auxiliary.idx metadata (inline PQ) into metadata_cache for {}",
+                seg.uuid
+            );
+        }
+    };
+
+    // Confirm Tier-1 inspection actually returns Ok(None) (forcing Tier-2 fallback).
+    let probe_ds = open_cold_ram_nonzero_meta().await;
+    let budget = Arc::new(PlanningModelByteBudget::default());
+    assert!(
+        inspect_vector_segment_query_summary(
+            probe_ds.as_ref(),
+            "vector",
+            &forced_fallback_segs[0],
+            true,
+            Some(&budget),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        inspect_vector_segment_planning_model(
+            probe_ds.as_ref(),
+            "vector",
+            &forced_fallback_segs[0],
+            &budget,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // 1. Forced fallback on `default()` NoOp: 0 disk deserializations, 0 RAM/metadata admissions.
+    let ds_default = open_cold_ram_nonzero_meta().await;
+    let _ = merge_indices_with_unindexed_frags(
+        ds_default.clone(),
+        &forced_refs,
+        &[],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.total_disk_deserializations(),
+        0,
+        "forced-fallback default() must not promote persistent disk index_cache entries"
+    );
+    assert_segments_not_cached(ds_default, forced_fallback_segs.clone()).await;
+
+    // 2. Forced fallback on rebalancing-append NoOp: 0 disk deserializations, 0 RAM/metadata admissions.
+    let ds_rebal = open_cold_ram_nonzero_meta().await;
+    let mut rebal_opts = OptimizeOptions::append();
+    rebal_opts.enable_partition_rebalancing = true;
+    let _ = merge_indices_with_unindexed_frags(ds_rebal.clone(), &forced_refs, &[], &rebal_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.total_disk_deserializations(),
+        0,
+        "forced-fallback rebalancing_append must not promote persistent disk index_cache entries"
+    );
+    assert_segments_not_cached(ds_rebal, forced_fallback_segs.clone()).await;
+
+    // 3. Forced fallback on `append()` with unindexed fragment: unselected prefix
+    //    segments [0..2] must incur 0 RAM/metadata admissions and at most 1 disk
+    //    deserialization (the selected reference segment [2]).
+    let ds_append = open_cold_ram_nonzero_meta().await;
+    let unindexed_frag = ds_append.manifest.fragments.last().unwrap().clone();
+    let _ = merge_indices_with_unindexed_frags(
+        ds_append.clone(),
+        &forced_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        backend.total_disk_deserializations() <= 1,
+        "forced-fallback append() must not promote unselected prefix segments from disk, got {}",
+        backend.total_disk_deserializations()
+    );
+    assert_segments_not_cached(ds_append, forced_fallback_segs[..2].to_vec()).await;
+
+    // 4. Forced fallback on `merge(1)` with unindexed fragment: unselected prefix
+    //    segments [0..2] must incur 0 RAM/metadata admissions and at most 1 disk
+    //    deserialization (the selected merge source [2]).
+    let ds_merge1 = open_cold_ram_nonzero_meta().await;
+    let _ = merge_indices_with_unindexed_frags(
+        ds_merge1.clone(),
+        &forced_refs,
+        &[unindexed_frag],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        backend.total_disk_deserializations() <= 1,
+        "forced-fallback merge(1) must not promote unselected prefix segments from disk, got {}",
+        backend.total_disk_deserializations()
+    );
+    assert_segments_not_cached(ds_merge1, forced_fallback_segs[..2].to_vec()).await;
+}

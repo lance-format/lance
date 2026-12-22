@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::{
     Dataset,
     index::{
-        frag_reuse::{OpenPurpose, open_row_id_remapping_with_plan},
+        frag_reuse::{OpenPurpose, fri_cache_id, open_row_id_remapping_with_plan},
+        loading::LegacyVectorIndexCacheKey,
         vector::ivf::{
             IVFIndex, PlanningModelByteBudget, SteadyStateRebalance,
             SteadyStateRebalanceAccumulator, VectorQuerySummary, VectorSegmentCompatibility,
@@ -46,6 +47,49 @@ pub(super) async fn validate_maintenance_segment_metadata(
     )
     .await?;
     Ok(())
+}
+
+/// Open a single vector segment for throwaway Tier-2 fallback inspection
+/// without admitting into `index_cache` or `metadata_cache` and without
+/// promoting entries from a persistent/tiered cache backend.
+///
+/// Reuses an already RAM-resident legacy index entry (exact FRI-scoped key) to
+/// avoid redundant store reads when warm, and delegates all cold or modern
+/// fallback opens to [`Dataset::open_vector_index_from_metadata_for_inspection`].
+pub(super) async fn open_vector_segment_for_fallback_inspection(
+    dataset: &Dataset,
+    field_path: &str,
+    metadata: &IndexMetadata,
+) -> Result<Arc<dyn VectorIndex>> {
+    if !metadata.local_fragment_aliases.is_empty() {
+        return Err(Error::not_supported(format!(
+            "Vector segment {} stores provisional fragment ids",
+            metadata.uuid
+        )));
+    }
+    let resolved = dataset
+        .index_cache
+        .without_admission(open_row_id_remapping_with_plan(
+            dataset,
+            metadata,
+            None,
+            OpenPurpose::Maintenance,
+            &NoOpMetricsCollector,
+        ))
+        .await?;
+    let frag_reuse_uuid = fri_cache_id(&resolved).copied();
+    let legacy_key = LegacyVectorIndexCacheKey::new(&metadata.uuid, frag_reuse_uuid.as_ref());
+    if let Some(cached) = dataset.index_cache.get_resident_with_key(&legacy_key).await {
+        return Ok(cached.0.clone());
+    }
+    dataset
+        .open_vector_index_from_metadata_for_inspection(
+            field_path,
+            metadata,
+            None,
+            OpenPurpose::Maintenance,
+        )
+        .await
 }
 
 fn record_legacy_readability(
@@ -146,15 +190,9 @@ pub(super) async fn plan_vector_index_write(
                         first_summary = Some(summary);
                     }
                 } else {
-                    let index = dataset
-                        .index_cache
-                        .without_admission(dataset.open_vector_index_from_metadata_with_purpose(
-                            field_path,
-                            &metadata,
-                            &NoOpMetricsCollector,
-                            OpenPurpose::Maintenance,
-                        ))
-                        .await?;
+                    let index =
+                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
+                            .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -263,15 +301,9 @@ pub(super) async fn plan_vector_index_write(
                         first_summary = Some(summary);
                     }
                 } else {
-                    let index = dataset
-                        .index_cache
-                        .without_admission(dataset.open_vector_index_from_metadata_with_purpose(
-                            field_path,
-                            &metadata,
-                            &NoOpMetricsCollector,
-                            OpenPurpose::Maintenance,
-                        ))
-                        .await?;
+                    let index =
+                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
+                            .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -361,15 +393,9 @@ pub(super) async fn plan_vector_index_write(
                 let model = if let Some(info) = info {
                     info.model
                 } else {
-                    let index = dataset
-                        .index_cache
-                        .without_admission(dataset.open_vector_index_from_metadata_with_purpose(
-                            field_path,
-                            &metadata,
-                            &NoOpMetricsCollector,
-                            OpenPurpose::Maintenance,
-                        ))
-                        .await?;
+                    let index =
+                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
+                            .await?;
                     record_legacy_readability(
                         check_legacy_readability,
                         &mut first_legacy_unreadable,
@@ -470,15 +496,9 @@ pub(super) async fn plan_vector_index_write(
                     }
                     info.model
                 } else {
-                    let index = dataset
-                        .index_cache
-                        .without_admission(dataset.open_vector_index_from_metadata_with_purpose(
-                            field_path,
-                            &metadata,
-                            &NoOpMetricsCollector,
-                            OpenPurpose::Maintenance,
-                        ))
-                        .await?;
+                    let index =
+                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
+                            .await?;
                     record_legacy_readability(
                         check_legacy_readability,
                         &mut first_legacy_unreadable,

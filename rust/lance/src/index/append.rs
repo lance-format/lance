@@ -2324,15 +2324,11 @@ async fn merge_indices_impl<'a>(
                     match fast_path_params {
                         Some(params) => params,
                         None => {
-                            let reference_index = dataset
-                                .index_cache
-                                .without_admission(
-                                    dataset.open_vector_index_from_metadata_with_purpose(
-                                        &field_path,
-                                        reference_metadata,
-                                        &NoOpMetricsCollector,
-                                        OpenPurpose::Maintenance,
-                                    ),
+                            let reference_index =
+                                vector_plan::open_vector_segment_for_fallback_inspection(
+                                    dataset.as_ref(),
+                                    &field_path,
+                                    reference_metadata,
                                 )
                                 .await?;
                             let params = fresh_vector_segment_params(
