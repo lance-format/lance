@@ -17,6 +17,12 @@
 //!   entries, explained with `delete_unverified = false` so every manifest is
 //!   read. Measures how much of cleanup is spent turning the index section
 //!   into `IndexMetadata`.
+//! - `cleanup_expired_manifests`: the `versions` shape explained with
+//!   `delete_unverified = false`, once with an unverified minimum age that
+//!   forces every expired manifest to be read (`read`) and once with a zero
+//!   age so every manifest is older than the threshold and skipped (`skip`).
+//!   Both must report the same removals; the object reads each makes are
+//!   printed once per size.
 //!
 //! The benchmark also counts calls made through the wrapped object store. This
 //! lets a one-request-per-file implementation be compared with a bulk-delete
@@ -46,6 +52,10 @@
 //!   indexes are built (default: 64, minimum: 1).
 //! - `CLEANUP_BENCH_INDEX_COUNT`: scalar indexes built on the table, one per
 //!   column (default: 64, minimum: 1).
+//! - `CLEANUP_BENCH_SKIP_EXPIRED_MANIFESTS`: set to 1/true/yes to skip the
+//!   expired manifest scenario.
+//! - `CLEANUP_BENCH_EXPIRED_VERSIONS`: dataset versions for that scenario.
+//!   Accepts one value (minimum: 2); when unset the scenario runs 64 and 256.
 //!
 //! Malformed or out-of-range values are rejected instead of silently falling
 //! back to a default or resizing the requested workload. Skip flags also accept
@@ -686,6 +696,83 @@ fn bench_index_decode(c: &mut Criterion) {
     drop(dir);
 }
 
+/// Explain a table whose expired manifests may all be skipped.
+///
+/// A benchmark cannot wait for manifests to age past the default seven days, so
+/// a zero unverified minimum age stands in for them: every manifest is then
+/// older than the threshold. A year-long minimum age is the control, where no
+/// manifest is old enough and each one is read for proof. `explain()` leaves the
+/// fixture intact, so both modes replay the same table.
+fn bench_expired_manifests(c: &mut Criterion) {
+    if env_flag("CLEANUP_BENCH_SKIP_EXPIRED_MANIFESTS") {
+        return;
+    }
+    const NAME: &str = "CLEANUP_BENCH_EXPIRED_VERSIONS";
+    let sizes = if std::env::var_os(NAME).is_some() {
+        vec![env_usize(NAME, 0, 2)]
+    } else {
+        vec![64, 256]
+    };
+    let runtime = Runtime::new().unwrap();
+    let mut group = c.benchmark_group("cleanup_expired_manifests");
+    group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
+    for versions in sizes {
+        let (dir, dataset, _) = runtime.block_on(setup_versions(versions));
+        let store = runtime.block_on(dataset.object_store(None)).unwrap();
+        let policy = CleanupPolicy {
+            before_version: Some(dataset.version().version),
+            error_if_tagged_old_versions: false,
+            ..Default::default()
+        };
+        let dataset = &dataset;
+        let explain = |min_age| {
+            let policy = policy.clone();
+            async move {
+                dataset
+                    .cleanup(policy)
+                    .with_unverified_min_age(min_age)
+                    .explain()
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut read_iops = Vec::new();
+        for (mode, min_age) in [
+            ("read", std::time::Duration::from_secs(365 * 86_400)),
+            ("skip", std::time::Duration::ZERO),
+        ] {
+            store.io_stats_incremental();
+            let explanation = runtime.block_on(explain(min_age));
+            let io = store.io_stats_incremental();
+            assert_eq!(
+                explanation.stats.old_versions,
+                versions as u64 - 1,
+                "{mode} must expire every version but the latest"
+            );
+            assert_eq!(
+                explanation.stats.data_files_removed,
+                versions as u64 - 1,
+                "{mode} must remove one data file per expired version"
+            );
+            eprintln!(
+                "cleanup expired manifests {mode} (versions={versions}): read_iops={} \
+                 read_bytes={}",
+                io.read_iops, io.read_bytes
+            );
+            read_iops.push(io.read_iops);
+            group.bench_function(BenchmarkId::new(mode, versions), |b| {
+                b.iter(|| runtime.block_on(explain(min_age)));
+            });
+        }
+        assert!(
+            read_iops[1] < read_iops[0],
+            "skipping expired manifests must read less: {read_iops:?}"
+        );
+        drop(dir);
+    }
+    group.finish();
+}
+
 /// Cleanup against a store that charges a round trip per listing.
 ///
 /// Cleanup lists seven managed subtrees. On a local filesystem those listings
@@ -767,6 +854,6 @@ async fn setup_with_list_delay(versions: usize, delay: std::time::Duration) -> (
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench_cleanup, bench_listing_latency, bench_index_decode
+    targets = bench_cleanup, bench_listing_latency, bench_index_decode, bench_expired_manifests
 }
 criterion_main!(benches);
