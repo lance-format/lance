@@ -417,7 +417,11 @@ fn row_ids(batch: &RecordBatch) -> Result<&UInt64Array> {
 }
 
 fn partition_scan_concurrency(dataset: &Dataset, sources: &[ExistingIndex]) -> usize {
-    if constrained_vector_batch_bytes().is_some() {
+    if constrained_vector_batch_bytes().is_some()
+        || sources
+            .iter()
+            .any(|source| !source.index.supports_row_id_only_partition_reader())
+    {
         return 1;
     }
     sources
@@ -1811,6 +1815,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("err-part-1"), "got: {err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partition_scan_concurrency_falls_back_to_serial_for_full_partition_reader()
+    -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::UInt64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef],
+        )?;
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let dataset = Dataset::write(reader, dir.as_str(), None).await?;
+
+        let index = Arc::new(MockPartitionIndex::new(
+            vec![vec![vec![0]]],
+            HashMap::new(),
+            std::time::Duration::ZERO,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        assert!(!index.supports_row_id_only_partition_reader());
+        let sources = [ExistingIndex::unfiltered(index, true)];
+        assert_eq!(partition_scan_concurrency(&dataset, &sources), 1);
         Ok(())
     }
 }
