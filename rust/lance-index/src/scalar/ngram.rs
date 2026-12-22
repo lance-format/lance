@@ -881,23 +881,22 @@ impl ScalarIndex for NGramIndex {
                 Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
             }
             TextQuery::Regex(pattern) => {
-                let trigram_query = ngram_regex::regex_to_trigram_query(pattern);
+                let trigram_query = ngram_regex::regex_to_trigram_query(pattern)
+                    .prune_absent(|token| self.tokens.contains_key(&token));
                 match &trigram_query {
                     // No usable trigram structure (e.g. `a.b`, `.*`): the index
                     // cannot prune, so every row must be rechecked.
                     ngram_regex::TrigramQuery::All => {
                         Ok(SearchResult::at_least(RowAddrTreeMap::new()))
                     }
-                    // The pattern is provably unsatisfiable.
+                    // The pattern is provably unsatisfiable (or requires an absent trigram).
                     ngram_regex::TrigramQuery::None => {
                         Ok(SearchResult::exact(RowAddrTreeMap::new()))
                     }
                     _ => {
                         let mut tokens = HashSet::new();
                         ngram_regex::collect_tokens(&trigram_query, &mut tokens);
-                        // Fetch the posting list for every trigram the condition
-                        // references; a token absent from the index contributes
-                        // an empty list, which `eval_trigram_query` handles.
+                        // Fetch the posting list for every trigram surviving pruning.
                         let present = tokens.into_iter().filter_map(|token| {
                             self.tokens.get(&token).map(|offset| (token, *offset))
                         });
@@ -910,9 +909,9 @@ impl ScalarIndex for NGramIndex {
                         .try_collect::<Vec<(u32, Arc<NGramPostingList>)>>()
                         .await?;
                         metrics.record_comparisons(lists.len());
-                        let bitmaps: HashMap<u32, RoaringTreemap> = lists
-                            .into_iter()
-                            .map(|(token, list)| (token, list.bitmap.clone()))
+                        let bitmaps: HashMap<u32, &RoaringTreemap> = lists
+                            .iter()
+                            .map(|(token, list)| (*token, &list.bitmap))
                             .collect();
                         let row_ids = ngram_regex::eval_trigram_query(&trigram_query, &bitmaps);
                         Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
@@ -3057,11 +3056,97 @@ mod tests {
             SearchResult::at_least(RowAddrTreeMap::new())
         );
 
-        // A trigram that is absent from the index -> empty candidate set.
+        // A trigram that is absent from the index -> exact empty result with no I/O.
         assert_eq!(
             search(&index, "zzz").await,
-            SearchResult::at_most(RowAddrTreeMap::new())
+            SearchResult::exact(RowAddrTreeMap::new())
         );
+    }
+
+    #[derive(Default)]
+    struct ComparisonMetrics(AtomicUsize);
+
+    impl MetricsCollector for ComparisonMetrics {
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+        fn record_index_loads(&self, _num_indexes: usize) {}
+        fn record_comparisons(&self, num_comparisons: usize) {
+            self.0.fetch_add(num_comparisons, Ordering::Relaxed);
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_ngram_regex_pruning_skips_dead_branches() {
+        let data = StringArray::from_iter_values([
+            "cat",     // 0
+            "cat dog", // 1
+            "cat elk", // 2
+            "rhino",   // 3
+            "mouse",   // 4
+        ]);
+        let row_ids = UInt64Array::from_iter_values((0..data.len()).map(|i| i as u64));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(data), Arc::new(row_ids)]).unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (index, _merges, _tmpdir) = do_train(builder, data).await;
+
+        // Unsatisfiable AND (present high-freq trigram + absent trigram):
+        // must return Exact(empty) with 0 posting-list reads.
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("cat.*zzz".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::exact(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
+
+        // Partially satisfiable OR: dead branch (`.*cat.*zzz`) is pruned before I/O,
+        // so only the surviving branch's posting list (`elk`) is read.
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(
+                &TextQuery::Regex("(.*cat.*zzz)|(elk.*)".to_string()),
+                &metrics,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_most(RowAddrTreeMap::from_iter([2])));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        // Anchored alternation also absorbs the redundant `OR(cat, elk)` prefix
+        // clause after `cat.*zzz` is pruned, leaving only `elk` (1 read).
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("(cat.*zzz)|(elk)".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_most(RowAddrTreeMap::from_iter([2])));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        // `All` regex still returns AtLeast(empty).
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex(".*".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_least(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
+
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("a.b".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_least(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
     }
 
     #[test_log::test(tokio::test)]
