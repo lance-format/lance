@@ -345,9 +345,13 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
         # that ``select``, ``filter``, ``shuffle`` or ``train_test_split``
         # removed or reordered through an indices mapping. Iterating in Arrow
         # format applies that mapping. The mapped tables come in one-row
-        # chunks, so combine them to avoid writing one-row batches.
+        # chunks, so combine them to avoid writing one-row batches. Combining
+        # copies the rows, so read large rows in windows of about 16 MiB.
         def hf_batches():
-            for table in data_obj.with_format("arrow").iter(batch_size=1000):
+            backing = data_obj.data
+            row_bytes = backing.nbytes // max(backing.num_rows, 1)
+            batch_size = min(1000, max(1, 16 * 1024**2 // max(row_bytes, 1)))
+            for table in data_obj.with_format("arrow").iter(batch_size=batch_size):
                 yield from table.combine_chunks().to_batches()
 
         reader = pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())

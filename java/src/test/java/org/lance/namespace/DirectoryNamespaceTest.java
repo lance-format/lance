@@ -39,12 +39,16 @@ import org.lance.namespace.model.DeregisterTableRequest;
 import org.lance.namespace.model.DeregisterTableResponse;
 import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.DescribeNamespaceResponse;
+import org.lance.namespace.model.DescribeTableIndexStatsRequest;
+import org.lance.namespace.model.DescribeTableIndexStatsResponse;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.DescribeTableVersionRequest;
 import org.lance.namespace.model.DescribeTableVersionResponse;
 import org.lance.namespace.model.DropNamespaceRequest;
 import org.lance.namespace.model.DropNamespaceResponse;
+import org.lance.namespace.model.DropTableIndexRequest;
+import org.lance.namespace.model.DropTableIndexResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
 import org.lance.namespace.model.InsertIntoTableRequest;
@@ -74,6 +78,7 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -85,6 +90,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -98,6 +104,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1666,6 +1673,76 @@ public class DirectoryNamespaceTest {
   }
 
   @Test
+  void testDescribeAndDropTableIndexForwardIndexNameWithoutMutation() throws Exception {
+    List<String> tableId = Arrays.asList("index_param_table");
+    namespaceClient.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+    namespaceClient.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("id").indexType("BTREE").name("idx_a"));
+    namespaceClient.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("age").indexType("BITMAP").name("idx_b"));
+
+    // Explicit indexName populates missing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest nullNameStatsReq =
+        new DescribeTableIndexStatsRequest().id(tableId);
+    DescribeTableIndexStatsResponse statsA =
+        namespaceClient.describeTableIndexStats(nullNameStatsReq, "idx_a");
+    assertNotNull(statsA);
+    assertEquals(Long.valueOf(3L), statsA.getNumIndexedRows());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    DescribeTableIndexStatsResponse statsB =
+        namespaceClient.describeTableIndexStats(nullNameStatsReq, "idx_b");
+    assertNotNull(statsB);
+    assertEquals(Long.valueOf(3L), statsB.getNumIndexedRows());
+    assertNotEquals(statsA.getIndexType(), statsB.getIndexType());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    // Explicit indexName overrides a differing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest statsReqWithIdxA =
+        new DescribeTableIndexStatsRequest().id(tableId).indexName("idx_a");
+    DescribeTableIndexStatsResponse overriddenStats =
+        namespaceClient.describeTableIndexStats(statsReqWithIdxA, "idx_b");
+    assertEquals(statsB.getIndexType(), overriddenStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Matching indexName succeeds and leaves request unchanged.
+    DescribeTableIndexStatsResponse matchingStats =
+        namespaceClient.describeTableIndexStats(statsReqWithIdxA, "idx_a");
+    assertEquals(statsA.getIndexType(), matchingStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Null or empty indexName falls back to request.indexName.
+    assertEquals(
+        statsA.getIndexType(),
+        namespaceClient.describeTableIndexStats(statsReqWithIdxA, null).getIndexType());
+    assertEquals(
+        statsA.getIndexType(),
+        namespaceClient.describeTableIndexStats(statsReqWithIdxA, "").getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Explicit indexName on dropTableIndex targets idx_b, leaving idx_a intact and request clean.
+    DropTableIndexRequest dropReqWithIdxA =
+        new DropTableIndexRequest().id(tableId).indexName("idx_a");
+    DropTableIndexResponse dropBResp = namespaceClient.dropTableIndex(dropReqWithIdxA, "idx_b");
+    assertNotNull(dropBResp);
+    assertEquals("idx_a", dropReqWithIdxA.getIndexName());
+
+    ListTableIndicesResponse afterDropB =
+        namespaceClient.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(1, afterDropB.getIndexes().size());
+    assertEquals("idx_a", afterDropB.getIndexes().get(0).getIndexName());
+
+    // Explicit indexName on dropTableIndex with null request.indexName drops idx_a.
+    DropTableIndexRequest nullNameDropReq = new DropTableIndexRequest().id(tableId);
+    assertNotNull(namespaceClient.dropTableIndex(nullNameDropReq, "idx_a"));
+    assertNull(nullNameDropReq.getIndexName());
+
+    ListTableIndicesResponse afterDropA =
+        namespaceClient.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(0, afterDropA.getIndexes().size());
+  }
+
+  @Test
   void testCreateVectorIndex() throws Exception {
     // Create table with vector data (256 rows with 8-dim vectors)
     byte[] tableData = createVectorTableData(256, 8);
@@ -1798,5 +1875,155 @@ public class DirectoryNamespaceTest {
     int getDescribeTableCallCount() {
       return describeTableCallCount.get();
     }
+  }
+
+  @Test
+  void testConcurrentCloseAndUse() throws Exception {
+    // Readers and closers race on the native handle; readers must either succeed or report the
+    // closed state, and double-close must not free the handle twice.
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      for (int round = 0; round < 50; round++) {
+        DirectoryNamespace client = new DirectoryNamespace();
+        Map<String, String> clientConfig = new HashMap<>();
+        clientConfig.put("root", tempDir.resolve("concurrent_close_" + round).toString());
+        client.initialize(clientConfig, allocator);
+
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int reader = 0; reader < 2; reader++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    try {
+                      for (int i = 0; i < 20; i++) {
+                        assertNotNull(client.listNamespaces(new ListNamespacesRequest()));
+                        assertNotNull(
+                            client.listTables(new ListTablesRequest().id(Collections.emptyList())));
+                        assertNotNull(client.namespaceId());
+                      }
+                    } catch (IllegalStateException e) {
+                      assertTrue(e.getMessage().contains("DirectoryNamespace not initialized"));
+                    }
+                    return null;
+                  }));
+        }
+        for (int closer = 0; closer < 2; closer++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    client.close();
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+          future.get(30, TimeUnit.SECONDS);
+        }
+        assertThrows(IllegalStateException.class, client::namespaceId);
+        client.close();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void testCloseBeforeNativeHandoff() throws Exception {
+    List<String> tableId = Arrays.asList("workspace", "test_table");
+    namespaceClient.createNamespace(new CreateNamespaceRequest().id(Arrays.asList("workspace")));
+    namespaceClient.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // Dataset.open describes the table and then hands the namespace to native code. Closing in
+    // between used to leave native code with a dangling handle and abort the JVM.
+    DirectoryNamespace client =
+        new DirectoryNamespace() {
+          @Override
+          public DescribeTableResponse describeTable(DescribeTableRequest request) {
+            DescribeTableResponse response = super.describeTable(request);
+            close();
+            return response;
+          }
+        };
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("root", tempDir.toString());
+    client.initialize(clientConfig, allocator);
+
+    IllegalStateException e =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                Dataset.open()
+                    .allocator(allocator)
+                    .namespaceClient(client)
+                    .tableId(tableId)
+                    .build());
+    assertTrue(e.getMessage().contains("DirectoryNamespace not initialized"));
+
+    // Fragment writes release their Arrow inputs on the error path, which must not swallow the
+    // error for a closed namespace.
+    try (ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(createTestTableData()), allocator)) {
+      reader.loadNextBatch();
+      IllegalStateException writeEx =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  Fragment.write()
+                      .datasetUri(tempDir.resolve("unused").toString())
+                      .allocator(allocator)
+                      .data(reader.getVectorSchemaRoot())
+                      .namespaceClient(client)
+                      .tableId(tableId)
+                      .execute());
+      assertTrue(writeEx.getMessage().contains("DirectoryNamespace not initialized"));
+    }
+
+    // An open namespace still hands over a working client.
+    try (Dataset dataset =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(innerNamespaceClient)
+            .tableId(tableId)
+            .build()) {
+      assertEquals(3, dataset.countRows());
+    }
+  }
+
+  @Test
+  void testLifecycleCallsFromCallbackFailFast() {
+    // Rust DirectoryNamespace does not invoke DynamicContextProvider yet, so acquire the read
+    // lock via withNativeHandle to simulate a callback running inside a native operation.
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("root", tempDir.resolve("callback_reentrancy").toString());
+    DirectoryNamespace client = new DirectoryNamespace();
+    client.initialize(clientConfig, allocator);
+    List<String> rejections = new CopyOnWriteArrayList<>();
+
+    client.withNativeHandle(
+        handle -> {
+          try {
+            client.close();
+          } catch (IllegalStateException e) {
+            rejections.add(e.getMessage());
+          }
+          try {
+            client.initialize(clientConfig, allocator);
+          } catch (IllegalStateException e) {
+            rejections.add(e.getMessage());
+          }
+          return null;
+        });
+
+    assertEquals(2, rejections.size());
+    assertTrue(rejections.get(0).contains("cannot be closed from a callback"));
+    assertTrue(rejections.get(1).contains("cannot be initialized from a callback"));
+
+    // Outside the read lock the namespace closes normally and double-close is a no-op.
+    client.close();
+    assertThrows(IllegalStateException.class, client::namespaceId);
+    assertDoesNotThrow(client::close);
   }
 }

@@ -308,7 +308,47 @@ unsafe fn pack_def_le_32_avx2(ptr: *const u16, cmp: u16) -> u32 {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+unsafe fn pack_def_le_32_neon(ptr: *const u16, cmp: u16) -> u32 {
+    use std::arch::aarch64::*;
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: Caller guarantees `ptr` is valid for 32 `u16` reads; NEON is mandatory on aarch64.
+    unsafe {
+        let cmp_vec = vdupq_n_u16(cmp);
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+
+        let v0 = vld1q_u16(ptr);
+        let v1 = vld1q_u16(ptr.add(8));
+        let v2 = vld1q_u16(ptr.add(16));
+        let v3 = vld1q_u16(ptr.add(24));
+
+        let m0 = vcleq_u16(v0, cmp_vec);
+        let m1 = vcleq_u16(v1, cmp_vec);
+        let m2 = vcleq_u16(v2, cmp_vec);
+        let m3 = vcleq_u16(v3, cmp_vec);
+
+        // Extract low bytes of each 16-bit comparison mask in lane order (little-endian).
+        let n0 = vuzp1q_u8(vreinterpretq_u8_u16(m0), vreinterpretq_u8_u16(m1));
+        let n1 = vuzp1q_u8(vreinterpretq_u8_u16(m2), vreinterpretq_u8_u16(m3));
+
+        let b0 = vandq_u8(n0, weights);
+        let b1 = vandq_u8(n1, weights);
+
+        let p0 = vpaddq_u8(b0, b1);
+        let p1 = vpaddq_u8(p0, p0);
+        let p2 = vpaddq_u8(p1, p1);
+        vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0)
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+    ))
+))]
 #[inline]
 fn pack_def_le_32_scalar(slice: &[u16], cmp: u16) -> u32 {
     debug_assert_eq!(slice.len(), 32);
@@ -327,7 +367,15 @@ fn pack_def_le_32(slice: &[u16], cmp: u16) -> u32 {
         // SAFETY: `target_feature = "avx2"` is enabled at compile time and `slice.len() == 32`.
         unsafe { pack_def_le_32_avx2(slice.as_ptr(), cmp) }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64, target is little-endian, and `slice.len() == 32`.
+        unsafe { pack_def_le_32_neon(slice.as_ptr(), cmp) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+    )))]
     {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -3438,7 +3486,7 @@ impl ControlWordParser {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 
     use crate::encodings::logical::primitive::sparse::{
         SparsePositionPlan, SparseStructuralLayerPlan, SparseStructuralPlan, SparseValidityMeaning,
@@ -3449,7 +3497,10 @@ mod tests {
         SerializedRepDefs, max_visible_level,
     };
 
-    use super::{NormalizedStructuralLayer, NormalizedStructuralPlan, RepDefBuilder};
+    use super::{
+        NormalizedStructuralLayer, NormalizedStructuralPlan, RepDefBuilder, append_def_le_bitmap,
+        pack_def_le_32, pack_def_le_32_scalar,
+    };
 
     /// Slicing rows must give the same structure as building it from sliced arrays.
     #[test]
@@ -5161,5 +5212,102 @@ mod tests {
             err.to_string()
                 .contains("dimension must be a positive integer")
         );
+    }
+
+    #[test]
+    fn test_pack_def_le_32_matches_scalar_oracle() {
+        let cmp_values = [0u16, 1, 2, 127, 128, 32767, 32768, 65534, 65535];
+        let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+
+        for &cmp in &cmp_values {
+            let lo = cmp.saturating_sub(1);
+            let hi = cmp.saturating_add(1);
+            let mut cases: Vec<[u16; 32]> = vec![
+                [0; 32],
+                [u16::MAX; 32],
+                [lo; 32],
+                [cmp; 32],
+                [hi; 32],
+                std::array::from_fn(|i| if i % 2 == 0 { cmp } else { hi }),
+                std::array::from_fn(|i| if i % 2 == 0 { hi } else { lo }),
+            ];
+
+            // Verify every single bit position independently.
+            for bit in 0..32 {
+                let mut only_true = [hi; 32];
+                only_true[bit] = cmp;
+                cases.push(only_true);
+
+                let mut only_false = [lo; 32];
+                only_false[bit] = hi;
+                cases.push(only_false);
+            }
+
+            // Seeded random vectors spanning the full u16 domain.
+            let boundary_pool = [0u16, 1, lo, cmp, hi, u16::MAX];
+            for iter in 0..64 {
+                let buf = std::array::from_fn(|_| {
+                    if iter % 2 == 0 {
+                        next_u16()
+                    } else {
+                        boundary_pool[(next_u16() as usize) % boundary_pool.len()]
+                    }
+                });
+                cases.push(buf);
+            }
+
+            for buf in &cases {
+                let expected = pack_def_le_32_scalar(buf, cmp);
+                let actual = pack_def_le_32(buf, cmp);
+                assert_eq!(actual, expected, "mismatch for cmp={cmp}, buf={buf:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_append_def_le_bitmap_aligned_and_unaligned() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+
+        let prefix_lens = [0usize, 1, 3, 7, 8, 13, 31, 33, 64];
+        let payload_lens = [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 96, 129, 259];
+        let cmp_values = [0u16, 1, 32767, 32768, 65535];
+
+        for &cmp in &cmp_values {
+            for &prefix_len in &prefix_lens {
+                for &payload_len in &payload_lens {
+                    let def_levels: Vec<u16> = (0..payload_len).map(|_| next_u16()).collect();
+                    let mut actual = BooleanBufferBuilder::new(prefix_len + payload_len);
+                    let mut expected = BooleanBufferBuilder::new(prefix_len + payload_len);
+                    for i in 0..prefix_len {
+                        let bit = i % 3 == 0;
+                        actual.append(bit);
+                        expected.append(bit);
+                    }
+
+                    append_def_le_bitmap(&mut actual, &def_levels, cmp);
+                    for &d in &def_levels {
+                        expected.append(d <= cmp);
+                    }
+
+                    assert_eq!(
+                        actual.finish(),
+                        expected.finish(),
+                        "mismatch for cmp={cmp}, prefix_len={prefix_len}, payload_len={payload_len}"
+                    );
+                }
+            }
+        }
     }
 }

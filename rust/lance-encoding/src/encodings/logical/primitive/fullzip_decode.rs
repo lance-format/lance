@@ -524,27 +524,65 @@ impl FullZipScheduler {
         data_buf_position: u64,
         data_buf_size: u64,
     ) -> Result<Vec<Range<u64>>> {
-        ranges
-            .iter()
-            .map(|r| {
-                let start_offset = (r.start * bytes_per_value) as usize;
-                let end_offset = (r.end * bytes_per_value) as usize;
+        let width = usize::try_from(bytes_per_value).map_err(|_| {
+            Error::corrupt_file_named(
+                "full_zip_layout",
+                format!("repetition index entry width {bytes_per_value} does not fit in memory"),
+            )
+        })?;
+        if width == 0 {
+            return Err(Error::corrupt_file_named(
+                "full_zip_layout",
+                "repetition index entry width is zero",
+            ));
+        }
+        // The index buffer is file content: offsets are bounds-checked before slicing so
+        // a truncated index is reported as a corrupt file instead of panicking.
+        let entry = |value: u64, label: &str| -> Result<u64> {
+            let start = value
+                .checked_mul(bytes_per_value)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!("repetition index {label} offset {value} overflows"),
+                    )
+                })?;
+            let end = start
+                .checked_add(width)
+                .filter(|end| *end <= buffer.len())
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!(
+                            "repetition index {label} offset {value} with a {width}-byte entry \
+                             exceeds the {}-byte index",
+                            buffer.len()
+                        ),
+                    )
+                })?;
+            ByteUnpacker::new(buffer[start..end].iter().copied(), width)
+                .next()
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        format!("repetition index {label} entry {value} is empty"),
+                    )
+                })
+        };
 
-                let start_slice = &buffer[start_offset..start_offset + bytes_per_value as usize];
-                let start_val =
-                    ByteUnpacker::new(start_slice.iter().copied(), bytes_per_value as usize)
-                        .next()
-                        .unwrap();
-
-                let end_slice = &buffer[end_offset..end_offset + bytes_per_value as usize];
-                let end_val =
-                    ByteUnpacker::new(end_slice.iter().copied(), bytes_per_value as usize)
-                        .next()
-                        .unwrap();
-
-                Self::checked_rep_byte_range(start_val, end_val, data_buf_position, data_buf_size)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let start_val = entry(r.start, "start")?;
+            let end_val = entry(r.end, "end")?;
+            out.push(Self::checked_rep_byte_range(
+                start_val,
+                end_val,
+                data_buf_position,
+                data_buf_size,
+            )?);
+        }
+        Ok(out)
     }
 
     /// Computes the ranges in the repetition index that need to be loaded
@@ -6306,5 +6344,24 @@ pub(super) mod tests {
         let tasks = unaligned_page.schedule_ranges(&[0..12], &io_dyn).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].num_rows, 12);
+    }
+
+    #[rstest]
+    #[case::past_buffer(3, 4)]
+    #[case::overflow(u64::MAX, 8)]
+    fn cached_rep_index_offsets_are_bounds_checked(
+        #[case] offset: u64,
+        #[case] bytes_per_value: u64,
+    ) {
+        let buffer = LanceBuffer::from(vec![0u8; 8]);
+        let error = FullZipScheduler::extract_byte_ranges_from_cached(
+            &buffer,
+            &[offset..offset],
+            bytes_per_value,
+            0,
+            64,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     }
 }

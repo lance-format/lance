@@ -753,6 +753,10 @@ fn li(dt: DataType) -> DataType {
     DataType::List(Arc::new(ArrowField::new("item", dt, true)))
 }
 
+fn fsl(dt: DataType) -> DataType {
+    DataType::FixedSizeList(Arc::new(ArrowField::new("item", dt, true)), 2)
+}
+
 /// `dt` without the fields named `b`: the shape before the child is added.
 fn strip_b(dt: &DataType) -> DataType {
     match dt {
@@ -764,6 +768,7 @@ fn strip_b(dt: &DataType) -> DataType {
                 .collect(),
         ),
         DataType::List(item) => li(strip_b(item.data_type())),
+        DataType::FixedSizeList(item, _) => fsl(strip_b(item.data_type())),
         dt => dt.clone(),
     }
 }
@@ -786,6 +791,7 @@ fn only_b(dt: &DataType) -> Option<DataType> {
             (!kept.is_empty()).then(|| DataType::Struct(kept.into()))
         }
         DataType::List(item) => only_b(item.data_type()).map(li),
+        DataType::FixedSizeList(item, _) => only_b(item.data_type()).map(fsl),
         _ => None,
     }
 }
@@ -827,6 +833,12 @@ fn fill(dt: &DataType, n: usize, seed: usize, null_b: bool) -> ArrayRef {
                 Some(valid.into()),
             ))
         }
+        DataType::FixedSizeList(item, size) => Arc::new(FixedSizeListArray::new(
+            item.clone(),
+            *size,
+            fill(item.data_type(), n * *size as usize, seed * 7, null_b),
+            Some((0..n).map(|i| (seed + i) % 5 != 4).collect()),
+        )),
         dt => unimplemented!("{dt}"),
     }
 }
@@ -949,6 +961,21 @@ async fn assert_reads(dataset: &Dataset, expected: &RecordBatch, new_leaf: &str,
     li(st(vec![("t", DataType::Int32), ("x", li(st(vec![("a", DataType::Int32), ("b", DataType::Utf8)])))])),
     "c.item.x.item.b",
     "c.item.x.item.a"
+)]
+#[case::fixed_size_list_struct(
+    fsl(st(vec![("t", DataType::Int32), ("a", DataType::Int32), ("b", DataType::Utf8)])),
+    "c.item.b",
+    "c.item.a"
+)]
+#[case::struct_fixed_size_list_struct(
+    st(vec![("t", DataType::Int32), ("s", fsl(st(vec![("a", DataType::Int32), ("b", DataType::Utf8)])))]),
+    "c.s.item.b",
+    "c.s.item.a"
+)]
+#[case::list_fixed_size_list_struct(
+    li(fsl(st(vec![("a", DataType::Int32), ("b", DataType::Utf8)]))),
+    "c.item.item.b",
+    "c.item.item.a"
 )]
 #[tokio::test]
 async fn test_add_nested_child_reads_null_then_round_trips(
@@ -1715,6 +1742,7 @@ async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
 #[case::list_struct_child("list_struct_child", "items.item.b")]
 #[case::list_struct_renamed_item_child("list_struct_renamed_item_child", "items.item.b")]
 #[case::large_list_struct_child("large_list_struct_child", "items.item.b")]
+#[case::fixed_size_list_struct_child("fixed_size_list_struct_child", "items.item.b")]
 #[case::non_nullable_nested_struct("non_nullable_nested_struct", "s.t")]
 #[tokio::test]
 async fn test_add_columns_all_nulls_rejects_non_nullable_nested_child(
@@ -1764,7 +1792,10 @@ async fn test_add_columns_all_nulls_rejects_non_nullable_nested_child(
             )]));
             (batch, added)
         }
-        "list_struct_child" | "list_struct_renamed_item_child" | "large_list_struct_child" => {
+        "list_struct_child"
+        | "list_struct_renamed_item_child"
+        | "large_list_struct_child"
+        | "fixed_size_list_struct_child" => {
             let item_struct = Arc::new(StructArray::new(
                 a_fields.clone(),
                 vec![Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef],
@@ -1772,7 +1803,18 @@ async fn test_add_columns_all_nulls_rejects_non_nullable_nested_child(
             ));
             let item_field = Arc::new(ArrowField::new("item", DataType::Struct(a_fields), true));
             let is_large = case == "large_list_struct_child";
-            let (items_col, items_type): (ArrayRef, DataType) = if is_large {
+            let is_fixed = case == "fixed_size_list_struct_child";
+            let (items_col, items_type): (ArrayRef, DataType) = if is_fixed {
+                (
+                    Arc::new(FixedSizeListArray::new(
+                        item_field.clone(),
+                        1,
+                        item_struct,
+                        None,
+                    )),
+                    DataType::FixedSizeList(item_field, 1),
+                )
+            } else if is_large {
                 (
                     Arc::new(LargeListArray::new(
                         item_field.clone(),
@@ -1816,7 +1858,9 @@ async fn test_add_columns_all_nulls_rejects_non_nullable_nested_child(
                 )])),
                 true,
             ));
-            let added_type = if is_large {
+            let added_type = if is_fixed {
+                DataType::FixedSizeList(added_item, 1)
+            } else if is_large {
                 DataType::LargeList(added_item)
             } else {
                 DataType::List(added_item)

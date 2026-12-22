@@ -22,6 +22,7 @@ IndexTermStatistics = _lance.indices.IndexTermStatistics
 IndexLabelStatistics = _lance.indices.IndexLabelStatistics
 IndexNGramStatistics = _lance.indices.IndexNGramStatistics
 IndexScanStatistics = _lance.indices.IndexScanStatistics
+PartitionArtifactBuilder = _lance.indices.PartitionArtifactBuilder
 
 __all__ = [
     "IndicesBuilder",
@@ -43,6 +44,7 @@ __all__ = [
     "IndexLabelStatistics",
     "IndexNGramStatistics",
     "IndexScanStatistics",
+    "PartitionArtifactBuilder",
 ]
 
 

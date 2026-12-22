@@ -721,6 +721,47 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
+### Size splits by scalar index coverage in Rust
+
+A recently appended fragment may need a full scan while older fragments
+can use a scalar index. Use `IndexSplitPolicy` to group more indexed
+fragments per worker and give the remaining workers smaller tasks.
+
+```rust
+use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+
+let mut scan = ds.scan();
+scan.filter("id LIKE 'abc%'")?;
+let options = SplitOptions::default();
+let policy = IndexSplitPolicy::default()
+    .with_indexed_max_fragments(3_000)
+    .with_unindexed_max_fragments(100);
+let splits = scan.plan_splits_by_index(&options, &policy).await?;
+
+scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
+```
+
+For 9,000 consecutive fragments covered by a BTree on `id`, followed by
+1,000 uncovered fragments, this produces 3 indexed splits and 10
+unindexed splits. A change in coverage starts a new split in manifest
+order. Four alternating fragments produce four splits even if they would
+fit in one.
+
+The planner uses the indices selected for the scan filter. A fragment
+needs known coverage by every selected search to qualify, including for
+`OR`. Fragments with overlays, missing coverage or no applicable search
+use the unindexed limits. A filter on an individual aggregate has no
+effect on coverage. Workers still apply the same scan filter at the same
+dataset version.
+
+`SplitOptions` limits apply to both groups. Use `with_unindexed_max_rows`
+and `with_unindexed_max_bytes` to set tighter limits for unindexed splits.
+All limits must be positive. The byte estimate can exceed the limit for
+a single row and does not bound aggregate state. A group with no limits
+gets one split per nonempty fragment. With an empty policy, planning
+preserves the original split boundaries.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
@@ -1369,11 +1410,13 @@ To address this, Lance provides methods for optimizing dataset layout.
 
 ### Compact data files
 
-Data files can be rewritten so there are fewer files. When passing a
-`target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
-Lance will skip any fragments that are already above that row count, and rewrite
-others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+`dataset.optimize.compact_files(...)` can merge adjacent small fragments into
+fewer files. The `target_rows_per_fragment` option sets the target row count
+for each output fragment.
+
+Each rewrite task preserves the relative order of surviving rows. Rewritten
+fragments receive new IDs, so compaction can change row order across the
+dataset. See [Compaction Algorithm](compaction.md)
 for details on candidate selection, boundary splitting, source budgets, and
 re-encode vs. binary copy execution.
 

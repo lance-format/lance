@@ -1670,6 +1670,24 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         index.uuid
     );
 
+    if data_storage_version == LanceFileVersion::Stable {
+        use crate::dataset::scanner::{IndexSplitPolicy, SplitOptions};
+
+        // Sizing cannot open the lookup file to recover the missing JSON type.
+        let cold = Dataset::open(test_uri.as_str()).await.unwrap();
+        let store = cold.object_store(None).await.unwrap();
+        let mut scan = cold.scan();
+        scan.filter("json_get_int(json, 'v') = 7").unwrap();
+        let policy = IndexSplitPolicy::default().with_unindexed_max_rows(1_000);
+        store.io_stats_incremental();
+        let splits = scan
+            .plan_splits_by_index(&SplitOptions::default(), &policy)
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 2);
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+    }
+
     // A fresh session, so planning starts with no cached index metadata.
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
     let io = dataset

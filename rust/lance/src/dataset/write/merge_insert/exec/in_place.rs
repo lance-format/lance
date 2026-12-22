@@ -71,6 +71,7 @@ pub struct InPlaceMergeInsertExec {
     /// would write. Eligibility forbids inserts here, so none are expected.
     write_params: Arc<WriteParams>,
     update_if_deferred: bool,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     output: Arc<Mutex<Option<MergeInsertOutput>>>,
@@ -119,6 +120,7 @@ impl InPlaceMergeInsertExec {
             spill_execution_options,
             write_params,
             update_if_deferred: false,
+            pending_data_uploads: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             output: Arc::new(Mutex::new(None)),
@@ -128,6 +130,14 @@ impl InPlaceMergeInsertExec {
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
         self
     }
 
@@ -424,6 +434,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
             output: self.output.clone(),
+            pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
 
@@ -467,6 +478,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let spill_session_context = self.spill_session_context.clone();
         let spill_execution_options = self.spill_execution_options.clone();
         let write_params = self.write_params.clone();
+        let pending_data_uploads = self.pending_data_uploads.clone();
 
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -486,6 +498,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 write_params,
                 false,
                 blob_inventory.clone(),
+                pending_data_uploads,
             )
             .await?;
 

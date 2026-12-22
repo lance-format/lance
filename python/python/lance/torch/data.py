@@ -389,7 +389,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self._to_tensor_fn = to_tensor_fn
         self._hf_converter = None
 
-        self._blob_columns = self._blob_columns()
+        schema = dataset.schema
+        self._blob_columns = self._blob_columns(schema)
         if self._blob_columns:
             if (
                 isinstance(columns, dict)
@@ -410,9 +411,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self.sampler = sampler
 
         # Dataset with huggingface metadata
+        metadata = schema.metadata
         if (
-            dataset.schema.metadata is not None
-            and (hf_meta := dataset.schema.metadata.get(b"huggingface")) is not None
+            metadata is not None
+            and (hf_meta := metadata.get(b"huggingface")) is not None
         ):
             from ..hf import HuggingFaceConverter
 
@@ -489,8 +491,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
             return self.dataset.schema
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
-        fields = [self.dataset.schema.field(col) for col in self.columns]
-        return pa.schema(fields, metadata=self.dataset.schema.metadata)
+        schema = self.dataset.schema
+        fields = [schema.field(col) for col in self.columns]
+        return pa.schema(fields, metadata=schema.metadata)
 
     def _resolve_shard(self):
         if not self._auto_detect_rank:
@@ -653,14 +656,13 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
-    def _blob_columns(self) -> Dict[str, str]:
+    def _blob_columns(self, schema: pa.Schema) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
         if not cols:
-            cols = self.dataset.schema.names
+            cols = schema.names
         if not isinstance(cols, dict):
             cols = {col: col for col in cols}
-        schema = self.dataset.schema
         blob_cols = {}
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an

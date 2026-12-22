@@ -867,6 +867,20 @@ impl CoreFieldDecoderStrategy {
         )))
     }
 
+    /// The legacy `ArrayEncoding` carried by a page, if the file provides one.
+    ///
+    /// Callers in the v2.0 scheduler only see legacy pages, but the encoding comes
+    /// from the file: a page that claims a structural layout, or omits the inner
+    /// oneof, must be reported rather than unwrapped.
+    fn legacy_array_encoding(
+        page_encoding: &PageEncoding,
+    ) -> Option<&pb::array_encoding::ArrayEncoding> {
+        match page_encoding {
+            PageEncoding::Legacy(encoding) => encoding.array_encoding.as_ref(),
+            PageEncoding::Structural(_) | PageEncoding::Planar(_) => None,
+        }
+    }
+
     /// Helper method to verify the page encoding of a struct header column
     fn check_simple_struct(column_info: &ColumnInfo, field_name: &str) -> Result<()> {
         Self::ensure_values_encoded(column_info, field_name)?;
@@ -874,18 +888,29 @@ impl CoreFieldDecoderStrategy {
             return Err(Error::invalid_input_source(format!("Due to schema we expected a struct column but we received a column with {} pages and right now we only support struct columns with 1 page", column_info.page_infos.len()).into()));
         }
         let encoding = &column_info.page_infos[0].encoding;
-        match encoding.as_legacy().array_encoding.as_ref().unwrap() {
+        let array_encoding = Self::legacy_array_encoding(encoding).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "the column at index {} mapping to the input field {} is missing a legacy array encoding",
+                column_info.index, field_name
+            ))
+        })?;
+        match array_encoding {
             pb::array_encoding::ArrayEncoding::Struct(_) => Ok(()),
             _ => Err(Error::invalid_input_source(format!("Expected a struct encoding because we have a struct field in the schema but got the encoding {:?}", encoding).into())),
         }
     }
 
-    fn check_packed_struct(column_info: &ColumnInfo) -> bool {
-        let encoding = &column_info.page_infos[0].encoding;
-        matches!(
-            encoding.as_legacy().array_encoding.as_ref().unwrap(),
-            pb::array_encoding::ArrayEncoding::PackedStruct(_)
-        )
+    fn check_packed_struct(column_info: &ColumnInfo) -> Result<bool> {
+        let Some(page) = column_info.page_infos.first() else {
+            return Err(Error::invalid_input(format!(
+                "the column at index {} has no pages",
+                column_info.index
+            )));
+        };
+        Ok(matches!(
+            Self::legacy_array_encoding(&page.encoding),
+            Some(pb::array_encoding::ArrayEncoding::PackedStruct(_))
+        ))
     }
 
     fn create_list_scheduler(
@@ -969,16 +994,25 @@ impl CoreFieldDecoderStrategy {
         )))
     }
 
-    fn unwrap_blob(column_info: &ColumnInfo) -> Option<ColumnInfo> {
-        if let column_encoding::ColumnEncoding::Blob(blob) =
-            column_info.encoding.column_encoding.as_ref().unwrap()
-        {
-            let mut column_info = column_info.clone();
-            column_info.encoding = blob.inner.as_ref().unwrap().as_ref().clone();
-            Some(column_info)
-        } else {
-            None
-        }
+    fn unwrap_blob(column_info: &ColumnInfo) -> Result<Option<ColumnInfo>> {
+        let Some(column_encoding) = column_info.encoding.column_encoding.as_ref() else {
+            return Err(Error::invalid_input(format!(
+                "the column at index {} was missing a ColumnEncoding",
+                column_info.index
+            )));
+        };
+        let column_encoding::ColumnEncoding::Blob(blob) = column_encoding else {
+            return Ok(None);
+        };
+        let inner = blob.inner.as_ref().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "the Blob column at index {} is missing its inner encoding",
+                column_info.index
+            ))
+        })?;
+        let mut column_info = column_info.clone();
+        column_info.encoding = inner.as_ref().clone();
+        Ok(Some(column_info))
     }
 
     fn create_structural_field_scheduler(
@@ -1320,7 +1354,7 @@ impl CoreFieldDecoderStrategy {
         } else if data_type.is_binary_like() {
             let column_info = column_infos.expect_next()?.clone();
             // Column is blob and user is asking for binary data
-            if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
+            if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref())? {
                 let desc_scheduler = self.create_primitive_scheduler(
                     &BLOB_DESC_LANCE_FIELD,
                     &blob_col,
@@ -1411,17 +1445,17 @@ impl CoreFieldDecoderStrategy {
                 let column_info = column_infos.expect_next()?;
 
                 // Column is blob and user is asking for descriptions
-                if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
+                if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref())? {
                     // Can use primitive scheduler here since descriptions are always packed struct
                     return self.create_primitive_scheduler(field, &blob_col, buffers, v20_ctx);
                 }
 
-                if Self::check_packed_struct(column_info) {
+                if Self::check_packed_struct(column_info)? {
                     // use packed struct encoding
                     self.create_primitive_scheduler(field, column_info, buffers, v20_ctx)
                 } else {
                     // use default struct encoding
-                    Self::check_simple_struct(column_info, &field.name).unwrap();
+                    Self::check_simple_struct(column_info, &field.name)?;
                     let num_rows = column_info
                         .page_infos
                         .iter()
@@ -9685,5 +9719,62 @@ mod tests {
             assert_eq!(b1.num_rows(), t1.num_rows as usize);
             assert_eq!(b2.num_rows(), t2.num_rows as usize);
         }
+    }
+
+    #[test]
+    fn struct_page_without_legacy_array_encoding_is_rejected() {
+        let info = ColumnInfo {
+            index: 3,
+            page_infos: Arc::from([PageInfo {
+                num_rows: 1,
+                priority: 0,
+                encoding: PageEncoding::Legacy(pb::ArrayEncoding {
+                    array_encoding: None,
+                }),
+                buffer_offsets_and_sizes: Arc::new([]),
+            }]),
+            buffer_offsets_and_sizes: Arc::new([]),
+            encoding: pb::ColumnEncoding {
+                column_encoding: Some(pb::column_encoding::ColumnEncoding::Values(())),
+            },
+        };
+
+        let error = CoreFieldDecoderStrategy::check_simple_struct(&info, "s").unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("missing a legacy array encoding"),
+            "{error}"
+        );
+
+        // Without the inner oneof there is no packed struct either, but no panic.
+        assert!(!CoreFieldDecoderStrategy::check_packed_struct(&info).unwrap());
+    }
+
+    #[test]
+    fn blob_column_without_inner_encoding_is_rejected() {
+        let mut info = root_column(1);
+        info.encoding = pb::ColumnEncoding {
+            column_encoding: None,
+        };
+        let error = CoreFieldDecoderStrategy::unwrap_blob(&info).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("missing a ColumnEncoding"),
+            "{error}"
+        );
+
+        info.encoding = pb::ColumnEncoding {
+            column_encoding: Some(pb::column_encoding::ColumnEncoding::Blob(Box::new(
+                pb::Blob { inner: None },
+            ))),
+        };
+        let error = CoreFieldDecoderStrategy::unwrap_blob(&info).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("missing its inner encoding"),
+            "{error}"
+        );
     }
 }
