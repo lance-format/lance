@@ -270,6 +270,10 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
             "offset",
             "row_addr_allowlist",
             "row_addr_blocklist",
+            "nearest",
+            "minhash_search",
+            "full_text_query",
+            "full_text_search",
         )
     )
 
@@ -321,8 +325,8 @@ def maybe_sample(
     Unfiltered sampling uses NumPy's global random state. The bounded-memory
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
-    implementations. Without an explicit filter, a saved filter, fragment
-    selection or window makes partial sampling use the scan rather than
+    implementations. Without an explicit filter, a saved search, filter,
+    fragment selection or window makes partial sampling use the scan rather than
     dataset-wide positions. This scans the matching rows once and buffers
     a number of rows proportional to ``n``. Partial filtered sampling
     drops nulls within each shard of the saved window.
