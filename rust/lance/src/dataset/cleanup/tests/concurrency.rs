@@ -199,6 +199,8 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
         Some(WriteParams {
             max_rows_per_file: 2,
             store_params: Some(ObjectStoreParams {
+                // Exercise explicit windows both below and above the store default.
+                io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(MockObjectStore {
                     delete_latency,
                     ..MockObjectStore::new()
@@ -223,16 +225,7 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
     .await
     .unwrap();
     let expected = dataset.scan().try_into_batch().await.unwrap();
-    // A small store default exercises explicit windows both below and above it.
-    dataset.table_state.object_store = Arc::new(
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .clone()
-            .with_io_parallelism(2)
-            .unwrap(),
-    );
+    assert_eq!(dataset.table_state.object_store.io_parallelism(), 2);
     tokio::time::pause();
     let policy = CleanupPolicy {
         // Keep the pre-existing exhaustive literal source-compatible.
