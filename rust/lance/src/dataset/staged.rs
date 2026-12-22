@@ -9,13 +9,11 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use datafusion::prelude::Expr;
-use lance_core::datatypes::Schema as LanceSchema;
-use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::transaction::action::{RowSelection, SelectedRows};
-use lance_table::transaction::{StagedChanges, StagedStep};
+use lance_table::transaction::StagedChanges;
+use lance_table::transaction::staged::{RowChangePlan, RowChanges};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
@@ -354,10 +352,10 @@ impl StagedTransaction {
         filter_scanner.with_row_id();
         filter_scanner.filter(&predicate)?;
         let filter_expr = filter_scanner.get_expr_filter()?;
-        let (predicate_field_ids, predicate_pins_base) = filter_expr
-            .as_ref()
-            .map(|expr| predicate_fence_fields(target.schema(), expr))
-            .unwrap_or_default();
+        let plan = RowChangePlan::delete(
+            target.schema(),
+            filter_expr.iter().flat_map(predicate_columns),
+        );
 
         let deletion_options = self.deletion_write_options();
         let delete_builder = match filter_expr {
@@ -369,22 +367,16 @@ impl StagedTransaction {
             .execute_uncommitted_artifacts()
             .await?;
         if deletions.is_empty() {
+            self.state.changes.stage_row_changes(plan, Vec::new())?;
             return Ok(num_deleted_rows);
         }
         let artifacts =
             CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
-        let staged = (|| {
-            let mut step = self.state.changes.step("delete");
-            let fence_selections = committed_deletion_selections(&step, &deletions)?;
-            let pin_base = predicate_pins_base && !fence_selections.is_empty();
-            step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
-            stage_deletions(&mut step, deletions)?;
-            step.commit()?;
-            if pin_base {
-                self.state.changes.pin_base_version();
-            }
-            Ok(num_deleted_rows)
-        })();
+        let staged = self
+            .state
+            .changes
+            .stage_row_changes(plan, vec![row_changes(deletions, Vec::new())])
+            .map(|()| num_deleted_rows);
         self.finalize_step(artifacts, staged).await
     }
 
@@ -456,15 +448,14 @@ impl StagedTransaction {
         written: WrittenFragments,
         artifacts: CommitArtifacts,
     ) -> Result<()> {
-        if written.fragments.is_empty() {
-            return Ok(());
+        let is_empty = written.fragments.is_empty();
+        let staged = self
+            .state
+            .changes
+            .stage_append(&written.schema, written.fragments);
+        if is_empty {
+            return staged;
         }
-        let staged = (|| {
-            let mut step = self.state.changes.step("append");
-            step.add_fragments(written.fragments)?;
-            step.commit()?;
-            Ok(())
-        })();
         self.finalize_step(artifacts, staged).await
     }
 
@@ -501,76 +492,31 @@ fn append_params() -> WriteParams {
     }
 }
 
-pub(super) fn predicate_fence_fields(schema: &LanceSchema, expr: &Expr) -> (Vec<i32>, bool) {
-    let mut field_ids = Vec::new();
-    let mut pins_base_version = false;
-    for col in expr.column_refs() {
-        let name = match col.relation.as_ref() {
+/// The top-level column that each column reference in `expr` starts from.
+pub(super) fn predicate_columns(expr: &Expr) -> impl Iterator<Item = &str> {
+    expr.column_refs()
+        .into_iter()
+        .map(|col| match col.relation.as_ref() {
             None => col.name.as_str(),
             Some(datafusion::common::TableReference::Bare { table }) => table.as_ref(),
             Some(datafusion::common::TableReference::Partial { schema, .. }) => schema.as_ref(),
             Some(datafusion::common::TableReference::Full { catalog, .. }) => catalog.as_ref(),
-        };
-        if let Some(id) = schema
-            .resolve_case_insensitive(name)
-            .and_then(|path| path.first().map(|field| field.id))
-        {
-            field_ids.push(id);
-        } else if col.relation.is_none()
-            && (name.eq_ignore_ascii_case(ROW_ID)
-                || name.eq_ignore_ascii_case(ROW_ADDR)
-                || name.eq_ignore_ascii_case(ROW_CREATED_AT_VERSION))
-        {
-            continue;
-        } else {
-            pins_base_version = true;
-        }
-    }
-    (field_ids, pins_base_version)
-}
-
-pub(super) fn committed_deletion_selections(
-    step: &StagedStep<'_>,
-    deletions: &DeletionArtifacts,
-) -> Result<Vec<RowSelection>> {
-    let mut frag_ids: Vec<u64> = deletions
-        .removed_fragment_ids
-        .iter()
-        .copied()
-        .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
-        .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
-        .collect();
-    frag_ids.sort_unstable();
-    frag_ids.dedup();
-    frag_ids
-        .into_iter()
-        .map(|frag_id| {
-            let fragment_id = u32::try_from(frag_id).map_err(|_| {
-                Error::invalid_input(format!(
-                    "Committed fragment id {frag_id} exceeds u32 selection range"
-                ))
-            })?;
-            Ok(RowSelection {
-                fragment_id,
-                rows: SelectedRows::Full,
-            })
         })
-        .collect()
 }
 
-pub(super) fn stage_deletions(
-    step: &mut StagedStep<'_>,
+pub(super) fn row_changes(
     deletions: DeletionArtifacts,
-) -> Result<()> {
-    for frag_id in deletions.removed_fragment_ids {
-        step.remove_fragment(frag_id);
+    new_fragments: Vec<Fragment>,
+) -> RowChanges {
+    RowChanges {
+        removed_fragment_ids: deletions.removed_fragment_ids,
+        updated_fragments: deletions
+            .updated
+            .into_iter()
+            .map(|entry| (entry.fragment_id, entry.deletion_file))
+            .collect(),
+        new_fragments,
     }
-    for entry in deletions.updated {
-        if let Some(deletion_file) = entry.deletion_file {
-            step.set_deletion_file(entry.fragment_id, deletion_file)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

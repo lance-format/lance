@@ -21,6 +21,13 @@ use crate::format::{
 };
 use crate::rowids::version::SpilledRowLineage;
 
+mod decisions;
+mod rows;
+mod schema;
+
+use decisions::{FieldRole, StepDecisions};
+pub use rows::{RowChangePlan, RowChanges};
+
 /// Staged steps and working manifest state for a [`CompositeOperation`] transaction.
 #[derive(Clone)]
 pub struct StagedChanges {
@@ -30,6 +37,8 @@ pub struct StagedChanges {
     requires_original_version: bool,
     write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
+    /// One entry per planned step, including steps that staged no actions.
+    decisions: Vec<StepDecisions>,
 }
 
 impl StagedChanges {
@@ -47,7 +56,25 @@ impl StagedChanges {
             requires_original_version: false,
             write_schema_dirty: false,
             cached_manifest: None,
+            decisions: Vec::new(),
         })
+    }
+
+    /// The fields each planned step resolved, in the order they were planned.
+    #[cfg(test)]
+    pub(crate) fn decisions(&self) -> &[StepDecisions] {
+        &self.decisions
+    }
+
+    /// Name `fields` so that they compare equal across table versions.
+    fn step_decisions(&self, fields: impl IntoIterator<Item = (FieldRole, i32)>) -> StepDecisions {
+        StepDecisions {
+            fields: fields
+                .into_iter()
+                .map(|(role, id)| (role, self.working.field_ref_for_id(id)))
+                .collect(),
+            has_unresolved_predicate: false,
+        }
     }
 
     pub fn base_version(&self) -> u64 {
@@ -333,7 +360,7 @@ impl<'a> StagedStep<'a> {
             .iter()
             .copied()
             .filter(|id| seen.insert(*id))
-            .map(FieldRef::Committed)
+            .map(|id| self.changes.working.field_ref_for_id(id))
             .collect();
         self.actions.push(Action::AssertUniqueKeys(
             AssertUniqueKeys::try_new_unchecked(refs, key_filter)?,
@@ -346,6 +373,9 @@ impl<'a> StagedStep<'a> {
     /// If `selections` is non-empty and any field in `field_ids` cannot be asserted by exact field
     /// ID (e.g. `List`, unpacked `Struct`, `Map`, `BlobV2`, or unknown field ID), pins `base_version`
     /// on commit so concurrent `RewriteColumns` on that column cannot silently slip past.
+    ///
+    /// Skips a field this transaction added. No other writer can name it, so its values
+    /// cannot change concurrently.
     pub fn assert_cells_unchanged(
         &mut self,
         field_ids: impl IntoIterator<Item = i32>,
@@ -361,10 +391,14 @@ impl<'a> StagedStep<'a> {
             if !seen.insert(id) {
                 continue;
             }
+            let field_ref = self.changes.working.field_ref_for_id(id);
+            if field_ref.local().is_some() {
+                continue;
+            }
             if let Some(field) = schema.field_by_id(id)
                 && is_assertable_field(field)
             {
-                fields.push(FieldRef::Committed(id));
+                fields.push(field_ref);
             } else {
                 self.pins_base_version = true;
             }
@@ -515,6 +549,7 @@ mod tests {
     use super::super::action::{RefreshRowVersionMetadata, SelectedRows};
     use super::*;
     use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+    use crate::format::key_existence::FilterType;
     use crate::format::{
         DataStorageFormat, DeletionFile, DeletionFileType, RowDatasetVersionSequence, RowIdMeta,
     };
@@ -523,7 +558,7 @@ mod tests {
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
 
-    fn sample_manifest(stable_row_ids: bool, num_base_frags: u64) -> Arc<Manifest> {
+    pub(super) fn sample_manifest(stable_row_ids: bool, num_base_frags: u64) -> Arc<Manifest> {
         let arrow_schema = arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "id",
             arrow_schema::DataType::Int32,
@@ -591,7 +626,7 @@ mod tests {
         Arc::new(manifest)
     }
 
-    fn new_fragment(path: &str, rows: usize, version: ConcreteFileVersion) -> Fragment {
+    pub(super) fn new_fragment(path: &str, rows: usize, version: ConcreteFileVersion) -> Fragment {
         let mut frag = Fragment::new(0).with_file(path, vec![0], vec![0], version, None);
         frag.physical_rows = Some(rows);
         frag
@@ -1247,6 +1282,104 @@ mod tests {
         let mut step3 = changes.step("tombstone_local_field");
         step3.tombstone_field_data(1, [added_field_id]);
         step3.commit().unwrap();
+    }
+
+    /// Stage a step that adds `column` to a one-fragment table, and return the
+    /// staged state with the id the column was given.
+    fn changes_with_added_column(column: arrow_schema::Field) -> (StagedChanges, i32) {
+        use super::super::action::AddField;
+
+        let mut changes = StagedChanges::new(
+            sample_manifest(false, 1),
+            Vec::new(),
+            &ManifestBuildConfig::default(),
+        )
+        .unwrap();
+        let mut step = changes.step("add column");
+        step.push_action(Action::AddField(AddField::new(
+            0,
+            lance_core::datatypes::Field::try_from(&column).unwrap(),
+        )))
+        .unwrap();
+        for (token, child) in lance_core::datatypes::Field::try_from(&column)
+            .unwrap()
+            .children
+            .into_iter()
+            .enumerate()
+        {
+            step.push_action(Action::AddField(
+                AddField::new(token as u32 + 1, child).with_parent(FieldRef::Local(0)),
+            ))
+            .unwrap();
+        }
+        step.commit().unwrap();
+        let id = changes
+            .working_manifest()
+            .schema()
+            .field(column.name())
+            .unwrap()
+            .id;
+        (changes, id)
+    }
+
+    fn whole_fragment_zero() -> Vec<RowSelection> {
+        vec![RowSelection {
+            fragment_id: 0,
+            rows: SelectedRows::Full,
+        }]
+    }
+
+    #[rstest::rstest]
+    #[case::leaf(arrow_schema::DataType::Int32)]
+    #[case::list(arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+        "item",
+        arrow_schema::DataType::Int32,
+        true,
+    ))))]
+    fn test_assert_cells_unchanged_skips_a_column_added_in_the_transaction(
+        #[case] data_type: arrow_schema::DataType,
+    ) {
+        let (mut changes, added) =
+            changes_with_added_column(arrow_schema::Field::new("extra", data_type, true));
+
+        let mut step = changes.step("read both");
+        step.assert_cells_unchanged([0, added], whole_fragment_zero())
+            .unwrap();
+        step.commit().unwrap();
+
+        // No other writer can have written the new column, so it needs neither
+        // a guard nor a pin. The committed column keeps its guard.
+        let [Action::AssertCellsUnchanged(guard)] = changes.steps()[1].actions.as_slice() else {
+            panic!("expected one guard, got {:?}", changes.steps()[1].actions);
+        };
+        assert_eq!(guard.fields(), [FieldRef::Committed(0)]);
+        assert!(!changes.requires_original_version());
+    }
+
+    #[test]
+    fn test_assert_unique_keys_names_a_column_added_in_the_transaction_by_its_token() {
+        let (mut changes, added) = changes_with_added_column(arrow_schema::Field::new(
+            "extra",
+            arrow_schema::DataType::Int32,
+            true,
+        ));
+
+        let mut step = changes.step("insert keys");
+        step.assert_unique_keys(KeyExistenceFilter {
+            field_ids: vec![0, added],
+            filter: FilterType::ExactSet(Default::default()),
+        })
+        .unwrap();
+        step.commit().unwrap();
+
+        let [Action::AssertUniqueKeys(keys)] = changes.steps()[1].actions.as_slice() else {
+            panic!("expected one guard, got {:?}", changes.steps()[1].actions);
+        };
+        assert_eq!(
+            keys.key_fields(),
+            [FieldRef::Committed(0), FieldRef::Local(0)]
+        );
+        assert!(!changes.requires_original_version());
     }
 
     #[test]

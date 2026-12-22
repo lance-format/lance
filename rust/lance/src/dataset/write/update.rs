@@ -131,6 +131,25 @@ impl UpdateBuilder {
         self.condition.as_ref()
     }
 
+    /// The paths of the assigned fields, and the top-level columns that the
+    /// assigned values read.
+    pub(crate) fn assigned_and_read_columns(&self) -> Result<(Vec<String>, HashSet<String>)> {
+        let schema = self.dataset.schema();
+        let mut read_columns = HashSet::new();
+        let mut assigned_paths = Vec::with_capacity(self.updates.len());
+        for (path, value) in &self.updates {
+            let path = field_path(path);
+            let fields = resolve_assigned_field(schema, &path)?;
+            let Some(field) = fields.last() else {
+                return Err(Error::internal(format!("'{path}' resolved to no field")));
+            };
+            let expr = assignment_expr(schema, field, value)?;
+            read_columns.extend(expr.column_refs().into_iter().map(|col| col.name.clone()));
+            assigned_paths.push(path);
+        }
+        Ok((assigned_paths, read_columns))
+    }
+
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
         let extra_columns = ArrowSchema::new(vec![
             ROW_ID_FIELD.clone(),

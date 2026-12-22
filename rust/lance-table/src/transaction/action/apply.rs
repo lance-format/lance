@@ -1325,6 +1325,18 @@ impl WorkingManifest {
         FieldRef::Committed(field_id)
     }
 
+    /// The lowest token above every one an earlier `AddField` used.
+    pub(crate) fn next_field_token(&self) -> Result<u32> {
+        match self.field_tokens.keys().max() {
+            None => Ok(0),
+            Some(token) => token.checked_add(1).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "no local field token is left above {token}, which this operation already used"
+                ))
+            }),
+        }
+    }
+
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
         self.unvalidated.changed_schema = true;
         &mut self.schema

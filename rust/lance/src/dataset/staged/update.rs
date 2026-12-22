@@ -11,6 +11,7 @@ use lance_core::{Error, Result};
 use lance_file::version::LanceFileVersion;
 use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::read_row_ids;
+use lance_table::transaction::staged::{RowChangePlan, RowChanges};
 
 use super::StagedTransaction;
 use crate::dataset::write::CommitArtifacts;
@@ -59,17 +60,16 @@ impl<'a> StagedUpdateBuilder<'a> {
     pub async fn execute(self) -> Result<u64> {
         let deletion_options = self.tx.deletion_write_options();
         let target = Arc::clone(self.builder.dataset());
-        let predicate_pins_base = self
-            .builder
-            .condition()
-            .is_some_and(|expr| super::predicate_fence_fields(target.schema(), expr).1);
-        let read_field_ids: Vec<i32> = target
-            .schema()
-            .fields
-            .iter()
-            .filter(|field| field.children.is_empty() || field.is_packed_struct())
-            .map(|field| field.id)
-            .collect();
+        let (assigned_paths, read_columns) = self.builder.assigned_and_read_columns()?;
+        let plan = RowChangePlan::update(
+            target.schema(),
+            self.builder
+                .condition()
+                .into_iter()
+                .flat_map(super::predicate_columns),
+            assigned_paths.iter().map(String::as_str),
+            read_columns.iter().map(String::as_str),
+        )?;
         let base_job = self
             .builder
             .build()?
@@ -110,6 +110,7 @@ impl<'a> StagedUpdateBuilder<'a> {
         }
 
         if uncommitted_list.is_empty() {
+            self.tx.state.changes.stage_row_changes(plan, Vec::new())?;
             return Ok(0);
         }
 
@@ -180,37 +181,24 @@ impl<'a> StagedUpdateBuilder<'a> {
             }
         };
 
-        // Row-rewrite updates read predicates, SET expressions, and copy all unmodified
-        // columns from each touched fragment into new fragments; fence every assertable
-        // column on touched committed fragments against concurrent column rewrites.
-        // Row relocation itself still emits Forbid::RelocationFrom over touched fragments.
-        let staged = (|| {
-            let mut step = self.tx.state.changes.step("update");
-            let mut fence_selections = Vec::new();
-            for uncommitted in &uncommitted_list {
-                fence_selections.extend(super::committed_deletion_selections(
-                    &step,
-                    &uncommitted.deletions,
-                )?);
-            }
-            let pin_base = predicate_pins_base && !fence_selections.is_empty();
-            step.assert_cells_unchanged(read_field_ids, fence_selections)?;
-
-            let mut total_rows_updated = 0u64;
-            for uncommitted in uncommitted_list {
-                total_rows_updated += uncommitted.rows_updated;
-                super::stage_deletions(&mut step, uncommitted.deletions)?;
-                step.add_fragments(uncommitted.new_fragments)?;
-            }
-            if !carry_over_fragments.is_empty() {
-                step.add_fragments(carry_over_fragments)?;
-            }
-            step.commit()?;
-            if pin_base {
-                self.tx.state.changes.pin_base_version();
-            }
-            Ok(total_rows_updated)
-        })();
+        let total_rows_updated = uncommitted_list
+            .iter()
+            .map(|uncommitted| uncommitted.rows_updated)
+            .sum();
+        let changes = uncommitted_list
+            .into_iter()
+            .map(|uncommitted| super::row_changes(uncommitted.deletions, uncommitted.new_fragments))
+            .chain(std::iter::once(RowChanges {
+                new_fragments: carry_over_fragments,
+                ..Default::default()
+            }))
+            .collect();
+        let staged = self
+            .tx
+            .state
+            .changes
+            .stage_row_changes(plan, changes)
+            .map(|()| total_rows_updated);
         self.tx.finalize_step(artifacts, staged).await
     }
 }
