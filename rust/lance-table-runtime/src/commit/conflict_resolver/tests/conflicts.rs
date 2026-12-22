@@ -1755,7 +1755,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
         vec![(0, true)],
     );
 
-    let res = rebase.finish(&latest_dataset).await;
+    let res = Box::pin(rebase.finish(&latest_dataset)).await;
     if expect_conflict {
         assert!(
             matches!(res, Err(Error::RetryableCommitConflict { .. })),
