@@ -2963,18 +2963,24 @@ async fn test_an_action_delete_under_another_base_merges_concurrent_deletions() 
 
 /// How merging an action set's deletions with a concurrent delete of the same
 /// fragment settles: what the set overlays must survive, its file must add
-/// exactly the rows it deletes, and a fragment left with no rows is removed.
+/// exactly the rows it deletes and only rows the fragment has, and a fragment
+/// left with no rows is removed. A set committed without its affected rows
+/// deletes the ones its file adds. `expected` is the rows left deleted.
 #[tokio::test]
 #[rstest::rstest]
-#[case::overlaid_row_deleted(Some(3), vec![1], vec![1], vec![3], Some("deleted or moved overlaid rows"))]
-#[case::file_adds_other_rows(None, vec![0, 1], vec![0], vec![2], Some("does not add exactly"))]
-#[case::every_row_deleted(None, vec![0, 1], vec![0, 1], vec![2, 3, 4], None)]
+#[case::overlaid_row_deleted(Some(3), vec![1], Some(vec![1]), vec![3], Err("deleted or moved overlaid rows"))]
+#[case::file_adds_other_rows(None, vec![0, 1], Some(vec![0]), vec![2], Err("does not add exactly"))]
+#[case::affected_rows_miss_the_fragment(None, vec![0], Some(vec![1 << 32]), vec![2], Err("does not add exactly"))]
+#[case::affected_rows_not_passed(None, vec![0, 1], None, vec![2], Ok(vec![0, 1, 2]))]
+#[case::same_row_without_affected_rows(None, vec![0, 1], None, vec![1], Err("also deleted the rows at offsets [1]"))]
+#[case::offset_past_the_fragment(None, vec![0, 1, 2, 100], Some(vec![0, 1, 2, 100]), vec![3], Err("exceeds the 5 physical rows"))]
+#[case::every_row_deleted(None, vec![0, 1], Some(vec![0, 1]), vec![2, 3, 4], Ok(vec![0, 1, 2, 3, 4]))]
 async fn test_settling_an_action_delete_against_a_concurrent_delete(
     #[case] overlaid_row: Option<u32>,
     #[case] ours_file_rows: Vec<u32>,
-    #[case] ours_affected: Vec<u64>,
+    #[case] ours_affected: Option<Vec<u64>>,
     #[case] theirs_rows: Vec<u32>,
-    #[case] expected_conflict: Option<&str>,
+    #[case] expected: std::result::Result<Vec<u32>, &str>,
 ) {
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::transaction::action::{
@@ -3035,22 +3041,103 @@ async fn test_settling_an_action_delete_against_a_concurrent_delete(
         .await
         .unwrap();
 
-    let result = CommitBuilder::new(Arc::new(dataset.clone()))
-        .with_experimental_composite_operations(true)
-        .with_affected_rows(RowAddrTreeMap::from_iter(ours_affected))
-        .execute(ours)
-        .await;
-    match expected_conflict {
-        Some(reason) => assert!(
+    let mut builder =
+        CommitBuilder::new(Arc::new(dataset.clone())).with_experimental_composite_operations(true);
+    if let Some(rows) = ours_affected {
+        builder = builder.with_affected_rows(RowAddrTreeMap::from_iter(rows));
+    }
+    let result = builder.execute(ours).await;
+    match expected {
+        Err(reason) => assert!(
             matches!(&result, Err(Error::RetryableCommitConflict { source, .. })
                 if source.to_string().contains(reason)),
             "expected a retryable conflict naming {reason:?}, got {result:?}"
         ),
-        None => assert!(
+        Ok(deleted) if deleted.len() == 5 => assert!(
             result.unwrap().fragments().is_empty(),
             "a fragment with every row deleted is removed"
         ),
+        Ok(deleted) => {
+            let committed = result.unwrap();
+            let file = committed.fragments()[0].deletion_file.clone().unwrap();
+            let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &file)
+                .await
+                .unwrap();
+            assert_eq!(
+                RoaringBitmap::from(merged.as_ref()),
+                RoaringBitmap::from_iter(deleted)
+            );
+        }
     }
+}
+
+/// A row deleted and then restored since this transaction read is gone from
+/// the latest deletions, but the deletion still conflicts with this
+/// transaction's own, even when another row was deleted along the way.
+#[tokio::test]
+#[rstest::rstest]
+async fn test_a_delete_conflicts_with_a_deletion_undone_since(
+    #[values(false, true)] ours_as_actions: bool,
+) {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let stage = async |dataset: &Table, row: u32, as_actions: bool| {
+        let mut fragment = test_fragment(dataset);
+        let updated = apply_deletion(&[row], &mut fragment, dataset).await;
+        let operation = if as_actions {
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "delete",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        updated.deletion_file.unwrap(),
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                )],
+            )]))
+        } else {
+            Operation::Delete {
+                updated_fragments: vec![updated],
+                deleted_fragment_ids: vec![],
+                predicate: format!("a = {row}"),
+            }
+        };
+        Transaction::new_from_version(dataset.manifest.version, operation)
+    };
+    fn test_fragment(dataset: &Table) -> Fragment {
+        let mut fragment = dataset.fragments()[0].clone();
+        fragment.deletion_file = None;
+        fragment
+    }
+
+    let read = test_dataset(5, 1).await;
+    let ours = stage(&read, 1, ours_as_actions).await;
+    let deleted = CommitBuilder::new(Arc::new(read.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(stage(&read, 1, true).await)
+        .await
+        .unwrap();
+    // Restates the fragment with row 2 deleted and row 1 back.
+    let restored = stage(&deleted, 2, false).await;
+    CommitBuilder::new(Arc::new(deleted))
+        .execute(restored)
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(Arc::new(read))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([1u64]))
+        .execute(ours)
+        .await;
+    assert!(
+        matches!(&result, Err(Error::RetryableCommitConflict { source, .. })
+            if source.to_string().contains("removed deletions")),
+        "{result:?}"
+    );
 }
 
 /// A set may give a fragment's deletion file in more than one step, and the
