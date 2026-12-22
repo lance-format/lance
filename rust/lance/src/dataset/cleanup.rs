@@ -39,6 +39,12 @@
 //! Otherwise we will leave the file unless delete_unverified is set to true.
 //! (which should only be done if the caller can guarantee there are no updates
 //! happening at the same time)
+//!
+//! When a version policy expires a manifest that the listing shows was written
+//! before that 7-day threshold, cleanup does not read it: every file it names is
+//! older still, so the age rule already covers them. If copying or migrating a
+//! manifest made it look older than a file it names, that file is kept until it
+//! reaches the threshold itself.
 
 mod branches;
 mod cache_reclamation;
@@ -1238,7 +1244,8 @@ impl<'a> CleanupTask<'a> {
             .with_branch_held(branch_held);
         let inspection = {
             let _phase = telemetry::PhaseTimer::start("manifest_sweep");
-            self.process_manifests(&expiry, inspection).await?
+            self.process_manifests(&expiry, Some(verification_threshold), inspection)
+                .await?
         };
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
