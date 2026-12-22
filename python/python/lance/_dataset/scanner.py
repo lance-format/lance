@@ -384,6 +384,26 @@ class ColumnOrdering:
     nulls_first: bool = False
 
 
+def _normalize_orderings(
+    orderings: Optional[Iterable[ColumnOrdering | str]],
+) -> Optional[list[ColumnOrdering]]:
+    if orderings is None:
+        return None
+    if isinstance(orderings, str):
+        raise TypeError("orderings must be a list of column names or ColumnOrdering")
+    normalized = []
+    for order in orderings:
+        if isinstance(order, str):
+            order = ColumnOrdering(order)
+        if not isinstance(order, ColumnOrdering):
+            raise TypeError(
+                f"orderings must contain column names or ColumnOrdering. "
+                f"Got {type(order)} instead."
+            )
+        normalized.append(order)
+    return normalized
+
+
 def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     """Return True if *t* contains a type that PyArrow's substrait serializer
     or Lance's substrait decoder cannot handle.
@@ -1813,23 +1833,7 @@ class ScannerBuilder:
     def order_by(
         self, orderings: Optional[Iterable[ColumnOrdering | str]]
     ) -> ScannerBuilder:
-        if isinstance(orderings, str):
-            raise TypeError(
-                "orderings must be a list of column names or ColumnOrdering"
-            )
-        normalized_orderings = None
-        if orderings is not None:
-            normalized_orderings = []
-            for order in orderings:
-                if isinstance(order, str):
-                    order = ColumnOrdering(order)
-                if not isinstance(order, ColumnOrdering):
-                    raise TypeError(
-                        f"orderings must contain column names or ColumnOrdering. "
-                        f"Got {type(order)} instead."
-                    )
-                normalized_orderings.append(order)
-        self._orderings = normalized_orderings
+        self._orderings = _normalize_orderings(orderings)
         return self
 
     def ordered_results(self, ordered: bool) -> ScannerBuilder:

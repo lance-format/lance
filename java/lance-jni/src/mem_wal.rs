@@ -50,6 +50,7 @@ use crate::arrow_compat::{
     widen_stream_for_java, widened_schema,
 };
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
+use crate::blocking_scanner::read_column_orderings;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{
@@ -524,6 +525,19 @@ pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeFilter(
 fn inner_scanner_filter(env: &mut JNIEnv, this: JObject, expr: JString) -> Result<()> {
     let expr: String = env.get_string(&expr)?.into();
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.filter(&expr)?))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeOrderBy(
+    mut env: JNIEnv,
+    this: JObject,
+    orderings: JObject,
+) {
+    let keys = ok_or_throw_without_return!(env, read_column_orderings(&mut env, &orderings));
+    ok_or_throw_without_return!(
+        env,
+        with_lsm_scanner(&mut env, &this, |scanner| Ok(scanner.order_by(Some(keys))?))
+    );
 }
 
 #[unsafe(no_mangle)]
