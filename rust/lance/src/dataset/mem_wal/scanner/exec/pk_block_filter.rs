@@ -196,10 +196,12 @@ struct PkBlockFilterStream {
 ///
 /// In-memory memberships run synchronously in place first so batches fully
 /// shadowed in memory skip async overhead, key clones, and on-disk I/O.
-/// Surviving rows probe on-disk SSTable BTrees concurrently through one
-/// bounded `.buffered(outer_cap)` stream, capping each task's inner page
-/// fan-out via [`with_compute_concurrency`] so `outer_cap * inner_page_cap`
-/// stays within the tightest backing store's `io_parallelism`.
+/// Surviving rows probe on-disk SSTable BTrees in bounded waves of size
+/// `outer_cap`, pruning newly blocked keys between waves so mixed hit/miss
+/// batches stop re-reading older generations for keys already found. Each
+/// task's inner page fan-out is capped via [`with_compute_concurrency`] so
+/// `outer_cap * inner_page_cap` stays within the tightest backing store's
+/// `io_parallelism`.
 pub(in crate::dataset::mem_wal::scanner) async fn probe_blocked_keys(
     keys: &[ScalarValue],
     memberships: &[GenMembership],
@@ -232,12 +234,10 @@ pub(in crate::dataset::mem_wal::scanner) async fn probe_blocked_keys(
         return Ok(blocked_row);
     }
 
-    let filtered_keys: Vec<ScalarValue>;
-    let keys_to_probe: &[ScalarValue] = if live.len() == keys.len() {
-        keys
+    let mut filtered_keys: Option<Vec<ScalarValue>> = if live.len() == keys.len() {
+        None
     } else {
-        filtered_keys = live.iter().map(|&i| keys[i].clone()).collect();
-        &filtered_keys
+        Some(live.iter().map(|&i| keys[i].clone()).collect())
     };
 
     let tightest_cap = on_disk
@@ -252,19 +252,38 @@ pub(in crate::dataset::mem_wal::scanner) async fn probe_blocked_keys(
 
     let on_disk = on_disk.as_slice();
     let mut remaining_live = live.len();
-    let mut probes = futures::stream::iter(0..on_disk.len())
-        .map(|i| with_compute_concurrency(inner_page_cap, on_disk[i].contains_keys(keys_to_probe)))
-        .buffered(outer_cap);
+    let mut offset = 0;
+    while offset < on_disk.len() {
+        let end = (offset + outer_cap).min(on_disk.len());
+        let wave = &on_disk[offset..end];
+        offset = end;
 
-    while let Some(mask) = probes.try_next().await? {
-        for (pos, &row) in live.iter().enumerate() {
-            if mask[pos] && !blocked_row[row] {
-                blocked_row[row] = true;
-                remaining_live -= 1;
+        let keys_to_probe: &[ScalarValue] = filtered_keys.as_deref().unwrap_or(keys);
+        let mut wave_blocked_any = false;
+        {
+            let mut probes = futures::stream::iter(0..wave.len())
+                .map(|i| {
+                    with_compute_concurrency(inner_page_cap, wave[i].contains_keys(keys_to_probe))
+                })
+                .buffered(outer_cap);
+
+            while let Some(mask) = probes.try_next().await? {
+                for (pos, &row) in live.iter().enumerate() {
+                    if mask[pos] && !blocked_row[row] {
+                        blocked_row[row] = true;
+                        wave_blocked_any = true;
+                        remaining_live -= 1;
+                    }
+                }
+                if remaining_live == 0 {
+                    return Ok(blocked_row);
+                }
             }
         }
-        if remaining_live == 0 {
-            break;
+
+        if wave_blocked_any {
+            live.retain(|&row| !blocked_row[row]);
+            filtered_keys = Some(live.iter().map(|&i| keys[i].clone()).collect());
         }
     }
     Ok(blocked_row)

@@ -175,6 +175,10 @@ impl PkSidecarReadProbe {
     fn page_reads(&self) -> usize {
         self.state.page_reads.load(Ordering::SeqCst)
     }
+
+    fn distinct_page_sstables(&self) -> usize {
+        self.state.per_sstable_page.lock().unwrap().len()
+    }
 }
 
 impl WrappingObjectStore for PkSidecarReadProbe {
@@ -744,6 +748,52 @@ async fn pk_block_filter_preserves_deterministic_error_order_and_bounded_opens()
     assert!(
         scan_err.to_string().contains("sstable-gen8-boom"),
         "expected gen 8 error first in try_into_batch, got: {scan_err}"
+    );
+}
+
+#[rstest::rstest]
+#[case(1)]
+#[case(4)]
+#[tokio::test]
+async fn pk_block_filter_prunes_found_keys_between_waves(#[case] cap: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_uri = tmp.path().to_str().unwrap();
+    let base = write_base_dataset(base_uri, vec![0, 1000]).await;
+    let shard = Uuid::new_v4();
+    let mut snapshot = ShardSnapshot::new(shard).with_current_generation(17);
+    for generation in (1..=16).rev() {
+        snapshot
+            .sstables
+            .push(stage_sstable(base_uri, shard, generation, vec![0]).await);
+    }
+
+    let probe = Arc::new(PkSidecarReadProbe::new(0, 0));
+    let scanner = LsmScanner::new(base.clone(), vec![snapshot.clone()], vec!["id".into()])
+        .with_session(fresh_session())
+        .with_store_params(wrapped_store_params(probe.clone(), cap));
+    assert_eq!(
+        scanner
+            .contains_pks(&id_batch(vec![0, 1000]))
+            .await
+            .unwrap(),
+        vec![true, false]
+    );
+    assert!(
+        probe.page_reads() <= cap,
+        "cap={cap}: read {} page files in contains_pks; expected at most one wave",
+        probe.page_reads(),
+    );
+
+    let scan_probe = Arc::new(PkSidecarReadProbe::new(0, 0));
+    let scan_scanner = LsmScanner::new(base, vec![snapshot], vec!["id".into()])
+        .with_session(fresh_session())
+        .with_store_params(wrapped_store_params(scan_probe.clone(), cap));
+    let batch = scan_scanner.try_into_batch().await.unwrap();
+    assert_eq!(sorted_ids(&batch), vec![0, 1000]);
+    assert!(
+        scan_probe.distinct_page_sstables() <= cap,
+        "cap={cap}: read pages from {} distinct SSTables during scan; expected at most one wave",
+        scan_probe.distinct_page_sstables(),
     );
 }
 
