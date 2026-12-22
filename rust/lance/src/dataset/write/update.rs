@@ -134,19 +134,16 @@ impl UpdateBuilder {
     /// The paths of the assigned fields, and the top-level columns that the
     /// assigned values read.
     pub(crate) fn assigned_and_read_columns(&self) -> Result<(Vec<String>, HashSet<String>)> {
-        let schema = self.dataset.schema();
-        let mut read_columns = HashSet::new();
-        let mut assigned_paths = Vec::with_capacity(self.updates.len());
-        for (path, value) in &self.updates {
-            let path = field_path(path);
-            let fields = resolve_assigned_field(schema, &path)?;
-            let Some(field) = fields.last() else {
-                return Err(Error::internal(format!("'{path}' resolved to no field")));
-            };
-            let expr = assignment_expr(schema, field, value)?;
-            read_columns.extend(expr.column_refs().into_iter().map(|col| col.name.clone()));
-            assigned_paths.push(path);
-        }
+        let assignments = resolve_assignments(self.dataset.schema(), &self.updates)?;
+        let read_columns = assignments
+            .iter()
+            .flat_map(|(_, expr)| expr.column_refs())
+            .map(|column| column.name.clone())
+            .collect();
+        let assigned_paths = assignments
+            .iter()
+            .map(|(path, _)| field_path(path))
+            .collect();
         Ok((assigned_paths, read_columns))
     }
 
@@ -488,19 +485,7 @@ enum Assignment {
 impl UpdatePlan {
     fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
         let schema = dataset.schema();
-        let assignments = updates
-            .iter()
-            .map(|(path, value)| {
-                let fields = resolve_assigned_field(schema, &field_path(path))?;
-                let Some(field) = fields.last() else {
-                    return Err(Error::internal(format!(
-                        "'{}' resolved to no field",
-                        field_path(path)
-                    )));
-                };
-                Ok((path, assignment_expr(schema, field, value)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let assignments = resolve_assignments(schema, updates)?;
 
         // Blob fields come from the dataset schema: scans drop their extension
         // metadata, so a scanned field cannot tell blob v2 apart. Only a whole
@@ -599,6 +584,26 @@ fn insert_assignment(
             ))),
         },
     }
+}
+
+/// Plan the SQL expression of each assignment against `schema`.
+fn resolve_assignments<'a>(
+    schema: &LanceSchema,
+    updates: &'a HashMap<Vec<String>, String>,
+) -> Result<Vec<(&'a Vec<String>, Expr)>> {
+    updates
+        .iter()
+        .map(|(path, value)| {
+            let fields = resolve_assigned_field(schema, &field_path(path))?;
+            let Some(field) = fields.last() else {
+                return Err(Error::internal(format!(
+                    "'{}' resolved to no field",
+                    field_path(path)
+                )));
+            };
+            Ok((path, assignment_expr(schema, field, value)?))
+        })
+        .collect()
 }
 
 /// `path` quoted so that it resolves back to the same field.
