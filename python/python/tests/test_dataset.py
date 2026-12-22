@@ -16887,7 +16887,9 @@ def test_branches(tmp_path: Path):
     assert "branch1" in branches
     assert "branch2" in branches
 
-    b1_meta = branches["branch1"]
+    b1_meta = ds_main.branches.get("branch1")
+    assert b1_meta == branches["branch1"]
+    assert branch1.branches.get("branch2") == branches["branch2"]
     assert isinstance(b1_meta["parent_version"], int)
     assert b1_meta["manifest_size"] > 0
     assert b1_meta["branch_identifier"][0][0] == b1_meta["parent_version"]
@@ -16907,6 +16909,8 @@ def test_branches(tmp_path: Path):
             raise
 
     ds_main.branches.delete("branch2")
+    with pytest.raises(ValueError, match="branch branch2 does not exist"):
+        ds_main.branches.get("branch2")
     branches_after = ds_main.branches.list()
     assert "branch2" not in branches_after
     assert "branch1" in branches_after
@@ -16920,6 +16924,25 @@ def test_branches(tmp_path: Path):
     branch1.checkout_latest()
     assert branch1.version == 2
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
+
+
+def test_branch_get_reads_only_requested_ref(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    ds.create_branch("feature/dev")
+    expected = ds.branches.list()["feature/dev"]
+    refs = tmp_path / "_refs" / "branches"
+    (refs / "broken.json").write_text("invalid JSON")
+
+    assert ds.branches.get("feature/dev") == expected
+    with pytest.raises(OSError):
+        ds.branches.get("broken")
+
+
+@pytest.mark.parametrize("branch", ["", "invalid//name", "main"])
+def test_branch_get_invalid_name(tmp_path: Path, branch: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    with pytest.raises(ValueError, match="Ref is invalid"):
+        ds.branches.get(branch)
 
 
 @pytest.mark.parametrize(
