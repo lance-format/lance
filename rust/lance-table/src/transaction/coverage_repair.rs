@@ -116,8 +116,6 @@ pub struct Tracer {
     /// Manifests still waiting on a neighbour, by version, with which of their
     /// adjacent pairs are folded.
     pending: BTreeMap<u64, Pending>,
-    /// The last version of the window; later arrivals are not part of it.
-    until: u64,
 }
 
 struct Pending {
@@ -140,22 +138,12 @@ impl Tracer {
             pending: BTreeMap::from([(since.version, pending)]),
             since,
             trace: FragmentTrace::default(),
-            until: u64::MAX,
         }
-    }
-
-    /// End the window at `version`, for a caller that reads past it.
-    pub fn until(mut self, version: u64) -> Self {
-        self.until = version;
-        self
     }
 
     /// Fold in a manifest of the window, in any order.
     pub fn arrive(&mut self, manifest: Arc<Manifest>) {
         let version = manifest.version;
-        if version > self.until {
-            return;
-        }
         if version > self.latest.version {
             self.latest = manifest.clone();
         }
@@ -796,31 +784,5 @@ mod tests {
             assert_eq!(traced.since.version, 1);
             assert_eq!(traced.latest.version, 6);
         }
-    }
-
-    /// A window ended early ignores what arrives after it, as a replay that
-    /// reads past its snapshot needs.
-    #[test]
-    fn test_tracer_ignores_arrivals_past_its_end() {
-        let fragments = |ids: &[u64]| ids.iter().copied().map(fragment).collect::<Vec<_>>();
-        let since = Arc::new(manifest(3, fragments(&[0])));
-        let window = [
-            manifest(4, fragments(&[0, 1])),
-            manifest(5, fragments(&[0, 1, 2])),
-            manifest(6, fragments(&[1, 2])),
-        ]
-        .map(Arc::new);
-        let walked =
-            CommittedHistory::of(std::iter::once(since.clone()).chain(window.iter().cloned()))
-                .unwrap();
-
-        let mut tracer = Tracer::new(since).until(6);
-        tracer.arrive(Arc::new(manifest(7, fragments(&[1, 2, 3]))));
-        for manifest in window.iter().rev() {
-            tracer.arrive(manifest.clone());
-        }
-        let traced = tracer.finish();
-        assert_eq!(traced.trace, walked.trace);
-        assert_eq!(traced.latest.version, 6);
     }
 }
