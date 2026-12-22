@@ -45,123 +45,88 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 use std::collections::HashSet;
 
-/// A part a transaction changes without declaring it, by design.
-#[derive(Debug, PartialEq)]
-struct Exception {
-    name: &'static str,
-    reason: &'static str,
+/// Why a part a transaction changes goes undeclared, by design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Exception {
+    /// A table reset preempts everything that read before it
+    /// (`Did::reset_table`), and a pending reset wins over what landed since it
+    /// read; it keeps the config, table metadata and bases, so it declares
+    /// those it sets.
+    Reset,
+    /// Overlays only appended commute with each other and with a re-encode
+    /// beneath them; new base values are caught by `Forbid::OverlaySuperseded`
+    /// and moved rows by `Forbid::RelocationFrom`.
+    OverlaysCommute,
+    /// A fragment removed as a data change discards concurrent overlays and
+    /// restamps with it; it declares its data files and deletions, which it
+    /// must see as read.
+    RemovalDiscards,
+    /// A restamp of rows' last-updated versions only needs the fragment to
+    /// stay; a compaction carrying the versions it read declares `RowVersions`
+    /// and sees it.
+    RestampCommutes,
+    /// A drop tombstones the field out of every fragment and takes its metadata
+    /// with it; it declares the field's definition, and every writer of the
+    /// field declares that the field exists, or leaves the field out of the
+    /// fragments it mints (`Rebase::dropped_fields`).
+    DropTombstones,
+    /// A child added under a committed struct needs only the struct to exist;
+    /// it commutes with other edits of the struct, and a writer of rows sees it
+    /// through `Part::NewRowSchema`.
+    ChildAdded,
+    /// A pending MemWAL write need not see a child added under a struct
+    /// (`Forbid::FieldsRedefined`): a row still in the WAL reads the child back
+    /// as null, and one it writes to the table declares `Part::NewRowSchema`;
+    /// attaching the MemWAL first and adding the child after is accepted too.
+    ChildRedefinesNothing,
+    /// `Part::NewRowSchema` is declared by writers of rows and values; the
+    /// change that moves it is serialized by the field's definition, its
+    /// parent's existence, or `Forbid::Inserts` for a new required column.
+    NewRowSchema,
+    /// Apply withdraws index coverage of rewritten fragments from the latest
+    /// indices on every attempt, so a withdrawal is derived, not a write that
+    /// can be lost.
+    CoverageWithdrawn,
+    /// On every attempt apply discards an index segment left with no live
+    /// coverage while the index has another
+    /// (`Transaction::retain_relevant_indices`); an edit of the segment landing
+    /// later is rejected as it applies, not lost.
+    SpentSegment,
+    /// A segment a legacy Rewrite remapped declares an edit of the one it
+    /// replaces, which every writer of that segment sees; it brings no other
+    /// committed fragment under the index, and a writer that replaces the index
+    /// by name reaches it too.
+    RemappedSegment,
+    /// A legacy DataReplacement tombstones only overlays committed by its read
+    /// version, and a legacy Update declares the fragment's overlays, so
+    /// neither discards a newer one; an overlay landing after either stays on
+    /// top.
+    NewerOverlaysKept,
+    /// A fragment added with `data_change: false` declares moved rows, not new
+    /// ones; apply does not check that they came from a fragment the
+    /// transaction removes.
+    MovedRowsTrusted,
+    /// The fragment reuse index is a history of compactions, not a logical
+    /// index: a transition is appended, and concurrent compactions of other
+    /// fragments commute.
+    FragReuseHistory,
 }
 
-const RESET: Exception = Exception {
-    name: "reset",
-    reason: "a table reset preempts everything that read before it (Did::reset_table), and a \
-             pending reset wins over what landed since it read; it keeps the config, table \
-             metadata and bases, so it declares those it sets",
-};
-
-const OVERLAYS_COMMUTE: Exception = Exception {
-    name: "overlays_commute",
-    reason: "overlays only appended commute with each other and with a re-encode beneath them; \
-             new base values are caught by Forbid::OverlaySuperseded and moved rows by \
-             Forbid::RelocationFrom",
-};
-
-const REMOVAL_DISCARDS: Exception = Exception {
-    name: "removal_discards_overlays_and_restamps",
-    reason: "a fragment removed as a data change discards concurrent overlays and restamps \
-             with it; it declares its data files and deletions, which it must see as read",
-};
-
-const RESTAMP_COMMUTES: Exception = Exception {
-    name: "restamp_commutes",
-    reason: "a restamp of rows' last-updated versions only needs the fragment to stay; a \
-             compaction carrying the versions it read declares RowVersions and sees it",
-};
-
-const DROP_TOMBSTONES: Exception = Exception {
-    name: "drop_tombstones_the_field",
-    reason: "a drop tombstones the field out of every fragment and takes its metadata with \
-             it; it declares the field's definition, and every writer of the field declares \
-             that the field exists, or leaves the field out of the fragments it mints \
-             (Rebase::dropped_fields)",
-};
-
-const CHILD_ADDED: Exception = Exception {
-    name: "child_added_under_a_struct",
-    reason: "a child added under a committed struct needs only the struct to exist; it \
-             commutes with other edits of the struct, and a writer of rows sees it through \
-             Part::NewRowSchema",
-};
-
-const CHILD_REDEFINES_NOTHING: Exception = Exception {
-    name: "child_added_redefines_nothing",
-    reason: "a pending MemWAL write need not see a child added under a struct \
-             (Forbid::FieldsRedefined): a row still in the WAL reads the child back as null, \
-             and one it writes to the table declares Part::NewRowSchema; attaching the MemWAL \
-             first and adding the child after is accepted too",
-};
-
-const NEW_ROW_SCHEMA: Exception = Exception {
-    name: "new_row_schema_is_read_by_writers",
-    reason: "Part::NewRowSchema is declared by writers of rows and values; the change that \
-             moves it is serialized by the field's definition, its parent's existence, or \
-             Forbid::Inserts for a new required column",
-};
-
-const COVERAGE_WITHDRAWN: Exception = Exception {
-    name: "index_coverage_withdrawn",
-    reason: "apply withdraws index coverage of rewritten fragments from the latest indices on \
-             every attempt, so a withdrawal is derived, not a write that can be lost",
-};
-
-const SPENT_SEGMENT: Exception = Exception {
-    name: "spent_segment_discarded",
-    reason: "on every attempt apply discards an index segment left with no live coverage while \
-             the index has another (Transaction::retain_relevant_indices); an edit of the \
-             segment landing later is rejected as it applies, not lost",
-};
-
-const REMAPPED_SEGMENT: Exception = Exception {
-    name: "remapped_segment_stands_in",
-    reason: "a segment a legacy Rewrite remapped declares an edit of the one it replaces, which \
-             every writer of that segment sees; it brings no other committed fragment under the \
-             index, and a writer that replaces the index by name reaches it too",
-};
-
-const NEWER_OVERLAYS_KEPT: Exception = Exception {
-    name: "newer_overlays_kept",
-    reason: "a legacy DataReplacement tombstones only overlays committed by its read version, \
-             and a legacy Update declares the fragment's overlays, so neither discards a newer \
-             one; an overlay landing after either stays on top",
-};
-
-const MOVED_ROWS_TRUSTED: Exception = Exception {
-    name: "moved_rows_are_the_writers_claim",
-    reason: "a fragment added with data_change false declares moved rows, not new ones; apply \
-             does not check that they came from a fragment the transaction removes",
-};
-
-const FRAG_REUSE_HISTORY: Exception = Exception {
-    name: "frag_reuse_is_history",
-    reason: "the fragment reuse index is a history of compactions, not a logical index: a \
-             transition is appended, and concurrent compactions of other fragments commute",
-};
-
-const EXCEPTIONS: &[&Exception] = &[
-    &FRAG_REUSE_HISTORY,
-    &MOVED_ROWS_TRUSTED,
-    &RESET,
-    &OVERLAYS_COMMUTE,
-    &REMOVAL_DISCARDS,
-    &RESTAMP_COMMUTES,
-    &DROP_TOMBSTONES,
-    &CHILD_ADDED,
-    &CHILD_REDEFINES_NOTHING,
-    &NEW_ROW_SCHEMA,
-    &COVERAGE_WITHDRAWN,
-    &SPENT_SEGMENT,
-    &REMAPPED_SEGMENT,
-    &NEWER_OVERLAYS_KEPT,
+const EXCEPTIONS: &[Exception] = &[
+    Exception::FragReuseHistory,
+    Exception::MovedRowsTrusted,
+    Exception::Reset,
+    Exception::OverlaysCommute,
+    Exception::RemovalDiscards,
+    Exception::RestampCommutes,
+    Exception::DropTombstones,
+    Exception::ChildAdded,
+    Exception::ChildRedefinesNothing,
+    Exception::NewRowSchema,
+    Exception::CoverageWithdrawn,
+    Exception::SpentSegment,
+    Exception::RemappedSegment,
+    Exception::NewerOverlaysKept,
 ];
 
 /// A declaration a case is known to miss, which is not deliberate.
@@ -215,7 +180,7 @@ enum Finding {
     Opaque,
     Stated {
         violations: Vec<Violation>,
-        exceptions: Vec<&'static str>,
+        exceptions: Vec<Exception>,
     },
 }
 
@@ -251,7 +216,7 @@ fn check(case: &Case) -> Finding {
             continue;
         }
         match diff.covered(&part) {
-            Ok(Some(exception)) => exceptions.push(exception.name),
+            Ok(Some(exception)) => exceptions.push(exception),
             Ok(None) => {}
             Err(()) => violations.push(Violation::Undeclared(part)),
         }
@@ -435,7 +400,7 @@ impl Diff<'_> {
 
     /// `Ok(None)` when `part`, which changed, is covered without an
     /// exception, `Ok(Some(..))` when an exception covers it.
-    fn covered(&self, part: &Part) -> Result<Option<&'static Exception>, ()> {
+    fn covered(&self, part: &Part) -> Result<Option<Exception>, ()> {
         if self.declared(part) {
             return Ok(None);
         }
@@ -450,7 +415,7 @@ impl Diff<'_> {
                 | Part::BaseLocation(_)
         );
         if self.footprint.did.reset_table && !outlives_a_reset {
-            return Ok(Some(&RESET));
+            return Ok(Some(Exception::Reset));
         }
         if self.explained_by_finer_parts(part) {
             return Ok(None);
@@ -614,7 +579,7 @@ impl Diff<'_> {
 
     /// A field's cells are its backing and the overlays over it; each that
     /// changed must be covered.
-    fn cells_covered(&self, fragment: u64, field: i32) -> Result<Option<&'static Exception>, ()> {
+    fn cells_covered(&self, fragment: u64, field: i32) -> Result<Option<Exception>, ()> {
         let mut exception = None;
         let backing = Part::FieldData { fragment, field };
         if self.window.changed(&backing) {
@@ -636,16 +601,16 @@ impl Diff<'_> {
         Ok(exception)
     }
 
-    fn overlay_exception(&self, fragment: u64, field: i32) -> Option<&'static Exception> {
+    fn overlay_exception(&self, fragment: u64, field: i32) -> Option<Exception> {
         if let Some(exception) = self.removal_or_drop(fragment, Some(field)) {
             return Some(exception);
         }
         let (was, now) = self.in_both(fragment)?;
         if now.overlays.starts_with(&was.overlays) {
-            return Some(&OVERLAYS_COMMUTE);
+            return Some(Exception::OverlaysCommute);
         }
         // Tombstoned in an overlay the transaction read: see
-        // `NEWER_OVERLAYS_KEPT`.
+        // [`Exception::NewerOverlaysKept`].
         let keeps_newer_overlays = match self.operation {
             Operation::DataReplacement { .. } => true,
             Operation::Update { .. } => self.declares(&Part::Overlays(fragment)),
@@ -654,18 +619,18 @@ impl Diff<'_> {
         (keeps_newer_overlays
             && self.window.changed(&Part::FieldData { fragment, field })
             && overlays_over(now, field).len() < overlays_over(was, field).len())
-        .then_some(&NEWER_OVERLAYS_KEPT)
+        .then_some(Exception::NewerOverlaysKept)
     }
 
     /// The exception for a part of a fragment removed as a data change, or
     /// of a field dropped.
-    fn removal_or_drop(&self, fragment: u64, field: Option<i32>) -> Option<&'static Exception> {
+    fn removal_or_drop(&self, fragment: u64, field: Option<i32>) -> Option<Exception> {
         if self.latest.fragment_by_id(fragment).is_none()
             && !self.compacts(fragment)
             && self.declares(&Part::DataFiles(fragment))
             && self.declared(&Part::Deletions(fragment))
         {
-            return Some(&REMOVAL_DISCARDS);
+            return Some(Exception::RemovalDiscards);
         }
         self.drop_of(field?)
     }
@@ -683,12 +648,12 @@ impl Diff<'_> {
         }
     }
 
-    fn drop_of(&self, field: i32) -> Option<&'static Exception> {
+    fn drop_of(&self, field: i32) -> Option<Exception> {
         (!self.in_latest(field) && self.declared(&Part::FieldDefinition(field)))
-            .then_some(&DROP_TOMBSTONES)
+            .then_some(Exception::DropTombstones)
     }
 
-    fn exception(&self, part: &Part) -> Option<&'static Exception> {
+    fn exception(&self, part: &Part) -> Option<Exception> {
         match part {
             Part::FieldData { fragment, field } => self.removal_or_drop(*fragment, Some(*field)),
             Part::Overlays(fragment) => {
@@ -698,7 +663,7 @@ impl Diff<'_> {
                 let (was, now) = self.in_both(*fragment)?;
                 now.overlays
                     .starts_with(&was.overlays)
-                    .then_some(&OVERLAYS_COMMUTE)
+                    .then_some(Exception::OverlaysCommute)
             }
             Part::RowVersions(fragment) => {
                 if let Some(exception) = self.removal_or_drop(*fragment, None) {
@@ -708,7 +673,7 @@ impl Diff<'_> {
                 (was.row_id_meta == now.row_id_meta
                     && was.created_at_version_meta == now.created_at_version_meta
                     && self.declares(&Part::FragmentExists(*fragment)))
-                .then_some(&RESTAMP_COMMUTES)
+                .then_some(Exception::RestampCommutes)
             }
             Part::Map(ConfigMap::Field(field))
             | Part::MapEntry {
@@ -717,15 +682,17 @@ impl Diff<'_> {
             } => self.drop_of(*field),
             Part::FieldDefinition(field) => (self.only_gained_children(*field)
                 && self.declares(&Part::FieldExists(*field)))
-            .then_some(&CHILD_ADDED),
-            Part::NewRowSchema => self.new_row_schema_serialized().then_some(&NEW_ROW_SCHEMA),
+            .then_some(Exception::ChildAdded),
+            Part::NewRowSchema => self
+                .new_row_schema_serialized()
+                .then_some(Exception::NewRowSchema),
             // Fragments pruned of a dropped field's files and overlays, which
             // the fragment parts compare with the field tombstoned.
             Part::Fragments => self
                 .read_fields()
                 .into_iter()
                 .any(|field| !self.in_latest(field) && self.declared(&Part::FieldDefinition(field)))
-                .then_some(&DROP_TOMBSTONES),
+                .then_some(Exception::DropTombstones),
             _ => None,
         }
     }
@@ -811,11 +778,11 @@ impl Diff<'_> {
     /// removed fragment and a new one do not say whether rows moved between
     /// them), `inserted_keys` (key values live in data files), `reset_table`,
     /// and `opaque`, which skips the check.
-    fn check_did(&self, violations: &mut Vec<Violation>, exceptions: &mut Vec<&'static str>) {
+    fn check_did(&self, violations: &mut Vec<Violation>, exceptions: &mut Vec<Exception>) {
         self.check_exclusive_writes(violations);
         let did = &self.footprint.did;
         if did.reset_table {
-            exceptions.push(RESET.name);
+            exceptions.push(Exception::Reset);
             return;
         }
         let mut missing = |fact: &'static str, detail: String| {
@@ -859,7 +826,7 @@ impl Diff<'_> {
                 !matches!(action, Action::AddFragment(_)) || !action.is_data_change()
             }));
             if claims_moved {
-                exceptions.push(MOVED_ROWS_TRUSTED.name);
+                exceptions.push(Exception::MovedRowsTrusted);
             } else {
                 missing(
                     "Did.inserted_rows",
@@ -931,8 +898,8 @@ impl Diff<'_> {
                 });
                 if superseded && !did.superseded_overlays.contains(&(fragment, field)) {
                     match self.overlay_exception(fragment, field) {
-                        Some(exception) if *exception == NEWER_OVERLAYS_KEPT => {
-                            exceptions.push(exception.name)
+                        Some(exception @ Exception::NewerOverlaysKept) => {
+                            exceptions.push(exception)
                         }
                         _ => missing(
                             "Did.superseded_overlays",
@@ -969,7 +936,7 @@ impl Diff<'_> {
         for field in self.read_fields() {
             if self.window.changed(&Part::FieldDefinition(field)) && !did.redefines_fields {
                 if self.only_gained_children(field) {
-                    exceptions.push(CHILD_REDEFINES_NOTHING.name);
+                    exceptions.push(Exception::ChildRedefinesNothing);
                 } else {
                     missing("Did.redefines_fields", format!("field {field}"));
                 }
@@ -1008,7 +975,7 @@ impl Diff<'_> {
     fn check_index_facts(
         &self,
         missing: &mut impl FnMut(&'static str, String),
-        exceptions: &mut Vec<&'static str>,
+        exceptions: &mut Vec<Exception>,
     ) {
         let did = &self.footprint.did;
         let any_write = |name: &str, holds: &dyn Fn(&IndexWrite) -> bool| {
@@ -1019,12 +986,12 @@ impl Diff<'_> {
         let logical = |index: &&IndexMetadata| index.name != FRAG_REUSE_INDEX_NAME;
         let history = |indices: &[IndexMetadata]| indices.iter().any(|index| !logical(&index));
         if history(self.read_indices) || history(self.latest_indices) {
-            exceptions.push(FRAG_REUSE_HISTORY.name);
+            exceptions.push(Exception::FragReuseHistory);
         }
         for now in self.latest_indices.iter().filter(logical) {
             let replaced = self.remapped_from(now.uuid);
             if replaced.is_some() {
-                exceptions.push(REMAPPED_SEGMENT.name);
+                exceptions.push(Exception::RemappedSegment);
             }
             let was =
                 replaced.or_else(|| self.read_indices.iter().find(|was| was.uuid == now.uuid));
@@ -1084,7 +1051,7 @@ impl Diff<'_> {
                     .is_some_and(|after| {
                         after.is_subset(before) && (before - after).iter().all(rewritten)
                     })
-                    .then_some(&COVERAGE_WITHDRAWN),
+                    .then_some(Exception::CoverageWithdrawn),
                 (Some(before), None) => {
                     let has_another_segment = self
                         .latest_indices
@@ -1094,12 +1061,12 @@ impl Diff<'_> {
                         self.latest.fragment_by_id(u64::from(fragment)).is_none()
                             || rewritten(fragment)
                     });
-                    (has_another_segment && is_spent).then_some(&SPENT_SEGMENT)
+                    (has_another_segment && is_spent).then_some(Exception::SpentSegment)
                 }
                 (None, _) => None,
             };
             match derived {
-                Some(exception) => exceptions.push(exception.name),
+                Some(exception) => exceptions.push(exception),
                 None => missing(
                     "Did.edited_segments",
                     format!("segment {} of {}", was.uuid, was.name),
@@ -1154,7 +1121,7 @@ fn test_each_single_case_applies(
 /// Each exception is used by some single case: one no case needs is dead.
 #[test]
 fn test_every_exception_is_needed() {
-    let used: HashSet<&str> = [Fixture::Plain, Fixture::StableRowIds]
+    let used: HashSet<Exception> = [Fixture::Plain, Fixture::StableRowIds]
         .into_iter()
         .flat_map(single_cases)
         .filter_map(|case| match check(&case) {
@@ -1165,8 +1132,7 @@ fn test_every_exception_is_needed() {
         .collect();
     let unused: Vec<_> = EXCEPTIONS
         .iter()
-        .filter(|exception| !used.contains(exception.name))
-        .map(|exception| exception.name)
+        .filter(|exception| !used.contains(exception))
         .collect();
     assert!(unused.is_empty(), "no case needs {unused:?}");
 }
