@@ -605,49 +605,49 @@ mod tests {
     #[rstest]
     #[case::struct_ext_name_and_meta(
         &[(ARROW_EXT_META_KEY, "{}"), (ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["point.x"],
+        "point.x",
         "lon",
         "point",
         ARROW_EXT_NAME_KEY
     )]
     #[case::struct_ext_meta_only(
         &[(ARROW_EXT_META_KEY, "{}")],
-        &["point.x"],
+        "point.x",
         "lon",
         "point",
         ARROW_EXT_META_KEY
     )]
     #[case::case_only_rename(
         &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["point.x"],
+        "point.x",
         "X",
         "point",
         ARROW_EXT_NAME_KEY
     )]
     #[case::nested_struct_ext(
         &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["wrapper.point.x"],
+        "wrapper.point.x",
         "lon",
         "wrapper.point",
         ARROW_EXT_NAME_KEY
     )]
     #[case::list_struct_ext(
         &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["line.item.x"],
+        "line.item.x",
         "lon",
         "line",
         ARROW_EXT_NAME_KEY
     )]
     #[case::map_struct_ext(
         &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["attrs.entries.value.x"],
+        "attrs.entries.value.x",
         "lon",
         "attrs",
         ARROW_EXT_NAME_KEY
     )]
     fn test_extension_child_drop_and_rename_rejected(
         #[case] ext_meta: &[(&str, &str)],
-        #[case] columns: &[&str],
+        #[case] target_path: &str,
         #[case] new_name: &str,
         #[case] ancestor_path: &str,
         #[case] expected_key: &str,
@@ -659,11 +659,10 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_2),
             Default::default(),
         );
-        let target_path = columns[0];
         let expected_field =
             format!("field \"{ancestor_path}\" has metadata key \"{expected_key}\"");
 
-        let drop_err = plan_drop_columns(&manifest, columns).unwrap_err();
+        let drop_err = plan_drop_columns(&manifest, &[target_path]).unwrap_err();
         assert!(matches!(drop_err, Error::InvalidInput { .. }), "{drop_err}");
         let drop_msg = drop_err.to_string();
         assert!(
@@ -725,7 +724,7 @@ mod tests {
 
         // Files before 2.2 cannot drop part of a list, so the whole column goes.
         let older_files = Manifest::new(
-            manifest.schema.clone(),
+            manifest.schema,
             Arc::new(vec![]),
             DataStorageFormat::new(ConcreteFileVersion::V2_1),
             Default::default(),
