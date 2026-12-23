@@ -11224,6 +11224,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
 }
 
 mod empty_prefilter_tests;
+mod multivector_filter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;

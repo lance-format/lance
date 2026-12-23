@@ -6,7 +6,8 @@
 //! The single-query path ([`super::ANNIvfSubIndexExec`]) probes adaptively:
 //!
 //! 1. every delta ranks the partitions and [`AutoProbePolicy`] raises the
-//!    initial budget (`minimum_nprobes`) from the centroid distances;
+//!    initial budget (`minimum_nprobes`) from the centroid distances, and
+//!    [`FilteredProbeBudget`] raises it further when a prefilter passes few rows;
 //! 2. the *early* search probes that budget in every delta;
 //! 3. once all deltas finish, a query that found fewer than `k` rows either
 //!    returns the unseen prefilter rows directly (when fewer than `k` rows can
@@ -43,7 +44,7 @@ use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_select::RowAddrMask;
 use roaring::RoaringBitmap;
 
-use super::adaptive_probe::AutoProbePolicy;
+use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 use super::{
     AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
     segment_owns_rows,
@@ -155,6 +156,9 @@ pub(super) async fn plan_batch_probes(
     // environment overrides, so it is selected here rather than on the CPU pool.
     let policy =
         AutoProbePolicy::from_env(&query, index.as_ref(), prefilter, segment_prefilter).await?;
+    let filtered_budget =
+        FilteredProbeBudget::from_prefilter(&query, index.as_ref(), prefilter, segment_prefilter)
+            .await?;
     let total_work = query_count
         .saturating_mul(index.total_partitions())
         .saturating_mul(dim);
@@ -185,6 +189,9 @@ pub(super) async fn plan_batch_probes(
                 DataFusionError::Execution(format!("Failed to find partitions: {e}"))
             })?;
             policy.apply(&mut single_query, q_c_dists.values(), metric);
+            if let Some(budget) = &filtered_budget {
+                budget.apply(&mut single_query, q_c_dists.values(), metric);
+            }
 
             // Same clamps as the single-query early and late searches.
             let available = partitions.len();
