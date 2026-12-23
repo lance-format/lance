@@ -881,11 +881,18 @@ mod tests {
     use tracing::instrument::WithSubscriber;
     use tracing_mock::{expect, subscriber};
 
+    // Serializes the tests here that reach the straddle warning. The second
+    // dispatcher in the test that expects it does not cover a thread that is
+    // still registering the callsite: its stale interest can be stored after
+    // the mock's.
+    static STRADDLE_WARNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[rstest::rstest]
     #[case::fully_indexed(false)]
     #[case::straddling_user_index(true)]
     #[tokio::test]
     async fn v0_coverage_preserves_system_metadata(#[case] is_straddling: bool) {
+        let _serial = STRADDLE_WARNING.lock().await;
         let table = test_commit_table(2, 2).await;
         let digest = |id, physical_rows| FragDigest {
             id,
@@ -944,6 +951,10 @@ mod tests {
             );
         }
         let (subscriber, handle) = mock.only().run_with_handle();
+        // With a single dispatcher registered, tracing caches a callsite's
+        // interest from whichever thread fires it first, so a parallel test
+        // could disable the warning here. A second one prevents that.
+        let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let actual = listing_with_v0_coverage(&table, raw, key)
             .with_subscriber(subscriber)
             .await
@@ -984,6 +995,7 @@ mod tests {
     #[case::derived(true)]
     #[tokio::test]
     async fn index_listing_does_not_reuse_cache_without_generation(#[case] is_derived: bool) {
+        let _serial = STRADDLE_WARNING.lock().await;
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test_data/fri_straddle_pre_6610/fri_straddle_dataset");
         let mut table = TableBuilder::from_uri(path.to_str().unwrap())

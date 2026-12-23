@@ -94,7 +94,7 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
-use crate::error::PythonErrorExt;
+use crate::error::{PythonErrorExt, io_or_commit_conflict};
 use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
@@ -2369,7 +2369,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2392,7 +2392,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2434,7 +2434,7 @@ impl Dataset {
 
         let result = rt()
             .block_on(None, builder.execute())?
-            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = result.new_dataset;
         let dict = PyDict::new(py);
         dict.set_item("num_deleted_rows", result.num_deleted_rows)?;
@@ -2500,7 +2500,7 @@ impl Dataset {
 
         let new_self = rt()
             .block_on(None, operation.execute())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
 
         self.ds = new_self.new_dataset;
         let update_dict = PyDict::new(updates.py());
@@ -2544,7 +2544,7 @@ impl Dataset {
             .block_on(None, self.ds.add_bases(rust_bases, transaction_properties))?
             .map_err(|err| match err {
                 lance::Error::InvalidInput { .. } => PyValueError::new_err(err.to_string()),
-                _ => PyIOError::new_err(err.to_string()),
+                _ => io_or_commit_conflict(err),
             })?;
 
         self.ds = Arc::new(new_dataset);
@@ -2821,7 +2821,7 @@ impl Dataset {
         let props = commit_message
             .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(None, new_self.restore_with_transaction_properties(props))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2848,7 +2848,7 @@ impl Dataset {
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.truncate_table())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4250,7 +4250,7 @@ impl Dataset {
     fn migrate_to_non_reusable_field_ids(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_to_non_reusable_field_ids())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4271,7 +4271,7 @@ impl Dataset {
         )?
         .map_err(|err| match err {
             lance::Error::InvalidInput { source, .. } => PyValueError::new_err(source.to_string()),
-            _ => PyIOError::new_err(err.to_string()),
+            _ => io_or_commit_conflict(err),
         })?;
         self.ds = Arc::new(new_self);
         Ok(())
@@ -4522,7 +4522,7 @@ impl Dataset {
             }
             builder.await
         })?
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4576,7 +4576,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4585,7 +4585,7 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         let changed = rt()
             .block_on(None, new_self.inline_deletions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(changed)
     }
@@ -4593,7 +4593,7 @@ impl Dataset {
     fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.start_tracking_index_minor_versions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4620,7 +4620,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(new_config)
     }
@@ -4647,7 +4647,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4721,7 +4721,7 @@ impl Dataset {
                 builder.await?;
                 Ok(new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4930,7 +4930,7 @@ impl Dataset {
                 builder.execute().await?;
                 Ok::<Arc<LanceDataset>, lance_core::Error>(ds)
             })?
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = new_ds;
         Ok(())
     }

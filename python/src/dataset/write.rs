@@ -26,7 +26,7 @@ use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyMapping};
@@ -153,7 +153,7 @@ pub fn write_dataset<'py>(
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
     };
-    let ds = result.map_err(|err| PyIOError::new_err(err.to_string()))?;
+    let ds = result.io_or_commit_conflict_error()?;
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),

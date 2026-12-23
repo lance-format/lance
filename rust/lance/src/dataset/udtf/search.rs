@@ -32,14 +32,15 @@ use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::parser::from_json;
+use lance_index::vector::DIST_COL;
 use serde::Deserialize;
 use serde_json::Number;
 
-use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::dataset::blob::public_blob_v2_binary_output_schema;
 use crate::dataset::scanner::Scanner;
 use crate::io::exec::AddRowAddrExec;
+use crate::{DIST_FIELD, Dataset};
 
 const RELEVANCE: &str = "_relevance_score";
 const RANK: &str = "__hybrid_rank";
@@ -56,7 +57,7 @@ struct VectorQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Options {
+struct HybridOptions {
     vector_candidates: usize,
     fts_candidates: usize,
     limit: usize,
@@ -87,18 +88,23 @@ enum Fusion {
     Weighted { alpha: f64 },
 }
 
-impl Options {
+fn validate_count(function: &str, name: &str, value: usize) -> Result<()> {
+    if value == 0 || i64::try_from(value).is_err() {
+        return Err(DataFusionError::Plan(format!(
+            "{function} {name} must be a positive i64 count, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+impl HybridOptions {
     fn validate(&self) -> Result<()> {
         for (name, value) in [
             ("vector_candidates", self.vector_candidates),
             ("fts_candidates", self.fts_candidates),
             ("limit", self.limit),
         ] {
-            if value == 0 || i64::try_from(value).is_err() {
-                return Err(DataFusionError::Plan(format!(
-                    "hybrid {name} must be a positive i64 count, got {value}"
-                )));
-            }
+            validate_count("hybrid", name, value)?;
         }
         if let Some(value) = self.rrf_k
             && (!value.is_finite() || value <= 0.0)
@@ -142,23 +148,23 @@ impl Options {
 }
 
 impl VectorQuery {
-    fn array(&self, schema: &lance_core::datatypes::Schema) -> Result<ArrayRef> {
+    fn array(&self, schema: &lance_core::datatypes::Schema, function: &str) -> Result<ArrayRef> {
         let field = schema.field(&self.column).ok_or_else(|| {
             DataFusionError::Plan(format!(
-                "hybrid vector column {} does not exist",
+                "{function} vector column {} does not exist",
                 self.column
             ))
         })?;
         let dtype = field.data_type();
         let DataType::FixedSizeList(element, dimension) = &dtype else {
             return Err(DataFusionError::Plan(format!(
-                "hybrid vector column {} must be a single FixedSizeList vector, got {}",
+                "{function} vector column {} must be a single FixedSizeList vector, got {}",
                 self.column, dtype
             )));
         };
         if *dimension <= 0 || self.q.len() != *dimension as usize {
             return Err(DataFusionError::Plan(format!(
-                "hybrid vector {} has {} values, expected {dimension}",
+                "{function} vector {} has {} values, expected {dimension}",
                 self.column,
                 self.q.len()
             )));
@@ -166,7 +172,7 @@ impl VectorQuery {
         if element.data_type() == &DataType::UInt8 {
             let values = self.q.iter().map(|value| {
                 value.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or_else(|| {
-                    DataFusionError::Plan(format!("hybrid UInt8 vector value must be an integer in 0..=255, got {value}"))
+                    DataFusionError::Plan(format!("{function} UInt8 vector value must be an integer in 0..=255, got {value}"))
                 })
             }).collect::<Result<Vec<_>>>()?;
             return Ok(Arc::new(UInt8Array::from(values)));
@@ -177,7 +183,7 @@ impl VectorQuery {
             .map(|value| {
                 value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
                     DataFusionError::Plan(format!(
-                        "hybrid vector value must be finite, got {value}"
+                        "{function} vector value must be finite, got {value}"
                     ))
                 })
             })
@@ -193,7 +199,7 @@ impl VectorQuery {
                             Ok(rounded)
                         } else {
                             Err(DataFusionError::Plan(format!(
-                                "hybrid vector value {value} is not representable as Float32"
+                                "{function} vector value {value} is not representable as Float32"
                             )))
                         }
                     })
@@ -210,7 +216,7 @@ impl VectorQuery {
                         ) {
                             Some(ScalarValue::Float16(Some(value))) => Ok(value),
                             _ => Err(DataFusionError::Plan(format!(
-                                "hybrid vector value {value} is not representable as Float16"
+                                "{function} vector value {value} is not representable as Float16"
                             ))),
                         }
                     })
@@ -218,7 +224,7 @@ impl VectorQuery {
                 Ok(Arc::new(Float16Array::from(values)))
             }
             dtype => Err(DataFusionError::Plan(format!(
-                "hybrid vector values are not supported or representable as {dtype}"
+                "{function} vector values are not supported or representable as {dtype}"
             ))),
         }
     }
@@ -297,11 +303,11 @@ impl VectorQuery {
 /// ```
 #[derive(Debug)]
 pub struct HybridQueryUDTF {
-    tables: HybridTables,
+    tables: SearchTables,
 }
 
 #[derive(Debug)]
-enum HybridTables {
+enum SearchTables {
     Registered(HashMap<String, Arc<Dataset>>),
     DatasetSql(ResolvedTableReference, Arc<LanceTableProvider>),
 }
@@ -312,7 +318,7 @@ impl HybridQueryUDTF {
         table: Arc<LanceTableProvider>,
     ) -> Self {
         Self {
-            tables: HybridTables::DatasetSql(name, table),
+            tables: SearchTables::DatasetSql(name, table),
         }
     }
 }
@@ -338,45 +344,179 @@ impl HybridQueryUDTFBuilder {
     /// Build the function for registration with a DataFusion session.
     pub fn build(self) -> HybridQueryUDTF {
         HybridQueryUDTF {
-            tables: HybridTables::Registered(self.datasets),
+            tables: SearchTables::Registered(self.datasets),
         }
+    }
+}
+
+/// Search one vector column of a registered dataset with
+/// `vector_search(table_name, vector_json, options_json)`.
+///
+/// The vector object has the same `column` and `q` fields as [`HybridQueryUDTF`].
+/// The output contains the dataset columns and a Float32 `_distance` column.
+/// A top-level field named `_distance` (case insensitive) would conflict with it.
+/// The options object requires a positive `limit` and accepts an optional
+/// deterministic SQL `filter` and `with_row_id` (default false). The filter
+/// restricts candidates **before** the nearest-neighbor search. An outer SQL
+/// `WHERE` or `LIMIT` applies to the resulting hits. Order by `_distance` for
+/// nearest first. Distance and index selection follow [`Scanner::nearest`].
+/// Candidate filters see Blob descriptors even when the SQL builder requests
+/// binary payloads.
+///
+/// [`Dataset::sql`] registers this function for the selected snapshot. To use
+/// it in an independent DataFusion session, register the datasets explicitly:
+///
+/// ```
+/// use std::sync::Arc;
+/// use datafusion::prelude::SessionContext;
+/// use lance::{Dataset, dataset::udtf::VectorQueryUDTFBuilder};
+/// # async fn example(dataset: Arc<Dataset>) -> datafusion::error::Result<()> {
+/// let ctx = SessionContext::new();
+/// let search = VectorQueryUDTFBuilder::builder().register_table("docs", dataset).build();
+/// ctx.register_udtf("vector_search", Arc::new(search));
+/// let hits = ctx.sql(r#"SELECT id, _distance FROM vector_search(
+///     'docs', '{"column":"embedding","q":[0.1,0.2]}',
+///     '{"limit":10,"filter":"id > 0"}'
+/// ) ORDER BY _distance"#).await?.collect().await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct VectorQueryUDTF {
+    tables: SearchTables,
+}
+
+impl VectorQueryUDTF {
+    pub(in crate::dataset) fn for_dataset_sql(
+        name: ResolvedTableReference,
+        table: Arc<LanceTableProvider>,
+    ) -> Self {
+        Self {
+            tables: SearchTables::DatasetSql(name, table),
+        }
+    }
+}
+
+/// Registers dataset snapshots for a [`VectorQueryUDTF`].
+#[derive(Debug, Default)]
+pub struct VectorQueryUDTFBuilder {
+    datasets: HashMap<String, Arc<Dataset>>,
+}
+
+impl VectorQueryUDTFBuilder {
+    /// Start an empty registry. See [`VectorQueryUDTF`] for a SQL example.
+    pub fn builder() -> Self {
+        Self::default()
+    }
+
+    /// Register a dataset snapshot by name, replacing any earlier registration.
+    pub fn register_table(mut self, table_name: impl Into<String>, dataset: Arc<Dataset>) -> Self {
+        self.datasets.insert(table_name.into(), dataset);
+        self
+    }
+
+    /// Build the function for registration with a DataFusion session.
+    pub fn build(self) -> VectorQueryUDTF {
+        VectorQueryUDTF {
+            tables: SearchTables::Registered(self.datasets),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorOptions {
+    limit: usize,
+    filter: Option<String>,
+    #[serde(default)]
+    with_row_id: bool,
+}
+
+impl TableFunctionImpl for VectorQueryUDTF {
+    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let [table, vector, options] = string_args(
+            args.exprs(),
+            "vector_search",
+            ["table_name", "vector_json", "options_json"],
+        )?;
+        self.tables
+            .provider(args.session(), table, vector, None, options)
     }
 }
 
 impl TableFunctionImpl for HybridQueryUDTF {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let exprs = args.exprs();
-        if exprs.len() != 4 {
-            return Err(DataFusionError::Plan(format!(
-                "hybrid requires table_name, vector_json, fts_json, options_json; got {} arguments",
-                exprs.len()
-            )));
-        }
-        let strings = exprs
-            .iter()
-            .enumerate()
-            .map(|(i, expr)| match expr {
-                Expr::Literal(
-                    ScalarValue::Utf8(Some(value))
-                    | ScalarValue::LargeUtf8(Some(value))
-                    | ScalarValue::Utf8View(Some(value)),
-                    _,
-                ) => Ok(value.as_str()),
-                _ => Err(DataFusionError::Plan(format!(
-                    "hybrid argument {} must be a non-null string literal",
+        let [table, vector, fts, options] = string_args(
+            args.exprs(),
+            "hybrid",
+            ["table_name", "vector_json", "fts_json", "options_json"],
+        )?;
+        self.tables
+            .provider(args.session(), table, vector, Some(fts), options)
+    }
+}
+
+fn string_args<'a, const N: usize>(
+    exprs: &'a [Expr],
+    function: &str,
+    names: [&str; N],
+) -> Result<[&'a str; N]> {
+    if exprs.len() != N {
+        return Err(DataFusionError::Plan(format!(
+            "{function} requires {}; got {} arguments",
+            names.join(", "),
+            exprs.len()
+        )));
+    }
+    let mut strings = [""; N];
+    for (i, expr) in exprs.iter().enumerate() {
+        strings[i] = match expr {
+            Expr::Literal(
+                ScalarValue::Utf8(Some(value))
+                | ScalarValue::LargeUtf8(Some(value))
+                | ScalarValue::Utf8View(Some(value)),
+                _,
+            ) => value,
+            _ => {
+                return Err(DataFusionError::Plan(format!(
+                    "{function} argument {} must be a non-null string literal",
                     i + 1
-                ))),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let name = strings[0];
-        let unregistered =
-            || DataFusionError::Plan(format!("hybrid table {name} is not registered"));
-        let (dataset, sql_table) = match &self.tables {
-            HybridTables::Registered(tables) => {
-                (tables.get(name).ok_or_else(unregistered)?.clone(), None)
+                )));
             }
-            HybridTables::DatasetSql(registered, table) => {
-                let catalog = &args.session().config_options().catalog;
+        };
+    }
+    Ok(strings)
+}
+
+#[derive(Debug)]
+enum Search {
+    Vector(VectorOptions),
+    Hybrid {
+        fts_query: Box<FullTextSearchQuery>,
+        options: HybridOptions,
+    },
+}
+
+impl SearchTables {
+    fn provider(
+        &self,
+        session: &dyn Session,
+        name: &str,
+        vector: &str,
+        fts: Option<&str>,
+        options: &str,
+    ) -> Result<Arc<dyn TableProvider>> {
+        let function = if fts.is_some() {
+            "hybrid"
+        } else {
+            "vector_search"
+        };
+        let unregistered =
+            || DataFusionError::Plan(format!("{function} table {name} is not registered"));
+        let (dataset, sql_table) = match self {
+            Self::Registered(tables) => (tables.get(name).ok_or_else(unregistered)?.clone(), None),
+            Self::DatasetSql(registered, table) => {
+                let catalog = &session.config_options().catalog;
                 if TableReference::from(name)
                     .resolve(&catalog.default_catalog, &catalog.default_schema)
                     != *registered
@@ -386,11 +526,30 @@ impl TableFunctionImpl for HybridQueryUDTF {
                 (table.dataset(), Some(table.clone()))
             }
         };
-        let vector: VectorQuery = serde_json::from_str(strings[1])
-            .map_err(|e| DataFusionError::Plan(format!("invalid hybrid vector JSON: {e}")))?;
-        let options: Options = serde_json::from_str(strings[3])
-            .map_err(|e| DataFusionError::Plan(format!("invalid hybrid options JSON: {e}")))?;
-        options.validate()?;
+        let vector: VectorQuery = serde_json::from_str(vector)
+            .map_err(|e| DataFusionError::Plan(format!("invalid {function} vector JSON: {e}")))?;
+        let invalid_options =
+            |e| DataFusionError::Plan(format!("invalid {function} options JSON: {e}"));
+        let search = if let Some(fts) = fts {
+            let options: HybridOptions = serde_json::from_str(options).map_err(invalid_options)?;
+            options.validate()?;
+            Search::Hybrid {
+                fts_query: Box::new(FullTextSearchQuery::new_query(from_json(fts)?)),
+                options,
+            }
+        } else {
+            let options: VectorOptions = serde_json::from_str(options).map_err(invalid_options)?;
+            validate_count(function, "limit", options.limit)?;
+            Search::Vector(options)
+        };
+        let (filter, with_row_id, score) = match &search {
+            Search::Vector(options) => (&options.filter, options.with_row_id, DIST_FIELD.clone()),
+            Search::Hybrid { options, .. } => (
+                &options.filter,
+                options.with_row_id,
+                Field::new(RELEVANCE, DataType::Float64, false),
+            ),
+        };
         let projection = sql_table.as_ref().map_or_else(
             || Projection::full(dataset.clone()),
             |table| table.dataset_projection(),
@@ -399,69 +558,60 @@ impl TableFunctionImpl for HybridQueryUDTF {
         let mut schema = Schema::from(&public_blob_v2_binary_output_schema(&projected));
         for field in schema.fields() {
             let name = field.name();
-            if name == RELEVANCE
-                || name.eq_ignore_ascii_case("_score")
-                || name.eq_ignore_ascii_case("_distance")
+            if name.eq_ignore_ascii_case(DIST_COL)
+                || (fts.is_some() && (name == RELEVANCE || name.eq_ignore_ascii_case("_score")))
             {
                 return Err(DataFusionError::Plan(format!(
-                    "hybrid conflicts with top-level dataset field {name}"
+                    "{function} conflicts with top-level dataset field {name}"
                 )));
             }
         }
-        let query = vector.array(dataset.schema())?;
-        let filter = options
-            .filter
+        let query = vector.array(dataset.schema(), function)?;
+        let filter = filter
             .as_deref()
-            .map(|sql| {
-                let state = args
-                    .session()
-                    .as_any()
-                    .downcast_ref::<SessionState>()
-                    .ok_or_else(|| {
-                        DataFusionError::NotImplemented(
-                            "hybrid SQL filters require a DataFusion SessionState".to_string(),
-                        )
-                    })?;
-                // Both candidate scans evaluate filters against the default
-                // descriptor projection independently of winner payload handling.
-                let predicate_schema = dataset.full_projection().to_bare_schema();
-                let df_schema = DFSchema::try_from(Schema::from(
-                    &public_blob_v2_binary_output_schema(&predicate_schema),
-                ))?;
-                let expr = state.create_logical_expr(sql, &df_schema)?;
-                validate_filter(&expr)?;
-                if expr.get_type(&df_schema)? != DataType::Boolean {
-                    return Err(DataFusionError::Plan(
-                        "hybrid filter must be Boolean".to_string(),
-                    ));
-                }
-                Ok(expr)
-            })
+            .map(|sql| parse_filter(session, &dataset, function, sql))
             .transpose()?;
         let mut fields = schema.fields().to_vec();
-        fields.push(Arc::new(Field::new(RELEVANCE, DataType::Float64, false)));
-        if options.with_row_id || projection.with_row_id {
+        fields.push(Arc::new(score));
+        if with_row_id || projection.with_row_id {
             fields.push(Arc::new(ROW_ID_FIELD.clone()));
         }
         if projection.with_row_addr {
             fields.push(Arc::new(ROW_ADDR_FIELD.clone()));
         }
         schema = Schema::new_with_metadata(fields, schema.metadata().clone());
-        Ok(Arc::new(HybridTableProvider {
+        Ok(Arc::new(SearchTableProvider {
             dataset,
             sql_table,
             blob_handling: projection.blob_handling,
             vector_column: vector.column,
             query,
-            fts_query: FullTextSearchQuery::new_query(from_json(strings[2])?),
-            options,
+            search,
             filter,
             schema: Arc::new(schema),
         }))
     }
 }
 
-fn validate_filter(expr: &Expr) -> Result<()> {
+fn parse_filter(
+    session: &dyn Session,
+    dataset: &Arc<Dataset>,
+    function: &str,
+    sql: &str,
+) -> Result<Expr> {
+    let state = session
+        .as_any()
+        .downcast_ref::<SessionState>()
+        .ok_or_else(|| {
+            DataFusionError::NotImplemented(format!(
+                "{function} SQL filters require a DataFusion SessionState"
+            ))
+        })?;
+    let predicate_schema = dataset.full_projection().to_bare_schema();
+    let df_schema = DFSchema::try_from(Schema::from(&public_blob_v2_binary_output_schema(
+        &predicate_schema,
+    )))?;
+    let expr = state.create_logical_expr(sql, &df_schema)?;
     expr.apply(|expr| {
         let allowed = match expr {
             Expr::Column(_)
@@ -491,28 +641,32 @@ fn validate_filter(expr: &Expr) -> Result<()> {
         };
         if !allowed {
             return Err(DataFusionError::Plan(format!(
-                "hybrid filter requires deterministic scalar expressions, got {expr}"
+                "{function} filter requires deterministic scalar expressions, got {expr}"
             )));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(())
+    if expr.get_type(&df_schema)? != DataType::Boolean {
+        return Err(DataFusionError::Plan(format!(
+            "{function} filter must be Boolean"
+        )));
+    }
+    Ok(expr)
 }
 
 #[derive(Debug)]
-pub(in crate::dataset) struct HybridTableProvider {
+pub(in crate::dataset) struct SearchTableProvider {
     dataset: Arc<Dataset>,
     sql_table: Option<Arc<LanceTableProvider>>,
     blob_handling: BlobHandling,
     vector_column: String,
     query: ArrayRef,
-    fts_query: FullTextSearchQuery,
-    options: Options,
+    search: Search,
     filter: Option<Expr>,
     schema: SchemaRef,
 }
 
-impl HybridTableProvider {
+impl SearchTableProvider {
     pub(in crate::dataset) fn reads_from(&self, table: &Arc<LanceTableProvider>) -> bool {
         self.sql_table
             .as_ref()
@@ -524,10 +678,54 @@ impl HybridTableProvider {
             .as_ref()
             .map_or_else(|| self.dataset.scan(), |source| source.dataset_scanner())
     }
+
+    // Candidate filters use the default Blob descriptors. Keep payload reads
+    // separate so that the SQL builder may request binary output for the same column.
+    async fn search_plan(&self, state: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut vector = self.scanner();
+        let k = match &self.search {
+            Search::Vector(options) => options.limit,
+            Search::Hybrid { options, .. } => options.vector_candidates,
+        };
+        vector.nearest(&self.vector_column, self.query.as_ref(), k)?;
+        vector.disable_scoring_autoprojection().prefilter(true);
+        if let Some(filter) = &self.filter {
+            vector.filter_expr(filter.clone());
+        }
+        vector.project(&[ROW_ID, DIST_COL])?;
+        let vector = vector.create_plan_with_session(state).await?;
+        let Search::Hybrid { fts_query, options } = &self.search else {
+            return Ok(vector);
+        };
+
+        let mut fts = self.scanner();
+        if let Some(index_name) = &options.index_name {
+            fts.with_fts_index_name(index_name)?;
+        }
+        let query = fts.resolve_full_text_search_query(fts_query).await?;
+        if fts
+            .fts_document_granularity(&query.query)?
+            .is_list_element()
+        {
+            return Err(DataFusionError::Plan(
+                "hybrid requires row-level FTS; ListElement queries are unsupported".to_string(),
+            ));
+        }
+        fts.full_text_search(query)?;
+        fts.disable_scoring_autoprojection().prefilter(true);
+        fts.project(&[ROW_ID, "_score"])?;
+        fts.limit(Some(options.fts_candidates as i64), None)?;
+        if let Some(filter) = &self.filter {
+            fts.filter_expr(filter.clone());
+        }
+        let fts = fts.create_plan_with_session(state).await?;
+        let logical = fuse_candidates(vector, fts, options.fusion(), options.limit)?;
+        state.create_physical_plan(&logical).await
+    }
 }
 
 #[async_trait]
-impl TableProvider for HybridTableProvider {
+impl TableProvider for SearchTableProvider {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -542,39 +740,9 @@ impl TableProvider for HybridTableProvider {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut vector = self.scanner();
-        vector.nearest(
-            &self.vector_column,
-            self.query.as_ref(),
-            self.options.vector_candidates,
-        )?;
-        vector.disable_scoring_autoprojection().prefilter(true);
-        vector.project(&[ROW_ID, "_distance"])?;
-        let mut fts = self.scanner();
-        if let Some(index_name) = &self.options.index_name {
-            fts.with_fts_index_name(index_name)?;
-        }
-        let query = fts.resolve_full_text_search_query(&self.fts_query).await?;
-        if fts
-            .fts_document_granularity(&query.query)?
-            .is_list_element()
-        {
-            return Err(DataFusionError::Plan(
-                "hybrid requires row-level FTS; ListElement queries are unsupported".to_string(),
-            ));
-        }
-        fts.full_text_search(query)?;
-        fts.disable_scoring_autoprojection().prefilter(true);
-        fts.project(&[ROW_ID, "_score"])?;
-        fts.limit(Some(self.options.fts_candidates as i64), None)?;
-        if let Some(filter) = &self.filter {
-            vector.filter_expr(filter.clone());
-            fts.filter_expr(filter.clone());
-        }
-        let vector = vector.create_plan_with_session(state).await?;
-        let fts = fts.create_plan_with_session(state).await?;
-        let logical = fuse_candidates(vector, fts, self.options.fusion(), self.options.limit)?;
-        let mut plan = state.create_physical_plan(&logical).await?;
+        // Outer SQL filters and limit hints apply after the intrinsic top-k.
+        let mut plan = self.search_plan(state).await?;
+        let hit_schema = plan.schema();
         let indices = projection
             .cloned()
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
@@ -585,7 +753,7 @@ impl TableProvider for HybridTableProvider {
             let name = self.schema.field(index).name();
             if name == ROW_ADDR {
                 payload = payload.with_row_addr();
-            } else if name != RELEVANCE && name != ROW_ID {
+            } else if hit_schema.column_with_name(name).is_none() {
                 payload =
                     payload.union_column(format_field_path_minimal(&[name]), OnMissing::Error)?;
             }
@@ -599,7 +767,7 @@ impl TableProvider for HybridTableProvider {
                 == ConcreteFileVersion::V1
         {
             // Legacy take carries existing addresses. Resolve them once for the
-            // fused winners before taking any payload fields.
+            // hits before taking any payload fields.
             plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
         }
         plan = self.scanner().take(plan, payload)?;
@@ -627,7 +795,7 @@ fn fuse_candidates(
     fusion: Fusion,
     limit: usize,
 ) -> Result<LogicalPlan> {
-    contributions(vector, "_distance", true, fusion)?
+    contributions(vector, DIST_COL, true, fusion)?
         .union(contributions(fts, "_score", false, fusion)?.build()?)?
         .aggregate(
             vec![col(ROW_ID)],
@@ -1055,7 +1223,9 @@ mod tests {
     #[case::u8(DataType::UInt8)]
     fn preserves_vector_representation(#[case] dtype: DataType) {
         let query: VectorQuery = serde_json::from_str(r#"{"column":"v","q":[1,2]}"#).unwrap();
-        let values = query.array(&vector_schema(dtype.clone())).unwrap();
+        let values = query
+            .array(&vector_schema(dtype.clone()), "hybrid")
+            .unwrap();
         assert_eq!(values.data_type(), &dtype);
         assert_eq!(values.len(), 2);
     }
@@ -1066,7 +1236,7 @@ mod tests {
             serde_json::from_str(r#"{"column":"v","q":[1.0000000000001,2]}"#).unwrap();
         assert_eq!(
             query
-                .array(&vector_schema(DataType::Float64))
+                .array(&vector_schema(DataType::Float64), "hybrid")
                 .unwrap()
                 .as_primitive::<Float64Type>()
                 .value(0),
@@ -1075,7 +1245,7 @@ mod tests {
         let query: VectorQuery = serde_json::from_str(r#"{"column":"v","q":[0,255]}"#).unwrap();
         assert_eq!(
             query
-                .array(&vector_schema(DataType::UInt8))
+                .array(&vector_schema(DataType::UInt8), "hybrid")
                 .unwrap()
                 .as_primitive::<UInt8Type>()
                 .values(),
@@ -1087,12 +1257,16 @@ mod tests {
     fn rounds_single_precision_without_losing_nonzero_values() {
         let query: VectorQuery =
             serde_json::from_str(r#"{"column":"v","q":[1.00000006,1e-45]}"#).unwrap();
-        let values = query.array(&vector_schema(DataType::Float32)).unwrap();
+        let values = query
+            .array(&vector_schema(DataType::Float32), "hybrid")
+            .unwrap();
         let values = values.as_primitive::<arrow_array::types::Float32Type>();
         assert_eq!(values.value(0).to_bits(), 1.0_f32.to_bits() + 1);
         assert_eq!(values.value(1).to_bits(), 1);
         let query: VectorQuery = serde_json::from_str(r#"{"column":"v","q":[0,-0.0]}"#).unwrap();
-        let values = query.array(&vector_schema(DataType::Float32)).unwrap();
+        let values = query
+            .array(&vector_schema(DataType::Float32), "hybrid")
+            .unwrap();
         let values = values.as_primitive::<arrow_array::types::Float32Type>();
         assert_eq!(values.value(0).to_bits(), 0.0_f32.to_bits());
         assert_eq!(values.value(1).to_bits(), (-0.0_f32).to_bits());
@@ -1103,12 +1277,16 @@ mod tests {
         let query: VectorQuery =
             serde_json::from_str(r#"{"column":"v","q":[1.0004882812500002,1.00048828125]}"#)
                 .unwrap();
-        let values = query.array(&vector_schema(DataType::Float16)).unwrap();
+        let values = query
+            .array(&vector_schema(DataType::Float16), "hybrid")
+            .unwrap();
         let values = values.as_primitive::<Float16Type>();
         assert_eq!(values.value(0).to_bits(), 0x3c01);
         assert_eq!(values.value(1).to_bits(), 0x3c00);
         let query: VectorQuery = serde_json::from_str(r#"{"column":"v","q":[1e-100,0]}"#).unwrap();
-        let error = query.array(&vector_schema(DataType::Float16)).unwrap_err();
+        let error = query
+            .array(&vector_schema(DataType::Float16), "hybrid")
+            .unwrap_err();
         assert!(matches!(error, DataFusionError::Plan(_)));
         assert!(error.to_string().contains("not representable as Float16"));
     }
@@ -1120,7 +1298,9 @@ mod tests {
     fn rejects_lossy_byte_conversion(#[case] value: &str) {
         let query: VectorQuery =
             serde_json::from_str(&format!(r#"{{"column":"v","q":[{value},0]}}"#)).unwrap();
-        let error = query.array(&vector_schema(DataType::UInt8)).unwrap_err();
+        let error = query
+            .array(&vector_schema(DataType::UInt8), "hybrid")
+            .unwrap_err();
         assert!(matches!(error, DataFusionError::Plan(_)));
         assert!(error.to_string().contains("integer in 0..=255"));
     }
