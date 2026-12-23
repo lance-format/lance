@@ -726,7 +726,21 @@ def _serialized_value(value, annotation=None):
         else:
             value = value.as_py()
     if _check_for_numpy(value) and isinstance(value, (np.ndarray, np.generic)):
-        value = value.tolist()
+        # tolist() turns nanosecond timestamps and durations into integers.
+        if value.dtype.kind in "Mm":
+            unit, step = np.datetime_data(value.dtype)
+            if step != 1 or unit not in ("s", "ms", "us", "ns"):
+                raise ValueError(f"Unsupported NumPy temporal dtype {value.dtype}")
+            if value.ndim == 0:
+                return pa.array(value.reshape(1))[0]
+            if value.ndim == 1:
+                return list(pa.array(value))
+            return [_serialized_value(child, None) for child in value]
+        if value.dtype.names is not None:
+            # Structured arrays can contain temporal fields at any depth.
+            value = list(value) if value.ndim else tuple(value[()])
+        else:
+            value = value.tolist()
     if value is None:
         return None
     annotation = _unwrap_optional_annotation(annotation) or annotation

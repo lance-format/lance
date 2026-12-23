@@ -420,6 +420,50 @@ def test_pydantic_arrow_nanoseconds(
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_numpy_temporal(tmp_path, entry_point):
+    from pydantic import model_serializer
+
+    class Clock(BaseModel):
+        tick: int | None
+
+        @model_serializer
+        def serialize(self):
+            return {
+                "tick": np.datetime64(self.tick, "ns"),
+                "record": np.array((self.tick,), dtype=[("ts", "datetime64[ns]")]),
+                "nested": {"elapsed": np.array([self.tick], dtype="timedelta64[ns]")},
+            }
+
+    rows = [Clock(tick=1), Clock(tick=None)]
+    if entry_point == "write_dataset":
+        lance.write_dataset(rows, tmp_path, max_rows_per_file=1)
+    else:
+        lance.LanceDataset.from_pydantic_model(
+            Clock, rows, tmp_path, max_rows_per_file=1
+        )
+    table = lance.dataset(tmp_path).to_table()
+    ticks = table["tick"].combine_chunks()
+    assert ticks.equals(pa.array([1, None], pa.timestamp("ns")))
+    assert table["record"].combine_chunks().values.equals(ticks)
+    elapsed = table["nested"].combine_chunks().field("elapsed")
+    assert elapsed.equals(pa.array([[1], [None]], pa.list_(pa.duration("ns"))))
+
+
+def test_pydantic_numpy_temporal_multiplier(tmp_path):
+    from pydantic import field_serializer
+
+    class Clock(BaseModel):
+        tick: int
+
+        @field_serializer("tick")
+        def serialize(self, tick):
+            return np.array(tick, dtype="datetime64[2ns]")
+
+    with pytest.raises(ValueError, match=r"datetime64\[2ns\]"):
+        lance.write_dataset([Clock(tick=1)], tmp_path)
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 def test_pydantic_wrapped_arrow_time(tmp_path, entry_point):
     from pydantic import model_serializer
 
