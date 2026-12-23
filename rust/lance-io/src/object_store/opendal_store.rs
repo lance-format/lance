@@ -55,10 +55,11 @@ impl OpendalStore {
         }
     }
 
-    fn list_files(
+    pub(super) fn list_files(
         &self,
         prefix: Option<&Path>,
         offset: Option<&Path>,
+        first_page_limit: Option<usize>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let path = prefix.map_or_else(String::new, |prefix| {
             format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
@@ -82,7 +83,16 @@ impl OpendalStore {
             {
                 listing = listing.start_after(offset.as_ref());
             }
+            if let Some(limit) = first_page_limit {
+                listing = listing.limit(limit);
+            }
             let listed = listing.await.map_err(|error| opendal_error(error, &path))?;
+            let listed = match first_page_limit {
+                Some(limit) => {
+                    tos_probe_then_list(operator.clone(), path, listed, limit).left_stream()
+                }
+                None => listed.right_stream(),
+            };
             Ok::<_, object_store::Error>(
                 listed
                     .try_filter_map(move |entry| {
@@ -157,6 +167,36 @@ impl OpendalStore {
         self.is_huggingface = true;
         self
     }
+}
+
+// OpenDAL applies its limit to every page and keeps continuation tokens private.
+// Resume at the last raw key before filtering markers or encoding Path parts.
+// Further pages use the normal TOS page size and OpenDAL's continuation token.
+fn tos_probe_then_list(
+    operator: Operator,
+    path: String,
+    listed: opendal::Lister,
+    limit: usize,
+) -> impl futures::Stream<Item = opendal::Result<opendal::Entry>> {
+    futures::stream::try_unfold(
+        (listed, limit, operator, path),
+        |(mut listed, remaining, operator, path)| async move {
+            let Some(entry) = listed.try_next().await? else {
+                return Ok(None);
+            };
+            if remaining == 1 {
+                listed = operator
+                    .lister_with(&path)
+                    .recursive(true)
+                    .start_after(entry.path())
+                    .await?;
+            }
+            Ok(Some((
+                entry,
+                (listed, remaining.saturating_sub(1), operator, path),
+            )))
+        },
+    )
 }
 
 fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
@@ -422,7 +462,7 @@ impl OSObjectStore for OpendalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, None)
+        self.list_files(prefix, None, None)
     }
 
     fn list_with_offset(
@@ -430,7 +470,7 @@ impl OSObjectStore for OpendalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, Some(offset))
+        self.list_files(prefix, Some(offset), None)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {

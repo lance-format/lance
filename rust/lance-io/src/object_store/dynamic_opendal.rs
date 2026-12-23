@@ -149,10 +149,11 @@ impl DynamicOpenDalStore {
         Ok(store)
     }
 
-    fn list_files(
+    pub(super) fn list_files(
         &self,
         prefix: Option<&Path>,
         offset: Option<&Path>,
+        first_page_limit: Option<usize>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let prefix = prefix.cloned();
         let offset = offset.cloned();
@@ -162,10 +163,7 @@ impl DynamicOpenDalStore {
                 .await
                 .map_err(|e| this.map_store_error(e))
         })
-        .map_ok(move |store| match offset.as_ref() {
-            Some(offset) => store.list_with_offset(prefix.as_ref(), offset),
-            None => store.list(prefix.as_ref()),
-        })
+        .map_ok(move |store| store.list_files(prefix.as_ref(), offset.as_ref(), first_page_limit))
         .try_flatten()
         .boxed()
     }
@@ -260,7 +258,7 @@ impl OSObjectStore for DynamicOpenDalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, None)
+        self.list_files(prefix, None, None)
     }
 
     fn list_with_offset(
@@ -268,7 +266,7 @@ impl OSObjectStore for DynamicOpenDalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.list_files(prefix, Some(offset))
+        self.list_files(prefix, Some(offset), None)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
