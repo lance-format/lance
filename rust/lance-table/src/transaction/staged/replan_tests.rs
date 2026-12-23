@@ -101,8 +101,8 @@ fn leaves(field: &Field) -> Vec<String> {
     field.children.iter().flat_map(leaves).collect()
 }
 
-/// `a: 0, b: 1, s: 2 { x: 3, y: 4 }, c: 5` in three fragments, the last with no
-/// data for `b`. Only `a` is required. `c` has the highest field id, so a column
+/// `a: 0, b: 1, s: 2 { x: 3, y: 4 }, c: 5` in two fragments, the second with
+/// no data for `b`. Only `a` is required. `c` has the highest field id, so a column
 /// added after `c` is dropped reuses that id.
 fn base_table() -> Arc<Manifest> {
     let int = |name: &str, origin: &str, nullable| {
@@ -118,7 +118,7 @@ fn base_table() -> Arc<Manifest> {
     ]))
     .unwrap();
     schema.set_field_id(None);
-    let fragments = [&[0, 1, 3, 4, 5][..], &[0, 1, 3, 4, 5], &[0, 3, 4, 5]]
+    let fragments = [&[0, 1, 3, 4, 5][..], &[0, 3, 4, 5]]
         .into_iter()
         .zip(0..)
         .map(|(leaf_ids, id)| Fragment {
@@ -185,6 +185,21 @@ fn live_fragments(changes: &mut StagedChanges) -> Vec<(Ref, Fragment)> {
         .filter(|fragment| live_rows(fragment) > 0)
         .map(|fragment| (step.fragment_ref(fragment.id), fragment))
         .collect()
+}
+
+fn delete(filter: &str, from: Ref, all: bool) -> Step {
+    let filter = filter.into();
+    Step::Delete { filter, from, all }
+}
+
+fn update(filter: &str, set: &str, from: Ref, all: bool) -> Step {
+    let (filter, set) = (filter.into(), set.into());
+    Step::Update {
+        filter,
+        set,
+        from,
+        all,
+    }
 }
 
 impl Step {
@@ -710,23 +725,19 @@ fn suspected_bug(
     let gone = |column: &String| {
         !column.starts_with("pending") && find_origin(&latest.schema, column).is_none()
     };
-    pending.iter().find_map(|step| match &step.step {
-        Step::Delete {
-            filter,
-            from: Ref::Local(_),
-            ..
-        } if gone(filter) => Some(SuspectedBug::OwnRowsNameDroppedColumn),
-        Step::Update {
-            filter,
-            set,
-            from: Ref::Local(_),
-            ..
-        } if gone(filter) || gone(set) => Some(SuspectedBug::OwnRowsNameDroppedColumn),
-        Step::Update { filter, set, .. } => [filter, set]
-            .into_iter()
-            .any(|column| column.starts_with('s') && gone(column))
-            .then_some(SuspectedBug::UpdateNamesDroppedStruct),
-        _ => None,
+    pending.iter().find_map(|step| {
+        let (named, updates) = match &step.step {
+            Step::Delete { filter, .. } => (vec![filter], false),
+            Step::Update { filter, set, .. } => (vec![filter, set], true),
+            _ => return None,
+        };
+        let mut gone = named.into_iter().filter(|column| gone(column));
+        if step.step.target()?.committed().is_none() {
+            gone.next().map(|_| SuspectedBug::OwnRowsNameDroppedColumn)
+        } else {
+            gone.find(|column| updates && column.starts_with('s'))
+                .map(|_| SuspectedBug::UpdateNamesDroppedStruct)
+        }
     })
 }
 
@@ -754,28 +765,20 @@ fn script() -> impl Strategy<Value = Script> {
     let column =
         || select(vec!["a", "b", "c", "c", "c", "s", "s.x", "s.y", "d"]).prop_map(String::from);
     let appended = subsequence(vec!["b", "c", "s", "s.x", "d"], 0..=5);
-    // Fragment 3 is one that an earlier commit added.
+    // Fragment 2 is one that an earlier commit added.
     let from = || {
         prop_oneof![
-            6 => (0..3u64).prop_map(Ref::Committed),
-            1 => Just(Ref::Committed(3)),
+            6 => (0..2u64).prop_map(Ref::Committed),
+            1 => Just(Ref::Committed(2)),
             1 => Just(Ref::Local(0)),
         ]
     };
     let all = any::<bool>;
     let step = prop_oneof![
         appended.prop_map(|columns| Step::Append(columns.into_iter().map(String::from).collect())),
-        (column(), from(), all()).prop_map(|(filter, from, all)| Step::Delete {
-            filter,
-            from,
-            all
-        }),
-        (column(), column(), from(), all()).prop_map(|(filter, set, from, all)| Step::Update {
-            filter,
-            set,
-            from,
-            all,
-        }),
+        (column(), from(), all()).prop_map(|(filter, from, all)| delete(&filter, from, all)),
+        (column(), column(), from(), all())
+            .prop_map(|(filter, set, from, all)| update(&filter, &set, from, all)),
         column().prop_map(Step::Drop),
         (column(), select(vec!["d", "e", "c"])).prop_map(|(column, to)| Step::Rename(column, to)),
         Just(Step::MakeNullable("a".into())),
@@ -795,20 +798,6 @@ proptest! {
     }
 }
 
-fn delete(filter: &str, from: Ref, all: bool) -> Step {
-    let filter = filter.into();
-    Step::Delete { filter, from, all }
-}
-
-fn update(filter: &str, set: &str) -> Step {
-    Step::Update {
-        filter: filter.into(),
-        set: set.into(),
-        from: Ref::Committed(0),
-        all: false,
-    }
-}
-
 #[rstest]
 #[case::dropped_column_replaced(
     vec![Step::Drop("c".into())],
@@ -816,12 +805,12 @@ fn update(filter: &str, set: &str) -> Step {
     Outcome::TrueConflict
 )]
 #[case::copied_column_dropped(
-    vec![update("a", "a")],
+    vec![update("a", "a", Ref::Committed(0), false)],
     vec![vec![Step::Drop("c".into())]],
     Outcome::TrueConflict
 )]
 #[case::copied_struct_field_dropped(
-    vec![update("a", "a")],
+    vec![update("a", "a", Ref::Committed(0), false)],
     vec![vec![Step::Drop("s.y".into())]],
     Outcome::Lands
 )]
@@ -836,7 +825,7 @@ fn update(filter: &str, set: &str) -> Step {
     Outcome::KnownFalseConflict(KnownFalseConflict::PinnedByStructPredicate)
 )]
 #[case::guarded_column_renamed(
-    vec![update("a", "a")],
+    vec![update("a", "a", Ref::Committed(0), false)],
     vec![vec![Step::Rename("b".into(), "e")]],
     Outcome::KnownFalseConflict(KnownFalseConflict::GuardedColumnAltered)
 )]
@@ -865,8 +854,13 @@ fn update(filter: &str, set: &str) -> Step {
     vec![vec![delete("a", Ref::Committed(0), false)]],
     Outcome::NotCovered
 )]
+#[case::update_moves_a_deleted_row(
+    vec![update("a", "a", Ref::Committed(0), true)],
+    vec![vec![delete("a", Ref::Committed(0), false)]],
+    Outcome::NotCovered
+)]
 #[case::update_names_dropped_struct(
-    vec![update("a", "s.x")],
+    vec![update("a", "s.x", Ref::Committed(0), false)],
     vec![vec![Step::Drop("s".into())]],
     Outcome::SuspectedBug(SuspectedBug::UpdateNamesDroppedStruct)
 )]
