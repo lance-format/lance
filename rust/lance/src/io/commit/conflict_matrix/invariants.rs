@@ -28,6 +28,7 @@ use lance_table::format::Fragment;
 
 use super::scenarios::{Scenario, row_counts};
 use crate::Dataset;
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::index::DatasetIndexExt;
 
 /// Check every invariant against a landing, panicking with `context` on the
@@ -47,6 +48,90 @@ pub(super) async fn check_all(before: &Dataset, after: &Dataset, ours: Scenario,
     manifest_round_trips(after, context);
     dataset_scans(after, context).await;
     indexed_queries_match_a_full_scan(after, context).await;
+    fields_are_not_redefined_under_a_mem_wal(after, context).await;
+}
+
+/// A field that existed when the MemWAL was attached keeps its id, type and
+/// nullability, and its name keeps naming it, for as long as that MemWAL is
+/// attached.
+///
+/// Rows still in the WAL were written against those fields, and are matched
+/// to the base table by field id when they merge down. A cast mints a new id
+/// under the old name, so those rows no longer line up with the column a
+/// reader sees; a tightening makes their nulls illegal. Dropping a field is
+/// allowed, and so is renaming one that is not the primary key, since a rename
+/// keeps the id.
+///
+/// The schema it compares against is the one of the earliest version that
+/// carries this same MemWAL, found by walking back from `after`.
+async fn fields_are_not_redefined_under_a_mem_wal(after: &Dataset, context: &str) {
+    let Some(dir_id) = mem_wal_dir_id(after).await else {
+        return;
+    };
+    let mut attached = after.manifest.schema.clone();
+    for version in (1..after.manifest.version).rev() {
+        let older = after
+            .checkout_version(version)
+            .await
+            .unwrap_or_else(|e| panic!("{context}: version {version} does not load: {e}"));
+        if mem_wal_dir_id(&older).await.as_ref() != Some(&dir_id) {
+            break;
+        }
+        attached = older.manifest.schema.clone();
+    }
+
+    let now = &after.manifest.schema;
+    let primary_key: HashSet<i32> = attached
+        .unenforced_primary_key()
+        .iter()
+        .map(|field| field.id)
+        .collect();
+    for field in attached.fields_pre_order() {
+        if let Some(current) = now.field_by_id(field.id) {
+            assert_eq!(
+                current.data_type(),
+                field.data_type(),
+                "{context}: field {} (id {}) changed type underneath the MemWAL",
+                field.name,
+                field.id,
+            );
+            assert!(
+                current.nullable || !field.nullable,
+                "{context}: field {} (id {}) was made non-nullable underneath the MemWAL",
+                field.name,
+                field.id,
+            );
+            if primary_key.contains(&field.id) {
+                assert_eq!(
+                    current.name, field.name,
+                    "{context}: primary key field {} (id {}) was renamed underneath the MemWAL",
+                    field.name, field.id,
+                );
+            }
+        }
+    }
+    for field in attached.fields.iter() {
+        let Some(current) = now.field(&field.name) else {
+            continue;
+        };
+        assert!(
+            current.id == field.id || now.field_by_id(field.id).is_some(),
+            "{context}: field {} was redefined underneath the MemWAL: it had id {} when the \
+             MemWAL was attached and has id {} now",
+            field.name,
+            field.id,
+            current.id,
+        );
+    }
+}
+
+/// The `dir_id` naming the MemWAL `dataset` carries, if it has one.
+async fn mem_wal_dir_id(dataset: &Dataset) -> Option<String> {
+    dataset
+        .mem_wal_index_details()
+        .await
+        .expect("MemWAL details load")
+        .map(|details| details.dir_id)
 }
 
 /// A query answered through the scalar index on `a` returns what a full scan
