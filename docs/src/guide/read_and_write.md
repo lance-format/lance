@@ -993,6 +993,11 @@ If there are no splits, call `plan.merge([])` to get the empty-input result.
 
 ### Aggregate results across languages
 
+A Substrait scanner aggregate can group by any number of keys in a single
+grouping set. Plans with multiple grouping sets, such as a regional subtotal
+and a grand total from `ROLLUP(region)`, are rejected rather than returning only
+the subtotals. This applies to both single scans and distributed scans.
+
 Single-stage scans in Python, Java and Rust share the following rules
 with distributed scans in Python and Rust. These rules apply with or without
 an aggregate `ORDER BY`. Result schemas are unchanged.

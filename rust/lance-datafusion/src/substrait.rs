@@ -1566,6 +1566,12 @@ async fn parse_groupings(
     schema: &DFSchema,
     consumer: &DefaultSubstraitConsumer<'_>,
 ) -> Result<Vec<Expr>> {
+    if agg_rel.groupings.len() > 1 {
+        return Err(Error::not_supported(format!(
+            "Substrait aggregates with multiple grouping sets are not supported (got {})",
+            agg_rel.groupings.len()
+        )));
+    }
     let mut group_exprs = Vec::new();
 
     // First, handle the new-style grouping_expressions + expression_references
