@@ -37,7 +37,7 @@ mod tagged_reader;
 #[doc(hidden)]
 pub use admitted_index_section::AdmittedIndexSection;
 pub use admitted_index_section::read_admitted_manifest;
-pub use tagged_manifest::TaggedManifest;
+pub use tagged_manifest::{TaggedManifest, read_record_at};
 
 pub fn decode_index_metadata(
     section: pb::IndexSection,

@@ -37,7 +37,14 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
+from .._dataset.refs import (
+    Branch,
+    BranchDeletionBlockers,
+    Tag,
+    TransactionHistoryPage,
+    Version,
+    VersionRef,
+)
 from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
@@ -822,6 +829,12 @@ class _Dataset:
         self, matches_timestamp: Callable[[int], bool]
     ) -> int | None: ...
     def count_versions(self) -> int: ...
+    def transaction_history(
+        self,
+        limit: int,
+        before_version: Optional[int] = None,
+        property_keys: Optional[List[str]] = None,
+    ) -> TransactionHistoryPage: ...
     def version_refs(self) -> List[VersionRef]: ...
     def uuid(self) -> Optional[str]: ...
     def manifest_info(self) -> ManifestInfo: ...

@@ -568,6 +568,24 @@ async fn test_a1_suffix_not_supported_and_large_manifest_consistency() {
     assert!(counters.heads() >= 1);
     assert_eq!(counters.suffix_gets(), 0);
 
+    counters.reset();
+    let page = t.transaction_history(1, None, &[]).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].version, 1);
+    assert!(page.entries[0].operation.is_none());
+    assert_eq!(counters.heads(), 0);
+    assert_eq!(counters.manifest_gets(), 2);
+
+    let mut location = t.state.manifest_location.clone();
+    location.size = None;
+    counters.reset();
+    let record = crate::manifest::read_record_at(&t.state, &location, |_, _| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(record.timestamp, page.entries[0].timestamp);
+    assert_eq!(counters.heads(), 1);
+    assert_eq!(counters.manifest_gets(), 2);
+
     // 2. Large manifest with ETag binds if_match on follow-up range read.
     let counters = Arc::new(RequestCounters::default());
     let t = builder_with_counter(uri, &counters, private_session(0, 0), Some(256))

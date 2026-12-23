@@ -47,5 +47,8 @@ pub use fragment::{
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
 pub use session::TableSession;
-pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
+pub use table::{
+    Table, TableState, TableView, TransactionHistoryPage, TransactionSummary, Version, VersionRef,
+    VersionTransaction,
+};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};
