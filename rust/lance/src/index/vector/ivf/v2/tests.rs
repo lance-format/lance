@@ -11224,6 +11224,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
 }
 
 mod empty_prefilter_tests;
+mod multivector_filter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;
@@ -11231,6 +11232,7 @@ mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
 mod row_address_domain_tests;
+mod row_id_only_reader_tests;
 
 struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
 

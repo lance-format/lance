@@ -136,6 +136,30 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+@pytest.mark.parametrize("dtype", ["Float32", "Int64", "float32[pyarrow]"])
+def test_bf16_pandas_nullable_input(dtype):
+    series = pd.Series([1, pd.NA, -2], dtype=dtype).astype("lance.bfloat16")
+    assert pa.array(series) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_nullable_iterator():
+    # pandas accepts iterators here, but its annotation does not list them.
+    array = pd.array(
+        iter([1, pd.NA, -2]),  # ty: ignore[invalid-argument-type]
+        dtype="lance.bfloat16",
+    )
+    assert pa.array(array) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_missing_scalars():
+    series = pd.Series([pd.NA, None, np.nan], dtype="lance.bfloat16")
+    assert series.isna().tolist() == [True, True, False]
+    assert math.isnan(series.iloc[2].as_float())
+
+    with pytest.raises(TypeError):
+        pd.Series([pd.NA, "invalid"], dtype="lance.bfloat16")
+
+
 def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
@@ -212,16 +236,44 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_bf16_pandas_nullable_float_export(provide_pandas, dtype):
+def test_bf16_pandas_astype_empty(provide_pandas, dtype):
+    storage = pa.Array.from_buffers(pa.binary(2), 0, [None, None])
+    array = pa.ExtensionArray.from_storage(BFloat16Type(), storage)
+    result = array.to_pandas().astype(dtype)
+    assert result.empty
+    assert result.dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
+    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
+    series = BFloat16Array.from_numpy(values).to_pandas()
+    with np.errstate(all="raise"):
+        expected = np.array(series.tolist(), dtype=dtype)
+        assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_nullable_float_export(provide_pandas, dtype, monkeypatch):
     chunks = [bfloat16_array([3.0, -0.0]), bfloat16_array([None, 1.5])]
     series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
     result = series.to_numpy(dtype=dtype)
     assert result.dtype == np.dtype(dtype)
     np.testing.assert_array_equal(result, [3.0, -0.0, np.nan, 1.5])
     assert np.signbit(result[1])
+    cast = series.astype(dtype)
+    assert cast.dtype == result.dtype
+    np.testing.assert_array_equal(cast.to_numpy(), result)
+    assert np.signbit(cast.iloc[1])
+    cast.iloc[0] = 0
     result[0] = 0
     np.testing.assert_array_equal(
         series.to_numpy(dtype=dtype, na_value=-2.5), [3.0, -0.0, -2.5, 1.5]
+    )
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    np.testing.assert_array_equal(
+        series.astype(dtype).to_numpy(), [3.0, -0.0, np.nan, 1.5]
     )
 
 
@@ -284,6 +336,7 @@ def test_bf16_array_cast():
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
+        assert not bf16_arr.to_numpy().flags.writeable
         assert bf16_arr[0] == BFloat16(1.0)
         assert bf16_arr[0] == bfloat16(1.0)
 
@@ -299,7 +352,8 @@ def test_bf16_array_cast():
 
 def test_bf16_array_cast_with_nulls():
     for dt in [pa.float16(), pa.float32(), pa.float64()]:
-        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        scalar = dt.to_pandas_dtype()
+        floats = pa.array([scalar(1), None, scalar(3), scalar(4), None], dt).slice(1)
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
         assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
@@ -599,6 +653,18 @@ def test_image_array_from_permuted_tensor_array():
     assert isinstance(images, FixedShapeImageTensorArray)
     assert list(images.type.shape) == [3, 2, 4]
     assert np.array_equal(images.to_numpy(), pixels)
+
+
+def test_permuted_image_slice_owns_pixels():
+    pixels = np.arange(24, dtype=np.uint8)
+    storage = pa.FixedSizeListArray.from_arrays(pixels, 6)
+    tensor_type = pa.fixed_shape_tensor(pa.uint8(), [2, 1, 3], permutation=[1, 0, 2])
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+
+    images = ImageArray.from_array(tensors.slice(1, 2))
+    pixels.fill(0)
+    assert list(images.type.shape) == [1, 2, 3]
+    assert images.to_pylist() == [list(range(6, 12)), list(range(12, 18))]
 
 
 def test_image_to_tensor_keeps_singleton_axis(png_uris):

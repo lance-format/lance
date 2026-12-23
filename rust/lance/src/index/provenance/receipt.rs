@@ -451,10 +451,11 @@ pub(super) async fn check_staged_coverage_record(
     };
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());
+    let fields = indexed.iter().copied().collect::<Vec<_>>();
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
         if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+            && !indexed_data_differs(&built, &current, id, &fields, overlay_watermark).await?
         {
             verified.insert(id);
         }

@@ -3378,6 +3378,58 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         }
     }
 
+    fn compact_row_id_batch(batch: RecordBatch) -> Result<RecordBatch> {
+        // Arrow IPC slices report their backing allocation's capacity.
+        // A row ID slice can keep the omitted vectors alive.
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
+        let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+        let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
+        if row_ids.get_buffer_memory_size() > logical_bytes {
+            return Ok(batch.shrink_to_fit()?);
+        }
+        Ok(batch)
+    }
+
+    fn project_partition_stream(
+        store: &Q::Storage,
+        with_vector: bool,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = if with_vector {
+            store.schema().clone()
+        } else {
+            let schema = store.schema();
+            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
+        };
+        let batches = if !with_vector
+            && S::name() == HNSW::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
+            // Export only row IDs. Serializing the vector store would repack
+            // row-major RaBitQ graph signs just to discard them.
+            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
+            vec![Ok(batch)]
+        } else {
+            store
+                .to_batches()?
+                .map(|batch| {
+                    let batch = batch.project_by_schema(&schema)?;
+                    if with_vector {
+                        return Ok(batch);
+                    }
+                    Self::compact_row_id_batch(batch).map_err(Into::into)
+                })
+                .collect()
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(batches),
+        )))
+    }
+
     /// A native flat partition read through its code-only entry, which is
     /// cached (admitted when `write_cache`) while the partition entry built
     /// from it, with the resident rows attached as `attach` says, is built
@@ -4884,53 +4936,67 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         with_vector: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<SendableRecordBatchStream> {
+        if !with_vector {
+            let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+            self.validate_partition_id(partition_id)?;
+            if Q::quantization_type() == QuantizationType::Product {
+                let pq_schema =
+                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        ROW_ID,
+                        DataType::UInt64,
+                        false,
+                    )]));
+                let cache_key = PqPartitionKey::<S>::new(partition_id);
+                let batch =
+                    if let Some(entry) = self.index_cache.get_resident_with_key(&cache_key).await {
+                        metrics.record_index_cache_hit();
+                        let row_ids = entry.row_id_column()?;
+                        let batch = RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?;
+                        Self::compact_row_id_batch(batch)?
+                    } else {
+                        let batch = self
+                            .storage
+                            .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                            .await?;
+                        let row_ids = batch
+                            .column_by_name(ROW_ID)
+                            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?
+                            .clone();
+                        RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?
+                    };
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    pq_schema,
+                    stream::iter([Ok(batch)]),
+                )));
+            }
+            if !self.caches_partition_codes() {
+                let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
+                if let Some(partition) = self.index_cache.get_resident_with_key(&cache_key).await {
+                    metrics.record_index_cache_hit();
+                    return Self::project_partition_stream(&partition.storage, false);
+                }
+            }
+            let batch = self
+                .storage
+                .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                .await?;
+            let schema = batch.schema();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::iter([Ok(batch)]),
+            )));
+        }
         // The stream leaves the index: its caller may hold the batches after
         // the index, and its lease on the resident store, are gone, where a
         // view of the store would keep a whole store column alive, uncharged.
         let partition = self
             .load_partition_attached(partition_id, false, ResidentAttach::Copy, metrics)
             .await?;
-        let store = &partition.storage;
-        let schema = if with_vector {
-            store.schema().clone()
-        } else {
-            let schema = store.schema();
-            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
-        };
-        let batches = if !with_vector
-            && S::name() == HNSW::name()
-            && Q::quantization_type() == QuantizationType::Rabit
-        {
-            // Export only row IDs. Serializing the vector store would repack
-            // row-major RaBitQ graph signs just to discard them.
-            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
-            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
-            vec![Ok(batch)]
-        } else {
-            store
-                .to_batches()?
-                .map(|batch| {
-                    let batch = batch.project_by_schema(&schema)?;
-                    if with_vector {
-                        return Ok(batch);
-                    }
-                    // Arrow IPC slices report their backing allocation's capacity.
-                    // A row ID slice can keep the omitted vectors alive.
-                    let row_ids = batch
-                        .column_by_name(ROW_ID)
-                        .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
-                    let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
-                    let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
-                    if row_ids.get_buffer_memory_size() > logical_bytes {
-                        return Ok(batch.shrink_to_fit()?);
-                    }
-                    Ok(batch)
-                })
-                .collect()
-        };
+        Self::project_partition_stream(&partition.storage, true)
+    }
 
-        let stream = RecordBatchStreamAdapter::new(schema, stream::iter(batches));
-        Ok(Box::pin(stream))
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        true
     }
 
     async fn partition_storage_batches(&self, partition_id: usize) -> Result<Vec<RecordBatch>> {

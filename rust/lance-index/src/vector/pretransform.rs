@@ -277,6 +277,10 @@ impl VectorIndex for PreTransformIndex {
             .await
     }
 
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        self.inner.supports_row_id_only_partition_reader()
+    }
+
     async fn to_batch_stream(&self, with_vector: bool) -> Result<SendableRecordBatchStream> {
         self.inner.to_batch_stream(with_vector).await
     }
