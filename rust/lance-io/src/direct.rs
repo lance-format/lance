@@ -62,8 +62,10 @@ use crate::utils::tracking_store::IOTracker;
 /// 4 KiB logical blocks.
 pub const DIRECT_IO_ALIGN: usize = 4096;
 
-// `MAX_READ_PADDING` is the padding of a read widened to the fallback alignment.
-const _: () = assert!(MAX_READ_PADDING == 2 * DIRECT_IO_ALIGN);
+// `MAX_READ_PADDING` is the padding of a read widened to the fallback alignment (two
+// units), plus the spare bytes of a pool block that had to be over-allocated to align it
+// (one unit).
+const _: () = assert!(MAX_READ_PADDING == 3 * DIRECT_IO_ALIGN);
 
 /// Minimum alignment of the buffer allocated for a direct read.
 ///
@@ -1200,6 +1202,12 @@ mod tests {
             return;
         };
         assert_eq!(tight.len, size.next_multiple_of(4096));
+
+        // A pool that over-allocates by one alignment unit to align its blocks reports the
+        // extra unit, and the buffer is still within the limit consumers rely on.
+        let padded =
+            pool_read_extent(Some(size.next_multiple_of(4096) + 4096), true).expect("registered");
+        assert_eq!(padded.len, size.next_multiple_of(4096) + 4096);
 
         let oversized = pool_read_extent(Some(4 * 1024 * 1024), true).expect("registered");
         assert_eq!(oversized.len, 4 * 1024 * 1024);
