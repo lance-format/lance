@@ -112,6 +112,7 @@ from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _check_io_parallelism,
     _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
@@ -2524,23 +2525,53 @@ class LanceDataset(pa.dataset.Dataset):
         randomize_order: bool = True,
         **kwargs,
     ) -> pa.Table:
-        """Select a random sample of data
+        """Select a random sample of rows without replacement.
+
+        If the dataset was opened with default scan options that select rows,
+        such as a filter, a limit or offset, a fragment selection, a search or
+        ``include_deleted_rows``, the sample is drawn from the rows that scan
+        returns. For example,
+        ``lance.dataset(uri, default_scan_options={"filter": "x > 0"}).sample(10)``
+        returns ten rows that match ``x > 0``. :meth:`count_rows` without
+        arguments still ignores those options.
+
+        Sampling a saved scan needs NumPy and draws from NumPy's global random
+        state, so seed it with ``np.random.seed``. It reads the scan once and
+        holds up to about three times ``num_rows`` rows in memory. The result
+        has the schema of that scan, so saved options such as ``columns`` or
+        ``with_row_id`` change the columns returned. Sampling the whole
+        dataset uses the ``random`` module and :meth:`take`.
 
         Parameters
         ----------
         num_rows: int
-            number of rows to retrieve
+            number of rows to retrieve. Raises ``ValueError`` if fewer rows
+            are available.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
             All columns are fetched if None or unspecified.
+        randomize_order: bool, default True
+            If False, return the sampled rows in dataset order, or in scan
+            order when sampling a saved scan.
         **kwargs : dict, optional
-            see scanner() method for full parameter description.
+            ``io_parallelism`` is passed to :meth:`take`. It is checked but
+            has no effect when sampling a saved scan.
 
         Returns
         -------
         table : Table
         """
+        from .sampler import _has_saved_row_selection, _sample_saved_scan
+
+        defaults = self._default_scan_options or {}
+        if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
+            # Dataset.take uses positions in the whole dataset, not the saved scan.
+            for name in sorted(kwargs.keys() - {"io_parallelism"}):
+                raise TypeError(f"sample() got an unexpected keyword argument '{name}'")
+            _check_io_parallelism(kwargs.get("io_parallelism"))
+            return _sample_saved_scan(self, num_rows, columns, randomize_order)
+
         total_num_rows = self.count_rows()
         indices = random.sample(range(total_num_rows), num_rows)
         if not randomize_order:
@@ -2580,15 +2611,7 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : pyarrow.Table
         """
-        if io_parallelism is not None:
-            if isinstance(io_parallelism, bool):
-                raise TypeError("io_parallelism must be an integer, not bool")
-            try:
-                io_parallelism = operator.index(io_parallelism)
-            except TypeError as err:
-                raise TypeError("io_parallelism must be an integer") from err
-            if io_parallelism <= 0:
-                raise ValueError("io_parallelism must be greater than 0")
+        io_parallelism = _check_io_parallelism(io_parallelism)
         _check_take_indices(indices)
         columns_with_transform = None
         if isinstance(columns, dict):
