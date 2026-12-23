@@ -746,14 +746,23 @@ impl Scanner {
 
         if let Some(mut chosen) = best_candidate {
             let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
+            // A fast search reads only the fragments that the filter's index covers.
+            let in_scope = |fragment: &Fragment| {
+                !self.fast_search
+                    || filter_covered
+                        .as_ref()
+                        .is_none_or(|covered| covered.contains(fragment.id as u32))
+            };
+            let unindexed_frags: Vec<Fragment> = fragments
+                .iter()
+                .filter(|fragment| {
+                    !chosen.usable_bitmap.contains(fragment.id as u32) && in_scope(fragment)
+                })
+                .cloned()
+                .collect();
             if let Some(fetch) = fetch
-                && chosen.usable_fragments < fragments.len()
+                && !unindexed_frags.is_empty()
             {
-                let unindexed_frags: Vec<Fragment> = fragments
-                    .iter()
-                    .filter(|fragment| !chosen.usable_bitmap.contains(fragment.id as u32))
-                    .cloned()
-                    .collect();
                 let unindexed_filter = expr_filter
                     .full_expr
                     .as_ref()
