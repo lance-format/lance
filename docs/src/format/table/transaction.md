@@ -228,7 +228,8 @@ addresses and the rewrite operation changes the row addresses. However, if a fra
 row ids feature is enable, then the rewrite operation is compatible with index creation. As a result, these are the operations
 that are retryable conflicts with index creation:
 
-- CreateIndex (if both operations add ordinary indices with the same name)
+- CreateIndex (for ordinary indices: same-name additions, a segment append racing with a same-name removal, or a replacement
+  racing with removal of the same source segment UUID; these conflicts apply in either commit order)
 - Rewrite (only if overlapping fragments, no stable row ids, and no fragment reuse index)
 - DataReplacement (only if the column being replaced is being indexed and `data_change` is not false)
 
