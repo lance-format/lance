@@ -42,6 +42,7 @@ pub mod update;
 pub use super::progress::{WriteProgressFn, WriteStats};
 pub use commit::{
     CommitArtifacts, CommitBuilder, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    ReadSnapshot,
 };
 pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;

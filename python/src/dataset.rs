@@ -124,6 +124,7 @@ use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
 use self::manifest_info::ManifestInfo;
+use self::read_snapshot::PyReadSnapshot;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -137,6 +138,7 @@ pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
+pub(crate) mod read_snapshot;
 mod replayable;
 pub(crate) mod sql;
 pub mod stats;
@@ -2608,6 +2610,14 @@ impl Dataset {
         Ok(self.ds.version_id())
     }
 
+    /// Identify the opened version, so that a later commit can check that it
+    /// lands on the same table and branch.
+    fn read_snapshot(self_: PyRef<'_, Self>) -> PyResult<PyReadSnapshot> {
+        rt().block_on(Some(self_.py()), self_.ds.read_snapshot())?
+            .infer_error()
+            .map(PyReadSnapshot)
+    }
+
     fn latest_version(self_: PyRef<'_, Self>) -> PyResult<u64> {
         rt().block_on(Some(self_.py()), self_.ds.latest_version_id())?
             .map_err(|err| PyIOError::new_err(err.to_string()))
@@ -3786,7 +3796,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3804,6 +3814,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3834,13 +3845,14 @@ impl Dataset {
             None,
             base_store_params,
             enable_table_uuid,
+            read_snapshot,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3857,6 +3869,7 @@ impl Dataset {
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3915,6 +3928,7 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
+        let has_read_snapshot = read_snapshot.is_some();
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
@@ -3943,11 +3957,21 @@ impl Dataset {
                         if rust_transaction.read_version != 0
                             && dataset.version_id() != rust_transaction.read_version =>
                     {
-                        Some(Arc::new(
-                            dataset
-                                .checkout_version(rust_transaction.read_version)
-                                .await?,
-                        ))
+                        match dataset
+                            .checkout_version(rust_transaction.read_version)
+                            .await
+                        {
+                            Ok(dataset) => Some(Arc::new(dataset)),
+                            // The version or branch is gone, so the commit fails too.
+                            // With a snapshot it can tell what was recreated.
+                            Err(
+                                Error::DatasetNotFound { .. }
+                                | Error::NotFound { .. }
+                                | Error::RefNotFound { .. }
+                                | Error::VersionNotFound { .. },
+                            ) if has_read_snapshot => Some(dataset),
+                            Err(error) => return Err(error),
+                        }
                     }
                     dataset => dataset,
                 };
@@ -3974,6 +3998,10 @@ impl Dataset {
 
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
+        }
+
+        if let Some(snapshot) = read_snapshot {
+            builder = builder.with_read_snapshot(snapshot.0.clone());
         }
 
         match transaction.getattr("_staged_merge_write") {

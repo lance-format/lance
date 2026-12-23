@@ -54,6 +54,7 @@ use dataset::optimize_indices::{
     PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
     PyOptimizeIndicesPlan,
 };
+use dataset::read_snapshot::PyReadSnapshot;
 use dataset::write::write_dataset;
 use env_logger::{Builder, Env};
 use file::{
@@ -300,6 +301,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DatasetBasePath>()?;
     m.add_class::<ManifestWriterVersion>()?;
     m.add_class::<ManifestInfo>()?;
+    m.add_class::<PyReadSnapshot>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
     m.add_class::<FragmentAddColumnsCleanup>()?;

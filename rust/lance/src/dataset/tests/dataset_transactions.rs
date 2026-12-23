@@ -5818,15 +5818,22 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_a_commit_extends_an_index_segments_coverage() {
-        let dataset = test_dataset(false).await;
-        let segment = index_segment("by_a", vec![Ref::Committed(0)]);
-        let uuid = segment.parts().uuid;
-        let dataset = commit(dataset, vec![Action::AddIndexSegment(segment)]).await;
+    async fn test_a_commit_cannot_swap_index_coverage_onto_unrelated_rows() {
+        let mut dataset = test_dataset(false).await;
+        let segment = dataset
+            .create_index_builder(&["a"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("by_a".into())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let uuid = segment.uuid;
+        let mut dataset = commit(dataset, vec![add_built_segment(segment)]).await;
         assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
 
-        let dataset = commit(
-            dataset,
+        let version = dataset.version_id();
+        let error = try_commit(
+            dataset.clone(),
             vec![Action::AdjustIndexCoverage(
                 AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
                     uuid,
@@ -5839,9 +5846,27 @@ mod composite {
                 .unwrap(),
             )],
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("fragment 1"), "{message}");
+        assert!(message.contains("rewrite"), "{message}");
 
-        assert_eq!(index_coverage(&dataset, "by_a").await, vec![1]);
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+        assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
+        // The second fragment must still be scanned for rows missing from the B-tree.
+        let mut scan = dataset.scan();
+        scan.filter("a = 7").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["a"].as_ref(),
+            &Int32Array::from(vec![7]) as &dyn arrow_array::Array
+        );
     }
 
     /// Commit a segment a builder staged, as the action set a writer would

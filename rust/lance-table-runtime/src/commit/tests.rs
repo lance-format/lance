@@ -1757,6 +1757,7 @@ async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached:
 }
 
 mod publication;
+mod read_snapshot;
 
 fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
     Transaction::new_from_version(

@@ -35,6 +35,7 @@ pub struct CommitBuilder<'a> {
 
 pub use lance_table_runtime::commit::{
     CommitArtifacts, CommitDecision, CommitStats, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    ReadSnapshot,
 };
 
 impl<'a> CommitBuilder<'a> {
@@ -476,6 +477,37 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     pub fn with_experimental_composite_operations(mut self, allow: bool) -> Self {
         self.inner = self.inner.with_experimental_composite_operations(allow);
+        self
+    }
+
+    /// Commit only to the table and branch that `snapshot` was read from.
+    ///
+    /// A transaction names the version it read by number. If the table or branch
+    /// was deleted and recreated since, that number can name a version the writer
+    /// never saw. With a snapshot, the commit then fails. Versions committed since
+    /// the snapshot are handled as in any other commit.
+    ///
+    /// # Errors
+    ///
+    /// - [`crate::Error::DatasetNotFound`] if the table was deleted or recreated, or
+    ///   [`crate::Error::RefConflict`] if only one of the two tables has a table UUID.
+    /// - [`crate::Error::RefNotFound`] if the branch was deleted or recreated. This includes
+    ///   a branch that was deleted with its table.
+    /// - [`crate::Error::VersionNotFound`] if the version that was read was removed. If the
+    ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`crate::Error::InvalidInput`] if the transaction read another version, or the
+    ///   destination is another branch.
+    /// - [`crate::Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
+    ///   and [`Self::execute_with_decision`].
+    ///
+    /// Storage cannot check the history and write the manifest in one step. If the
+    /// branch is recreated between the two, the version can be written although the
+    /// commit returns [`crate::Error::RefNotFound`]. If the table is recreated between
+    /// the two, a commit to the main branch can succeed.
+    ///
+    /// See [`Dataset::read_snapshot`] for an example.
+    pub fn with_read_snapshot(mut self, snapshot: ReadSnapshot) -> Self {
+        self.inner = self.inner.with_read_snapshot(snapshot);
         self
     }
 

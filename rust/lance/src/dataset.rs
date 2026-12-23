@@ -183,8 +183,8 @@ pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResul
 #[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    ExternalBlobMode, InsertBuilder, ReadSnapshot, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -1127,6 +1127,41 @@ impl Dataset {
 
     pub async fn branch_identifier(&self) -> Result<BranchIdentifier> {
         self.table_view().branch_identifier().await
+    }
+
+    /// Identify the opened version, to pass to [`CommitBuilder::with_read_snapshot`].
+    ///
+    /// The commit then fails if the table or branch was deleted and recreated
+    /// under the same name since it was read. A [`ReadSnapshot`] can be
+    /// serialized, so one process can read and another can commit.
+    ///
+    /// On a branch other than main, this reads the manifest and the branch
+    /// metadata again, in case the branch was recreated while it was opened.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
+    ///   of a table that has neither a table UUID (see [`Self::uuid`]) nor a
+    ///   transaction file.
+    /// - [`Error::RefNotFound`] if the opened branch was deleted or recreated.
+    /// - [`Error::VersionNotFound`] if the opened version of a branch was removed.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::dataset::transaction::{Operation, Transaction};
+    /// # async fn commit(dataset: Dataset, operation: Operation) -> Result<Dataset> {
+    /// let snapshot = dataset.read_snapshot().await?;
+    /// let transaction = Transaction::new(snapshot.version(), operation, None);
+    /// CommitBuilder::new(Arc::new(dataset))
+    ///     .with_read_snapshot(snapshot)
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn read_snapshot(&self) -> Result<ReadSnapshot> {
+        self.table_view().read_snapshot().await
     }
 
     /// The persistent UUID shared by all versions and branches, or `None`
