@@ -19,8 +19,10 @@ import threading
 import time
 import uuid
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, List, Optional
@@ -48,6 +50,7 @@ from lance._dataset.scanner import (
 )
 from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
 from lance.bitmap import Bitmap
+from lance.commit import CommitConflictError
 from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.debug import format_fragment
 from lance.file import LanceFileWriter, stable_version
@@ -792,6 +795,58 @@ def test_dataset_overwrite(tmp_path: Path):
 
     ds_v1 = lance.dataset(base_dir, version=1)
     assert ds_v1.to_table() == table1
+
+
+@pytest.mark.parametrize("operation", ["delete", "update", "truncate_table", "insert"])
+def test_write_conflict_after_overwrite(tmp_path: Path, operation):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    ds.insert(data, mode="overwrite")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        if operation == "delete":
+            stale.delete("id = 1")
+        elif operation == "update":
+            stale.update({"v": "v + 1"}, where="id = 1")
+        elif operation == "truncate_table":
+            stale.truncate_table()
+        else:
+            stale.insert(data)
+    assert exc_info.value.retryable is False
+
+
+def test_write_dataset_conflict_after_overwrite(tmp_path: Path):
+    data = pa.table({"id": range(8)})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    ds.insert(data, mode="overwrite")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        lance.write_dataset(data, stale, mode="overwrite")
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    written = lance.write_dataset(data, stale, mode="overwrite")
+    assert written.version == ds.version + 1
+
+
+def test_restore_conflict_with_metadata_update(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+
+    @contextlib.contextmanager
+    def commit_lock(version):
+        # Restore reads the latest version first. Commit between that read and
+        # publication on a separate thread to avoid re-entering the Rust runtime.
+        if version == 2:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(ds.update_metadata, {"k": "a"}).result()
+        yield
+
+    stale = lance.dataset(tmp_path, commit_lock=commit_lock)
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.restore()
+    assert exc_info.value.retryable is False
 
 
 def test_truncate_table(tmp_path: Path):
@@ -1929,6 +1984,20 @@ def test_contended_tag_mutation(tmp_path: Path, method: str, args: tuple):
         assert tags.get("release")["metadata"] == args[0]
     else:
         assert tags.get("release")["version"] == args[0]
+
+
+def test_field_id_migration_conflict_after_delete(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    ds.delete("id = 1")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.migrate_to_non_reusable_field_ids()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    stale.migrate_to_non_reusable_field_ids()
+    assert stale.version == ds.version + 1
 
 
 @pytest.mark.parametrize("migrate", [False, True])
@@ -4828,6 +4897,21 @@ def test_auto_cleanup(tmp_path):
     # trigger cleanup
     lance.write_dataset(table, base_dir, mode="append")
     assert len(dataset.versions()) == 2
+
+
+@pytest.mark.parametrize("operation", ["enable_auto_cleanup", "disable_auto_cleanup"])
+def test_auto_cleanup_config_conflict(tmp_path: Path, operation):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    config = {"interval": 100, "older_than_seconds": 3600}
+    ds.optimize.enable_auto_cleanup(config)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        if operation == "enable_auto_cleanup":
+            stale.optimize.enable_auto_cleanup(config)
+        else:
+            stale.optimize.disable_auto_cleanup()
+    assert exc_info.value.retryable is False
 
 
 def test_config_update_auto_cleanup(tmp_path):
@@ -8478,6 +8562,28 @@ def check_merge_stats(merge_dict, expected):
         merge_dict["num_updated_rows"],
         merge_dict["num_deleted_rows"],
     ) == expected
+
+
+@pytest.mark.parametrize(
+    "source", ["table", "reader", "arrow_dataset", "lance_dataset"]
+)
+def test_merge_insert_conflict_after_overwrite(tmp_path: Path, source):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path / "target", max_rows_per_file=4)
+    stale = lance.dataset(tmp_path / "target")
+    ds.insert(data, mode="overwrite")
+
+    incoming = pa.table({"id": [1], "v": [10]})
+    if source == "reader":
+        incoming = incoming.to_reader()
+    elif source == "arrow_dataset":
+        incoming = pa_ds.dataset(incoming)
+    elif source == "lance_dataset":
+        incoming = lance.write_dataset(incoming, tmp_path / "source")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.merge_insert("id").when_matched_update_all().execute(incoming)
+    assert exc_info.value.retryable is False
 
 
 def test_merge_insert(tmp_path: Path):
@@ -13513,6 +13619,21 @@ def test_default_scan_options_unknown(tmp_path: Path):
         dataset.scanner()
 
 
+def test_inline_deletions_conflict_after_delete(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    ds.delete("id in (0, 4)")
+    ds.update_config({"lance.deletions.inline_max_bytes": "4096"})
+    stale = lance.dataset(tmp_path)
+    ds.delete("id = 1")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.optimize.inline_deletions()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    assert stale.optimize.inline_deletions() == 1
+
+
 def test_inline_deletions(tmp_path: Path):
     import json
 
@@ -17011,6 +17132,57 @@ def test_commit_with_stable_row_ids(tmp_path: Path):
     assert len(result) == 20
     row_ids = [result["_rowid"][i].as_py() for i in range(20)]
     assert row_ids == list(range(20))
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "update_metadata",
+        "update_config",
+        "delete_config_keys",
+        "update_schema_metadata",
+        "update_field_metadata",
+        "start_tracking_index_minor_versions",
+    ],
+)
+def test_metadata_commit_conflict_is_incompatible(tmp_path: Path, operation):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    if operation == "delete_config_keys":
+        ds.update_config({"k": "a"})
+        run = partial(stale.delete_config_keys, ["k"])
+    elif operation == "start_tracking_index_minor_versions":
+        ds.start_tracking_index_minor_versions()
+        run = stale.start_tracking_index_minor_versions
+    elif operation == "update_field_metadata":
+        ds.update_field_metadata({"id": {"k": "a"}})
+        run = partial(stale.update_field_metadata, {"id": {"k": "b"}})
+    else:
+        getattr(ds, operation)({"k": "a"})
+        run = partial(getattr(stale, operation), {"k": "b"})
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "operation", ["replace_schema_metadata", "replace_field_metadata"]
+)
+def test_replace_metadata_conflict_is_incompatible(tmp_path: Path, operation):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    if operation == "replace_field_metadata":
+        ds.update_field_metadata({"id": {"k": "a"}})
+        run = partial(stale.replace_field_metadata, "id", {"k": "b"})
+    else:
+        ds.update_schema_metadata({"k": "a"})
+        run = partial(stale.replace_schema_metadata, {"k": "b"})
+
+    with pytest.warns(DeprecationWarning):
+        with pytest.raises(CommitConflictError) as exc_info:
+            run()
+    assert exc_info.value.retryable is False
 
 
 def test_table_metadata_updates(tmp_path: Path):

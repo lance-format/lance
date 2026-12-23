@@ -422,6 +422,13 @@ class DatasetOptimizer:
             The number of fragments whose deletion vector moved into the
             manifest. Nothing is committed when it is zero.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         >>> import lance
@@ -628,6 +635,13 @@ class DatasetOptimizer:
             Config options for automatic cleanup of the dataset.
             If set, dataset's old versions will be automatically
             cleaned up according to this parameter.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._dataset._ds.update_config(
             {
@@ -637,7 +651,15 @@ class DatasetOptimizer:
         )
 
     def disable_auto_cleanup(self, **kwargs):
-        """Disable every automatic cleanup activation form."""
+        """Disable every automatic cleanup activation form.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+        """
         config = self._dataset.config()
         keys = [
             "lance.auto_cleanup.interval",
