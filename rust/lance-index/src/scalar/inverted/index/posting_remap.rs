@@ -104,6 +104,11 @@ pub(in crate::scalar::inverted) enum StreamRemapOutcome {
     /// concurrently with peer partitions, but fits within
     /// `available_budget_bytes` when executed exclusively.
     NeedsExclusiveRetry,
+    /// An oversized token's workspace fits within `available_budget_bytes` on
+    /// its own, but combined with the currently resident Stage 1 chunk it
+    /// exceeded `available_budget_bytes` under a strict memory limit. Retry
+    /// with a smaller Stage 1 read chunk before rejecting with `Backpressure`.
+    NeedsSmallerReadChunk,
 }
 
 enum WriterCommand {
@@ -2389,18 +2394,42 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                             hook(token_id).await;
                         }
 
-                        // R5 Refinement 3: Check absolute strict limit FIRST so
-                        // an irreducible partition whose `own_pipeline_bytes`
-                        // exceeds `available_budget_bytes` can never bypass the
-                        // strict memory ceiling via `headroom + own_pipeline`.
+                        // R5 Refinement 3: Check absolute strict limit FIRST
+                        // (including actual live Stage 1 chunk + RowPlan
+                        // memory) so an irreducible partition whose
+                        // `own_pipeline_bytes` exceeds `available_budget_bytes`
+                        // can never bypass the strict memory ceiling via
+                        // `headroom + own_pipeline`. If the oversized token
+                        // itself fits within `available_budget_bytes` and the
+                        // Stage 1 read chunk can still shrink, retry with a
+                        // smaller read chunk before returning `Backpressure` so
+                        // increasing the strict budget never rejects a token
+                        // that passes at a smaller budget.
+                        let stage1_resident_bytes = stage1_batch
+                            .get_array_memory_size()
+                            .saturating_add(
+                                plans
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<RowPlan>()),
+                            );
                         let singleton_workspace_bytes = src_ws
                             .saturating_add(largest_block)
                             .saturating_add(projected.saturating_mul(2));
-                        if singleton_workspace_bytes > config.available_budget_bytes {
+                        let total_oversized_bytes =
+                            singleton_workspace_bytes.saturating_add(stage1_resident_bytes);
+                        if total_oversized_bytes > config.available_budget_bytes {
                             if config.strict_memory_limit {
                                 drop(_gate);
+                                if singleton_workspace_bytes < config.available_budget_bytes
+                                    && (config.target_chunk_bytes > (32 << 10)
+                                        || config.max_chunk_tokens > 256)
+                                {
+                                    return Ok(StreamRemapOutcome::NeedsSmallerReadChunk);
+                                }
                                 return Err(Error::backpressure(format!(
-                                    "FTS remap oversized token {token_id} requires {singleton_workspace_bytes} bytes, exceeding available memory budget {} bytes",
+                                    "FTS remap oversized token {token_id} requires {total_oversized_bytes} bytes \
+                                     (workspace={singleton_workspace_bytes}, stage1_resident={stage1_resident_bytes}), \
+                                     exceeding available memory budget {} bytes",
                                     config.available_budget_bytes
                                 )));
                             }
@@ -2408,6 +2437,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 tracing::warn!(
                                     token_id,
                                     singleton_workspace_bytes,
+                                    stage1_resident_bytes,
                                     available_budget_bytes = config.available_budget_bytes,
                                     "FTS remap oversized token exceeds estimated budget on unconstrained host; proceeding exclusively"
                                 );
@@ -2419,7 +2449,11 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                             config
                                 .oversized_headroom_bytes
                                 .saturating_add(config.own_pipeline_bytes)
-                                .min(config.available_budget_bytes)
+                                .min(
+                                    config
+                                        .available_budget_bytes
+                                        .saturating_sub(stage1_resident_bytes),
+                                )
                         };
                         if !config.exclusive_mode
                             && singleton_workspace_bytes > effective_oversized_budget
@@ -2551,6 +2585,9 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
         )),
         (Ok(StreamRemapOutcome::NeedsExclusiveRetry), Ok(_)) => {
             Ok(StreamRemapOutcome::NeedsExclusiveRetry)
+        }
+        (Ok(StreamRemapOutcome::NeedsSmallerReadChunk), Ok(_)) => {
+            Ok(StreamRemapOutcome::NeedsSmallerReadChunk)
         }
         (Err(prod_err), Ok(_)) => Err(prod_err),
     }

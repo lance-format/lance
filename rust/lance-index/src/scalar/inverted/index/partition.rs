@@ -2170,38 +2170,63 @@ impl InvertedPartition {
 
             let docs_arc = Arc::new(docs);
             let removed_arc = Arc::new(removed);
-            let config = posting_remap::StreamRemapConfig {
-                format_version,
-                posting_batch_bytes: batch_bytes,
-                posting_batch_rows: batch_rows,
-                write_queue_size,
-                target_chunk_bytes,
-                max_chunk_tokens,
-                oversized_gate: Arc::new(tokio::sync::Mutex::new(())),
-                oversized_headroom_bytes: 0,
-                own_pipeline_bytes: 0,
-                available_budget_bytes: budget,
-                exclusive_mode: true,
-                strict_memory_limit,
-                #[cfg(test)]
-                on_oversized_entered: None,
-                #[cfg(test)]
-                on_batch_emitted: None,
-            };
-            let outcome = posting_remap::stream_remap_posting_file(
-                &self.inverted_list,
-                dest_store,
-                posting_path,
-                docs_arc.clone(),
-                orig_num_docs,
-                removed_arc,
-                config,
-            )
-            .await?;
-            let stats = match outcome {
-                posting_remap::StreamRemapOutcome::Completed(stats) => stats,
-                posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
-                    unreachable!("exclusive_mode stream remap cannot request exclusive retry")
+            let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let stats = loop {
+                let config = posting_remap::StreamRemapConfig {
+                    format_version,
+                    posting_batch_bytes: batch_bytes,
+                    posting_batch_rows: batch_rows,
+                    write_queue_size,
+                    target_chunk_bytes,
+                    max_chunk_tokens,
+                    oversized_gate: oversized_gate.clone(),
+                    oversized_headroom_bytes: 0,
+                    own_pipeline_bytes: 0,
+                    available_budget_bytes: budget,
+                    exclusive_mode: true,
+                    strict_memory_limit,
+                    #[cfg(test)]
+                    on_oversized_entered: None,
+                    #[cfg(test)]
+                    on_batch_emitted: None,
+                };
+                match posting_remap::stream_remap_posting_file(
+                    &self.inverted_list,
+                    dest_store,
+                    posting_path,
+                    docs_arc.clone(),
+                    orig_num_docs,
+                    removed_arc.clone(),
+                    config,
+                )
+                .await?
+                {
+                    posting_remap::StreamRemapOutcome::Completed(stats) => break stats,
+                    posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
+                        unreachable!("exclusive_mode stream remap cannot request exclusive retry")
+                    }
+                    posting_remap::StreamRemapOutcome::NeedsSmallerReadChunk => {
+                        let next_chunk_bytes = if target_chunk_bytes > (32 << 10) {
+                            (target_chunk_bytes / 2).max(32 << 10)
+                        } else {
+                            target_chunk_bytes
+                        };
+                        let next_chunk_tokens = if max_chunk_tokens > 256 {
+                            (max_chunk_tokens / 2).max(256)
+                        } else {
+                            max_chunk_tokens
+                        };
+                        if next_chunk_bytes == target_chunk_bytes
+                            && next_chunk_tokens == max_chunk_tokens
+                        {
+                            return Err(Error::backpressure(format!(
+                                "FTS filtered rewrite for partition {} oversized token exceeds strict memory budget even at minimum read chunk",
+                                self.id
+                            )));
+                        }
+                        target_chunk_bytes = next_chunk_bytes;
+                        max_chunk_tokens = next_chunk_tokens;
+                    }
                 }
             };
             docs = Arc::try_unwrap(docs_arc).unwrap_or_else(|arc| (*arc).clone());

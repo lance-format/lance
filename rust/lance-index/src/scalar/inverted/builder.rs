@@ -128,6 +128,7 @@ struct StreamRemapKnobPlan {
     write_queue_size: usize,
     max_chunk_tokens: usize,
     posting_batch_rows: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     read_window_bytes: usize,
     output_pipeline_bytes: usize,
     needed_bytes: usize,
@@ -1703,7 +1704,7 @@ impl InvertedIndexBuilder {
                     write_queue_size,
                     max_chunk_tokens,
                     posting_batch_rows,
-                    read_window_bytes,
+                    read_window_bytes: _,
                     output_pipeline_bytes,
                     needed_bytes,
                 } = plan_stream_remap_knobs(&StreamRemapKnobInputs {
@@ -1909,50 +1910,80 @@ impl InvertedIndexBuilder {
                     )?;
                     let docs_arc = Arc::new(docs);
                     let removed_arc = Arc::new(removed);
+                    // Subtract only fixed resident partition allocations here;
+                    // `stream_remap_posting_file` deducts actual live Stage 1
+                    // chunk + `RowPlan` memory at oversized admission time and
+                    // retries with a smaller read chunk (`NeedsSmallerReadChunk`)
+                    // before rejecting, keeping strict admission monotonic as
+                    // memory budgets increase.
                     let exclusive_oversized_budget = available_budget_bytes.saturating_sub(
                         doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(removed_tokens_bytes)
-                            .saturating_add(writer_retained_bytes)
-                            .saturating_add(read_window_bytes),
+                            .saturating_add(writer_retained_bytes),
                     );
-                    let stream_config = posting_remap::StreamRemapConfig {
-                        format_version: part_format_version,
-                        posting_batch_bytes,
-                        posting_batch_rows,
-                        write_queue_size,
-                        target_chunk_bytes,
-                        max_chunk_tokens,
-                        oversized_gate: oversized_gate.clone(),
-                        oversized_headroom_bytes,
-                        own_pipeline_bytes: output_pipeline_bytes,
-                        available_budget_bytes: exclusive_oversized_budget,
-                        exclusive_mode,
-                        strict_memory_limit,
-                        #[cfg(test)]
-                        on_oversized_entered: None,
-                        #[cfg(test)]
-                        on_batch_emitted: None,
-                    };
-                    let outcome = posting_remap::stream_remap_posting_file(
-                        &posting_list_reader,
-                        write_store,
-                        &posting_src,
-                        docs_arc.clone(),
-                        orig_num_docs,
-                        removed_arc.clone(),
-                        stream_config,
-                    )
-                    .await?;
-                    // Drop posting reader before token phase (temporally disjoint).
-                    drop(posting_list_reader);
-
-                    let stats = match outcome {
-                        posting_remap::StreamRemapOutcome::Completed(stats) => stats,
-                        posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
-                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                    let mut cur_target_chunk_bytes = target_chunk_bytes;
+                    let mut cur_max_chunk_tokens = max_chunk_tokens;
+                    let stats = loop {
+                        let stream_config = posting_remap::StreamRemapConfig {
+                            format_version: part_format_version,
+                            posting_batch_bytes,
+                            posting_batch_rows,
+                            write_queue_size,
+                            target_chunk_bytes: cur_target_chunk_bytes,
+                            max_chunk_tokens: cur_max_chunk_tokens,
+                            oversized_gate: oversized_gate.clone(),
+                            oversized_headroom_bytes,
+                            own_pipeline_bytes: output_pipeline_bytes,
+                            available_budget_bytes: exclusive_oversized_budget,
+                            exclusive_mode,
+                            strict_memory_limit,
+                            #[cfg(test)]
+                            on_oversized_entered: None,
+                            #[cfg(test)]
+                            on_batch_emitted: None,
+                        };
+                        match posting_remap::stream_remap_posting_file(
+                            &posting_list_reader,
+                            write_store,
+                            &posting_src,
+                            docs_arc.clone(),
+                            orig_num_docs,
+                            removed_arc.clone(),
+                            stream_config,
+                        )
+                        .await?
+                        {
+                            posting_remap::StreamRemapOutcome::Completed(stats) => break stats,
+                            posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
+                                drop(posting_list_reader);
+                                return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                            posting_remap::StreamRemapOutcome::NeedsSmallerReadChunk => {
+                                let next_chunk_bytes = if cur_target_chunk_bytes > (32 << 10) {
+                                    (cur_target_chunk_bytes / 2).max(32 << 10)
+                                } else {
+                                    cur_target_chunk_bytes
+                                };
+                                let next_chunk_tokens = if cur_max_chunk_tokens > 256 {
+                                    (cur_max_chunk_tokens / 2).max(256)
+                                } else {
+                                    cur_max_chunk_tokens
+                                };
+                                if next_chunk_bytes == cur_target_chunk_bytes
+                                    && next_chunk_tokens == cur_max_chunk_tokens
+                                {
+                                    return Err(Error::backpressure(format!(
+                                        "FTS remap partition {part_id} oversized token exceeds strict memory budget even at minimum read chunk"
+                                    )));
+                                }
+                                cur_target_chunk_bytes = next_chunk_bytes;
+                                cur_max_chunk_tokens = next_chunk_tokens;
+                            }
                         }
                     };
+                    // Drop posting reader before token phase (temporally disjoint).
+                    drop(posting_list_reader);
                     tracing::debug!(
                         partition_id = part_id,
                         oversized_tokens = stats.oversized_tokens,

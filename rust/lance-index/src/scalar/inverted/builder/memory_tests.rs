@@ -2159,3 +2159,107 @@ async fn test_remap_v2_2_constant_encoded_positions_reservation_bounds_emitted_a
     }
     Ok(())
 }
+
+/// Increasing the strict memory budget (6 MiB -> 7 MiB) must never cause an
+/// oversized V2.2 constant-encoded positional token (hitting `ArrowFallback`)
+/// that passes at 6 MiB to fail with `Backpressure` at 7 MiB due to a larger
+/// planned read window.
+#[tokio::test]
+async fn test_remap_v2_2_constant_encoded_oversized_positions_monotonic_across_6mib_and_7mib_budgets()
+-> Result<()> {
+    let src_dir = TempDir::default();
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::local()),
+        src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+
+    let num_docs = 120u32;
+    let positions_per_doc = 1_440u32;
+    let build_params = InvertedIndexParams::default()
+        .with_position(true)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format = build_params.resolved_format_version();
+    let block_size = build_params.posting_block_size();
+
+    let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::Fst,
+        format,
+        block_size,
+    );
+    let mut mapping = HashMap::new();
+    for d in 0..num_docs {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        partition.docs.append(old_addr, positions_per_doc);
+        if d == 0 {
+            mapping.insert(old_addr, None);
+        } else {
+            mapping.insert(old_addr, Some(u64::from(RowAddress::new_from_parts(3, d))));
+        }
+    }
+
+    let doc_positions: Vec<u32> = (0..positions_per_doc).map(|p| p * 2).collect();
+    for tok_name in ["oversized_const_a", "oversized_const_b"] {
+        partition.tokens.get_or_add(tok_name);
+        let mut posting = PostingListBuilder::new_with_block_size(true, block_size);
+        for d in 0..num_docs {
+            posting.add(d, PositionRecorder::Position(doc_positions.clone().into()));
+        }
+        partition.posting_lists.push(posting);
+    }
+    partition.write(src_store.as_ref()).await?;
+    InvertedIndexBuilder::new(build_params)
+        .write_metadata(src_store.as_ref(), &[0])
+        .await?;
+
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+    for budget_mb in [6u64, 7u64] {
+        let dest_dir = TempDir::default();
+        let dest_store = Arc::new(LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::local()),
+            dest_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        ));
+        let remap_params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(budget_mb)
+            .format_version(InvertedListFormatVersion::V2);
+        let mut remapper = InvertedIndexBuilder::from_existing_index(
+            remap_params,
+            Some(src_store.clone()),
+            vec![0],
+            TokenSetFormat::Fst,
+            None,
+            RoaringBitmap::new(),
+        );
+        remapper
+            .remap(&remap_map, src_store.clone(), dest_store.as_ref())
+            .await
+            .unwrap_or_else(|err| {
+                panic!("remap must succeed at strict budget {budget_mb} MiB, got: {err}")
+            });
+
+        let remapped = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+        for tok_name in ["oversized_const_a", "oversized_const_b"] {
+            let hits = run_fts_query(&remapped, &[tok_name], Operator::Or, false).await;
+            assert_eq!(
+                hits.len(),
+                (num_docs - 1) as usize,
+                "token {tok_name} at {budget_mb} MiB must preserve all {} surviving docs",
+                num_docs - 1
+            );
+            assert!(
+                hits.iter()
+                    .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 3),
+                "all surviving hits must map to fragment 3"
+            );
+        }
+    }
+    Ok(())
+}
