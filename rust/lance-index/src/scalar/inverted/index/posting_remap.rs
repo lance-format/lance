@@ -1829,7 +1829,20 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
             config.posting_batch_rows.max(1),
         ));
         let mut scratch = Some(PostingRemapScratch::new(block_size));
+        let total_tokens = raw_reader.num_rows();
         let mut removed_token_ids = Vec::new();
+        // Grow `removed_token_ids` in amortized O(1) steps while clamping
+        // capacity to `<= total_tokens` so it never geometrically overshoots
+        // the `total_tokens * 4` byte budget (and allocates 0 bytes when no
+        // tokens are removed).
+        let push_removed_token = |vec: &mut Vec<u32>, token_id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = total_tokens.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(token_id);
+        };
         let mut oversized_tokens = 0usize;
         let mut aligned_blocks_reused = 0usize;
         let mut total_blocks_processed = 0usize;
@@ -2191,7 +2204,9 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                             batch_builder = Some(builder_out);
                             scratch = Some(scratch_out);
                             cursor_in_sub = next_cursor;
-                            removed_token_ids.extend(sub_removed);
+                            for tok in sub_removed {
+                                push_removed_token(&mut removed_token_ids, tok);
+                            }
                             aligned_blocks_reused += sub_aligned;
                             total_blocks_processed += sub_blocks;
 
@@ -2310,7 +2325,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                         aligned_blocks_reused += reused;
                         total_blocks_processed += blocks;
                         if !survived {
-                            removed_token_ids.push(token_id);
+                            push_removed_token(&mut removed_token_ids, token_id);
                         }
                         if let Some(batch) = ready_batch {
                             send_batch_to_writer(
@@ -2470,7 +2485,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 drain_writer(&tx).await?;
                             }
                             None => {
-                                removed_token_ids.push(token_id);
+                                push_removed_token(&mut removed_token_ids, token_id);
                             }
                         }
 
@@ -2581,6 +2596,65 @@ mod tests {
         }
         inner.posting_lists = postings;
         inner.write(store.as_ref()).await.unwrap();
+        let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+        let posting_reader = PostingListReader::try_new(reader, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        (store, posting_reader)
+    }
+
+    /// Build a V2.2 posting store whose `COMPRESSED_POSITION_COL` explicitly
+    /// uses `STRUCTURAL_ENCODING_MINIBLOCK` so rows > 256 bytes stay in
+    /// MiniBlockLayout (rather than FullZip) and exercise the real `Windowed`
+    /// `try_prepare_binary_value` -> `Some(...)` reader path.
+    async fn build_single_partition_miniblock_posting_store(
+        docs: &DocSet,
+        postings: Vec<PostingListBuilder>,
+        format_version: InvertedListFormatVersion,
+        block_size: usize,
+    ) -> (Arc<LanceIndexStore>, PostingListReader) {
+        use lance_encoding::constants::{
+            STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        };
+
+        let (tmp_store, _) =
+            build_single_partition_posting_store(docs, postings, format_version, block_size, true)
+                .await;
+        let tmp_reader = tmp_store
+            .open_index_file(&posting_file_path(0))
+            .await
+            .unwrap();
+        let num_rows = tmp_reader.num_rows();
+        let batch = tmp_reader.read_range(0..num_rows, None).await.unwrap();
+        let orig_schema = batch.schema();
+        let fields: Vec<Arc<arrow_schema::Field>> = orig_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == COMPRESSED_POSITION_COL {
+                    let mut meta = field.metadata().clone();
+                    meta.insert(
+                        STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                        STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+                    );
+                    Arc::new((**field).clone().with_metadata(meta))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+        let mb_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            tmp_reader.schema().metadata.clone(),
+        ));
+        let mb_batch = RecordBatch::try_new(mb_schema.clone(), batch.columns().to_vec()).unwrap();
+        let store = make_mem_store();
+        let mut writer = store
+            .new_index_file(&posting_file_path(0), mb_schema)
+            .await
+            .unwrap();
+        writer.write_record_batch(mb_batch).await.unwrap();
+        writer.finish().await.unwrap();
         let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
         let posting_reader = PostingListReader::try_new(reader, &LanceCache::no_cache())
             .await
@@ -3239,12 +3313,11 @@ mod tests {
             128,
         );
         exp_filler.add(1, PositionRecorder::Position(vec![7, 19, 31].into()));
-        let (_estore, exp_reader) = build_single_partition_posting_store(
+        let (_estore, exp_reader) = build_single_partition_miniblock_posting_store(
             &exp_docs,
             vec![exp_pb, exp_filler],
             InvertedListFormatVersion::V2,
             128,
-            true,
         )
         .await;
         let raw_exp = exp_reader.reader.get().await.unwrap();
@@ -3252,7 +3325,9 @@ mod tests {
             .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
             .await
             .unwrap()
-            .expect("V2.2 store must expose IndexBinaryReader for COMPRESSED_POSITION_COL");
+            .expect(
+                "V2.2 miniblock store must expose IndexBinaryReader for COMPRESSED_POSITION_COL",
+            );
         let src_pos_len = src_probe.len() as usize;
         // Choose posting_batch_bytes so `src_pos_len < half_batch < dst_pos_len`.
         let half_batch = src_pos_len + src_pos_len / 4;
@@ -3306,12 +3381,16 @@ mod tests {
             .open_index_file(&posting_file_path(0))
             .await
             .unwrap();
-        let dst_pos_len = dst_reader
-            .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
+        let dst_batch = dst_reader
+            .read_range(0..1, Some(&[COMPRESSED_POSITION_COL]))
             .await
+            .unwrap();
+        let dst_pos_len = dst_batch
+            .column_by_name(COMPRESSED_POSITION_COL)
             .unwrap()
-            .expect("remapped V2.2 file must expose IndexBinaryReader")
-            .len() as usize;
+            .as_binary::<i64>()
+            .value(0)
+            .len();
         assert!(
             dst_pos_len > half_batch && dst_pos_len > src_pos_len,
             "deleting doc 0 must expand PackedDelta output past half_batch: src={src_pos_len}, half={half_batch}, dst={dst_pos_len}"
@@ -3481,20 +3560,18 @@ mod tests {
         let docs = make_doc_set(512);
         // Partition 0 uses Windowed binary reader (`try_prepare_binary_value` -> Some);
         // Partition 1 uses `NoBinaryProbeReader` (`ArrowFallback` path).
-        let (_s1, reader1) = build_single_partition_posting_store(
+        let (_s1, reader1) = build_single_partition_miniblock_posting_store(
             &docs,
             make_pos_postings(),
             InvertedListFormatVersion::V2,
             128,
-            true,
         )
         .await;
-        let (s2, _raw_reader2) = build_single_partition_posting_store(
+        let (s2, _raw_reader2) = build_single_partition_miniblock_posting_store(
             &docs,
             make_pos_postings(),
             InvertedListFormatVersion::V2,
             128,
-            true,
         )
         .await;
         let raw_file2 = s2.open_index_file(&posting_file_path(0)).await.unwrap();

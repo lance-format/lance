@@ -470,6 +470,11 @@ impl DocSet {
         block_max_scores
     }
 
+    pub(crate) fn clear_reverse_lookup(&mut self) {
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+    }
+
     pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
         let mut fields = vec![
             arrow_schema::Field::new(identity_column, DataType::UInt64, false),
@@ -914,6 +919,18 @@ impl DocSet {
         let mut write_idx = 0usize;
         let mut total_tokens = 0u64;
 
+        // Grow `removed` in amortized O(1) steps while clamping capacity to
+        // `<= len` (never geometrically overshooting the `len * 4` byte budget
+        // and allocating 0 bytes when no documents are removed).
+        let push_removed = |vec: &mut Vec<u32>, doc_id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = len.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(doc_id);
+        };
+
         self.invalidate_norms();
         self.invalidate_row_ids_ascending();
         self.inv.clear();
@@ -926,7 +943,7 @@ impl DocSet {
                     let row_id = self.row_ids[read_idx];
                     match remap.get(row_id) {
                         Some(None) => {
-                            removed.push(read_idx as u32);
+                            push_removed(&mut removed, read_idx as u32);
                             row_ids_changed = true;
                         }
                         Some(Some(new_row_id)) => {
@@ -977,7 +994,7 @@ impl DocSet {
                         let old_row_id = self.row_ids[read_idx];
                         match target {
                             None => {
-                                removed.push(read_idx as u32);
+                                push_removed(&mut removed, read_idx as u32);
                                 row_ids_changed = true;
                             }
                             Some(new_row_id) => {

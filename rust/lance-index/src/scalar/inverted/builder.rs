@@ -656,26 +656,38 @@ impl InvertedIndexBuilder {
                             self.partition_id_allocator()
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         });
-                        let stream_budget_bytes =
-                            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes);
+                        let stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+                            1 << 20
+                        } else {
+                            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes)
+                        };
                         let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
                             || self.params.memory_limit_mb.is_some()
                             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
-                        let stream_write_buffer_bytes = {
+                        let (stream_dest_store, applied_stream_write_buffer) = {
                             let explicit = self.params.memory_limit_mb.map(|mb| {
                                 let limit = (mb << 20).max(1 << 20);
                                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
                             });
-                            match (policy.write_buffer_bytes, explicit) {
+                            let requested = match (policy.write_buffer_bytes, explicit) {
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (Some(a), None) => Some(a),
                                 (None, Some(b)) => Some(b),
                                 (None, None) => None,
+                            };
+                            if let Some(bytes) = requested {
+                                match dest_store.with_write_buffer_size(bytes.max(1)) {
+                                    Ok(bounded) => (bounded, Some(bytes.max(1))),
+                                    Err(Error::NotSupported { .. }) => (dest_store.clone(), None),
+                                    Err(err) => return Err(err),
+                                }
+                            } else {
+                                (dest_store.clone(), None)
                             }
                         };
                         if let Some(rewritten_files) = partition
                             .stream_filter_rewrite_to_with_budget(
-                                dest_store.as_ref(),
+                                stream_dest_store.as_ref(),
                                 new_id,
                                 &posting_file_path(new_id),
                                 &token_file_path(new_id),
@@ -686,7 +698,7 @@ impl InvertedIndexBuilder {
                                 *LANCE_FTS_POSTING_BATCH_ROWS,
                                 read_chunk_target_bytes,
                                 Some(stream_budget_bytes),
-                                stream_write_buffer_bytes,
+                                applied_stream_write_buffer,
                                 stream_strict_limit,
                             )
                             .await?

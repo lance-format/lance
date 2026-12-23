@@ -51,21 +51,29 @@ impl PostingListBatchBuilder {
         } else if format_version.uses_shared_position_stream() {
             BatchPositionsBuilder::Shared {
                 bytes: LargeBinaryBuilder::with_capacity(capacity, 0),
-                block_offsets: ListBuilder::with_capacity(UInt32Builder::new(), capacity),
+                block_offsets: ListBuilder::with_capacity(
+                    UInt32Builder::with_capacity(capacity),
+                    capacity,
+                ),
             }
         } else {
             BatchPositionsBuilder::Legacy(ListBuilder::with_capacity(
-                ListBuilder::new(LargeBinaryBuilder::new()),
+                ListBuilder::with_capacity(
+                    LargeBinaryBuilder::with_capacity(capacity, 0),
+                    capacity,
+                ),
                 capacity,
             ))
         };
-        let impacts = schema
-            .field_with_name(IMPACT_COL)
-            .ok()
-            .map(|_| ListBuilder::with_capacity(LargeBinaryBuilder::new(), capacity));
+        let impacts = schema.field_with_name(IMPACT_COL).ok().map(|_| {
+            ListBuilder::with_capacity(LargeBinaryBuilder::with_capacity(capacity, 0), capacity)
+        });
         Self {
             schema,
-            postings: ListBuilder::with_capacity(LargeBinaryBuilder::new(), capacity),
+            postings: ListBuilder::with_capacity(
+                LargeBinaryBuilder::with_capacity(capacity, 0),
+                capacity,
+            ),
             impacts,
             max_scores: Float32Builder::with_capacity(capacity),
             lengths: UInt32Builder::with_capacity(capacity),

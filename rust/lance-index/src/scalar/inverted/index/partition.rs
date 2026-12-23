@@ -2007,6 +2007,7 @@ impl InvertedPartition {
         }
 
         let mut docs = self.docs.load_build_docset().await?;
+        docs.clear_reverse_lookup();
         let removed = if let Some(filter) = old_data_filter {
             let mut mapping = HashMap::new();
             for (row_id, _) in docs.iter() {
@@ -2058,8 +2059,9 @@ impl InvertedPartition {
             && self.inverted_list.block_size() == block_size
         {
             let docs_resident_bytes = docs.deep_size_of();
-            let removed_docs_bytes = removed.len().saturating_mul(4);
+            let removed_docs_bytes = removed.capacity().saturating_mul(4);
             let tokens_resident_bytes = self.tokens.deep_size_of();
+            let removed_tokens_bytes = self.tokens.len().saturating_mul(4);
             let target_schema = inverted_list_schema_for_version_with_block_size(
                 with_position,
                 format_version,
@@ -2078,23 +2080,78 @@ impl InvertedPartition {
                         .map(|limit| (limit / 2) as usize)
                 })
                 .unwrap_or(usize::MAX);
-            let budget = raw_budget.saturating_sub(
-                docs_resident_bytes
-                    .saturating_add(removed_docs_bytes)
-                    .saturating_add(tokens_resident_bytes)
-                    .saturating_add(writer_retained_bytes),
-            );
+            let fixed_resident_bytes = docs_resident_bytes
+                .saturating_add(removed_docs_bytes)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes);
+            let budget = raw_budget.saturating_sub(fixed_resident_bytes);
+
+            let mut target_chunk_bytes = usize::try_from(read_chunk_target_bytes)
+                .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
+                .max(16 << 10);
+            let mut batch_bytes = posting_batch_bytes.max(1);
+            let mut batch_rows = posting_batch_rows.max(1);
+            let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
+            let write_queue_size = 1usize;
+
+            let compute_stream_pipeline =
+                |chunk_b: usize, b_bytes: usize, b_rows: usize| -> usize {
+                    let read_window = chunk_b.saturating_mul(2);
+                    let max_batch_footprint = b_bytes
+                        .saturating_add(b_rows.saturating_mul(64))
+                        .saturating_mul(2);
+                    let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
+                    read_window.saturating_add(pipeline)
+                };
+
+            let mut pipeline_bytes =
+                compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+            if pipeline_bytes > budget {
+                while pipeline_bytes > budget && target_chunk_bytes > (16 << 10) {
+                    target_chunk_bytes = (target_chunk_bytes / 2).max(16 << 10);
+                    pipeline_bytes =
+                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                }
+                while pipeline_bytes > budget && batch_bytes > (32 << 10) {
+                    batch_bytes = (batch_bytes / 2).max(32 << 10);
+                    pipeline_bytes =
+                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                }
+                while pipeline_bytes > budget && max_chunk_tokens > 256 {
+                    max_chunk_tokens = (max_chunk_tokens / 2).max(256);
+                    batch_rows = (batch_rows / 2).max(64);
+                    pipeline_bytes =
+                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                }
+            }
+            if strict_memory_limit
+                && fixed_resident_bytes.saturating_add(pipeline_bytes) > raw_budget
+            {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} requires {} bytes \
+                     (resident={}, writer_retained={}, pipeline={}), exceeding strict budget {} bytes",
+                    self.id,
+                    fixed_resident_bytes.saturating_add(pipeline_bytes),
+                    docs_resident_bytes
+                        + tokens_resident_bytes
+                        + removed_docs_bytes
+                        + removed_tokens_bytes,
+                    writer_retained_bytes,
+                    pipeline_bytes,
+                    raw_budget
+                )));
+            }
+
             let docs_arc = Arc::new(docs);
             let removed_arc = Arc::new(removed);
             let config = posting_remap::StreamRemapConfig {
                 format_version,
-                posting_batch_bytes: posting_batch_bytes.max(1),
-                posting_batch_rows: posting_batch_rows.max(1),
-                write_queue_size: 1,
-                target_chunk_bytes: usize::try_from(read_chunk_target_bytes)
-                    .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
-                    .max(256 << 10),
-                max_chunk_tokens: POSTING_READ_MAX_CHUNK_TOKENS,
+                posting_batch_bytes: batch_bytes,
+                posting_batch_rows: batch_rows,
+                write_queue_size,
+                target_chunk_bytes,
+                max_chunk_tokens,
                 oversized_gate: Arc::new(tokio::sync::Mutex::new(())),
                 oversized_headroom_bytes: 0,
                 own_pipeline_bytes: 0,
