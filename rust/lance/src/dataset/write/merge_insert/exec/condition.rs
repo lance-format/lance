@@ -27,6 +27,7 @@ use datafusion::physical_plan::{
 use datafusion_expr::Expr;
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
+use lance_datafusion::membership::protect_memberships;
 use lance_datafusion::projection::ProjectionPlan;
 
 use crate::Dataset;
@@ -173,7 +174,11 @@ impl MergeConditionExec {
                 .build(),
         );
         let physical = |condition: Expr, clause: &str| -> DFResult<Arc<dyn PhysicalExpr>> {
-            let condition = simplifier.simplify(simplifier.coerce(condition, &eval_df_schema)?)?;
+            let condition = simplifier.coerce(condition, &eval_df_schema)?;
+            let condition = protect_memberships(condition, &eval_df_schema, &|part| {
+                simplifier.simplify(part)
+            })?;
+            let condition = simplifier.simplify(condition)?;
             let condition = session.create_physical_expr(condition, &eval_df_schema)?;
             let data_type = condition.data_type(eval_schema.as_ref())?;
             if data_type != DataType::Boolean {

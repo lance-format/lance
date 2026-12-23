@@ -11,7 +11,7 @@ use datafusion::{
         string_agg::StringAgg,
     },
     logical_expr::{
-        Expr, ExprSchemable, LogicalPlan, ScalarUDF, expr::ScalarFunction,
+        BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, expr::ScalarFunction,
         registry::FunctionRegistry,
     },
 };
@@ -21,6 +21,7 @@ use crate::aggregate::Aggregate;
 use crate::signed_zero::COMPARE_FLOATS_UDF;
 use datafusion_common::{
     Column, DFSchema, ScalarValue, TableReference, not_impl_err, plan_datafusion_err, plan_err,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
 };
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_substrait::extensions::Extensions;
@@ -1284,6 +1285,45 @@ impl SubstraitConsumer for ExpressionConsumer<'_> {
     }
 }
 
+/// Give every `IN` in a filter from Acero the result of Arrow's `is_in`, which is false
+/// for a null value where SQL `IN` is null.
+///
+/// A filter drops the row for either result, and AND/OR keep it that way, so an `IN` in
+/// those positions stays as it is. Any other parent, such as NOT, can tell them apart.
+fn restore_arrow_in_list_nulls(filter: Expr) -> datafusion_common::Result<Expr> {
+    fn false_for_null(expr: Expr) -> datafusion_common::Result<Transformed<Expr>> {
+        let Expr::InList(list) = &expr else {
+            return Ok(Transformed::no(expr));
+        };
+        let is_field = match list.expr.as_ref() {
+            Expr::Column(_) => true,
+            Expr::ScalarFunction(function) => function.name() == "get_field",
+            _ => false,
+        };
+        Ok(Transformed::yes(if is_field {
+            list.expr.as_ref().clone().is_not_null().and(expr)
+        } else {
+            // Use a computed operand only once. Repeating it would double the filter at
+            // every level of nested lists.
+            expr.is_true()
+        }))
+    }
+
+    let restored = filter.transform_down(|expr| {
+        if let Expr::BinaryExpr(BinaryExpr {
+            op: Operator::And | Operator::Or,
+            ..
+        }) = &expr
+        {
+            return Ok(Transformed::no(expr));
+        }
+        let mut restored = expr.map_children(|child| child.transform_up(false_for_null))?;
+        restored.tnr = TreeNodeRecursion::Jump;
+        Ok(restored)
+    })?;
+    Ok(restored.data)
+}
+
 /// The single-expression case of `from_substrait_extended_expr`, decoded with
 /// [`ExpressionConsumer`].
 async fn decode_filter(
@@ -1316,7 +1356,10 @@ async fn decode_filter(
     else {
         return plan_err!("Substrait filter must contain exactly one scalar expression");
     };
-    let expr = consumer.consume_expression(expr, &input_schema).await?;
+    let mut expr = consumer.consume_expression(expr, &input_schema).await?;
+    if consumer.is_acero {
+        expr = restore_arrow_in_list_nulls(expr)?;
+    }
     // Type-check against the input, as `from_substrait_extended_expr` does.
     expr.to_field(&input_schema)?;
     Ok(expr)
@@ -1715,15 +1758,20 @@ async fn parse_measures(
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float64Array, ListArray, RecordBatch, cast::AsArray, types::Float64Type};
+    use arrow_array::{
+        Array, Float64Array, Int32Array, ListArray, RecordBatch, cast::AsArray, types::Float64Type,
+    };
     use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
     use datafusion::{
         execution::SessionState,
         functions::expr_fn::starts_with,
         logical_expr::{BinaryExpr, Case, Operator},
-        prelude::{Expr, SessionContext, col, lit},
+        prelude::{Expr, SessionContext, col, lit, not},
     };
-    use datafusion_common::{Column, ScalarValue};
+    use datafusion_common::{
+        Column, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    };
     use datafusion_functions::core::expr_ext::FieldAccessor;
     use datafusion_substrait::logical_plan::producer::to_substrait_plan;
     use datafusion_substrait::substrait::proto::{
@@ -1749,6 +1797,7 @@ mod tests {
     use prost::Message;
     use rstest::rstest;
 
+    use crate::planner::Planner;
     use crate::substrait::{encode_substrait, parse_substrait, validate_substrait_expr};
 
     fn session_state() -> SessionState {
@@ -2528,6 +2577,82 @@ mod tests {
         } else {
             assert_eq!(result.unwrap(), expr);
         }
+    }
+
+    fn x_in_one() -> Expr {
+        col("x").in_list(vec![lit(1_i32)], false)
+    }
+
+    async fn decode_from_acero(filter: Expr, schema: Arc<Schema>) -> Expr {
+        let state = session_state();
+        let bytes = encode_substrait(filter, schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::not(not(x_in_one()), &[1, 2])]
+    #[case::not_and(not(x_in_one().and(col("x").is_null())), &[0, 1, 2])]
+    #[case::below_or(x_in_one().or(not(x_in_one())), &[0, 1, 2])]
+    #[case::equals_false(x_in_one().eq(lit(false)), &[1, 2])]
+    #[case::is_null(x_in_one().is_null(), &[])]
+    #[case::in_list(x_in_one().in_list(vec![lit(false)], false), &[1, 2])]
+    #[case::not_in_list(not(x_in_one().in_list(vec![lit(false)], false)), &[0])]
+    #[case::computed(not((col("x") + lit(1_i32)).in_list(vec![lit(2_i32)], false)), &[1, 2])]
+    #[tokio::test]
+    async fn test_arrow_in_list_is_false_for_null(
+        #[case] filter: Expr,
+        #[case] expected_rows: &[usize],
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let decoded = decode_from_acero(filter, schema.clone()).await;
+
+        let x = Int32Array::from(vec![Some(1), Some(2), None]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(x)]).unwrap();
+        let mask = Planner::new(schema)
+            .create_physical_expr(&decoded)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        let mask = mask.as_boolean();
+        let rows = (0..mask.len())
+            .filter(|&row| mask.is_valid(row) && mask.value(row))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected_rows, "{decoded}");
+    }
+
+    #[tokio::test]
+    async fn test_arrow_in_list_is_unchanged_below_and_or() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let filter = x_in_one().or(col("x").gt(lit(5_i32)).and(x_in_one()));
+
+        assert_eq!(decode_from_acero(filter.clone(), schema).await, filter);
+    }
+
+    #[tokio::test]
+    async fn test_nested_arrow_in_lists_grow_linearly() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let mut filter = x_in_one();
+        let mut sizes = Vec::new();
+        for _ in 0..8 {
+            filter = filter.in_list(vec![lit(false)], false);
+            let mut size = 0;
+            decode_from_acero(filter.clone(), schema.clone())
+                .await
+                .apply(|_| {
+                    size += 1;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            sizes.push(size);
+        }
+        let growth = sizes.windows(2).map(|s| s[1] - s[0]).collect::<Vec<_>>();
+        assert!(growth.iter().all(|step| *step == growth[0]), "{sizes:?}");
     }
 
     /// PyArrow (Acero) encodes unsigned integer and large string/binary columns, and literals of

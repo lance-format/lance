@@ -373,10 +373,6 @@ pub mod tests {
         Dropped,
         /// The newest version goes while an older one stays.
         Truncated,
-        /// The oldest version goes and a fabricated one takes its place.
-        TrimmedAndExtended,
-        Altered,
-        Restamped,
         Fabricated,
         Republished,
     }
@@ -386,22 +382,61 @@ pub mod tests {
     /// cleanup removes only the oldest versions and adds none. Dropping an index
     /// in the same commit changes none of this. A republished history that
     /// records the same moves is the same history.
+    ///
+    /// The refusal decisions are unit tested for every change in
+    /// `lance_table_runtime::frag_reuse::history`; these cases cover the commit
+    /// path.
     #[rstest]
+    #[case::republished_inline(Change::Republished, Storage::Inline, false, false)]
+    #[case::republished_inline_drops_an_index(Change::Republished, Storage::Inline, false, true)]
+    #[case::republished_inline_detached(Change::Republished, Storage::Inline, true, false)]
+    #[case::republished_inline_detached_drops_an_index(
+        Change::Republished,
+        Storage::Inline,
+        true,
+        true
+    )]
+    #[case::republished_external(Change::Republished, Storage::External, false, false)]
+    #[case::republished_external_drops_an_index(
+        Change::Republished,
+        Storage::External,
+        false,
+        true
+    )]
+    #[case::republished_external_detached(Change::Republished, Storage::External, true, false)]
+    #[case::republished_external_detached_drops_an_index(
+        Change::Republished,
+        Storage::External,
+        true,
+        true
+    )]
+    #[case::dropped_inline(Change::Dropped, Storage::Inline, false, false)]
+    #[case::dropped_external_detached_drops_an_index(
+        Change::Dropped,
+        Storage::External,
+        true,
+        true
+    )]
+    #[case::truncated_inline(Change::Truncated, Storage::Inline, false, false)]
+    #[case::truncated_external_detached_drops_an_index(
+        Change::Truncated,
+        Storage::External,
+        true,
+        true
+    )]
+    #[case::fabricated_inline(Change::Fabricated, Storage::Inline, false, false)]
+    #[case::fabricated_external_detached_drops_an_index(
+        Change::Fabricated,
+        Storage::External,
+        true,
+        true
+    )]
     #[tokio::test]
     async fn test_recorded_history_is_kept(
-        #[values(
-            Change::Dropped,
-            Change::Truncated,
-            Change::TrimmedAndExtended,
-            Change::Altered,
-            Change::Restamped,
-            Change::Fabricated,
-            Change::Republished
-        )]
-        change: Change,
-        #[values(Storage::Inline, Storage::External)] storage: Storage,
-        #[values(false, true)] detached: bool,
-        #[values(false, true)] drops_an_index: bool,
+        #[case] change: Change,
+        #[case] storage: Storage,
+        #[case] detached: bool,
+        #[case] drops_an_index: bool,
     ) {
         let dir = TempStrDir::default();
         let (mut dataset, before) = recording_table(dir.as_str(), storage).await;
@@ -420,22 +455,6 @@ pub mod tests {
             },
             Change::Truncated => {
                 versions.pop();
-                replacement(&dataset, versions).await
-            }
-            Change::TrimmedAndExtended => {
-                versions.remove(0);
-                let mut fabricated = padding_reuse_versions(1).remove(0);
-                fabricated.dataset_version = dataset.manifest.version;
-                versions.push(fabricated);
-                replacement(&dataset, versions).await
-            }
-            Change::Altered => {
-                // The same rows in another source order land elsewhere.
-                versions.last_mut().unwrap().groups[0].old_frags.reverse();
-                replacement(&dataset, versions).await
-            }
-            Change::Restamped => {
-                versions[0].dataset_version += 1;
                 replacement(&dataset, versions).await
             }
             Change::Fabricated => {
@@ -462,10 +481,7 @@ pub mod tests {
 
         match change {
             Change::Dropped => assert_refused(result, "Cannot remove the fragment reuse index"),
-            Change::Truncated
-            | Change::TrimmedAndExtended
-            | Change::Altered
-            | Change::Restamped => {
+            Change::Truncated => {
                 assert_refused(result, "Cannot drop or alter the fragment reuse version")
             }
             Change::Fabricated => assert_refused(result, "may only be appended by the rewrite"),

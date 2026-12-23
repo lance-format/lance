@@ -124,7 +124,17 @@ def test_pyarrow_isin_null_value_set(
             )
             assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
     else:
-        assert dataset.to_table(filter=expr) == table.filter(expr)
+        # A null value is not in the set, so PyArrow keeps null rows under ~isin.
+        for predicate in [
+            expr,
+            ~expr,
+            ~(expr | (pc.field("i") == 2)),
+            expr == pc.scalar(False),
+            ~expr.isin([False]),
+        ]:
+            expected = table.filter(predicate)
+            assert dataset.to_table(filter=predicate) == expected
+            assert dataset.count_rows(filter=predicate) == expected.num_rows
 
     assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
         value for value in values if value == 1
@@ -247,6 +257,67 @@ def test_sql_current_date(tmp_path: Path):
 
     filtered = dataset.to_table(filter="date <= current_date()")
     assert filtered.equals(dataset.to_table())
+
+
+def _float_dictionary_table() -> pa.Table:
+    # Both signs of zero and of NaN, as plain floats and dictionary encoded.
+    negative_nan = float(np.copysign(np.nan, -1.0))
+    values = [-1.0, -0.0, 0.0, 1.0, float("nan"), negative_nan, None]
+    other = [0.0, 0.0, -0.0, 1.0, negative_nan, negative_nan, None]
+
+    def encoded(column):
+        keys = pa.array([0, 1, 2, 3, 4, 5, None], pa.int32())
+        return pa.DictionaryArray.from_arrays(keys, pa.array(column[:6]))
+
+    return pa.table(
+        {
+            "id": range(7),
+            "plain": pa.array(values),
+            "plain_other": pa.array(other),
+            "encoded": encoded(values),
+            "encoded_other": encoded(other),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("{c} = 0.0", [1, 2]),
+        ("{c} != 0.0", [0, 3, 4, 5]),
+        ("{c} < 0.0", [0]),
+        ("{c} >= 0.0", [1, 2, 3, 4, 5]),
+        ("{c} <= 1.0", [0, 1, 2, 3]),
+        ("{c} IN (0.0, 1.0)", [1, 2, 3]),
+        ("{c} NOT IN (0.0, 7.0, 8.0, 9.0)", [0, 3, 4, 5]),
+        ("{c} BETWEEN 0.0 AND 1.0", [1, 2, 3]),
+        ("{c} = CAST('NaN' AS DOUBLE)", [4, 5]),
+        ("{c} < CAST('NaN' AS DOUBLE)", [0, 1, 2, 3]),
+        ("{c} = {c}_other", [1, 2, 3, 4, 5]),
+        ("{c} < {c}_other", [0]),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "BTREE", "BITMAP"])
+def test_sql_filter_on_float_dictionary(tmp_path: Path, predicate, expected, index):
+    # The sign of a zero or of a NaN takes no part in a comparison, however the
+    # column is encoded.
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    if index is not None:
+        dataset.create_scalar_index("plain", index)
+        dataset.create_scalar_index("encoded", index)
+
+    def ids(column):
+        rows = dataset.to_table(columns=["id"], filter=predicate.format(c=column))
+        return sorted(rows["id"].to_pylist())
+
+    assert ids("plain") == expected
+    assert ids("encoded") == expected
+
+
+def test_delete_with_float_dictionary_filter(tmp_path: Path):
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    dataset.delete("encoded = 0.0")
+    assert dataset.to_table(columns=["id"])["id"].to_pylist() == [0, 3, 4, 5, 6]
 
 
 def test_illegal_predicates(dataset):
