@@ -142,9 +142,9 @@ impl RowOffsetLookup {
             return compute_row_offset_array(addresses, &self.offsets);
         }
         let mut ids = addresses
-            .values()
             .iter()
-            .map(|&addr| RowAddress::from(addr).fragment_id())
+            .flatten()
+            .map(|addr| RowAddress::from(addr).fragment_id())
             .collect::<RoaringBitmap>();
         if self.offsets.is_empty() {
             let fragments = &self.manifest.fragments;
