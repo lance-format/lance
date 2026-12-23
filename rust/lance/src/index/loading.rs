@@ -461,7 +461,9 @@ pub struct ScalarIndexInfo {
     /// The value pairs the column's data type with a [`MultiQueryParser`]
     /// that fans out to every per-index parser registered for that column.
     /// When a column carries more than one index (e.g. BTree + bitmap), the
-    /// `MultiQueryParser` tries each in order and the first match wins; the
+    /// `MultiQueryParser` tries each in order and the first match wins, unless
+    /// a later index answers exactly and covers at least the same fragments
+    /// (see [`MultiQueryParser::set_fragment_bitmap`]); the
     /// resulting [`crate::scalar::expression::ScalarIndexSearch`] records
     /// which specific index was chosen. So *which* index served the query is
     /// an output of parsing, not an input — that's why this map is keyed only
@@ -475,8 +477,9 @@ pub struct ScalarIndexInfo {
     /// [`IndexMetadata`] at construction time. Used by the optimizer rule for
     /// aggregate pushdown to reason about index coverage synchronously.
     /// Indices that omit `fragment_bitmap` (legacy or unsupported) simply
-    /// don't appear here and so report coverage as unknown.
-    fragment_bitmaps: HashMap<(String, String), RoaringBitmap>,
+    /// don't appear here and so report coverage as unknown. Each column's
+    /// `MultiQueryParser` shares these bitmaps.
+    fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>>,
     /// One planner per index keyed on more than one column.
     planners: Vec<Box<dyn ScalarIndexPlanner>>,
 }
@@ -491,7 +494,7 @@ impl IndexInformationProvider for ScalarIndexInfo {
     fn fragment_bitmap(&self, column: &str, index_name: &str) -> Option<RoaringBitmap> {
         self.fragment_bitmaps
             .get(&(column.to_string(), index_name.to_string()))
-            .cloned()
+            .map(|fragment_bitmap| fragment_bitmap.as_ref().clone())
     }
 
     fn planners(&self) -> &[Box<dyn ScalarIndexPlanner>] {
@@ -1398,10 +1401,16 @@ impl Dataset {
                 });
         }
         // Drop entries we couldn't pin to a known bitmap.
-        let fragment_bitmaps = fragment_bitmaps
+        let fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>> = fragment_bitmaps
             .into_iter()
-            .filter_map(|(k, v)| v.map(|bm| (k, bm)))
+            .filter_map(|(k, v)| v.map(|bm| (k, Arc::new(bm))))
             .collect();
+        // A column with several indices uses coverage to choose between them.
+        for ((column, index_name), fragment_bitmap) in &fragment_bitmaps {
+            if let Some((_, parser)) = index_info_map.get_mut(column) {
+                parser.set_fragment_bitmap(index_name.clone(), fragment_bitmap.clone());
+            }
+        }
         Ok(ScalarIndexInfo {
             indexed_columns: index_info_map,
             fragment_bitmaps,
