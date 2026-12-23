@@ -829,7 +829,8 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
                 [None if v is None else b"%04d" % v for v in values], pa.binary(4)
             ),
             "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
-            # Filters on the other columns must not depend on this one.
+            # Filters on the other columns must not depend on this one. PyArrow 14
+            # and 15 cannot write its type, so there the float32 and isin cases fail.
             "tag": pa.array(["a"] * len(values)).dictionary_encode(),
         }
     )
@@ -862,6 +863,10 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
         pytest.param(
             (pc.field("tag") == "a") | (pc.field("code") == 30), id="two_columns"
         ),
+        pytest.param(
+            (pc.field("tag") == "a") & pc.field("score").is_valid(),
+            id="float_is_valid",
+        ),
     ],
 )
 @pytest.mark.parametrize("indexed", [False, True])
@@ -885,6 +890,7 @@ def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
             "raw": pa.array(raw, pa.binary()).dictionary_encode(),
             "large_raw": pa.array(raw, pa.large_binary()).dictionary_encode(),
             "s": pa.array([{"tag": v} for v in tags], pa.struct([("tag", tag_type)])),
+            "score": [None, float("nan"), 1.0, 2.0, None, 3.0],
         }
     )
     ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
@@ -968,6 +974,39 @@ def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr
     ds = lance.write_dataset(table, tmp_path)
     with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
         ds.delete(expr)
+    assert ds.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("score") > 1.0, id="float64"),
+        pytest.param(pc.field("small") >= pc.field("small"), id="float32"),
+        pytest.param(~(pc.field("s", "score") <= 1.0), id="struct_field"),
+        pytest.param(pc.scalar(float("nan")) > 1.0, id="literal"),
+        pytest.param(
+            pc.struct_field(pc.scalar(pa.scalar({"x": float("nan")})), "x")
+            > pc.struct_field(pc.scalar(pa.scalar({"x": 1.0})), "x"),
+            id="struct_literal",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_dictionary_with_float(tmp_path: Path, expr):
+    """Lance orders NaN above every number, so `score > 1.0` selects it, while
+    PyArrow leaves it out. Next to a comparison on a dictionary column, a float
+    is rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
+    scores = [float("nan"), 2.0, None]
+    table = pa.table(
+        {
+            "tag": pa.array(["a", "a", "b"]).dictionary_encode(),
+            "score": pa.array(scores, pa.float64()),
+            "small": pa.array(scores, pa.float32()),
+            "s": [{"score": v} for v in scores],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.delete((pc.field("tag") == "a") & expr)
     assert ds.count_rows() == 3
 
 

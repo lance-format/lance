@@ -499,7 +499,8 @@ def _widen_for_substrait(
 
     With *decode_dictionaries*, a dictionary of strings, binary values or
     integers is bound as a plain column of those values, so that comparing it
-    with a literal needs no cast.
+    with a literal needs no cast. A float column is bound as an empty struct,
+    which only a null check accepts.
     """
     if decode_dictionaries and pa.types.is_dictionary(t):
         values = t.value_type
@@ -513,6 +514,10 @@ def _widen_for_substrait(
             or pa.types.is_large_binary(values)
         ):
             return _widen_for_substrait(values)
+    if decode_dictionaries and pa.types.is_floating(t):
+        # Lance orders NaN above every number, so `col > 1.0` selects it, while
+        # PyArrow leaves it out.
+        return pa.struct([])
     if pa.types.is_integer(t):
         return pa.int64()
     if pa.types.is_float32(t):
@@ -565,7 +570,7 @@ def _substrait_functions(message: bytes) -> set[str]:
 
 def _substrait_only_calls_functions(message: bytes) -> bool:
     """Return True if a Substrait ``ExtendedExpression`` is made only of columns,
-    literals and function calls.
+    literals other than floats, and function calls.
 
     PyArrow writes ``isin`` and ``if_else`` as other kinds of expression, which
     ``_substrait_functions`` does not report.
@@ -580,8 +585,13 @@ def _substrait_only_calls_functions(message: bytes) -> bool:
         # Expression.literal, .selection and .scalar_function
         if not kinds or any(kind not in (1, 2, 3) for kind in kinds):
             return False
-        # FieldReference.expression: the struct that a field is read from
-        expressions += _protobuf_children(expression, 2, 3)
+        # FieldReference.expression: a field of a computed struct, which Lance
+        # cannot decode
+        if _protobuf_children(expression, 2, 3):
+            return False
+        # Literal.fp32 and .fp64: Lance also compares a NaN literal differently
+        if any(_protobuf_children(expression, 1, number) for number in (10, 11)):
+            return False
         # ScalarFunction.arguments -> FunctionArgument.value
         expressions += _protobuf_children(expression, 3, 4, 3)
         # ScalarFunction.args, which FunctionArgument replaced
@@ -604,7 +614,7 @@ def _protobuf_children(message: bytes, *path: int) -> list[bytes]:
 
 
 def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
-    """Yield the number and content of each length-delimited protobuf field."""
+    """Yield the number and content of each protobuf field that is not a varint."""
     position = 0
 
     def varint() -> int:
@@ -623,12 +633,11 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
         wire_type = tag & 7
         if wire_type == 0:
             varint()
-        elif wire_type == 2:
-            size = varint()
-            yield tag >> 3, message[position : position + size]
-            position += size
-        else:
-            position += 8 if wire_type == 1 else 4
+            continue
+        # fixed64, fixed32 or length-delimited
+        size = 8 if wire_type == 1 else 4 if wire_type == 5 else varint()
+        yield tag >> 3, message[position : position + size]
+        position += size
 
 
 def _substrait_bindable_field(
@@ -717,8 +726,8 @@ def _serialize_expression(
                 except pa.ArrowException:
                     raise err
                 # Lance and PyArrow differ on `isin` with a float list and large
-                # integers, and on `if_else` with a null condition. Keep
-                # rejecting both here, so that a filter does not select, or
+                # integers, on `if_else` with a null condition, and on NaN. Keep
+                # rejecting them here, so that a filter does not select, or
                 # delete, rows that PyArrow leaves out.
                 if not _substrait_only_calls_functions(bytes(serialized)):
                     raise err
