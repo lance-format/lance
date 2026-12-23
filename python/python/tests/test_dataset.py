@@ -2203,6 +2203,84 @@ def test_numpy_integer_version_refs(tmp_path: Path):
     assert ds.create_branch("branch", v1).count_rows() == 2
 
 
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    refs = getattr(ds, kind)
+    assert refs.list_page(1) == ({}, None)
+
+    middle = "build/next" if kind == "branches" else "build"
+    for name in ("release", middle, "alpha"):
+        if kind == "branches":
+            ds.create_branch(name, metadata={"owner": name})
+        else:
+            ds.tags.create(name, 1, metadata={"owner": name})
+
+    expected = refs.list()
+    assert refs.list_page(0) == ({}, None)
+    first, cursor = refs.list_page(2)
+    assert list(first) == ["alpha", middle]
+    assert first == {name: expected[name] for name in ("alpha", middle)}
+    assert cursor == middle
+
+    # The exclusive boundary survives deletion of the last selected name.
+    refs.delete(middle)
+    assert refs.list_page(1, start_after=cursor) == (
+        {"release": expected["release"]},
+        None,
+    )
+    assert refs.list_page(1, start_after="release") == ({}, None)
+
+
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page_reads_only_selected_metadata(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    if kind == "branches":
+        ds.create_branch("alpha")
+    else:
+        ds.tags.create("alpha", 1)
+    refs = getattr(ds, kind)
+    (tmp_path / "_refs" / kind / "broken.json").write_text("invalid JSON")
+
+    page, cursor = refs.list_page(1)
+    assert page == {"alpha": refs.get("alpha")}
+    assert cursor == "alpha"
+    with pytest.raises(RuntimeError, match="expected value"):
+        refs.list_page(1, start_after=cursor)
+    with pytest.raises(RuntimeError, match="expected value"):
+        refs.list()
+
+
+def test_reference_page_preserves_escaped_tag_selector(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    ds.tags.create("α", 1)
+    # A historical writer used the raw name beside the escaped object.
+    (tmp_path / "_refs" / "tags" / "α.json").write_text(
+        '{"version":1,"manifestSize":12}'
+    )
+    first, cursor = ds.tags.list_page(1)
+    assert cursor == "%CE%B1"
+    assert first == {cursor: ds.tags.get(cursor)}
+    assert first[cursor]["manifest_size"] == 12
+    assert ds.tags.list_page(1, start_after=cursor) == ({"α": ds.tags.get("α")}, None)
+
+
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page_arguments(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    refs = getattr(ds, kind)
+    with pytest.raises(ValueError, match="limit"):
+        refs.list_page(-1)
+    with pytest.raises(TypeError):
+        refs.list_page(True)
+    with pytest.raises(TypeError):
+        refs.list_page(1.5)
+    with pytest.raises(OverflowError):
+        refs.list_page(1 << 100)
+    with pytest.raises(TypeError):
+        refs.list_page(1, start_after=1)
+
+
 def test_tag_order(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
