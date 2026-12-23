@@ -1371,6 +1371,12 @@ impl Dataset {
         use lance_index::metrics::NoOpMetricsCollector;
 
         let array = make_array(addrs.0);
+        if array.as_any().downcast_ref::<UInt64Array>().is_none() {
+            return Err(PyValueError::new_err(format!(
+                "row addresses must be uint64, got {}",
+                array.data_type()
+            )));
+        }
         let frag_reuse_index = rt()
             .block_on(
                 Some(py),
@@ -1380,7 +1386,13 @@ impl Dataset {
                 PyIOError::new_err(format!("failed to open fragment reuse index: {err}"))
             })?;
 
-        Ok(frag_reuse_index.map(|fri| PyArrowType(fri.remap_row_ids_array(array).to_data())))
+        frag_reuse_index
+            .map(|fri| {
+                fri.try_remap_row_ids_array(array)
+                    .infer_error()
+                    .map(|remapped| PyArrowType(remapped.to_data()))
+            })
+            .transpose()
     }
 
     /// Look up the current row address of each row id. Null ids and ids that
