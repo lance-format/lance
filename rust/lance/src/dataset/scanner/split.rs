@@ -3446,6 +3446,8 @@ mod tests {
     #[case::unordered_string(vec![], string_agg(lit("x"), lit(",")), "require ORDER BY")]
     #[case::varying_delimiter(vec![], string_agg(lit("x"), cast(col("id"), DataType::Utf8)).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "delimiter must be a string literal")]
     #[case::respect_null_strings(vec![], string_agg(lit("x"), lit(",")).order_by(vec![col("id").sort(true, false)]).null_treatment(NullTreatment::RespectNulls).build().unwrap(), "cannot respect nulls")]
+    #[case::distinct_variance(vec![], datafusion::functions_aggregate::variance::var_sample(col("id")).distinct().build().unwrap(), "do not support DISTINCT or ORDER BY")]
+    #[case::ordered_stddev(vec![], datafusion::functions_aggregate::stddev::stddev(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT or ORDER BY")]
     #[case::unordered_first(vec![], first_value(col("id"), vec![]), "require ORDER BY")]
     #[case::unordered_last(vec![], last_value(col("id"), vec![]), "require ORDER BY")]
     #[case::distinct_first(vec![], first_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
