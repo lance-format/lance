@@ -4249,6 +4249,9 @@ impl Dataset {
     /// be dropped. The old column data will not be immediately deleted. To remove
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
+    ///
+    /// A field under a column with an Arrow extension type cannot be renamed,
+    /// because the extension type fixes the column's storage layout.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4274,6 +4277,10 @@ impl Dataset {
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
+    ///
+    /// A field under a column with an Arrow extension type cannot be dropped
+    /// while the column stays, because the extension type fixes the column's
+    /// storage layout. Drop the whole column instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.
