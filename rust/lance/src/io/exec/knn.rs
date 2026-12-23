@@ -1676,7 +1676,7 @@ impl ExecutionPlan for ANNIvfPartitionExec {
 ///
 /// First, the index will search `minimum_probes` partitions on each delta.  These are read while the
 /// prefilter is still being evaluated.  Once it is ready, a filter that passes few rows raises the number
-/// of partitions (see [`FilteredProbeBudget`]) and the additional ones are searched too.  If there are
+/// of partitions (see `FilteredProbeBudget`) and the additional ones are searched too.  If there are
 /// enough results at that point to satisfy K then the results will be sorted and returned.
 ///
 /// If there are not enough results then the prefilter will be consulted to determine how many potential

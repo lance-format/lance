@@ -62,7 +62,7 @@ const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
 ///
 /// Mirrors `AutoProbePolicy::from_env` without requiring an opened
 /// [`VectorIndex`], allowing distributed coordinators to share Lance's exact
-/// initial probe policy.
+/// initial probe policy. Filtered queries need it for every `k`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AutoProbePrefilterContext {
     /// Physical indexed rows in this segment (`VectorIndex::num_rows()`).
