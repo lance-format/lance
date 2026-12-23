@@ -746,20 +746,25 @@ def test_pydantic_serialized_embeddings(tmp_path, value, dtype):
     from lance.pydantic import MultiVector, Vector
     from pydantic import field_serializer
 
+    class Nested(BaseModel):
+        vector: Vector(2)
+
     class Row(BaseModel):
         id: int
         vector: Vector(2)
         embeddings: MultiVector(2)
+        nested: Nested
 
         @field_serializer("id")
         def serialize_id(self, value):
             return str(value)
 
     vector = [value, 1.0]
-    row = Row(id=1, vector=vector, embeddings=[vector])
+    row = Row(id=1, vector=vector, embeddings=[vector], nested=Nested(vector=vector))
     ds = lance.write_dataset([row], tmp_path)
     assert ds.schema.field("vector").type == pa.list_(dtype, 2)
     assert ds.schema.field("embeddings").type == pa.list_(pa.list_(dtype, 2))
+    assert ds.schema.field("nested").type.field("vector").type == pa.list_(dtype, 2)
     assert ds.to_table().to_pylist() == [row.model_dump()]
 
 
@@ -895,6 +900,32 @@ def test_from_pydantic_model_timestamp_tuple_precision(tmp_path: Path):
             mode="append",
         )
     assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_serialized_positional_struct(tmp_path, write):
+    from pydantic import field_serializer
+
+    class Prediction(BaseModel):
+        model: int
+        result: tuple[int, float]
+
+        @field_serializer("model")
+        def serialize_model(self, value):
+            return str(value)
+
+    dtype = pa.struct([("class_id", pa.int64()), ("confidence", pa.float64())])
+    schema = pa.schema([("model", pa.string()), ("result", dtype)])
+    args = () if write is lance.write_dataset else (Prediction,)
+    row = Prediction(model=3, result=(7, 0.875))
+    for mode in ("create", "append"):
+        write(*args, [row], tmp_path, schema=schema, mode=mode)
+    assert (
+        lance.dataset(tmp_path).to_table().to_pylist()
+        == [{"model": "3", "result": {"class_id": 7, "confidence": 0.875}}] * 2
+    )
 
 
 def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):

@@ -697,7 +697,7 @@ def _has_custom_serialization(model) -> bool:
     return False
 
 
-def _serialized_value(value, annotation=None):
+def _serialized_value(value, annotation=None, dtype=None):
     if isinstance(value, pa.Scalar):
         if isinstance(value, pa.StructScalar) and value.is_valid:
             fields = dict(value.items())
@@ -711,7 +711,9 @@ def _serialized_value(value, annotation=None):
         ):
             # Follow the selected child without converting nested times to Python.
             return (
-                _serialized_value(value.value, annotation) if value.is_valid else None
+                _serialized_value(value.value, annotation, dtype)
+                if value.is_valid
+                else None
             )
         elif isinstance(value, (pa.ExtensionScalar, pa.MapScalar)):
             return value
@@ -764,10 +766,24 @@ def _serialized_value(value, annotation=None):
                 value = pairs
             else:
                 value = dict(zip(fields, value, strict=True))
+    if isinstance(value, tuple) and isinstance(dtype, pa.StructType):
+        # Arrow interprets tuples positionally and lists as key/value pairs.
+        if len(set(dtype.names)) != len(dtype):
+            raise ValueError("Duplicate names in serialized Pydantic struct")
+        value = dict(zip(dtype.names, value, strict=True))
     if isinstance(value, Mapping):
+        types = (
+            {field.name: field.type for field in dtype}
+            if isinstance(dtype, (pa.Schema, pa.StructType))
+            else {}
+        )
+        if isinstance(dtype, pa.Schema):
+            for name, field in fields.items():
+                if field.serialization_alias and name in types:
+                    types.setdefault(field.serialization_alias, types[name])
         return {
             key: _serialized_value(
-                item, fields[key].annotation if key in fields else None
+                item, fields[key].annotation if key in fields else None, types.get(key)
             )
             for key, item in value.items()
         }
@@ -775,8 +791,13 @@ def _serialized_value(value, annotation=None):
         # Keep the dump's precision for bulk validation of dense embeddings.
         return np.asarray(value)
     if isinstance(value, (list, tuple, Iterator)):
+        child_type = (
+            dtype.value_type
+            if isinstance(dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType))
+            else None
+        )
         return [
-            _serialized_value(item, _sequence_item_type(annotation, i))
+            _serialized_value(item, _sequence_item_type(annotation, i), child_type)
             for i, item in enumerate(value)
         ]
     return _enum_values(value)
@@ -788,6 +809,15 @@ def _matches_dump(value, stored):
     if isinstance(value, pa.Scalar):
         return value.equals(stored)
     if isinstance(value, np.ndarray):
+        if (
+            isinstance(stored, pa.ListScalar)
+            and stored.is_valid
+            and pa.types.is_floating(stored.type.value_type)
+            and stored.values.null_count == 0
+        ):
+            return np.array_equal(
+                value, stored.values.to_numpy(zero_copy_only=False), equal_nan=True
+            )
         value = value.tolist()
     if (
         isinstance(value, list)
@@ -994,7 +1024,7 @@ def _serialized_column(name, values, dtype, *, infer=False):
 
 
 def _serialized_table(model, data, schema):
-    rows = [_serialized_value(item.model_dump(), model) for item in data]
+    rows = [_serialized_value(item.model_dump(), model, schema) for item in data]
     if not all(isinstance(row, dict) and row for row in rows):
         raise ValueError("Pydantic serialization must produce nonempty records")
     if schema is not None:
