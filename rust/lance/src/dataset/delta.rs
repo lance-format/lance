@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
+mod changed_columns;
 mod counts;
 pub use counts::DeltaChangeCounts;
 
@@ -753,6 +754,17 @@ impl DatasetDelta {
         options: &DeltaScanOptions,
     ) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
+        self.scan_rows_in_range(change, options, begin_version, end_version)
+            .await
+    }
+
+    async fn scan_rows_in_range(
+        &self,
+        change: RowChange,
+        options: &DeltaScanOptions,
+        begin_version: u64,
+        end_version: u64,
+    ) -> Result<DatasetRecordBatchStream> {
         // Version 0 is the empty snapshot and has no manifest to check out.
         let dataset = if end_version == 0 || end_version == self.base_dataset.version().version {
             self.base_dataset.clone()
@@ -3570,6 +3582,51 @@ mod tests {
             20,
             "deletes on both sides of the compaction must be reported: {after_delete:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_updated_rows_with_changed_columns() {
+        let ds = create_test_dataset(10, 2, "original", true).await;
+        let ds = update_where(ds, "key < 3", "changed").await;
+        let ds = update_where(ds, "key = 0", "original").await;
+        let delta = ds.delta().compared_against_version(1).build().unwrap();
+        let options = DeltaScanOptions::default().with_columns(["key"]);
+        let rows = collect_stream(
+            delta
+                .get_updated_rows_with_changed_columns(&["value"], &options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let keys: BTreeSet<_> = rows["key"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(keys, BTreeSet::from([1, 2]));
+        assert!(rows.column_by_name("value").is_none());
+        assert!(rows.column_by_name(ROW_ID).is_some());
+        let rows = collect_stream(
+            delta
+                .get_updated_rows_with_changed_columns(&["key"], &options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(rows.num_rows(), 0);
+        let ordinary =
+            collect_stream(delta.get_updated_rows_with_options(&options).await.unwrap()).await;
+        assert_eq!(ordinary.num_rows(), 3);
+        for columns in [&["absent"][..], &["key", "key"][..], &[][..]] {
+            let result = delta
+                .get_updated_rows_with_changed_columns(columns, &options)
+                .await;
+            assert!(matches!(
+                result,
+                Err(lance_core::Error::InvalidInput { .. })
+            ));
+        }
     }
 
     #[tokio::test]
