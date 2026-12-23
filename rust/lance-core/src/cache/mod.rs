@@ -60,12 +60,15 @@ pub use priority::PriorityEntries;
 mod registry;
 pub mod telemetry;
 
-pub use backend::{CacheBackend, CacheEntry, CacheLoader, CacheTier, ImmediateCacheRead};
+pub use backend::{
+    CacheBackend, CacheEntry, CacheLoader, CacheTier, HolderProbe, ImmediateCacheRead,
+};
 pub use backend_uri::{build_from_uri, parse_backend_uri};
 pub use codec::{
     CacheCodec, CacheCodecImpl, CacheDecode, CacheMissReason, CacheRangeReader, MAGIC,
     has_cache_envelope,
 };
+use diagnostics::EntryProbe;
 pub use diagnostics::{
     CacheActivity, CacheBackendDiagnostics, CacheBackendKind, CacheByTypeDiagnostics,
     CacheDiagnostics, CacheLoadOrigin, CacheLoadOutcome, CacheMetricsKind, CacheOccupancyByType,
@@ -282,6 +285,13 @@ pub trait UnsizedCacheKey {
 /// Size of a cached `Arc<T>`, accounting for the Arc overhead (two atomic counters).
 fn cache_entry_size<T: DeepSizeOf + ?Sized>(value: &T) -> usize {
     value.deep_size_of() + std::mem::size_of::<std::sync::atomic::AtomicUsize>() * 2
+}
+
+/// Probes the inner `Arc` of an unsized entry, which is the one readers get.
+fn unsized_holder_probe<T: ?Sized + Send + Sync + 'static>(
+    entry: &CacheEntry,
+) -> Option<HolderProbe> {
+    entry.downcast_ref::<Arc<T>>().map(HolderProbe::of)
 }
 
 type CacheEntrySizeAccessor = fn(&CacheEntry, &mut Context) -> Option<usize>;
@@ -764,11 +774,15 @@ impl LanceCache {
         size: usize,
         codec: Option<CacheCodec>,
         type_name: &'static str,
+        holder_probe: Option<EntryProbe>,
     ) -> bool {
         if self.admission_disabled() {
             return false;
         }
-        let context = self.operation_context(type_name);
+        let mut context = self.operation_context(type_name);
+        if let Some(holder_probe) = holder_probe {
+            context = context.with_holder_probe(holder_probe);
+        }
         if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
             if scope.check_error().is_err() {
                 return false;
@@ -1025,6 +1039,7 @@ impl LanceCache {
                 size,
                 cache_key.codec_for_key(),
                 K::stable_type_id(),
+                None,
             )
             .await
         {
@@ -1196,6 +1211,45 @@ impl LanceCache {
     {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
+        let entry = self.read_entry(cache_key).await;
+        self.lookup_result(entry, by_type, K::stable_type_id(), true)
+    }
+
+    /// Return a cached value without recording a miss for an absent key.
+    ///
+    /// Check here before reserving resources for a load. This reads the entry
+    /// even when the backend provides no residency hints. On absence, a later
+    /// [`Self::get_or_insert_with_key`] records the outcome of its own lookup.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::Result;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # use lance_core::deepsize::DeepSizeOf;
+    /// # async fn get<K>(cache: &LanceCache, key: K, value: K::ValueType) -> Result<Arc<K::ValueType>>
+    /// # where
+    /// #     K: CacheKey,
+    /// #     K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    /// # {
+    /// if let Some(entry) = cache.get_if_present_with_key(&key).await {
+    ///     return Ok(entry);
+    /// }
+    /// // Reserve memory for the load here.
+    /// cache.get_or_insert_with_key(key, || async { Ok(value) }).await
+    /// # }
+    /// ```
+    pub async fn get_if_present_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let entry = self.read_entry(cache_key).await?;
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+    }
+
+    async fn read_entry<K: CacheKey>(&self, cache_key: &K) -> Option<CacheEntry> {
         let key = self.sized_key(cache_key);
         let codec = cache_key.codec_for_key();
         let context = CacheOperationContext::new(K::stable_type_id(), self.origin);
@@ -1209,7 +1263,7 @@ impl LanceCache {
             }
         };
         self.record_prewarm_hit(key, entry.is_some());
-        self.lookup_result(entry, by_type, K::stable_type_id(), true)
+        entry
     }
 
     fn lookup_result<T: Send + Sync + 'static>(
@@ -1504,7 +1558,14 @@ impl LanceCache {
         let size = self.state.entry_size(metadata.as_ref());
         let key = self.unsized_key(cache_key);
         if !self
-            .insert_entry(&key, metadata, size, None, K::stable_type_id())
+            .insert_entry(
+                &key,
+                metadata,
+                size,
+                None,
+                K::stable_type_id(),
+                Some(unsized_holder_probe::<K::ValueType>),
+            )
             .await
         {
             return;
@@ -1571,7 +1632,9 @@ impl LanceCache {
             Ok((Arc::new(value) as CacheEntry, size))
         };
 
-        let context = self.operation_context(K::stable_type_id());
+        let context = self
+            .operation_context(K::stable_type_id())
+            .with_holder_probe(unsized_holder_probe::<K::ValueType>);
         let load = self.source_loader(key, typed_loader, context);
         let (entry, outcome) = self
             .load_entry(&key, load, None, context)
@@ -1610,7 +1673,8 @@ impl LanceCache {
             .get_with_context(
                 &key,
                 None,
-                CacheOperationContext::new(K::stable_type_id(), self.origin),
+                CacheOperationContext::new(K::stable_type_id(), self.origin)
+                    .with_holder_probe(unsized_holder_probe::<K::ValueType>),
             )
             .await
         else {
@@ -1637,6 +1701,43 @@ impl LanceCache {
                 None
             }
         }
+    }
+
+    /// Remove a single entry from the cache by its exact logical key.
+    ///
+    /// The physical key is rebuilt exactly as it was for the original
+    /// [`insert_with_key`](Self::insert_with_key) or read call, so this never
+    /// matches by prefix and never touches unrelated entries. Use it when a
+    /// specific logical entry is known to have become stale — for example,
+    /// dataset cleanup invalidating the manifest entry of a version whose
+    /// files it just deleted.
+    ///
+    /// Removal is only as supported as the backend allows: a backend leaving
+    /// [`CacheBackend::invalidate`]
+    /// defaulted keeps its entries until capacity-based eviction retires them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # struct ManifestKey(u64);
+    /// # impl CacheKey for ManifestKey {
+    /// #     type ValueType = Vec<i32>;
+    /// #     fn key(&self) -> Cow<'_, str> { format!("manifest/{}", self.0).into() }
+    /// #     fn type_name() -> &'static str { "Manifest" }
+    /// # }
+    /// # async fn example() {
+    /// let cache = LanceCache::with_capacity(1024);
+    /// cache.insert_with_key(&ManifestKey(5), Arc::new(vec![1])).await;
+    /// cache.invalidate_with_key(&ManifestKey(5)).await;
+    /// assert!(cache.get_with_key(&ManifestKey(5)).await.is_none());
+    /// # }
+    /// ```
+    pub async fn invalidate_with_key<K: CacheKey>(&self, cache_key: &K) {
+        let key = self.sized_key(cache_key);
+        self.state.backend.invalidate(&key).await;
     }
 
     fn sized_key<K: CacheKey>(&self, cache_key: &K) -> InternalCacheKey {
@@ -2354,6 +2455,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
     struct LegacyUnsizedBridgeKey(&'static str);
 
     impl UnsizedCacheKey for LegacyUnsizedBridgeKey {
@@ -2390,10 +2492,34 @@ mod tests {
     struct HashMapBackend {
         entries: tokio::sync::Mutex<HashMap<InternalCacheKey, (CacheEntry, usize)>>,
         lookup_contexts: tokio::sync::Mutex<Vec<CacheOperationContext>>,
+        probes: std::sync::Mutex<Vec<HolderProbe>>,
+    }
+
+    impl HashMapBackend {
+        fn take_probes<const N: usize>(&self) -> [HolderProbe; N] {
+            std::mem::take(&mut *self.probes.lock().unwrap())
+                .try_into()
+                .unwrap()
+        }
     }
 
     #[lance_derive::async_trait]
     impl CacheBackend for HashMapBackend {
+        async fn insert_with_context(
+            &self,
+            key: &InternalCacheKey,
+            entry: CacheEntry,
+            size_bytes: usize,
+            codec: Option<CacheCodec>,
+            context: CacheOperationContext,
+        ) {
+            let probe = context.holder_probe(&entry);
+            self.probes.lock().unwrap().push(probe);
+            self.insert(key, entry, size_bytes, codec).await;
+            // Let the test read the published entry before the insert returns.
+            tokio::task::yield_now().await;
+        }
+
         async fn get_with_context(
             &self,
             key: &InternalCacheKey,
@@ -2401,7 +2527,12 @@ mod tests {
             context: CacheOperationContext,
         ) -> Option<CacheEntry> {
             self.lookup_contexts.lock().await.push(context);
-            self.get(key, codec).await
+            let entry = self.get(key, codec).await?;
+            self.probes
+                .lock()
+                .unwrap()
+                .push(context.holder_probe(&entry));
+            Some(entry)
         }
 
         async fn get(
@@ -2429,15 +2560,31 @@ mod tests {
         async fn get_or_insert<'a>(
             &self,
             key: &InternalCacheKey,
-            loader: Pin<Box<dyn Future<Output = Result<(CacheEntry, usize)>> + Send + 'a>>,
+            loader: CacheLoader<'a>,
             codec: Option<CacheCodec>,
+        ) -> Result<(CacheEntry, bool)> {
+            self.get_or_insert_with_context(key, loader, codec, CacheOperationContext::default())
+                .await
+        }
+
+        async fn get_or_insert_with_context<'a>(
+            &self,
+            key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            codec: Option<CacheCodec>,
+            context: CacheOperationContext,
         ) -> Result<(CacheEntry, bool)> {
             if let Some(entry) = self.get(key, codec).await {
                 return Ok((entry, true));
             }
             let (entry, size_bytes) = loader.await?;
-            self.insert(key, entry.clone(), size_bytes, codec).await;
+            self.insert_with_context(key, entry.clone(), size_bytes, codec, context)
+                .await;
             Ok((entry, false))
+        }
+
+        async fn invalidate(&self, key: &InternalCacheKey) {
+            self.entries.lock().await.remove(key);
         }
 
         async fn clear(&self) {
@@ -2488,6 +2635,8 @@ mod tests {
         ) -> Result<(CacheEntry, bool)> {
             Ok((Arc::new(String::from("wrong type")), true))
         }
+
+        async fn invalidate(&self, _key: &InternalCacheKey) {}
 
         async fn clear(&self) {}
 
@@ -2675,6 +2824,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_if_present_finds_unreported_entries_and_counts_only_hits() {
+        // HashMapBackend keeps the default residency methods.
+        let cache = LanceCache::with_backend(Arc::new(HashMapBackend::default()));
+        let key = TestKey::new(1);
+        assert!(cache.get_if_present_with_key(&key).await.is_none());
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (0, 0));
+
+        cache.insert_with_key(&key, Arc::new(vec![1])).await;
+        assert_eq!(cache.peek_tier_with_key(&key).await, CacheTier::Absent);
+        let entry = cache.get_if_present_with_key(&key).await.unwrap();
+        assert_eq!(*entry, [1]);
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (1, 0));
+    }
+
+    #[tokio::test]
     async fn get_or_insert_with_key_hit_reports_loader_execution() {
         let cache = LanceCache::with_capacity(4096);
 
@@ -2775,6 +2941,46 @@ mod tests {
         assert_eq!(cached.values(), &[10, 20]);
     }
 
+    #[rstest::rstest]
+    #[case::completed(false)]
+    #[case::cancelled(true)]
+    #[tokio::test]
+    async fn unsized_probes_follow_each_reader_across_replacement(#[case] cancel: bool) {
+        let backend = Arc::new(HashMapBackend::default());
+        let cache = LanceCache::with_backend(backend.clone());
+        let key = LegacyUnsizedBridgeKey("same");
+        let original = cache
+            .get_or_insert_unsized_with_key(key, || async {
+                Ok(Arc::new(vec![1_u32]) as Arc<dyn TestDynValue>)
+            })
+            .await
+            .unwrap();
+
+        let mut replace = Box::pin(cache.insert_unsized_with_key(&key, Arc::new(vec![2_u32])));
+        if cancel {
+            assert!(futures::poll!(&mut replace).is_pending());
+        } else {
+            replace.as_mut().await;
+        }
+        let [load, insert] = backend.take_probes();
+        let reader = cache.get_unsized_with_key(&key).await.unwrap();
+        drop(replace);
+        let [lookup] = backend.take_probes();
+
+        assert_eq!(original.values(), &[1]);
+        assert_eq!(reader.values(), &[2]);
+        assert_eq!(load.id(), Arc::as_ptr(&original) as *const () as usize);
+        assert_eq!(insert.id(), Arc::as_ptr(&reader) as *const () as usize);
+        assert_eq!(lookup.id(), insert.id());
+        cache.clear().await;
+        assert!(insert.is_held() && lookup.is_held() && load.is_held());
+        drop(reader);
+        assert!(!insert.is_held() && !lookup.is_held());
+        assert!(load.is_held());
+        drop(original);
+        assert!(!load.is_held());
+    }
+
     #[tokio::test]
     async fn custom_backend_receives_opaque_keys_and_shared_clear() {
         let backend = Arc::new(HashMapBackend::default());
@@ -2784,16 +2990,20 @@ mod tests {
         let value_size = cache_entry_size(value.as_ref());
 
         child.insert_with_key(&TestKey::new(7), value).await;
-        assert_eq!(
-            child.get_with_key(&TestKey::new(7)).await.as_deref(),
-            Some(&vec![1, 2, 3])
-        );
+        let reader = child.get_with_key(&TestKey::new(7)).await.unwrap();
+        assert_eq!(*reader, [1, 2, 3]);
+        let [insert, lookup] = backend.take_probes();
+        assert_eq!(insert.id(), Arc::as_ptr(&reader) as usize);
+        assert_eq!(lookup.id(), insert.id());
         assert_eq!(backend.entries.lock().await.len(), 1);
         assert_eq!(cache.size_bytes().await, value_size);
 
         cache.clear().await;
         assert!(backend.entries.lock().await.is_empty());
         assert_eq!(child.stats().await.hits, 0);
+        assert!(insert.is_held());
+        drop(reader);
+        assert!(!insert.is_held());
     }
 
     #[tokio::test]

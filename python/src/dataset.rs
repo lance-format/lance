@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -62,7 +62,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -560,6 +560,26 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.set_item("updated_at", tag.updated_at)?;
     dict.set_item("manifest_size", tag.manifest_size)?;
     dict.set_item("metadata", tag.metadata)?;
+    dict.into_py_any(py)
+}
+
+fn branch_read_error(err: Error) -> PyErr {
+    match err {
+        Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
+            PyValueError::new_err(err.to_string())
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
+fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("parent_branch", branch.parent_branch)?;
+    dict.set_item("branch_identifier", branch.identifier.version_mapping)?;
+    dict.set_item("parent_version", branch.parent_version)?;
+    dict.set_item("create_at", branch.create_at)?;
+    dict.set_item("manifest_size", branch.manifest_size)?;
+    dict.set_item("metadata", branch.metadata)?;
     dict.into_py_any(py)
 }
 
@@ -1312,6 +1332,28 @@ impl Dataset {
             statistics,
             expected_snapshot_identity,
             max_import_bytes,
+        )
+    }
+
+    #[pyo3(signature = (filter, *, index_name, expected_snapshot_identity, scope_fragments, assigned_segments))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_assigned_scalar_filter(
+        &self,
+        py: Python<'_>,
+        filter: String,
+        index_name: String,
+        expected_snapshot_identity: &str,
+        scope_fragments: &Bound<'_, PyAny>,
+        assigned_segments: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::indices::scalar::PyScalarIndexEvaluation> {
+        crate::indices::scalar::PyScalarIndexEvaluation::evaluate(
+            py,
+            self.ds.clone(),
+            filter,
+            index_name,
+            expected_snapshot_identity,
+            scope_fragments,
+            assigned_segments,
         )
     }
 
@@ -2493,6 +2535,19 @@ impl Dataset {
         Ok(pyvers)
     }
 
+    #[pyo3(signature = (before_version, limit = None))]
+    fn versions_before(
+        &self,
+        py: Python<'_>,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let versions = rt()
+            .block_on(Some(py), self.ds.versions_before(before_version, limit))?
+            .infer_error()?;
+        versions.iter().map(|v| version_to_py(py, v)).collect()
+    }
+
     fn _version_as_of(
         &self,
         py: Python<'_>,
@@ -3028,6 +3083,23 @@ impl Dataset {
         Ok(())
     }
 
+    fn get_branch(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyAny>> {
+        let contents = rt()
+            .block_on(None, self.ds.branches().get(branch))?
+            .map_err(branch_read_error)?;
+        branch_to_py(py, contents)
+    }
+
+    fn branch_deletion_blockers(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let blockers = rt()
+            .block_on(None, self.ds.branches().deletion_blockers(branch))?
+            .map_err(branch_read_error)?;
+        let result = PyDict::new(py);
+        result.set_item("branches", blockers.branches)?;
+        result.set_item("tags", blockers.tags)?;
+        Ok(result.unbind())
+    }
+
     /// List branches as a Python dictionary mapping name -> metadata
     fn branches(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = self_.py();
@@ -3035,15 +3107,8 @@ impl Dataset {
             .block_on(None, self_.ds.branches().list())?
             .infer_error()?;
         let pybranches = PyDict::new(py);
-        for (name, meta) in branches.iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            pybranches.set_item(name, dict.into_py_any(py)?)?;
+        for (name, meta) in branches {
+            pybranches.set_item(name, branch_to_py(py, meta)?)?;
         }
         Ok(pybranches.into())
     }
@@ -3086,18 +3151,10 @@ impl Dataset {
                 self.ds.branches().list_ordered(ordering).await
             })?
             .infer_error()?;
-        let mut out: Vec<(String, Py<PyAny>)> = Vec::new();
-        for (name, meta) in ordered.into_iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            out.push((name, dict.into_py_any(py)?));
-        }
-        Ok(out)
+        ordered
+            .into_iter()
+            .map(|(name, meta)| Ok((name, branch_to_py(py, meta)?)))
+            .collect()
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -3134,6 +3191,20 @@ impl Dataset {
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
+    }
+
+    fn validate_vector_index(&self, column: &str, index_type: &str, metric: &str) -> PyResult<()> {
+        let field = self
+            .ds
+            .schema()
+            .field_case_insensitive(column)
+            .ok_or_else(|| PyKeyError::new_err(format!("{column} not found in schema")))?;
+        let index_type = IndexType::try_from(index_type.to_uppercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let metric = MetricType::try_from(metric.to_lowercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_vector_index(index_type, metric, &field.data_type())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]

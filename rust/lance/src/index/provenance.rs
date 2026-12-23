@@ -775,19 +775,18 @@ async fn indexed_data_differs<T: TableVersion>(
     before: &Snapshot<T>,
     after: &Snapshot<T>,
     fragment: u32,
-    indexed: &HashSet<i32>,
+    fields: &[i32],
     overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
     };
-    let fields = indexed.iter().copied().collect::<Vec<_>>();
     if indexed_inputs_differ(
         before.manifest(),
         then,
         after.manifest(),
         now,
-        &fields,
+        fields,
         overlay_watermark,
     )? {
         return Ok(true);
@@ -819,6 +818,8 @@ fn indexed_inputs_differ(
 /// Cap the storage work done speculatively by the ordered-scan planner.
 const MAX_ORDERED_BUILD_SNAPSHOTS: usize = 8;
 const MAX_ORDERED_DELETION_READS: usize = 32;
+/// The most table versions the coverage walk reads ahead of its comparisons.
+const MAX_WALK_READ_AHEAD: usize = 8;
 
 struct OrderedBuild {
     snapshot: Snapshot<Dataset>,
@@ -1486,7 +1487,10 @@ async fn unverified_coverage(
         &coverage & built.fragment_bitmap().as_ref()
     });
     let mut seen = verified.clone();
-    let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    let indexed: Vec<i32> =
+        indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?
+            .into_iter()
+            .collect();
     // The walk below reads every version since the build, which is slow on a
     // busy table; a record written with the segment avoids it.
     tracing::warn!(
@@ -1500,22 +1504,33 @@ async fn unverified_coverage(
         },
         "Verifying index coverage by reading every table version since the segment was built"
     );
-    let mut history = History::new(dataset).await?;
-    let versions: Vec<_> = history
-        .retained
-        .iter()
-        .copied()
-        .filter(|&version| version > segment.dataset_version && version <= dataset.manifest.version)
+    let current = dataset.manifest.version;
+    let versions: Vec<_> = dataset
+        .retained_versions()
+        .await?
+        .into_iter()
+        .filter(|&version| version > segment.dataset_version && version <= current)
         .collect();
+    let read_ahead = MAX_WALK_READ_AHEAD
+        .min(dataset.table_state.object_store.io_parallelism())
+        .max(1);
+    // Manifest reads overlap; comparisons stay in version order.
+    let mut snapshots = stream::iter(versions)
+        .map(|version| async move {
+            let snapshot = if version == current {
+                Snapshot::new(dataset.clone())
+            } else {
+                Snapshot::new(dataset.checkout_version(version).await.map_err(|error| {
+                    Error::io(format!(
+                        "cannot read dataset version {version} to check index coverage: {error}"
+                    ))
+                })?)
+            };
+            Ok::<_, Error>((version, Arc::new(snapshot)))
+        })
+        .buffered(read_ahead);
     let mut previous = built.map(|built| Arc::new(Snapshot::new(built)));
-    for version in versions {
-        let Some(snapshot) = history.at(version).await? else {
-            verified.clear();
-            previous = None;
-            continue;
-        };
-        // Only adjacent snapshots are needed for this walk.
-        history.snapshots.remove(&version);
+    while let Some((version, snapshot)) = snapshots.try_next().await? {
         if let Some(before) = &previous
             && before.manifest().version + 1 == version
         {
@@ -1608,20 +1623,23 @@ pub(crate) async fn normalize_staged_coverage(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
-    normalize_staged_coverage_with_built(dataset, segments, &[]).await
+    normalize_staged_coverage_with_built(dataset, segments, &[]).await?;
+    Ok(())
 }
 
 pub(crate) async fn normalize_staged_coverage_with_built(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
     local_built_indices: &[IndexMetadata],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut withdrawn = false;
     for segment in segments {
         let unverified =
             unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
+        withdrawn |= !unverified.is_empty();
         withdraw_unverified_coverage(segment, &unverified);
     }
-    Ok(())
+    Ok(withdrawn)
 }
 
 /// Re-register a legacy listing as source coverage when the same physical
@@ -2140,7 +2158,7 @@ async fn fragments_with_freshness<T: TableVersion>(
                                             &against,
                                             before_commit,
                                             old,
-                                            &indexed,
+                                            &indexed_vec,
                                             None,
                                         )
                                         .await?
@@ -2196,7 +2214,7 @@ async fn fragments_with_freshness<T: TableVersion>(
                                         &against,
                                         before_commit,
                                         old,
-                                        &indexed,
+                                        &indexed_vec,
                                         None,
                                     )
                                     .await?
@@ -2260,7 +2278,7 @@ async fn fragments_with_freshness<T: TableVersion>(
             let differs = match &against {
                 None => true,
                 Some(against) => {
-                    indexed_data_differs(against, &current, fragment, &indexed, None).await?
+                    indexed_data_differs(against, &current, fragment, &indexed_vec, None).await?
                 }
             };
             if differs {

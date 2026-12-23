@@ -39,6 +39,7 @@ use object_store::{
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
+use crate::object_store::storage_options::find_option;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -476,6 +477,114 @@ impl ObjectStoreProvider for AwsStoreProvider {
             paginated_lister,
             commit_handler_type: None,
         })
+    }
+
+    async fn new_backend(
+        &self,
+        mut base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
+        let mut storage_options =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
+        storage_options.with_env_s3();
+
+        let use_opendal = storage_options
+            .0
+            .get("use_opendal")
+            .map(|v| str_is_truthy(v))
+            .unwrap_or(false);
+
+        let explicit_profile = explicit_s3_profile(&storage_options);
+        let SelectedS3Profile {
+            config,
+            credentials,
+        } = select_s3_profile(explicit_profile).await;
+        let resolved_s3_options = ResolvedS3StorageOptions::new(
+            storage_options.as_s3_options(),
+            config.as_ref(),
+            credentials,
+        )?;
+
+        let is_s3_express = check_s3_express(&base_path, &storage_options);
+        let use_constant_size_upload_parts =
+            resolved_s3_options.requires_constant_size_upload_parts();
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
+        let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
+        let update_conditions = resolved_s3_options.conditional_updates;
+
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
+            let store = self
+                .build_opendal_s3_store(
+                    &base_path,
+                    &storage_options,
+                    params.aws_credentials.as_ref(),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, Some(dir))
+        } else {
+            let (inner, store, directory_store) = self
+                .build_amazon_s3_store(
+                    &mut base_path,
+                    params,
+                    &storage_options,
+                    resolved_s3_options,
+                    is_s3_express,
+                    throttle_state.as_ref(),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                inner,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            let dir = directory_store.map(crate::storage::backend::object_store::from_object_store);
+            (backend, dir)
+        };
+
+        let directory_backend = directory_backend.map(|dir| {
+            crate::object_store::throttle::with_backend_throttling(
+                throttle_state.clone(),
+                !use_opendal,
+                dir,
+            )
+        });
+        let backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config =
+            super::BackendConfig::new(backend, String::from(base_path.scheme()));
+        backend_config.directory_backend = directory_backend;
+        backend_config.store_prefix =
+            Some(self.calculate_object_store_prefix(&base_path, params.storage_options())?);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.use_constant_size_upload_parts = use_constant_size_upload_parts;
+        backend_config.list_is_lexically_ordered = !is_s3_express;
+        backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
+        backend_config.native_s3_lister_backend = !use_opendal && !is_s3_express;
+        backend_config.mutation_backend = update_conditions.then_some(if use_opendal {
+            MutationBackend::OpenDalS3
+        } else {
+            MutationBackend::ETag
+        });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Aws);
+        Ok(backend_config)
     }
 }
 
@@ -982,7 +1091,24 @@ impl StorageOptions {
     /// Explicitly-set options (including aliases, case variants, and empty-string
     /// sentinels) always take precedence over env vars.
     pub fn with_env_s3(&mut self) {
-        self.merge_env_options(std::env::vars_os(), |key| {
+        self.merge_env_s3_options(std::env::vars_os());
+    }
+
+    fn merge_env_s3_options(
+        &mut self,
+        env_options: impl IntoIterator<
+            Item = (impl AsRef<std::ffi::OsStr>, impl AsRef<std::ffi::OsStr>),
+        >,
+    ) {
+        // `as_s3_options` reads a configured `aws_security_token` as the session
+        // token, so it must also keep an ambient `AWS_SESSION_TOKEN` out. The
+        // environment's own `AWS_SECURITY_TOKEN` stays ignored, as before.
+        let security_token_configured = find_option(&self.0, &["aws_security_token"]).is_some();
+        self.merge_env_options(env_options, |key| {
+            if key == "aws_security_token" {
+                return security_token_configured
+                    .then(|| AmazonS3ConfigKey::Token.as_ref().to_string());
+            }
             AmazonS3ConfigKey::from_str(key)
                 .ok()
                 .map(|key| key.as_ref().to_string())
@@ -1007,7 +1133,16 @@ impl StorageOptions {
     /// assert_eq!(options.as_s3_options()[&AmazonS3ConfigKey::Region], "eu-west-1");
     /// ```
     pub fn as_s3_options(&self) -> HashMap<AmazonS3ConfigKey, String> {
-        self.as_cloud_options()
+        let mut options: HashMap<AmazonS3ConfigKey, String> = self.as_cloud_options();
+        // `object_store` does not know `aws_security_token`, but the dynamic
+        // credential reader accepts it as the session token, and a base-scoped
+        // `aws_security_token` replaces a shared `aws_session_token`.
+        if !options.contains_key(&AmazonS3ConfigKey::Token)
+            && let Some(token) = find_option(&self.0, &["aws_security_token"])
+        {
+            options.insert(AmazonS3ConfigKey::Token, token.clone());
+        }
+        options
     }
 
     /// Parse the `aws_provider_scheme` storage option, if set.
@@ -1062,6 +1197,92 @@ mod tests {
 
     use super::*;
     use crate::object_store::test_utils::RecordingConnector;
+
+    /// A configured `aws_security_token`, in any letter case, is the session
+    /// token, so an ambient `AWS_SESSION_TOKEN` must not replace it. Without
+    /// one, the ambient token still applies, and an ambient
+    /// `AWS_SECURITY_TOKEN` stays ignored.
+    #[rstest::rstest]
+    #[case::security_token(Some("aws_security_token"), Some("configured-token"))]
+    #[case::uppercase_security_token(Some("AWS_SECURITY_TOKEN"), Some("configured-token"))]
+    #[case::session_token(Some("aws_session_token"), Some("configured-token"))]
+    #[case::not_configured(None, Some("ambient-session-token"))]
+    fn test_configured_security_token_blocks_ambient_session_token(
+        #[case] configured_key: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut options = StorageOptions(HashMap::from([(
+            "aws_access_key_id".to_string(),
+            "ASIA_SYNTHETIC".to_string(),
+        )]));
+        if let Some(key) = configured_key {
+            options
+                .0
+                .insert(key.to_string(), "configured-token".to_string());
+        }
+        options.merge_env_s3_options([
+            ("AWS_SESSION_TOKEN", "ambient-session-token"),
+            ("AWS_SECURITY_TOKEN", "ambient-security-token"),
+        ]);
+        assert_eq!(
+            options
+                .as_s3_options()
+                .get(&AmazonS3ConfigKey::Token)
+                .map(String::as_str),
+            expected
+        );
+    }
+
+    /// A base-scoped `aws_security_token` replaces the shared
+    /// `aws_session_token`, so the static S3 store must send it as the
+    /// session token.
+    #[rstest::rstest]
+    #[case::security_token("aws_security_token")]
+    #[case::session_token("aws_session_token")]
+    #[tokio::test]
+    async fn test_scoped_security_token_is_sent_by_static_s3_store(#[case] scoped_key: &str) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("payload"))
+            .mount(&server)
+            .await;
+        let parent = StorageOptionsAccessor::with_static_options(HashMap::from([
+            ("aws_endpoint".into(), server.uri()),
+            ("aws_region".into(), "us-east-1".into()),
+            ("aws_allow_http".into(), "true".into()),
+            ("aws_access_key_id".into(), "ASIA_SYNTHETIC".into()),
+            ("aws_secret_access_key".into(), "synthetic-secret".into()),
+            ("aws_session_token".into(), "synthetic-shared-token".into()),
+            (
+                format!("base_1.{scoped_key}"),
+                "synthetic-scoped-token".into(),
+            ),
+        ]));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(parent).scoped_to_base(Some(1))),
+            ..Default::default()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://bucket/payload.bin",
+            &params,
+        )
+        .await
+        .unwrap();
+
+        store.read_one_all(&path).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-amz-security-token")
+                    .map(|value| value.to_str().unwrap()),
+                Some("synthetic-scoped-token")
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case::stale(412, "PreconditionFailed", true)]

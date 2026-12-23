@@ -55,6 +55,10 @@ result = dataset.to_table(
     `json_extract` returns values in JSON format. String values include quotes (e.g., `"Alice"`), 
     numbers are returned as-is (e.g., `30`), and booleans as `true`/`false`.
 
+Filter and projection expressions also accept `data.user.name` and
+`data['user']['name']` as shorthand for `json_extract(data, '$.user.name')`.
+SQL queries (`dataset.sql()`) and array positions still need `json_extract`.
+
 #### json_get
 
 Retrieves a field or array element from JSON, returning it as JSONB for further processing.

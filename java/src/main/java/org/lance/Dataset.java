@@ -1639,6 +1639,39 @@ public class Dataset implements Closeable {
       long offset, long limit, boolean descending);
 
   /**
+   * Read retained versions strictly below a version number, newest first.
+   *
+   * <p>Pass the last version of a descending page on the same dataset handle. New commits do not
+   * shift the next page. The boundary may have been removed. A number does not identify a branch
+   * across reopens. Concurrent cleanup may remove versions or cause a read error.
+   *
+   * <p>Only selected manifests are read. Each call starts a fresh listing and may revisit newer
+   * entries. V1 and unordered stores list the full history.
+   *
+   * <pre>{@code
+   * List<Version> page = dataset.listVersionsBefore(7, Optional.of(3L));
+   * }</pre>
+   *
+   * @param beforeVersion exclusive upper bound on version numbers
+   * @param limit maximum results, empty for all matches or zero for no I/O
+   * @return a descending page of versions
+   */
+  public List<Version> listVersionsBefore(long beforeVersion, Optional<Long> limit) {
+    Preconditions.checkArgument(
+        beforeVersion >= 0, "beforeVersion must be non-negative, got %s", beforeVersion);
+    Preconditions.checkNotNull(limit, "limit must not be null");
+    limit.ifPresent(
+        value ->
+            Preconditions.checkArgument(value >= 0, "limit must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeListVersionsBefore(beforeVersion, limit.orElse(-1L));
+    }
+  }
+
+  private native List<Version> nativeListVersionsBefore(long beforeVersion, long limit);
+
+  /**
    * Get the number of versions in the current version history.
    *
    * <p>Unlike {@link #listVersions()}, this method does not read or deserialize every manifest.

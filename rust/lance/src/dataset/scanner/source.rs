@@ -883,12 +883,11 @@ impl Scanner {
     pub(super) async fn filtered_read_source(
         &self,
         filter_plan: &mut ExprFilterPlan,
+        mut effective_projection: Projection,
         has_deferred_filter: bool,
         session: Option<&dyn Session>,
     ) -> Result<PlannedFilteredScan> {
         log::trace!("source is a filtered read");
-
-        let mut effective_projection = self.source_projection()?;
 
         // A single-stage read may omit row identifiers, so it must also load
         // unprojected sort columns instead of relying on a later take.

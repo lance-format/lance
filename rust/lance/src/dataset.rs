@@ -64,6 +64,7 @@ pub(crate) mod blob;
 pub(crate) use lance_table_runtime::branch_location;
 pub mod builder;
 pub mod cleanup;
+pub mod clone_preview;
 pub mod compaction_stats;
 mod data_file;
 pub mod deletions;
@@ -2952,6 +2953,40 @@ impl Dataset {
     ) -> Result<Vec<Version>> {
         self.table_state
             .versions_with_options(offset, limit, descending)
+            .await
+    }
+
+    /// Read retained versions strictly below `before_version`, newest first.
+    ///
+    /// Pass the last version of a descending page on the same handle. Newer
+    /// commits do not shift the next page. The boundary need not still exist.
+    /// This is a numeric bound, not a snapshot or a token for another handle.
+    /// Cleanup may remove versions or cause a read error during the call.
+    ///
+    /// To start at the checked-out snapshot, pass its version plus one.
+    /// Registered snapshots take precedence over storage-only history.
+    /// Only returned manifests are read. Each call starts a fresh listing and
+    /// can revisit newer entries. V1 and unordered stores list the full history.
+    /// `None` returns all matches. A zero limit performs no I/O.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let first = ds.versions_before(ds.version().version + 1, Some(10)).await?;
+    /// if let Some(last) = first.last() {
+    ///     let next = ds.versions_before(last.version, Some(10)).await?;
+    ///     assert!(next.iter().all(|v| v.version < last.version));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_before(
+        &self,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Version>> {
+        self.table_view()
+            .versions_before(before_version, limit)
             .await
     }
 

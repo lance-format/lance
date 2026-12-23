@@ -383,17 +383,21 @@ impl<'a> FragmentCreateBuilder<'a> {
         let break_limit = (128 * 1024).min(params.max_rows_per_file);
 
         let mut broken_stream = break_stream(stream, break_limit);
+        let mut rows_written = 0;
         while let Some(batch) = broken_stream.next().await {
-            writer.write(&[batch?]).await?;
+            let batch = batch?;
+            rows_written += batch.num_rows();
+            writer.write(&[batch]).await?;
+        }
+
+        // Reject before `finish`, which would persist a data file that no
+        // manifest references. Like the V1 path's `is_empty` check.
+        if rows_written == 0 {
+            return Err(Error::invalid_input("Input data was empty."));
         }
 
         let (num_rows, data_file) = writer.finish().await?;
         fragment.physical_rows = Some(num_rows as usize);
-
-        if matches!(fragment.physical_rows, Some(0)) {
-            return Err(Error::invalid_input("Input data was empty."));
-        }
-
         fragment.files[0] = data_file;
 
         progress.complete(&fragment).await?;

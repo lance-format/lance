@@ -8,27 +8,35 @@ mod blob_objects;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, UInt64Array, new_empty_array,
-    types::Int32Type,
+    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, UInt32Array, UInt64Array,
+    new_empty_array, types::Int32Type,
 };
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::bitmap::BitmapIndex;
-use lance_index::scalar::{ScalarIndex, zonemap::ZoneMapIndex};
+use lance_index::scalar::{
+    ScalarIndex,
+    zonemap::{ZONEMAP_INDEX_FILENAME, ZoneMapIndex},
+};
 use lance_io::object_store::ObjectStore;
+use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
 use roaring::RoaringBitmap;
 
 use super::index::IndexReadSchedulers;
@@ -39,7 +47,7 @@ use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
     DatasetIndexExt,
     loading::{DatasetIndexInternalExt, load_all_indices},
-    scalar::open_scalar_index_from_metadata,
+    scalar::{open_scalar_index_for_pruning, open_scalar_index_from_metadata_admitted},
 };
 
 impl Dataset {
@@ -269,17 +277,47 @@ impl<'a> DatasetStatistics<'a> {
             }
         }
 
-        // Keep the opened indices alive so the `ZoneMapIndex` refs we fold over
-        // stay borrowed.
-        let opened = open_zonemap_segments(dataset, &segments, |_| Ok(field_path.clone())).await?;
-        let Some(zonemaps) = opened
-            .iter()
-            .map(|index| index.as_any().downcast_ref::<ZoneMapIndex>())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        Ok(ZoneMapIndex::value_range_over(zonemaps))
+        // Reduce extrema into a single shared accumulator while each segment's
+        // admission guard is still held, returning `()` through the ordered
+        // stream so `.buffered(concurrency)` cannot retain large per-segment
+        // extrema behind a slow earlier segment while still preserving `#13338`'s
+        // bounded concurrency and deterministic manifest-ordered open errors.
+        // Once any segment poisons the fold (e.g. NaN), skip per-zone scanning of
+        // later segments while still opening every segment to preserve open-error
+        // precedence.
+        let poisoned = AtomicBool::new(false);
+        let folded = Mutex::new(SegmentRangeFold::Empty);
+        try_fold_zonemap_segments(
+            dataset,
+            &segments,
+            |_| Ok(field_path.clone()),
+            (),
+            |_idx, opened| {
+                if poisoned.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let projected = project_zonemap_range(opened);
+                if matches!(projected, SegmentRangeFold::Poisoned) {
+                    poisoned.store(true, Ordering::Relaxed);
+                }
+                let mut guard = folded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let prev = std::mem::replace(&mut *guard, SegmentRangeFold::Empty);
+                let next = prev.merge(projected);
+                if matches!(next, SegmentRangeFold::Poisoned) {
+                    poisoned.store(true, Ordering::Relaxed);
+                }
+                *guard = next;
+                Ok(())
+            },
+            |(), projected| projected,
+        )
+        .await?;
+        Ok(folded
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_option())
     }
 
     /// Returns per-zone statistics for the ZoneMap index named `index_name`.
@@ -333,35 +371,63 @@ impl<'a> DatasetStatistics<'a> {
             )));
         }
 
-        let opened = open_zonemap_segments(dataset, &segments, |idx| {
-            let Some(field_id) = idx.keyed_field() else {
-                return Err(Error::invalid_input(format!(
-                    "zone_statistics: index '{index_name}' segment {} has no keyed field",
-                    idx.uuid
-                )));
-            };
-            dataset.schema().field_path(field_id)
-        })
+        let (mut batches, common_rows_per_zone, first_proj_err) = try_fold_zonemap_segments(
+            dataset,
+            &segments,
+            |idx| {
+                let Some(field_id) = idx.keyed_field() else {
+                    return Err(Error::invalid_input(format!(
+                        "zone_statistics: index '{index_name}' segment {} has no keyed field",
+                        idx.uuid
+                    )));
+                };
+                dataset.schema().field_path(field_id)
+            },
+            (
+                Vec::with_capacity(segments.len()),
+                None::<Option<u64>>,
+                None::<Error>,
+            ),
+            |idx, opened| {
+                let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
+                    return Err(Error::invalid_input(format!(
+                        "zone_statistics: index '{index_name}' segment {} is not a ZoneMapIndex",
+                        idx.uuid
+                    )));
+                };
+                Ok((zonemap.rows_per_zone(), zonemap.zones_as_batch()?))
+            },
+            |(mut batches, mut common_rpz, mut first_proj_err), projected| {
+                if first_proj_err.is_none() {
+                    match projected {
+                        Ok((rpz, batch)) => {
+                            common_rpz = match common_rpz {
+                                None => Some(Some(rpz)),
+                                Some(Some(prev)) if prev == rpz => Some(Some(prev)),
+                                Some(_) => Some(None),
+                            };
+                            batches.push(batch);
+                        }
+                        Err(err) => {
+                            batches.clear();
+                            first_proj_err = Some(err);
+                        }
+                    }
+                }
+                Ok((batches, common_rpz, first_proj_err))
+            },
+        )
         .await?;
 
-        let mut batches = Vec::with_capacity(segments.len());
-        let mut rows_per_zone = Vec::with_capacity(segments.len());
-        for (idx, index) in segments.iter().zip(&opened) {
-            let Some(zonemap) = index.as_any().downcast_ref::<ZoneMapIndex>() else {
-                return Err(Error::invalid_input(format!(
-                    "zone_statistics: index '{index_name}' segment {} is not a ZoneMapIndex",
-                    idx.uuid
-                )));
-            };
-            rows_per_zone.push(zonemap.rows_per_zone());
-            batches.push(zonemap.zones_as_batch()?);
+        if let Some(err) = first_proj_err {
+            return Err(err);
         }
 
         if batches.len() == 1 {
             return Ok(batches.remove(0));
         }
         let mut schema = batches[0].schema().as_ref().clone();
-        if rows_per_zone.windows(2).any(|pair| pair[0] != pair[1]) {
+        if matches!(common_rows_per_zone, Some(None)) {
             schema.metadata.remove("rows_per_zone");
         }
         let schema = Arc::new(schema);
@@ -507,6 +573,17 @@ impl<'a> DatasetStatistics<'a> {
         index_name: &str,
         fragment_ids: Option<&[u32]>,
     ) -> Result<RecordBatch> {
+        let limiter = zonemap_stats_limiter_for_dataset(self.dataset);
+        self.bitmap_value_counts_with_limiter(index_name, fragment_ids, limiter)
+            .await
+    }
+
+    async fn bitmap_value_counts_with_limiter(
+        &self,
+        index_name: &str,
+        fragment_ids: Option<&[u32]>,
+        limiter: Arc<ZoneMapStatsLimiter>,
+    ) -> Result<RecordBatch> {
         let dataset = self.dataset;
         let indices = dataset.load_indices().await?;
         let segments: Vec<_> = indices
@@ -540,16 +617,11 @@ impl<'a> DatasetStatistics<'a> {
 
         let mut value_type: Option<DataType> = None;
         let mut counts: HashMap<(u32, CountKey), u64> = HashMap::new();
-        for idx in &segments {
-            let Some(field_id) = idx.keyed_field() else {
-                return Err(Error::invalid_input(format!(
-                    "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
-                    idx.uuid
-                )));
-            };
-            let field_path = dataset.schema().field_path(field_id)?;
-            let (segment_type, address_domain, value_bitmaps) =
-                load_segment_value_bitmaps(dataset, idx, &field_path, stable_row_ids).await?;
+        let mut merge_segment = |(segment_type, segment_counts): (
+            DataType,
+            HashMap<(u32, CountKey), u64>,
+        )|
+         -> Result<()> {
             match &value_type {
                 Some(existing) if existing != &segment_type => {
                     return Err(Error::invalid_input(format!(
@@ -559,22 +631,98 @@ impl<'a> DatasetStatistics<'a> {
                 None => value_type = Some(segment_type),
                 Some(_) => {}
             }
+            for (key, count) in segment_counts {
+                *counts.entry(key).or_insert(0) += count;
+            }
+            Ok(())
+        };
 
-            // Apply coverage after remapping so leftover postings from a
-            // withdrawn fragment are dropped in the current fragment domain.
-            let segment_filter =
-                segment_fragment_filter(fragment_filter.as_ref(), idx.fragment_bitmap.as_ref());
-            for (value, bitmap) in value_bitmaps {
-                let key = CountKey::from_scalar(&value);
-                add_bitmap_counts(
-                    &bitmap,
-                    &key,
-                    address_domain,
-                    segment_filter.as_ref(),
+        if segments.len() <= 1 {
+            if let Some(idx) = segments.first() {
+                let Some(field_id) = idx.keyed_field() else {
+                    return Err(Error::invalid_input(format!(
+                        "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                        idx.uuid
+                    )));
+                };
+                let field_path = dataset.schema().field_path(field_id)?;
+                let loaded = load_and_fold_bitmap_segment(
+                    dataset,
+                    idx,
+                    &field_path,
+                    stable_row_ids,
+                    None,
+                    fragment_filter.as_ref(),
                     &physical_rows,
                     row_id_index.as_deref(),
-                    &mut counts,
-                )?;
+                )
+                .await?;
+                merge_segment(loaded)?;
+            }
+        } else {
+            // Reuse one manifest index listing across all segments so manifests
+            // without an ETag do not re-read storage on every segment open, and
+            // share read schedulers per resolved object store.
+            let stored = load_all_indices(dataset).await?;
+            let stored = stored.as_slice();
+            let concurrency = segment_open_concurrency(dataset, &segments).await?;
+            let schedulers = IndexReadSchedulers::default();
+            let schedulers = &schedulers;
+            let limiter = &limiter;
+            let limit = limiter.budget.limit();
+            let is_constrained = limiter.is_constrained();
+            let fragment_filter = fragment_filter.as_ref();
+            let physical_rows = &physical_rows;
+            let row_id_index = row_id_index.as_deref();
+            let futures: Vec<_> = segments
+                .iter()
+                .copied()
+                .map(|idx| async move {
+                    let Some(field_id) = idx.keyed_field() else {
+                        return Err(Error::invalid_input(format!(
+                            "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                            idx.uuid
+                        )));
+                    };
+                    let field_path = dataset.schema().field_path(field_id)?;
+                    let file_bytes = bitmap_lookup_file_size_bytes(idx);
+                    let estimate = bitmap_segment_estimate_bytes(file_bytes, limit, is_constrained);
+
+                    // Strict lock hierarchy: acquire the constrained concurrency slot
+                    // BEFORE reserving on the shared `BudgetReader`.
+                    let _slot = match &limiter.constrained_slots {
+                        Some(sem) => Some(
+                            Arc::clone(sem)
+                                .acquire_owned()
+                                .await
+                                .expect("bitmap stats semaphore is never closed"),
+                        ),
+                        None => None,
+                    };
+                    let _reservation = limiter.reader.admission().reserve_when(|| Some(estimate)).await;
+
+                    // Fold postings and drop decoded bitmaps, opened index, and budget
+                    // guards inside the future before yielding into `buffered(concurrency)`.
+                    let folded = load_and_fold_bitmap_segment(
+                        dataset,
+                        idx,
+                        &field_path,
+                        stable_row_ids,
+                        Some((stored, schedulers)),
+                        fragment_filter,
+                        physical_rows,
+                        row_id_index,
+                    )
+                    .await;
+                    drop(_reservation);
+                    drop(_slot);
+                    folded
+                })
+                .collect();
+
+            let mut stream = std::pin::pin!(stream::iter(futures).buffered(concurrency));
+            while let Some(loaded) = stream.try_next().await? {
+                merge_segment(loaded)?;
             }
         }
 
@@ -695,6 +843,61 @@ fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
     null_addrs.row_addrs().map(|addrs| addrs.count())
 }
 
+/// Cap concurrent transaction / row-id sequence loads in `zone_null_rows`
+/// history fallback to bound in-flight metadata behind a slow or failing head
+/// read on high-parallelism object stores.
+const MAX_ZONE_NULL_HISTORY_CONCURRENCY: usize = 16;
+
+async fn load_rewrite_fragments_for_versions(
+    dataset: &Dataset,
+    version_numbers: Vec<u64>,
+    fragments: &mut HashMap<u32, Fragment>,
+) -> Result<()> {
+    let concurrency = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY);
+    let load_rewrite_fragments = |version_number: u64| async move {
+        let Some(transaction) = dataset.read_transaction_by_version(version_number).await? else {
+            return Ok::<Option<Vec<Fragment>>, Error>(None);
+        };
+        let Operation::Rewrite { groups, .. } = transaction.operation else {
+            return Ok(None);
+        };
+        let old_fragments = groups
+            .into_iter()
+            .flat_map(|group| group.old_fragments)
+            .collect::<Vec<_>>();
+        Ok(Some(old_fragments))
+    };
+    if version_numbers.len() > 1 && concurrency > 1 {
+        let mut tx_stream = stream::iter(
+            version_numbers
+                .into_iter()
+                .map(load_rewrite_fragments)
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(maybe_old_fragments) = tx_stream.try_next().await? {
+            if let Some(old_fragments) = maybe_old_fragments {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    } else {
+        for version_number in version_numbers {
+            if let Some(old_fragments) = load_rewrite_fragments(version_number).await? {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn remaining_fragments_for_row_ids<'a>(
     dataset: &Dataset,
     cache: &'a mut Option<HashMap<u32, Fragment>>,
@@ -704,20 +907,13 @@ async fn remaining_fragments_for_row_ids<'a>(
         for fragment in dataset.fragments().iter() {
             fragments.insert(fragment.id as u32, fragment.clone());
         }
-        for version in dataset.versions().await? {
-            let Some(transaction) = dataset.read_transaction_by_version(version.version).await?
-            else {
-                continue;
-            };
-            let Operation::Rewrite { groups, .. } = transaction.operation else {
-                continue;
-            };
-            for group in groups {
-                for fragment in group.old_fragments {
-                    fragments.entry(fragment.id as u32).or_insert(fragment);
-                }
-            }
-        }
+        let version_numbers = dataset
+            .versions()
+            .await?
+            .into_iter()
+            .map(|version| version.version)
+            .collect();
+        load_rewrite_fragments_for_versions(dataset, version_numbers, &mut fragments).await?;
         *cache = Some(fragments);
     }
     cache.as_ref().ok_or_else(|| {
@@ -743,7 +939,71 @@ async fn stable_row_ids_from_remaining_fragments(
     if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
     }
-    let mut sequences = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut to_load = Vec::new();
+    for (fragment_id, _) in aliased_nulls.iter() {
+        let fragment = fragments.get(fragment_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
+            ))
+        })?;
+        if seen.insert(*fragment_id) {
+            to_load.push((*fragment_id, fragment));
+        }
+    }
+    let mut sequences = HashMap::with_capacity(to_load.len());
+    let concurrency = if to_load.len() > 1 {
+        let storage = dataset.table_view().storage();
+        let mut min_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+        let mut seen_bases = HashSet::new();
+        for (_, fragment) in &to_load {
+            if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+                && let Ok(Some(data_file)) = fragment.row_lineage_file(ROW_ID_FIELD_ID)
+                && let Some(base_id) = data_file.base_id
+                && seen_bases.insert(base_id)
+                && let Ok(store) = storage
+                    .object_store(Some(base_id), &dataset.manifest.base_paths)
+                    .await
+            {
+                min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+            }
+        }
+        min_parallelism
+            .min(to_load.len())
+            .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY)
+    } else {
+        1
+    };
+    if to_load.len() > 1 && concurrency > 1 {
+        let mut seq_stream = stream::iter(
+            to_load
+                .into_iter()
+                .map(|(fragment_id, fragment)| async move {
+                    load_row_id_sequence(dataset, fragment)
+                        .await
+                        .map(|sequence| (fragment_id, sequence))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(result) = seq_stream.next().await {
+            match result {
+                Ok((fragment_id, sequence)) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    } else {
+        for (fragment_id, fragment) in to_load {
+            match load_row_id_sequence(dataset, fragment).await {
+                Ok(sequence) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
     let mut row_ids = Vec::new();
     for (fragment_id, selection) in aliased_nulls.iter() {
         let fragment = fragments.get(fragment_id).ok_or_else(|| {
@@ -751,14 +1011,6 @@ async fn stable_row_ids_from_remaining_fragments(
                 "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
             ))
         })?;
-        if !sequences.contains_key(fragment_id) {
-            match load_row_id_sequence(dataset, fragment).await {
-                Ok(sequence) => {
-                    sequences.insert(*fragment_id, sequence);
-                }
-                Err(_) => return Ok(None),
-            }
-        }
         let Some(sequence) = sequences.get(fragment_id) else {
             return Ok(None);
         };
@@ -851,7 +1103,7 @@ async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Re
 
 /// Compute the tightest `io_parallelism` across the distinct object stores
 /// backing `segments`, resolving bases in manifest traversal order.
-async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
+async fn segment_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
     if segments.len() <= 1 {
         return Ok(1);
     }
@@ -867,24 +1119,309 @@ async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]
     Ok(min_parallelism.min(segments.len()).max(1))
 }
 
-/// Open ZoneMap segments using a shared scheduler per resolved object store,
-/// bounded by the tightest store `io_parallelism` and yielding in manifest order.
-async fn open_zonemap_segments<F>(
+/// Minimum cgroup-derived ZoneMap decode budget (1 MiB).
+const MIN_CGROUP_ZONEMAP_DECODE_BUDGET_BYTES: u64 = 1024 * 1024;
+/// Default ZoneMap decode budget under ample memory (`>= 2 GiB` cgroup or uncapped).
+/// Its 7/8 read-ahead share (224 MiB) lets standard multi-segment ZoneMaps run at
+/// full S3 `io_parallelism = 64` while still bounding pathological giant segments.
+const DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Fraction of a constrained `< 2 GiB` cgroup limit allocated to concurrent
+/// ZoneMap decoding (`96 MiB / 6 = 16 MiB`).
+const CONSTRAINED_CGROUP_BUDGET_DIVISOR: u64 = 6;
+/// Permanent shared concurrency ceiling for multi-segment ZoneMap statistics
+/// under constrained memory (`limit < 256 MiB`).
+const CONSTRAINED_MAX_IN_FLIGHT_OPENS: usize = 4;
+/// Fixed-point scale (1/16) for compressed-to-decoded expansion ratio feedback.
+const ZONEMAP_EXPANSION_FP_SCALE: u64 = 16;
+/// Conservative initial compressed-to-decoded expansion ratio (8.0x).
+const INITIAL_ZONEMAP_EXPANSION_FP: u64 = 8 * ZONEMAP_EXPANSION_FP_SCALE;
+/// Upper guard against arithmetic overflow on pathological expansion ratios.
+const MAX_ZONEMAP_EXPANSION_FP: u64 = 1024 * ZONEMAP_EXPANSION_FP_SCALE;
+/// Floor for known-size per-segment admission estimates (64 KiB).
+const MIN_ZONEMAP_ESTIMATE_BYTES: u64 = 64 * 1024;
+
+/// Independent admission limiter for multi-segment ZoneMap statistics calls.
+///
+/// Uses its own `ReadMemoryBudget` and single shared `BudgetReader` rather than
+/// waiting on `Session::read_budget()`, so a paused `Dataset::scan()` holding
+/// the session's overdraft can never deadlock `column_value_range` or
+/// `zone_statistics`. Sharing one `BudgetReader` across concurrent statistics
+/// calls prevents a second call from acquiring a fresh-reader overdraft while a
+/// first call already holds `>= limit` bytes (e.g. unknown-size or oversized
+/// decodes). The single-segment fast path bypasses this limiter.
+#[derive(Debug)]
+pub(crate) struct ZoneMapStatsLimiter {
+    pub(crate) budget: Arc<ReadMemoryBudget>,
+    pub(crate) reader: BudgetReader,
+    pub(crate) constrained_slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl ZoneMapStatsLimiter {
+    pub(crate) fn for_limits(session_limit: Option<u64>, cgroup_limit: Option<u64>) -> Self {
+        let cgroup_budget = match constrained_cgroup_limit_bytes(cgroup_limit) {
+            Some(c) => (c / CONSTRAINED_CGROUP_BUDGET_DIVISOR).clamp(
+                MIN_CGROUP_ZONEMAP_DECODE_BUDGET_BYTES,
+                DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
+            ),
+            None => DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES,
+        };
+        let limit = match session_limit {
+            Some(s) => s.min(cgroup_budget).max(1),
+            None => cgroup_budget,
+        };
+        let is_constrained = limit < DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES;
+        let budget = Arc::new(ReadMemoryBudget::new(limit));
+        let reader = budget.reader(QueryId::unique());
+        let constrained_slots = is_constrained
+            .then(|| Arc::new(tokio::sync::Semaphore::new(CONSTRAINED_MAX_IN_FLIGHT_OPENS)));
+        Self {
+            budget,
+            reader,
+            constrained_slots,
+        }
+    }
+
+    pub(crate) fn is_constrained(&self) -> bool {
+        self.constrained_slots.is_some()
+    }
+}
+
+fn process_cgroup_memory_limit() -> Option<u64> {
+    static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes)
+}
+
+fn process_zonemap_stats_limiter() -> Arc<ZoneMapStatsLimiter> {
+    static PROCESS_LIMITER: OnceLock<Arc<ZoneMapStatsLimiter>> = OnceLock::new();
+    Arc::clone(PROCESS_LIMITER.get_or_init(|| {
+        Arc::new(ZoneMapStatsLimiter::for_limits(
+            None,
+            process_cgroup_memory_limit(),
+        ))
+    }))
+}
+
+fn zonemap_stats_limiter_for_dataset(dataset: &Dataset) -> Arc<ZoneMapStatsLimiter> {
+    if let Some(session_budget) = dataset.session.read_budget() {
+        Arc::clone(dataset.session.zonemap_stats_limiter.get_or_init(|| {
+            Arc::new(ZoneMapStatsLimiter::for_limits(
+                Some(session_budget.limit()),
+                process_cgroup_memory_limit(),
+            ))
+        }))
+    } else {
+        process_zonemap_stats_limiter()
+    }
+}
+
+/// Monotonic-upward per-call size feedback for ZoneMap admission estimates.
+struct AdaptiveZoneMapSizing {
+    observed_expansion_fp: AtomicU64,
+    observed_unknown_bytes: AtomicU64,
+}
+
+impl AdaptiveZoneMapSizing {
+    fn new() -> Self {
+        Self {
+            observed_expansion_fp: AtomicU64::new(INITIAL_ZONEMAP_EXPANSION_FP),
+            observed_unknown_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn estimate_bytes(&self, file_bytes: u64, limit: u64, is_constrained: bool) -> u64 {
+        if file_bytes > 0 {
+            let fp = self.observed_expansion_fp.load(Ordering::Acquire);
+            file_bytes
+                .saturating_mul(fp)
+                .div_ceil(ZONEMAP_EXPANSION_FP_SCALE)
+                .max(MIN_ZONEMAP_ESTIMATE_BYTES)
+        } else if is_constrained {
+            let obs = self.observed_unknown_bytes.load(Ordering::Acquire);
+            limit.max(obs)
+        } else {
+            let obs = self.observed_unknown_bytes.load(Ordering::Acquire);
+            (limit / 5).max(obs).max(MIN_ZONEMAP_ESTIMATE_BYTES)
+        }
+    }
+
+    fn record_actual(&self, file_bytes: u64, actual_bytes: u64) {
+        if file_bytes > 0 {
+            let fp = actual_bytes
+                .saturating_mul(ZONEMAP_EXPANSION_FP_SCALE)
+                .div_ceil(file_bytes)
+                .min(MAX_ZONEMAP_EXPANSION_FP);
+            self.observed_expansion_fp.fetch_max(fp, Ordering::Release);
+        } else {
+            self.observed_unknown_bytes
+                .fetch_max(actual_bytes, Ordering::Release);
+        }
+    }
+}
+
+fn zonemap_file_size_bytes(idx: &IndexMetadata) -> u64 {
+    idx.files
+        .as_deref()
+        .and_then(|files| files.iter().find(|f| f.path == ZONEMAP_INDEX_FILENAME))
+        .map_or(0, |f| f.size_bytes)
+}
+
+#[derive(Debug)]
+enum SegmentRangeFold {
+    Empty,
+    Range(ScalarValue, ScalarValue),
+    Poisoned,
+}
+
+impl SegmentRangeFold {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Poisoned, _) | (_, Self::Poisoned) => Self::Poisoned,
+            (Self::Empty, side) | (side, Self::Empty) => side,
+            (Self::Range(mut acc_lo, mut acc_hi), Self::Range(lo, hi)) => {
+                match lo.partial_cmp(&acc_lo) {
+                    Some(std::cmp::Ordering::Less) => acc_lo = lo,
+                    Some(_) => {}
+                    None => return Self::Poisoned,
+                }
+                match hi.partial_cmp(&acc_hi) {
+                    Some(std::cmp::Ordering::Greater) => acc_hi = hi,
+                    Some(_) => {}
+                    None => return Self::Poisoned,
+                }
+                Self::Range(acc_lo, acc_hi)
+            }
+        }
+    }
+
+    fn into_option(self) -> Option<(ScalarValue, ScalarValue)> {
+        match self {
+            Self::Range(lo, hi) => Some((lo, hi)),
+            Self::Empty | Self::Poisoned => None,
+        }
+    }
+}
+
+fn project_zonemap_range(index: &dyn ScalarIndex) -> SegmentRangeFold {
+    let Some(zonemap) = index.as_any().downcast_ref::<ZoneMapIndex>() else {
+        return SegmentRangeFold::Poisoned;
+    };
+    if let Some((lo, hi)) = ZoneMapIndex::value_range_over([zonemap]) {
+        return SegmentRangeFold::Range(lo, hi);
+    }
+    if zonemap.num_zones() == 0 {
+        return SegmentRangeFold::Empty;
+    }
+    if zonemap.value_type().is_nested() {
+        return SegmentRangeFold::Poisoned;
+    }
+    let Ok(batch) = zonemap.zones_as_batch() else {
+        return SegmentRangeFold::Poisoned;
+    };
+    let (Some(min_col), Some(max_col)) = (batch.column_by_name("min"), batch.column_by_name("max"))
+    else {
+        return SegmentRangeFold::Poisoned;
+    };
+    if min_col.data_type().is_nested() || max_col.data_type().is_nested() {
+        return SegmentRangeFold::Poisoned;
+    }
+    let Some(null_counts) = batch
+        .column_by_name("null_count")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+    else {
+        return SegmentRangeFold::Poisoned;
+    };
+    let Some(nan_counts) = batch
+        .column_by_name("nan_count")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+    else {
+        return SegmentRangeFold::Poisoned;
+    };
+    let Some(zone_lengths) = batch
+        .column_by_name("zone_length")
+        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+    else {
+        return SegmentRangeFold::Poisoned;
+    };
+    for i in 0..batch.num_rows() {
+        if nan_counts.value(i) > 0 {
+            return SegmentRangeFold::Poisoned;
+        }
+        if min_col.is_valid(i) || max_col.is_valid(i) {
+            return SegmentRangeFold::Poisoned;
+        }
+        if zone_lengths.value(i) > u64::from(null_counts.value(i)) {
+            return SegmentRangeFold::Poisoned;
+        }
+    }
+    SegmentRangeFold::Empty
+}
+
+/// Open ZoneMap segments concurrently with bounded decoded-memory admission,
+/// projecting and dropping each `Arc<dyn ScalarIndex>` inside its future and
+/// folding projected results in manifest order.
+///
+/// Outer `Result` carries `resolve_field_path` and segment open errors; inner
+/// `Result<T>` carries projection errors so open errors always precede
+/// projection errors in manifest order.
+async fn try_fold_zonemap_segments<F, P, Fold, Acc, T>(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     resolve_field_path: F,
-) -> Result<Vec<Arc<dyn ScalarIndex>>>
+    init: Acc,
+    project: P,
+    fold: Fold,
+) -> Result<Acc>
 where
     F: Fn(&IndexMetadata) -> Result<String> + Sync,
+    P: Fn(&IndexMetadata, &dyn ScalarIndex) -> Result<T> + Sync,
+    Fold: FnMut(Acc, Result<T>) -> Result<Acc>,
+{
+    let limiter = zonemap_stats_limiter_for_dataset(dataset);
+    try_fold_zonemap_segments_with_limiter(
+        dataset,
+        segments,
+        resolve_field_path,
+        limiter,
+        init,
+        project,
+        fold,
+    )
+    .await
+}
+
+/// Admission guard held across a cold ZoneMap decode, projection, and handle
+/// drop. Field order releases resources in exact reverse acquisition order:
+/// `session_charge` -> `reservation` -> `_slot`.
+struct ZoneMapAdmitGuard {
+    session_charge: Option<lance_io::read_budget::Reservation>,
+    reservation: lance_io::read_budget::Reservation,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+async fn try_fold_zonemap_segments_with_limiter<F, P, Fold, Acc, T>(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    resolve_field_path: F,
+    limiter: Arc<ZoneMapStatsLimiter>,
+    mut acc: Acc,
+    project: P,
+    mut fold: Fold,
+) -> Result<Acc>
+where
+    F: Fn(&IndexMetadata) -> Result<String> + Sync,
+    P: Fn(&IndexMetadata, &dyn ScalarIndex) -> Result<T> + Sync,
+    Fold: FnMut(Acc, Result<T>) -> Result<Acc>,
 {
     match segments {
-        [] => return Ok(Vec::new()),
+        [] => return Ok(acc),
         [idx] => {
             let field_path = resolve_field_path(idx)?;
             let opened = dataset
                 .open_scalar_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
                 .await?;
-            return Ok(vec![opened]);
+            let projected = project(idx, opened.as_ref());
+            drop(opened);
+            return fold(acc, projected);
         }
         _ => {}
     }
@@ -893,28 +1430,96 @@ where
     // an ETag do not re-read storage on every segment open.
     let stored = load_all_indices(dataset).await?;
     let stored = stored.as_slice();
-    let concurrency = zonemap_open_concurrency(dataset, segments).await?;
+    let concurrency = segment_open_concurrency(dataset, segments).await?;
     let schedulers = IndexReadSchedulers::default();
     let schedulers = &schedulers;
     let resolve_field_path = &resolve_field_path;
+    let project = &project;
+    let limiter = &limiter;
+    let sizing = AdaptiveZoneMapSizing::new();
+    let sizing = &sizing;
+    let limit = limiter.budget.limit();
+    let is_constrained = limiter.is_constrained();
 
-    stream::iter(0..segments.len())
+    let stream = stream::iter(0..segments.len())
         .map(|i| async move {
             let idx = segments[i];
             let field_path = resolve_field_path(idx)?;
-            open_scalar_index_from_metadata(
+
+            let (opened, _guard) = open_scalar_index_from_metadata_admitted(
                 dataset,
                 &field_path,
                 idx,
                 stored,
                 Some(schedulers),
                 &NoOpMetricsCollector,
+                || async move {
+                    let file_bytes = zonemap_file_size_bytes(idx);
+                    // Strict lock hierarchy: acquire the constrained concurrency slot
+                    // BEFORE taking a ticket on the shared `BudgetReader` so no ticket
+                    // holder can ever wait on a future that does not hold a slot.
+                    let _slot = match &limiter.constrained_slots {
+                        Some(sem) => Some(
+                            Arc::clone(sem)
+                                .acquire_owned()
+                                .await
+                                .expect("zonemap stats semaphore is never closed"),
+                        ),
+                        None => None,
+                    };
+
+                    let reservation = limiter
+                        .reader
+                        .admission()
+                        .reserve_when(|| {
+                            Some(sizing.estimate_bytes(file_bytes, limit, is_constrained))
+                        })
+                        .await;
+                    let reserved_bytes = reservation.bytes();
+
+                    // Nonwaiting session accounting (matching `Dataset::take::charge_read`):
+                    // a paused scan may hold the session's overdraft, so statistics never
+                    // wait on `Session::read_budget()`.
+                    let session_charge = dataset
+                        .session
+                        .read_budget()
+                        .map(|b| b.reader(QueryId::unique()).charge(reserved_bytes));
+
+                    Box::new(ZoneMapAdmitGuard {
+                        session_charge,
+                        reservation,
+                        _slot,
+                    })
+                },
+                |guard, opened| {
+                    let file_bytes = zonemap_file_size_bytes(idx);
+                    let actual_bytes = opened.deep_size_of() as u64;
+                    // Keep at least the initially admitted estimate until `opened` is
+                    // dropped so unknown-size, oversized, and `(7/8 * limit, limit]`
+                    // reservations preserve strict handle-lifetime exclusion.
+                    if actual_bytes > guard.reservation.bytes() {
+                        guard.reservation.resize(actual_bytes);
+                    }
+                    if let Some(charge) = &guard.session_charge {
+                        charge.resize(actual_bytes);
+                    }
+                    sizing.record_actual(file_bytes, actual_bytes);
+                },
             )
-            .await
+            .await?;
+
+            let projected = project(idx, opened.as_ref()).map_err(Box::new);
+            drop(opened);
+            drop(_guard);
+            Ok::<std::result::Result<T, Box<Error>>, Error>(projected)
         })
-        .buffered(concurrency)
-        .try_collect()
-        .await
+        .buffered(concurrency);
+
+    let mut stream = std::pin::pin!(stream);
+    while let Some(projected) = stream.try_next().await? {
+        acc = fold(acc, projected.map_err(|e| *e))?;
+    }
+    Ok(acc)
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -944,15 +1549,77 @@ impl CountKey {
     }
 }
 
+fn bitmap_lookup_file_size_bytes(idx: &IndexMetadata) -> u64 {
+    idx.files
+        .as_deref()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|f| f.path == lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
+        })
+        .map_or(0, |f| f.size_bytes)
+}
+
+fn bitmap_segment_estimate_bytes(file_bytes: u64, limit: u64, is_constrained: bool) -> u64 {
+    if file_bytes > 0 {
+        file_bytes.saturating_mul(4).max(MIN_ZONEMAP_ESTIMATE_BYTES)
+    } else if is_constrained {
+        limit
+    } else {
+        (limit / 5).max(MIN_ZONEMAP_ESTIMATE_BYTES)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_and_fold_bitmap_segment(
+    dataset: &Dataset,
+    idx: &lance_table::format::IndexMetadata,
+    field_path: &str,
+    stable_row_ids: bool,
+    shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
+    fragment_filter: Option<&HashSet<u32>>,
+    physical_rows: &HashMap<u32, u64>,
+    row_id_index: Option<&lance_table::rowids::RowIdIndex>,
+) -> Result<(DataType, HashMap<(u32, CountKey), u64>)> {
+    let (segment_type, address_domain, value_bitmaps) =
+        load_segment_value_bitmaps(dataset, idx, field_path, stable_row_ids, shared).await?;
+    // Apply coverage after remapping so leftover postings from a
+    // withdrawn fragment are dropped in the current fragment domain.
+    let segment_filter = segment_fragment_filter(fragment_filter, idx.fragment_bitmap.as_ref());
+    let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
+    for (value, bitmap) in value_bitmaps {
+        let key = CountKey::from_scalar(&value);
+        add_bitmap_counts(
+            &bitmap,
+            &key,
+            address_domain,
+            segment_filter.as_ref(),
+            physical_rows,
+            row_id_index,
+            &mut segment_counts,
+        )?;
+    }
+    Ok((segment_type, segment_counts))
+}
+
 async fn load_segment_value_bitmaps(
     dataset: &Dataset,
     idx: &lance_table::format::IndexMetadata,
     field_path: &str,
     stable_row_ids: bool,
+    shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
 ) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
-    let opened = dataset
-        .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
-        .await?;
+    let opened = match shared {
+        Some((stored, schedulers)) => {
+            open_scalar_index_for_pruning(dataset, field_path, idx, stored, Some(schedulers))
+                .await?
+        }
+        None => {
+            dataset
+                .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?
+        }
+    };
     let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
         return Err(Error::invalid_input(format!(
             "bitmap_value_counts: index segment {} is not a BitmapIndex",
@@ -2235,6 +2902,328 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug)]
+    struct DelayedTxStoreWrapper {
+        delay: std::time::Duration,
+        fail_versions: Vec<u64>,
+        armed: Arc<AtomicBool>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DelayedTxStoreWrapper {
+        fn new(delay: std::time::Duration, fail_versions: Vec<u64>) -> Self {
+            Self {
+                delay,
+                fail_versions,
+                armed: Arc::new(AtomicBool::new(false)),
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn arm_and_reset(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak.store(0, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl lance_io::object_store::WrappingObjectStore for DelayedTxStoreWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(DelayedTxStore {
+                target: original,
+                probe: self.clone(),
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(original)
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedTxStore {
+        target: Arc<dyn object_store::ObjectStore>,
+        probe: DelayedTxStoreWrapper,
+    }
+
+    impl std::fmt::Display for DelayedTxStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DelayedTxStore")
+        }
+    }
+
+    impl DelayedTxStore {
+        fn tx_version(location: &object_store::path::Path) -> Option<u64> {
+            let mut parts = location.parts();
+            while let Some(part) = parts.next() {
+                match part.as_ref() {
+                    "_transactions" => {
+                        let filename = parts.next()?;
+                        let prefix = filename.as_ref().split('-').next()?;
+                        return prefix.parse::<u64>().ok();
+                    }
+                    "_versions" => {
+                        let filename = parts.next()?;
+                        return lance_table::io::commit::ManifestNamingScheme::V2
+                            .parse_version(filename.as_ref())
+                            .or_else(|| {
+                                lance_table::io::commit::ManifestNamingScheme::V1
+                                    .parse_version(filename.as_ref())
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        async fn on_tx_read(
+            &self,
+            location: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            if !self.probe.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let Some(version) = Self::tx_version(location) else {
+                return Ok(());
+            };
+            self.probe.reads.fetch_add(1, Ordering::SeqCst);
+            let current = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.peak.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.probe.delay).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.probe.fail_versions.contains(&version) {
+                return Err(object_store::Error::Generic {
+                    store: "DelayedTxStore",
+                    source: format!("injected tx error for version {version}").into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl object_store::ObjectStore for DelayedTxStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.target.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.on_tx_read(location).await?;
+            self.target.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.on_tx_read(location).await?;
+            self.target.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.target.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.target.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.target.rename_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_loads_transactions_concurrently() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 10).await;
+        cleanup_retaining(&dataset, 11).await;
+
+        let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
+        let params = lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(probe.clone())),
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let io_parallelism = reopened.table_state.object_store.io_parallelism().max(1);
+        let version_numbers: Vec<u64> = reopened
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        load_rewrite_fragments_for_versions(&reopened, version_numbers, &mut fragments)
+            .await
+            .unwrap();
+        assert!(probe.reads.load(Ordering::SeqCst) >= 2);
+        let peak = probe.peak.load(Ordering::SeqCst);
+        if io_parallelism >= 2 {
+            assert!(
+                peak >= 2,
+                "expected concurrent transaction reads, got peak={peak} (io_parallelism={io_parallelism})"
+            );
+        }
+        assert!(
+            peak <= io_parallelism,
+            "peak in-flight transaction reads {peak} exceeded io_parallelism {io_parallelism}"
+        );
+        probe.armed.store(false, Ordering::SeqCst);
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_preserves_first_transaction_error() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 6).await;
+        cleanup_retaining(&dataset, 7).await;
+
+        let versions: Vec<u64> = dataset
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert!(versions.len() >= 4);
+        let earlier = versions[1];
+        let later = versions[versions.len() - 1];
+
+        let probe =
+            DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
+        let params = lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(probe.clone())),
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        let err =
+            load_rewrite_fragments_for_versions(&reopened, vec![earlier, later], &mut fragments)
+                .await
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("version {earlier}")),
+            "expected earliest failing version {earlier}, got: {msg}"
+        );
+    }
+
     async fn write_status_dataset(
         uri: &str,
         enable_stable_row_ids: bool,
@@ -2732,7 +3721,1480 @@ mod tests {
         fn check(dataset: &Dataset) {
             assert_send(dataset.statistics().column_value_range("id"));
             assert_send(dataset.statistics().zone_statistics("id_idx"));
+            assert_send(dataset.statistics().bitmap_value_counts("id_bitmap", None));
+            assert_send(dataset.statistics().zone_null_rows("x_zonemap"));
         }
         let _ = check;
+    }
+
+    #[derive(Debug)]
+    struct BitmapOutOfOrderReads {
+        first: object_store::path::Path,
+        second: object_store::path::Path,
+        second_failed: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[derive(Debug, Default)]
+    struct BitmapReadProbe {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        head_in_flight: std::sync::atomic::AtomicUsize,
+        head_peak: std::sync::atomic::AtomicUsize,
+        lookup_reads: std::sync::atomic::AtomicUsize,
+        hold_until: usize,
+        out_of_order_reads: Option<BitmapOutOfOrderReads>,
+    }
+
+    impl BitmapReadProbe {
+        fn new(hold_until: usize) -> Self {
+            Self {
+                hold_until,
+                ..Default::default()
+            }
+        }
+
+        fn reset(&self) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak.store(0, Ordering::SeqCst);
+            self.head_in_flight.store(0, Ordering::SeqCst);
+            self.head_peak.store(0, Ordering::SeqCst);
+            self.lookup_reads.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct BitmapReadWrapper(Arc<BitmapReadProbe>);
+
+    impl lance_io::object_store::WrappingObjectStore for BitmapReadWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            store: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(ObservedBitmapStore {
+                store,
+                probe: Arc::clone(&self.0),
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            store: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(store)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedBitmapStore {
+        store: Arc<dyn object_store::ObjectStore>,
+        probe: Arc<BitmapReadProbe>,
+    }
+
+    impl std::fmt::Display for ObservedBitmapStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ObservedBitmapStore({})", self.store)
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl object_store::ObjectStore for ObservedBitmapStore {
+        async fn get_opts(
+            &self,
+            path: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let is_lookup =
+                path.filename() == Some(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME);
+            if !is_lookup {
+                return self.store.get_opts(path, options).await;
+            }
+
+            if let Some(reads) = &self.probe.out_of_order_reads {
+                if path == &reads.second {
+                    reads.second_failed.send_replace(true);
+                    return Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "injected missing bitmap lookup".into(),
+                    });
+                }
+                if path == &reads.first {
+                    let mut rx = reads.second_failed.subscribe();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        rx.wait_for(|failed| *failed),
+                    )
+                    .await;
+                }
+                return self.store.get_opts(path, options).await;
+            }
+
+            if options.head {
+                let in_flight = self.probe.head_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.probe.head_peak.fetch_max(in_flight, Ordering::SeqCst);
+                if self.probe.hold_until > 1 {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+                        while self.probe.head_peak.load(Ordering::SeqCst) < self.probe.hold_until {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await;
+                }
+                let result = self.store.get_opts(path, options).await;
+                self.probe.head_in_flight.fetch_sub(1, Ordering::SeqCst);
+                return result;
+            }
+
+            self.probe.lookup_reads.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.peak.fetch_max(in_flight, Ordering::SeqCst);
+            if self.probe.hold_until > 1 {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+                    while self.probe.peak.load(Ordering::SeqCst) < self.probe.hold_until {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+            }
+            let result = self.store.get_opts(path, options).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn put_opts(
+            &self,
+            path: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.store.put_opts(path, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.store.put_multipart_opts(path, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.store.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.store.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.store.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.store.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn write_multi_segment_bitmap_dataset(uri: &str, num_segments: usize) -> Dataset {
+        let values = ["A", "B", "C", "D"];
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("status", DataType::Utf8, true),
+            ArrowField::new("id", DataType::Int32, false),
+        ]));
+        let mut status_vals = Vec::with_capacity(num_segments * 4);
+        let mut id_vals = Vec::with_capacity(num_segments * 4);
+        for seg in 0..num_segments {
+            for row in 0..4usize {
+                status_vals.push(if row == 3 {
+                    None
+                } else {
+                    Some(values[(seg + row) % values.len()])
+                });
+                id_vals.push((seg * 4 + row) as i32);
+            }
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(status_vals)) as ArrayRef,
+                Arc::new(arrow_array::Int32Array::from(id_vals)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), num_segments);
+
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::Bitmap,
+        );
+        let mut segments = Vec::with_capacity(num_segments);
+        for frag in 0..num_segments {
+            segments.push(
+                dataset
+                    .create_index_builder(&["status"], lance_index::IndexType::Bitmap, &params)
+                    .name("status_bitmap".to_string())
+                    .fragments(vec![frag as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("status_bitmap", "status", segments)
+            .await
+            .unwrap();
+        dataset
+    }
+
+    #[rstest::rstest]
+    #[case::limited(1, 1, 1)]
+    #[case::pair(2, 2, 2)]
+    #[case::overlapping(4, 2, 4)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_loads_segments_concurrently_within_cap(
+        #[case] io_parallelism: usize,
+        #[case] expected_min: usize,
+        #[case] expected_max: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 6).await;
+        let version = dataset.version_id();
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+
+        let probe = Arc::new(BitmapReadProbe::new(io_parallelism));
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(io_parallelism),
+                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        probe.reset();
+        let actual = counts_map(
+            &cold
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let peak = probe.peak.load(Ordering::SeqCst);
+        assert_eq!(actual, expected);
+        assert!(
+            probe.lookup_reads.load(Ordering::SeqCst) >= 6,
+            "expected at least one lookup read per segment"
+        );
+        assert!(
+            (expected_min..=expected_max).contains(&peak),
+            "bitmap_value_counts peak {peak} not in {expected_min}..={expected_max}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_respects_shallow_clone_source_cap() {
+        let base_uri = format!("shared-memory://bitmap-base-{}/table", uuid::Uuid::new_v4());
+        let clone_dir = TempStrDir::default();
+        let mut source = write_multi_segment_bitmap_dataset(&base_uri, 4).await;
+        let source_version = source.version_id();
+        let expected = counts_map(
+            &source
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+
+        source
+            .shallow_clone(clone_dir.as_str(), source_version, None)
+            .await
+            .unwrap();
+
+        let probe = Arc::new(BitmapReadProbe::new(2));
+        let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(2),
+                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                ..Default::default()
+            })
+            .with_base_store_params(
+                &base_uri,
+                lance_io::object_store::ObjectStoreParams {
+                    io_parallelism: Some(1),
+                    object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
+
+        let segs = clone.load_indices_by_name("status_bitmap").await.unwrap();
+        assert_eq!(segs.len(), 4);
+        assert!(segs.iter().all(|s| s.base_id.is_some()));
+
+        probe.reset();
+        let actual = counts_map(
+            &clone
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(
+            probe.peak.load(Ordering::SeqCst),
+            1,
+            "bitmap_value_counts must cap concurrency at source store io_parallelism=1"
+        );
+        assert!(
+            probe.head_peak.load(Ordering::SeqCst) <= 1,
+            "cold HEAD requests must also respect source store io_parallelism=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_first_error_order_is_deterministic() {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 2).await;
+        let version = dataset.version_id();
+        let segments = dataset.load_indices_by_name("status_bitmap").await.unwrap();
+        assert_eq!(segments.len(), 2);
+        let lookup_path = |seg: &IndexMetadata| {
+            dataset
+                .indices_dir()
+                .join(seg.uuid.to_string())
+                .join(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
+        };
+        let [first, second] = [lookup_path(&segments[0]), lookup_path(&segments[1])];
+        let store = dataset.object_store(None).await.unwrap();
+        store.delete(&first).await.unwrap();
+        store.delete(&second).await.unwrap();
+
+        let (second_failed, _rx) = tokio::sync::watch::channel(false);
+        let probe = Arc::new(BitmapReadProbe {
+            out_of_order_reads: Some(BitmapOutOfOrderReads {
+                first: first.clone(),
+                second,
+                second_failed,
+            }),
+            ..Default::default()
+        });
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(2),
+                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(probe))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        let err = cold
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(first.as_ref()),
+            "expected segment 0 error path {}, got: {err}",
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_budget_bounds_concurrency_and_allows_oversized() {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 4).await;
+        let version = dataset.version_id();
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let segs = dataset.load_indices_by_name("status_bitmap").await.unwrap();
+        let est = bitmap_segment_estimate_bytes(
+            bitmap_lookup_file_size_bytes(&segs[0]),
+            MIN_ZONEMAP_ESTIMATE_BYTES,
+            true,
+        );
+
+        // Tight budget fitting exactly one segment serializes concurrent opens.
+        let tight_limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(est), None));
+        let tight_probe = Arc::new(BitmapReadProbe::new(2));
+        let tight_ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(4),
+                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        tight_probe.reset();
+        let tight_actual = counts_map(
+            &tight_ds
+                .statistics()
+                .bitmap_value_counts_with_limiter("status_bitmap", None, Arc::clone(&tight_limiter))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(tight_actual, expected);
+        assert_eq!(tight_probe.peak.load(Ordering::SeqCst), 1);
+        assert!(
+            tight_limiter.budget.stats().waited > std::time::Duration::ZERO,
+            "expected tight budget to serialize segments"
+        );
+        assert_eq!(tight_limiter.budget.reserved_bytes(), 0);
+
+        // Budget smaller than a single segment's estimate still completes without deadlock.
+        let oversized_limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(est / 2), None));
+        let oversized_probe = Arc::new(BitmapReadProbe::new(2));
+        let oversized_ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(4),
+                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(
+                    &oversized_probe,
+                )))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        oversized_probe.reset();
+        let oversized_actual = counts_map(
+            &tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                oversized_ds.statistics().bitmap_value_counts_with_limiter(
+                    "status_bitmap",
+                    None,
+                    Arc::clone(&oversized_limiter),
+                ),
+            )
+            .await
+            .expect("oversized segment must not deadlock under reserve_when")
+            .unwrap(),
+        );
+        assert_eq!(oversized_actual, expected);
+        assert_eq!(oversized_probe.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(oversized_limiter.budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn test_zonemap_stats_limiter_for_limits() {
+        // Ample / uncapped host without session budget -> 256 MiB, unconstrained.
+        let ample = ZoneMapStatsLimiter::for_limits(None, None);
+        assert_eq!(
+            ample.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!ample.is_constrained());
+
+        let ample_4g = ZoneMapStatsLimiter::for_limits(None, Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(
+            ample_4g.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!ample_4g.is_constrained());
+
+        // Explicit large session budget (1 GiB) on ample host stays unconstrained (no 4-wide cap).
+        let large_session =
+            ZoneMapStatsLimiter::for_limits(Some(1024 * 1024 * 1024), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(
+            large_session.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!large_session.is_constrained());
+
+        // Constrained 96 MiB cgroup -> 16 MiB budget, constrained.
+        let tight_96m = ZoneMapStatsLimiter::for_limits(None, Some(96 * 1024 * 1024));
+        assert_eq!(tight_96m.budget.limit(), 16 * 1024 * 1024);
+        assert!(tight_96m.is_constrained());
+
+        // Large session budget inside a 96 MiB cgroup still honors the 16 MiB cgroup cap.
+        let large_sess_in_tight =
+            ZoneMapStatsLimiter::for_limits(Some(512 * 1024 * 1024), Some(96 * 1024 * 1024));
+        assert_eq!(large_sess_in_tight.budget.limit(), 16 * 1024 * 1024);
+        assert!(large_sess_in_tight.is_constrained());
+
+        // Small explicit session budget (16 MiB or 1 byte) on ample host -> constrained.
+        let tight_sess = ZoneMapStatsLimiter::for_limits(Some(16 * 1024 * 1024), None);
+        assert_eq!(tight_sess.budget.limit(), 16 * 1024 * 1024);
+        assert!(tight_sess.is_constrained());
+
+        let one_byte = ZoneMapStatsLimiter::for_limits(Some(1), None);
+        assert_eq!(one_byte.budget.limit(), 1);
+        assert!(one_byte.is_constrained());
+
+        // Zero cgroup limit clamps to 1 MiB minimum and stays constrained.
+        let zero_cg = ZoneMapStatsLimiter::for_limits(None, Some(0));
+        assert_eq!(
+            zero_cg.budget.limit(),
+            MIN_CGROUP_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(zero_cg.is_constrained());
+
+        // 1536 MiB boundary: `constrained_cgroup_limit_bytes` still returns `Some`
+        // for `< 2 GiB`, but `1536 MiB / 6 == 256 MiB` reaches the ample budget
+        // ceiling and disables the 4-slot cap.
+        let below_1536m = 1536 * 1024 * 1024 - 1;
+        let just_below_1536m =
+            ZoneMapStatsLimiter::for_limits(Some(1024 * 1024 * 1024), Some(below_1536m));
+        assert_eq!(
+            just_below_1536m.budget.limit(),
+            below_1536m / CONSTRAINED_CGROUP_BUDGET_DIVISOR
+        );
+        assert!(just_below_1536m.is_constrained());
+
+        let at_1536m = ZoneMapStatsLimiter::for_limits(None, Some(1536 * 1024 * 1024));
+        assert_eq!(
+            at_1536m.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!at_1536m.is_constrained());
+
+        let at_1536m_large_sess =
+            ZoneMapStatsLimiter::for_limits(Some(1024 * 1024 * 1024), Some(1536 * 1024 * 1024));
+        assert_eq!(
+            at_1536m_large_sess.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!at_1536m_large_sess.is_constrained());
+
+        let just_below_2g = ZoneMapStatsLimiter::for_limits(
+            Some(1024 * 1024 * 1024),
+            Some(2 * 1024 * 1024 * 1024 - 1),
+        );
+        assert_eq!(
+            just_below_2g.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!just_below_2g.is_constrained());
+
+        let at_2g =
+            ZoneMapStatsLimiter::for_limits(Some(1024 * 1024 * 1024), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(
+            at_2g.budget.limit(),
+            DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES
+        );
+        assert!(!at_2g.is_constrained());
+    }
+
+    #[test]
+    fn test_adaptive_zonemap_sizing_monotonic_and_unknown_bounds() {
+        let sizing = AdaptiveZoneMapSizing::new();
+        let limit = 16 * 1024 * 1024;
+        // Constrained unknown-size always estimates >= limit.
+        assert_eq!(sizing.estimate_bytes(0, limit, true), limit);
+        // Small observation never lowers constrained unknown-size below limit.
+        sizing.record_actual(0, 1024);
+        assert_eq!(sizing.estimate_bytes(0, limit, true), limit);
+        // Large observation raises unknown-size above limit.
+        sizing.record_actual(0, 24 * 1024 * 1024);
+        assert_eq!(sizing.estimate_bytes(0, limit, true), 24 * 1024 * 1024);
+
+        // Ample unknown-size starts at limit / 5 (51.2 MiB for 256 MiB -> 4 * 51.2 <= 224 MiB).
+        let ample_sizing = AdaptiveZoneMapSizing::new();
+        let ample_limit = DEFAULT_AMPLE_ZONEMAP_DECODE_BUDGET_BYTES;
+        assert_eq!(
+            ample_sizing.estimate_bytes(0, ample_limit, false),
+            ample_limit / 5
+        );
+        ample_sizing.record_actual(0, 1024);
+        assert_eq!(
+            ample_sizing.estimate_bytes(0, ample_limit, false),
+            ample_limit / 5
+        );
+
+        // Known-size starts at 8x and increases monotonically on two-step compression jumps.
+        let known = AdaptiveZoneMapSizing::new();
+        assert_eq!(known.estimate_bytes(100_000, limit, true), 800_000);
+        // Low expansion (2x) does not reduce below 8x.
+        known.record_actual(100_000, 200_000);
+        assert_eq!(known.estimate_bytes(100_000, limit, true), 800_000);
+        // First jump to 16x.
+        known.record_actual(100_000, 1_600_000);
+        assert_eq!(known.estimate_bytes(100_000, limit, true), 1_600_000);
+        // Second jump to 40x.
+        known.record_actual(100_000, 4_000_000);
+        assert_eq!(known.estimate_bytes(100_000, limit, true), 4_000_000);
+    }
+
+    async fn build_two_segment_int64_zonemap_dataset(dir: &TempStrDir) -> Dataset {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "x",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30, 40])) as ArrayRef],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        );
+        let mut segs = Vec::new();
+        for frag in 0..2u32 {
+            segs.push(
+                ds.create_index_builder(&["x"], lance_index::IndexType::Scalar, &params)
+                    .name("x_zonemap".to_string())
+                    .fragments(vec![frag])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        ds.commit_existing_index_segments("x_zonemap", "x", segs)
+            .await
+            .unwrap();
+        ds
+    }
+
+    /// Verify end-to-end `Dataset::statistics().column_value_range` rejects a
+    /// real persisted V0 (`index_version = 0`, 7-column) ZoneMap segment whose
+    /// `min` column holds `-NaN` with `nan_count == 0`, even when paired with a
+    /// finite sibling segment.
+    #[tokio::test]
+    async fn test_column_value_range_v0_on_disk_negative_nan_min() {
+        let dir = TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "f",
+            DataType::Float64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Float64Array::from(vec![
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+                Some(4.0),
+            ])) as ArrayRef],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        );
+        let mut seg0 = ds
+            .create_index_builder(&["f"], lance_index::IndexType::Scalar, &params)
+            .name("f_zonemap".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let seg1 = ds
+            .create_index_builder(&["f"], lance_index::IndexType::Scalar, &params)
+            .name("f_zonemap".to_string())
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        // Overwrite segment 0 with a real 7-column V0 zonemap.lance holding -NaN
+        // in `min` with `nan_count = 0` and mark `index_version = 0`.
+        let v0_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("min", DataType::Float64, true),
+            ArrowField::new("max", DataType::Float64, true),
+            ArrowField::new("null_count", DataType::UInt32, false),
+            ArrowField::new("nan_count", DataType::UInt32, false),
+            ArrowField::new("fragment_id", DataType::UInt64, false),
+            ArrowField::new("zone_start", DataType::UInt64, false),
+            ArrowField::new("zone_length", DataType::UInt64, false),
+        ]));
+        let v0_batch = RecordBatch::try_new(
+            v0_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Float64Array::from(vec![Some(-f64::NAN)])) as ArrayRef,
+                Arc::new(arrow_array::Float64Array::from(vec![Some(2.0)])) as ArrayRef,
+                Arc::new(UInt32Array::from(vec![0u32])) as ArrayRef,
+                Arc::new(UInt32Array::from(vec![0u32])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![0u64])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![0u64])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![2u64])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut file_schema = v0_schema.as_ref().clone();
+        file_schema
+            .metadata
+            .insert("rows_per_zone".to_string(), "2".to_string());
+        let store = lance_index::scalar::lance_format::LanceIndexStore::new(
+            ds.object_store(None).await.unwrap(),
+            ds.indices_dir().join(seg0.uuid.to_string()),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut writer = lance_index::scalar::IndexStore::new_index_file(
+            &store,
+            ZONEMAP_INDEX_FILENAME,
+            Arc::new(file_schema),
+        )
+        .await
+        .unwrap();
+        writer.write_record_batch(v0_batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        seg0.index_version = 0;
+        seg0.files = None;
+        ds.commit_existing_index_segments("f_zonemap", "f", vec![seg0, seg1])
+            .await
+            .unwrap();
+
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(
+            cold.statistics().column_value_range("f").await.unwrap(),
+            None
+        );
+    }
+
+    /// `column_value_range`: NaN-poisoned segment 0 followed by a missing
+    /// `zonemap.lance` on segment 1 must return the segment 1 `NotFound` error,
+    /// never masking it with `Ok(None)`.
+    #[tokio::test]
+    async fn test_column_value_range_nan_poison_does_not_mask_later_open_error() {
+        let dir = TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "f",
+            DataType::Float64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Float64Array::from(vec![
+                Some(f64::NAN),
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+            ])) as ArrayRef],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        );
+        let seg0 = ds
+            .create_index_builder(&["f"], lance_index::IndexType::Scalar, &params)
+            .name("f_zonemap".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let seg1 = ds
+            .create_index_builder(&["f"], lance_index::IndexType::Scalar, &params)
+            .name("f_zonemap".to_string())
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let seg1_path = ds
+            .indices_dir()
+            .join(seg1.uuid.to_string())
+            .join(ZONEMAP_INDEX_FILENAME);
+        ds.commit_existing_index_segments("f_zonemap", "f", vec![seg0, seg1])
+            .await
+            .unwrap();
+
+        // Delete segment 1's index file so open fails on segment 1.
+        ds.object_store(None)
+            .await
+            .unwrap()
+            .delete(&seg1_path)
+            .await
+            .unwrap();
+
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .load()
+            .await
+            .unwrap();
+        let err = cold.statistics().column_value_range("f").await.unwrap_err();
+        assert!(err.is_not_found(), "expected NotFound, got {err}");
+        assert!(
+            err.to_string().contains(seg1_path.as_ref()),
+            "expected segment 1 path in error, got {err}"
+        );
+    }
+
+    /// `try_fold_zonemap_segments` outer-open vs inner-projection precedence:
+    /// 1) Projection failure on segment 0 + missing file on segment 1 -> segment 1
+    ///    open `NotFound` error wins.
+    /// 2) Downcast error vs batch-conversion error in both manifest orders ->
+    ///    earlier segment's projection error wins deterministically.
+    #[tokio::test]
+    async fn test_zone_statistics_error_precedence() {
+        let dir = TempStrDir::default();
+        let ds = build_two_segment_int64_zonemap_dataset(&dir).await;
+        let indices = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(indices.len(), 2);
+        let seg_refs: Vec<&IndexMetadata> = indices.iter().collect();
+
+        // (a) Both segments open cleanly: verify earlier projection error wins
+        //     in both (downcast -> batch) and (batch -> downcast) orders.
+        for (seg0_msg, seg1_msg) in [
+            ("segment 0 is not a ZoneMapIndex", "segment 1 batch failure"),
+            ("segment 0 batch failure", "segment 1 is not a ZoneMapIndex"),
+        ] {
+            let first_uuid = seg_refs[0].uuid;
+            let first_err = try_fold_zonemap_segments(
+                &ds,
+                &seg_refs,
+                |_| Ok("x".to_string()),
+                None::<Error>,
+                |idx, _opened| {
+                    if idx.uuid == first_uuid {
+                        Err::<(), Error>(Error::invalid_input(seg0_msg))
+                    } else {
+                        Err::<(), Error>(Error::invalid_input(seg1_msg))
+                    }
+                },
+                |mut first_proj_err, projected| {
+                    if first_proj_err.is_none()
+                        && let Err(e) = projected
+                    {
+                        first_proj_err = Some(e);
+                    }
+                    Ok(first_proj_err)
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                first_err.to_string().contains(seg0_msg),
+                "expected '{seg0_msg}', got: {first_err}"
+            );
+        }
+
+        // (b) Delete segment 1's file: segment 0 projection failure must NOT mask
+        //     segment 1's storage NotFound open error.
+        let seg1_path = ds
+            .indices_dir()
+            .join(seg_refs[1].uuid.to_string())
+            .join(ZONEMAP_INDEX_FILENAME);
+        ds.object_store(None)
+            .await
+            .unwrap()
+            .delete(&seg1_path)
+            .await
+            .unwrap();
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .load()
+            .await
+            .unwrap();
+        let cold_indices = cold.load_indices_by_name("x_zonemap").await.unwrap();
+        let cold_refs: Vec<&IndexMetadata> = cold_indices.iter().collect();
+        let open_err = try_fold_zonemap_segments(
+            &cold,
+            &cold_refs,
+            |_| Ok("x".to_string()),
+            None::<Error>,
+            |_idx, _opened| Err::<(), Error>(Error::invalid_input("projected error on seg 0")),
+            |mut first_proj_err, projected| {
+                if first_proj_err.is_none()
+                    && let Err(e) = projected
+                {
+                    first_proj_err = Some(e);
+                }
+                Ok(first_proj_err)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(open_err.is_not_found(), "expected NotFound, got {open_err}");
+        assert!(
+            open_err.to_string().contains(seg1_path.as_ref()),
+            "expected segment 1 path, got {open_err}"
+        );
+    }
+
+    /// Concurrent calls over the same segments, each through its own store, must
+    /// all finish when only one segment fits the limit at a time. With a cache
+    /// they also wait for each other's loads.
+    #[rstest::rstest]
+    #[case::cached(crate::session::Session::default())]
+    #[case::uncached(crate::session::Session::new(0, 0, Default::default()))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_concurrent_request_stores(
+        #[case] session: crate::session::Session,
+    ) {
+        use std::time::Duration;
+
+        const CALLS: usize = 16;
+        const ROWS: usize = 4096;
+        let dir = TempStrDir::default();
+        build_two_segment_int64_zonemap_dataset_with_counts(&dir, ROWS, ROWS).await;
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(session))
+            .load()
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        let estimate = AdaptiveZoneMapSizing::new().estimate_bytes(
+            zonemap_file_size_bytes(&segs[0]),
+            u64::MAX,
+            true,
+        );
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(estimate), None));
+        let start = Arc::new(tokio::sync::Barrier::new(CALLS));
+
+        let calls = (0..CALLS).map(|_| {
+            let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+            let ds = ds.with_object_store_wrappers([
+                store as Arc<dyn lance_io::object_store::WrappingObjectStore>
+            ]);
+            let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                try_fold_zonemap_segments_with_limiter(
+                    &ds,
+                    &segs.iter().collect::<Vec<_>>(),
+                    |_| Ok("x".to_string()),
+                    limiter,
+                    0usize,
+                    |_, opened| {
+                        let index = opened.as_any().downcast_ref::<ZoneMapIndex>().unwrap();
+                        Ok(index.zones_as_batch()?.num_rows())
+                    },
+                    |rows, projected| Ok(rows + projected?),
+                )
+                .await
+            })
+        });
+        let rows = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::try_join_all(calls),
+        )
+        .await
+        .expect("concurrent calls must not deadlock")
+        .unwrap();
+        for rows in rows {
+            assert_eq!(rows.unwrap(), 2 * ROWS);
+        }
+        assert!(limiter.budget.stats().waited > Duration::ZERO);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SharedLimiterExclusionCase {
+        UnknownFilesNone,
+        UnknownSizeZero,
+        KnownOversizedWithin8x,
+        KnownBetween78AndLimit,
+        MixedBetween78AndLimitThenMedium,
+        AmpleOverlapPositiveControl,
+    }
+
+    async fn build_two_segment_int64_zonemap_dataset_with_counts(
+        dir: &TempStrDir,
+        seg0_rows: usize,
+        seg1_rows: usize,
+    ) -> Dataset {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let make_batch = |count: usize, seed: u64| {
+            let vals: Vec<i64> = (0..count)
+                .map(|i| {
+                    (i as u64)
+                        .wrapping_add(seed)
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407) as i64
+                })
+                .collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(vals)) as ArrayRef],
+            )
+            .unwrap()
+        };
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(seg0_rows, 1))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(seg1_rows, 100_000))], schema),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.fragments().len(), 2);
+
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({"rows_per_zone": 1}));
+        let seg0 = ds
+            .create_index_builder(&["x"], lance_index::IndexType::Scalar, &params)
+            .name("x_zonemap".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let seg1 = ds
+            .create_index_builder(&["x"], lance_index::IndexType::Scalar, &params)
+            .name("x_zonemap".to_string())
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        ds.commit_existing_index_segments("x_zonemap", "x", vec![seg0, seg1])
+            .await
+            .unwrap();
+        ds
+    }
+
+    /// Directly verifies cross-call admitted-open exclusion on a shared
+    /// `ZoneMapStatsLimiter` using independently `tokio::spawn`ed tasks on a
+    /// multi-thread runtime (with an uncached `Session::new(0, 0, ...)` so cold
+    /// decode admission runs on every open, and real on-disk `zonemap.lance`
+    /// file sizes):
+    /// - unknown-size `files: None`
+    /// - unknown-size `size_bytes == 0`
+    /// - known-size oversized (`est_bytes > limit`, `<= 8x` expansion)
+    /// - known-size non-overdraft `(7/8 * limit, limit]` interval (strict
+    ///   handle-lifetime exclusion preserved through `drop(opened)` even when
+    ///   `actual_bytes < reserved_bytes`)
+    /// - mixed `(7/8 * limit, limit]` seg0 + medium seg1 (seg0 stays exclusive
+    ///   while seg1 still fits concurrently under the budget)
+    /// - positive control under ample budget proving both spawned calls genuinely
+    ///   overlap in `project` (`peak_admitted >= 2`) when admission permits it.
+    #[rstest::rstest]
+    #[case::unknown_files_none(SharedLimiterExclusionCase::UnknownFilesNone)]
+    #[case::unknown_size_zero(SharedLimiterExclusionCase::UnknownSizeZero)]
+    #[case::known_oversized_within_8x(SharedLimiterExclusionCase::KnownOversizedWithin8x)]
+    #[case::known_between_7_8_and_limit(SharedLimiterExclusionCase::KnownBetween78AndLimit)]
+    #[case::mixed_between_7_8_and_limit_then_medium(
+        SharedLimiterExclusionCase::MixedBetween78AndLimitThenMedium
+    )]
+    #[case::ample_overlap_positive_control(SharedLimiterExclusionCase::AmpleOverlapPositiveControl)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_cross_call_admitted_open_exclusion(
+        #[case] case: SharedLimiterExclusionCase,
+    ) {
+        use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
+        use std::time::Duration;
+
+        let (seg0_rows, seg1_rows, expect_seg0_exclusive, expect_all_serialized, expect_overlap) =
+            match case {
+                SharedLimiterExclusionCase::UnknownFilesNone
+                | SharedLimiterExclusionCase::UnknownSizeZero => (16, 16, true, true, false),
+                SharedLimiterExclusionCase::KnownOversizedWithin8x
+                | SharedLimiterExclusionCase::KnownBetween78AndLimit => {
+                    (4096, 4096, true, true, false)
+                }
+                SharedLimiterExclusionCase::MixedBetween78AndLimitThenMedium => {
+                    (4096, 2, true, false, false)
+                }
+                SharedLimiterExclusionCase::AmpleOverlapPositiveControl => {
+                    (16, 16, false, false, true)
+                }
+            };
+
+        let dir = TempStrDir::default();
+        let built =
+            build_two_segment_int64_zonemap_dataset_with_counts(&dir, seg0_rows, seg1_rows).await;
+        let version = built.version_id();
+        drop(built);
+
+        // Reload with an uncached Session so every open is a genuine cold decode
+        // gated by `ZoneMapStatsLimiter`.
+        let session = Arc::new(crate::session::Session::new(0, 0, Default::default()));
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_version(version)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+
+        let mut segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(segs.len(), 2);
+        let sizing_probe = AdaptiveZoneMapSizing::new();
+        let seg0_real_bytes = zonemap_file_size_bytes(&segs[0]);
+        let seg1_real_bytes = zonemap_file_size_bytes(&segs[1]);
+        assert!(seg0_real_bytes > 0 && seg1_real_bytes > 0);
+        let seg0_est = sizing_probe.estimate_bytes(seg0_real_bytes, u64::MAX, true);
+        let seg1_est = sizing_probe.estimate_bytes(seg1_real_bytes, u64::MAX, true);
+
+        let limit_bytes = match case {
+            SharedLimiterExclusionCase::UnknownFilesNone => {
+                for seg in &mut segs {
+                    seg.files = None;
+                }
+                2 * 1024 * 1024
+            }
+            SharedLimiterExclusionCase::UnknownSizeZero => {
+                for seg in &mut segs {
+                    seg.files = Some(vec![lance_table::format::IndexFile {
+                        path: ZONEMAP_INDEX_FILENAME.to_string(),
+                        size_bytes: 0,
+                        file_metadata_size_bytes: None,
+                    }]);
+                }
+                2 * 1024 * 1024
+            }
+            SharedLimiterExclusionCase::KnownOversizedWithin8x => {
+                let min_est = seg0_est.min(seg1_est);
+                assert!(
+                    min_est > MIN_ZONEMAP_ESTIMATE_BYTES,
+                    "expected real seg file estimate > 64 KiB, got {min_est}"
+                );
+                let lim = (min_est * 3) / 4;
+                assert!(seg0_est > lim && seg1_est > lim);
+                lim
+            }
+            SharedLimiterExclusionCase::KnownBetween78AndLimit => {
+                let min_est = seg0_est.min(seg1_est);
+                let max_est = seg0_est.max(seg1_est);
+                let lim = (max_est * 16) / 15;
+                assert!(
+                    min_est > (lim * 7) / 8 && max_est <= lim,
+                    "expected both estimates in (7/8*lim, lim]: min={min_est}, max={max_est}, lim={lim}"
+                );
+                lim
+            }
+            SharedLimiterExclusionCase::MixedBetween78AndLimitThenMedium => {
+                let lim = (seg0_est * 16) / 15;
+                assert!(
+                    seg0_est > (lim * 7) / 8 && seg0_est <= lim,
+                    "expected seg0_est={seg0_est} in (7/8*lim, lim] (lim={lim})"
+                );
+                assert!(
+                    seg1_est * 2 <= lim,
+                    "expected two medium seg1 opens (2*{seg1_est}) to fit within lim={lim}"
+                );
+                lim
+            }
+            SharedLimiterExclusionCase::AmpleOverlapPositiveControl => 16 * 1024 * 1024,
+        };
+
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(limit_bytes), None));
+        let start_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let overlap_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let peak_admitted = Arc::new(AtomicUsize::new(0));
+        let seg0_active = Arc::new(AtomicUsize::new(0));
+        let peak_during_seg0 = Arc::new(AtomicUsize::new(0));
+        let max_seg0_actual_bytes = Arc::new(AtomicU64::new(0));
+
+        let seg0_uuid = segs[0].uuid;
+        let spawn_call = |ds: Dataset,
+                          segs: Vec<IndexMetadata>,
+                          limiter: Arc<ZoneMapStatsLimiter>,
+                          start_barrier: Arc<tokio::sync::Barrier>,
+                          overlap_gate: Arc<(Mutex<usize>, Condvar)>,
+                          peak_admitted: Arc<AtomicUsize>,
+                          seg0_active: Arc<AtomicUsize>,
+                          peak_during_seg0: Arc<AtomicUsize>,
+                          max_seg0_actual_bytes: Arc<AtomicU64>| {
+            tokio::spawn(async move {
+                start_barrier.wait().await;
+                let refs: Vec<&IndexMetadata> = segs.iter().collect();
+                try_fold_zonemap_segments_with_limiter(
+                    &ds,
+                    &refs,
+                    |_| Ok("x".to_string()),
+                    limiter,
+                    0usize,
+                    |idx, opened| {
+                        let is_seg0 = idx.uuid == seg0_uuid;
+                        if is_seg0 {
+                            seg0_active.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let (lock, cvar) = &*overlap_gate;
+                        let mut guard = lock.lock().unwrap();
+                        *guard += 1;
+                        let cur = *guard;
+                        peak_admitted.fetch_max(cur, Ordering::SeqCst);
+                        if is_seg0 || seg0_active.load(Ordering::SeqCst) > 0 {
+                            peak_during_seg0.fetch_max(cur, Ordering::SeqCst);
+                        }
+                        cvar.notify_all();
+                        // Hold `opened` (and the admission reservation) on this worker
+                        // thread while the other independently spawned task runs on a
+                        // separate worker thread. Wakes immediately if overlap occurs,
+                        // or after 50ms when serialized by the limiter. The other
+                        // task may be queued on this worker, waiting for this load,
+                        // so hand the queue over while blocking.
+                        let (mut guard, _) = tokio::task::block_in_place(|| {
+                            cvar.wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
+                        })
+                        .unwrap();
+                        let cur_after = *guard;
+                        peak_admitted.fetch_max(cur_after, Ordering::SeqCst);
+                        if is_seg0 || seg0_active.load(Ordering::SeqCst) > 0 {
+                            peak_during_seg0.fetch_max(cur_after, Ordering::SeqCst);
+                        }
+                        let actual = opened.deep_size_of() as u64;
+                        if is_seg0 {
+                            max_seg0_actual_bytes.fetch_max(actual, Ordering::SeqCst);
+                        }
+                        *guard -= 1;
+                        drop(guard);
+                        if is_seg0 {
+                            seg0_active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        Ok(1usize)
+                    },
+                    |acc, projected| Ok(acc + projected?),
+                )
+                .await
+                .unwrap()
+            })
+        };
+
+        let h1 = spawn_call(
+            ds.clone(),
+            segs.clone(),
+            Arc::clone(&limiter),
+            Arc::clone(&start_barrier),
+            Arc::clone(&overlap_gate),
+            Arc::clone(&peak_admitted),
+            Arc::clone(&seg0_active),
+            Arc::clone(&peak_during_seg0),
+            Arc::clone(&max_seg0_actual_bytes),
+        );
+        let h2 = spawn_call(
+            ds,
+            segs,
+            Arc::clone(&limiter),
+            Arc::clone(&start_barrier),
+            Arc::clone(&overlap_gate),
+            Arc::clone(&peak_admitted),
+            Arc::clone(&seg0_active),
+            Arc::clone(&peak_during_seg0),
+            Arc::clone(&max_seg0_actual_bytes),
+        );
+        let c1 = h1.await.unwrap();
+        let c2 = h2.await.unwrap();
+        assert_eq!(c1, 2);
+        assert_eq!(c2, 2);
+        let stats = limiter.budget.stats();
+        if matches!(
+            case,
+            SharedLimiterExclusionCase::KnownBetween78AndLimit
+                | SharedLimiterExclusionCase::MixedBetween78AndLimitThenMedium
+        ) {
+            let actual = max_seg0_actual_bytes.load(Ordering::SeqCst);
+            assert!(
+                actual < seg0_est,
+                "expected actual_bytes ({actual}) < reserved estimate ({seg0_est}) so test exercises non-shrinking reservation"
+            );
+        }
+        if expect_seg0_exclusive {
+            assert!(
+                stats.waited > Duration::ZERO,
+                "expected real cross-call limiter contention (waited > 0), got {:?}",
+                stats.waited
+            );
+            assert_eq!(
+                peak_during_seg0.load(Ordering::SeqCst),
+                1,
+                "expected strict handle-lifetime exclusion while seg0 is admitted (peak_during_seg0 == 1)"
+            );
+        }
+        if expect_all_serialized {
+            assert_eq!(
+                peak_admitted.load(Ordering::SeqCst),
+                1,
+                "expected strict cross-call admitted open exclusion (peak == 1)"
+            );
+        }
+        if expect_overlap {
+            assert!(
+                peak_admitted.load(Ordering::SeqCst) >= 2,
+                "positive control: expected concurrent spawned projections to overlap (peak >= 2), got {}",
+                peak_admitted.load(Ordering::SeqCst)
+            );
+        }
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+        assert!(stats.peak_reserved_bytes > 0);
+    }
+
+    /// Cancelling a statistics call while waiting on the shared limiter must
+    /// advance tickets and release all reservations cleanly so subsequent calls
+    /// make progress immediately and `reserved_bytes()` returns to 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_cancellation_cleanup() {
+        use std::time::Duration;
+
+        let dir = TempStrDir::default();
+        let built = build_two_segment_int64_zonemap_dataset(&dir).await;
+        let version = built.version_id();
+        drop(built);
+
+        let session = Arc::new(crate::session::Session::new(0, 0, Default::default()));
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_version(version)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(1024 * 1024), None));
+
+        // Hold the full budget via the shared reader so a statistics call blocks in admission.
+        let blocker = limiter.reader.admission().reserve(1024 * 1024).await;
+
+        let ds_cancel = ds.clone();
+        let segs_cancel = segs.clone();
+        let limiter_cancel = Arc::clone(&limiter);
+        let handle = tokio::spawn(async move {
+            let refs: Vec<&IndexMetadata> = segs_cancel.iter().collect();
+            try_fold_zonemap_segments_with_limiter(
+                &ds_cancel,
+                &refs,
+                |_| Ok("x".to_string()),
+                limiter_cancel,
+                0usize,
+                |_idx, _opened| Ok(1usize),
+                |acc, p| Ok(acc + p?),
+            )
+            .await
+        });
+
+        // Wait briefly until the spawned call is queued on the limiter, then abort it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            limiter.budget.stats().waited > Duration::ZERO,
+            "expected cancelled call to have waited on the blocked limiter"
+        );
+
+        // Release blocker; the limiter must have 0 reserved bytes and immediately serve a new call.
+        drop(blocker);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+
+        let refs: Vec<&IndexMetadata> = segs.iter().collect();
+        let count = tokio::time::timeout(
+            Duration::from_secs(5),
+            try_fold_zonemap_segments_with_limiter(
+                &ds,
+                &refs,
+                |_| Ok("x".to_string()),
+                Arc::clone(&limiter),
+                0usize,
+                |_idx, _opened| Ok(1usize),
+                |acc, p| Ok(acc + p?),
+            ),
+        )
+        .await
+        .expect("subsequent call must not hang after cancellation")
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
     }
 }
