@@ -1207,11 +1207,7 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
-        return Err(Error::index(format!(
-            "{mode}: multivector type supports only cosine distance"
-        )));
-    }
+    utils::validate_vector_index(params.index_type(), params.metric_type, &vector_type)?;
 
     params.validate_quantizer_params()?;
     if ivf_params0.precomputed_partition_artifact_uri.is_some()
@@ -3469,7 +3465,7 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
-        Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
+        Array, FixedSizeListArray, Float16Array, Float32Array, Int8Array, Int32Array, RecordBatch,
         RecordBatchIterator,
     };
     use arrow_buffer::NullBuffer;
@@ -3483,6 +3479,144 @@ mod tests {
     use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
+
+    #[rstest::rstest]
+    #[case::pq(QuantizationType::Product, MetricType::L2)]
+    #[case::rq_l2(QuantizationType::Rabit, MetricType::L2)]
+    #[case::rq_dot(QuantizationType::Rabit, MetricType::Dot)]
+    #[tokio::test]
+    async fn test_supported_int8_index_recall(
+        #[case] quantization: QuantizationType,
+        #[case] metric: MetricType,
+        #[values(false, true)] with_hnsw: bool,
+    ) {
+        const DIM: usize = 8;
+        const K: usize = 5;
+        let mut dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>((DIM as u32).into()))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(32))
+            .await
+            .unwrap();
+        let ivf = IvfBuildParams::new(2);
+        let pq = PQBuildParams {
+            num_bits: 4,
+            num_sub_vectors: 4,
+            ..Default::default()
+        };
+        let params = match (quantization, with_hnsw) {
+            (QuantizationType::Product, false) => {
+                VectorIndexParams::with_ivf_pq_params(metric, ivf, pq)
+            }
+            (QuantizationType::Product, true) => VectorIndexParams::with_ivf_hnsw_pq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                pq,
+            ),
+            (_, false) => {
+                VectorIndexParams::with_ivf_rq_params(metric, ivf, RQBuildParams::default())
+            }
+            (_, true) => VectorIndexParams::with_ivf_hnsw_rq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                RQBuildParams::default(),
+            ),
+        };
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let batch = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+        let values: Vec<f32> = batch["vector"]
+            .as_fixed_size_list()
+            .values()
+            .as_primitive::<Int8Type>()
+            .values()
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let row_ids = batch["_rowid"].as_primitive::<arrow_array::types::UInt64Type>();
+        let mut hits = 0;
+        for key in values.as_chunks::<DIM>().0.iter().take(4) {
+            let mut expected: Vec<_> = values
+                .as_chunks::<DIM>()
+                .0
+                .iter()
+                .zip(row_ids.values())
+                .map(|(vector, &row_id)| {
+                    let distance: f32 = if metric == MetricType::L2 {
+                        vector.iter().zip(key).map(|(v, q)| (v - q).powi(2)).sum()
+                    } else {
+                        -vector.iter().zip(key).map(|(v, q)| v * q).sum::<f32>()
+                    };
+                    (row_id, distance)
+                })
+                .collect();
+            expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let expected: Vec<_> = expected[..K].iter().map(|(id, _)| *id).collect();
+            let query = Int8Array::from(key.iter().map(|&value| value as i8).collect::<Vec<_>>());
+            let mut scanner = dataset.scan();
+            scanner
+                .nearest("vector", &query, K)
+                .unwrap()
+                .distance_metric(metric)
+                .nprobes(2)
+                .ef(64)
+                .with_row_id();
+            assert!(
+                scanner
+                    .explain_plan(false)
+                    .await
+                    .unwrap()
+                    .contains("ANNSubIndex")
+            );
+            let result = scanner.try_into_batch().await.unwrap();
+            hits += result["_rowid"]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .iter()
+                .filter(|id| expected.contains(id))
+                .count();
+        }
+        assert!(hits as f32 / (4 * K) as f32 >= 0.5, "hits={hits}");
+    }
+
+    #[rstest::rstest]
+    #[case::flat(VectorIndexParams::ivf_flat(1, MetricType::L2))]
+    #[case::pq_cosine(VectorIndexParams::ivf_pq(1, 8, 2, MetricType::Cosine, 1))]
+    #[case::pq_dot(VectorIndexParams::ivf_pq(1, 8, 2, MetricType::Dot, 1))]
+    #[case::rq_cosine(VectorIndexParams::ivf_rq(1, 5, MetricType::Cosine))]
+    #[tokio::test]
+    async fn test_create_index_rejects_unsupported_int8_before_training(
+        #[case] params: VectorIndexParams,
+        #[values(false, true)] train: bool,
+    ) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>(8_u32.into()))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await
+            .unwrap();
+        // Too few rows to train PQ: unsupported requests must still fail rather
+        // than being recorded as deferred index definitions.
+        let err = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(train)
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(&params.index_type().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&params.metric_type.to_string()),
+            "{message}"
+        );
+        assert!(message.contains("Int8"), "{message}");
+    }
 
     #[tokio::test]
     async fn test_nullable_vector_count_stops_at_threshold() {
@@ -3824,12 +3958,11 @@ mod tests {
         DataType::Float16,
         Some("does not match the vector value type")
     )]
-    // Pins parity with the training path, not a supported feature: `normalize_fsl_owned` is
-    // float-only, so `Int8` + Cosine already fails there. Update this case if that changes.
+    // Cosine is rejected before quantizer training, even with a supplied codebook.
     #[case::f32_codebook_cosine(
         MetricType::Cosine,
         DataType::Float32,
-        Some("Normalize only supports float")
+        Some("IVF_PQ does not support the cosine metric")
     )]
     #[tokio::test]
     async fn test_pq_codebook_int8_column_validates_effective_type(
@@ -3864,6 +3997,7 @@ mod tests {
                 .clone(),
             ..Default::default()
         });
+        let _ = progress.tracker.incremental_stats();
         let result = build_vector_index(
             &dataset,
             "vector",
@@ -3879,8 +4013,7 @@ mod tests {
         match expected_err {
             // The quantizer stage completes, and it read nothing.
             None => assert_eq!(*progress.read_iops.lock().unwrap(), Some(0), "{result:?}"),
-            // The stage fails before `stage_complete`, so read the tracker directly: it
-            // was reset when the stage started.
+            // Rejection can precede the quantizer stage entirely.
             Some(msg) => {
                 let err = result.unwrap_err();
                 assert!(err.to_string().contains(msg), "{err}");

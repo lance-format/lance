@@ -62,7 +62,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -3191,6 +3191,20 @@ impl Dataset {
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
+    }
+
+    fn validate_vector_index(&self, column: &str, index_type: &str, metric: &str) -> PyResult<()> {
+        let field = self
+            .ds
+            .schema()
+            .field_case_insensitive(column)
+            .ok_or_else(|| PyKeyError::new_err(format!("{column} not found in schema")))?;
+        let index_type = IndexType::try_from(index_type.to_uppercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let metric = MetricType::try_from(metric.to_lowercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_vector_index(index_type, metric, &field.data_type())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]

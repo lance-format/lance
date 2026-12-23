@@ -17700,8 +17700,9 @@ class TestLanceScannerTake:
         [
             [8, 0, 5, 2, 8, 1, 0, 7],
             np.array([7, 0, 1, 8, 2, 5, 0, 8], dtype=np.int64)[::-1],
+            pa.chunked_array([[8, 0, 5], [2, 8, 1, 0, 7]], type=pa.uint64()),
         ],
-        ids=["list", "strided-numpy"],
+        ids=["list", "strided-numpy", "chunked-arrow"],
     )
     def test_take_duplicates_and_unsorted(self, tmp_path, positions):
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
@@ -17766,6 +17767,12 @@ class TestLanceScannerTake:
         ds = self._make_dataset(tmp_path, max_rows_per_file=5)
         scanner = ds.scanner(filter="id >= 4")
         assert scanner.take(positions)["id"].to_pylist() == [4, 6]
+
+    @pytest.mark.parametrize("positions", [pa.array([-1, 2]), pa.array([0, None])])
+    def test_take_rejects_invalid_arrow_positions(self, tmp_path, positions):
+        scanner = self._make_dataset(tmp_path).scanner()
+        with pytest.raises(ValueError, match="non-negative integers"):
+            scanner.take(positions)
 
 
 @pytest.mark.parametrize(

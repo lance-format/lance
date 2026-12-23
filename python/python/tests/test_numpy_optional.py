@@ -65,6 +65,7 @@ def test_round_trip_without_numpy(tmp_path):
             assert ds.to_table().num_rows == 3
             assert ds.take([0, 2]).column("id").to_pylist() == [0, 2]
             assert ds.scanner().take([1]).column("id").to_pylist() == [1]
+            assert ds.scanner().take(pa.array([0, 2]))["id"].to_pylist() == [0, 2]
 
             hits = ds.to_table(nearest={{"column": "vec", "q": [1.0, 1.0], "k": 1}})
             assert hits.column("id").to_pylist() == [1]
