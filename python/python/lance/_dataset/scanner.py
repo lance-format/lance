@@ -2402,6 +2402,14 @@ class LanceScanner(pa.dataset.Scanner):
         ordered_unique = (
             isinstance(indices, range) and indices.step > 0 and indices.start >= 0
         )
+        if (
+            isinstance(indices, (pa.Array, pa.ChunkedArray))
+            and pa.types.is_integer(indices.type)
+            and not indices.null_count
+            and getattr(sys.modules.get("numpy"), "ndarray", None) is not None
+        ):
+            # Order Arrow positions in NumPy below, before boxing them.
+            indices = indices.to_numpy(zero_copy_only=False)
         if isinstance(indices, int):
             indices = [indices]
         elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
