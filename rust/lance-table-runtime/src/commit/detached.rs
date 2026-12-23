@@ -31,6 +31,12 @@ use super::transaction::{
 };
 use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
+#[derive(Default)]
+struct DetachedAttemptState {
+    publication: ManifestPublication,
+    uncertain_version: Option<u64>,
+}
+
 async fn do_commit_detached_transaction(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -38,16 +44,18 @@ async fn do_commit_detached_transaction(
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
+    attempt: &mut DetachedAttemptState,
 ) -> Result<(Manifest, ManifestLocation)> {
     let CommitTransactionOptions {
         build_config,
         commit_config,
         retry_timeout,
-        publication,
         ..
     } = options;
-    let mut local_publication = ManifestPublication::NotPublished;
-    let publication = publication.unwrap_or(&mut local_publication);
+    let DetachedAttemptState {
+        publication,
+        uncertain_version,
+    } = attempt;
     *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
@@ -270,6 +278,7 @@ async fn do_commit_detached_transaction(
                     }
                     CommitOutcome::Absent => {
                         may_still_land = true;
+                        uncertain_version.get_or_insert(manifest.version);
                     }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
@@ -332,6 +341,7 @@ async fn do_commit_detached_transaction(
                     }
                     CommitOutcome::Absent => {
                         may_still_land = true;
+                        uncertain_version.get_or_insert(manifest.version);
                     }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
@@ -367,11 +377,13 @@ pub(super) async fn commit_detached_transaction(
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
-    options: CommitTransactionOptions<'_>,
+    mut options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
     super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
+    let caller_publication = options.publication.take();
+    let mut attempt = DetachedAttemptState::default();
     let result = do_commit_detached_transaction(
         dataset,
         object_store,
@@ -379,9 +391,36 @@ pub(super) async fn commit_detached_transaction(
         transaction,
         options,
         hooks,
+        &mut attempt,
     )
     .await;
-    dataset.view().ensure_branch_exists().await?;
+    // Keep RefNotFound as a refusal, but turn any other post-publish branch
+    // read error into CommitStatusUnknown instead of a plain error. Preserve
+    // the publication evidence already recorded by the detached attempt.
+    let branch_check = dataset.view().ensure_branch_exists().await;
+    let result = match (result, branch_check) {
+        (result, Ok(())) => result,
+        (_, Err(error @ Error::RefNotFound { .. })) => Err(error),
+        (Ok((manifest, _)), Err(error)) => Err(Error::commit_status_unknown_source(
+            manifest.version,
+            Box::new(error),
+        )),
+        (Err(commit_error), Err(_)) if commit_error.is_commit_status_unknown() => Err(commit_error),
+        (Err(_), Err(error)) => match attempt.publication {
+            ManifestPublication::Published(version) => Err(Error::commit_status_unknown_source(
+                version,
+                Box::new(error),
+            )),
+            ManifestPublication::Unknown => Err(Error::commit_status_unknown_source(
+                attempt.uncertain_version.unwrap_or(0),
+                Box::new(error),
+            )),
+            ManifestPublication::NotPublished => Err(error),
+        },
+    };
+    if let Some(caller_publication) = caller_publication {
+        *caller_publication = attempt.publication;
+    }
     result
 }
 
