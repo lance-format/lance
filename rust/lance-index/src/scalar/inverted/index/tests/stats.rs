@@ -328,6 +328,313 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
     assert_eq!(scorer.token_docs["t0"], 4);
 }
 
+/// The distinct files with a read in flight, across every store sharing the
+/// probe. A read yields once before it completes, so reads issued together are
+/// seen together and a cap is checked without waiting on a timer.
+#[derive(Debug, Default)]
+struct FileReadProbe {
+    in_flight: std::sync::Mutex<HashMap<String, usize>>,
+    peak: AtomicUsize,
+}
+
+impl FileReadProbe {
+    async fn observe<T>(&self, file: &str, read: impl std::future::Future<Output = T>) -> T {
+        {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            *in_flight.entry(file.to_owned()).or_default() += 1;
+            self.peak.fetch_max(in_flight.len(), Ordering::SeqCst);
+        }
+        tokio::task::yield_now().await;
+        let result = read.await;
+        let mut in_flight = self.in_flight.lock().unwrap();
+        let count = in_flight.get_mut(file).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            in_flight.remove(file);
+        }
+        result
+    }
+
+    fn take_peak(&self) -> usize {
+        self.peak.swap(0, Ordering::SeqCst)
+    }
+}
+
+struct FileReadProbeReader {
+    inner: Arc<dyn IndexReader>,
+    file: String,
+    probe: Arc<FileReadProbe>,
+}
+
+#[async_trait]
+impl IndexReader for FileReadProbeReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.probe
+            .observe(&self.file, self.inner.read_record_batch(n, batch_size))
+            .await
+    }
+    async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+        self.probe
+            .observe(&self.file, self.inner.read_global_buffer(index))
+            .await
+    }
+    async fn read_range(
+        &self,
+        range: std::ops::Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.probe
+            .observe(&self.file, self.inner.read_range(range, projection))
+            .await
+    }
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+}
+
+/// A store reporting `io_parallelism` whose reads are recorded in `probe`
+/// under `name/<file>`.
+#[derive(Debug, Clone)]
+struct FileReadProbeStore {
+    inner: Arc<dyn IndexStore>,
+    name: String,
+    io_parallelism: usize,
+    probe: Arc<FileReadProbe>,
+}
+
+impl DeepSizeOf for FileReadProbeStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for FileReadProbeStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+    fn io_parallelism(&self) -> usize {
+        self.io_parallelism
+    }
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            ..self.clone()
+        })
+    }
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            ..self.clone()
+        })
+    }
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<arrow_schema::Schema>,
+    ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        Ok(Arc::new(FileReadProbeReader {
+            inner: self.inner.open_index_file(name).await?,
+            file: format!("{}/{name}", self.name),
+            probe: self.probe.clone(),
+        }))
+    }
+    async fn copy_index_file(
+        &self,
+        name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+    async fn rename_index_file(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<crate::scalar::IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+    async fn list_files_with_sizes(&self) -> Result<Vec<crate::scalar::IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+/// An in-memory index named `name` of two partitions, opened through a
+/// [`FileReadProbeStore`]. Row `r` of partition `p` has address `p << 32 | r`
+/// and holds `common`, plus `alpha` when `r` is even and `beta` when `r` is a
+/// multiple of three.
+async fn probed_two_partition_index(
+    name: &str,
+    io_parallelism: usize,
+    probe: &Arc<FileReadProbe>,
+) -> Arc<InvertedIndex> {
+    let params = InvertedIndexParams::default();
+    let format_version = params.resolved_format_version();
+    let block_size = params.posting_block_size();
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        name.into(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    for partition_id in 0..2u64 {
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            partition_id,
+            false,
+            TokenSetFormat::default(),
+            format_version,
+            block_size,
+        );
+        let mut postings = Vec::new();
+        for token in ["common", "alpha", "beta"] {
+            builder.tokens.get_or_add(token);
+            postings.push(
+                PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                    false,
+                    format_version.posting_tail_codec(),
+                    block_size,
+                ),
+            );
+        }
+        for row in 0..8u64 {
+            let tokens = [true, row % 2 == 0, row % 3 == 0];
+            let num_tokens = tokens.iter().filter(|has| **has).count() as u32;
+            let doc_id = builder.docs.append(partition_id << 32 | row, num_tokens);
+            for (posting, _) in postings.iter_mut().zip(tokens).filter(|(_, has)| *has) {
+                posting.add(doc_id, PositionRecorder::Count(1));
+            }
+        }
+        builder.set_posting_lists(postings);
+        builder.write(store.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&store, vec![0, 1], params).await;
+    let probed: Arc<dyn IndexStore> = Arc::new(FileReadProbeStore {
+        inner: store,
+        name: name.to_owned(),
+        io_parallelism,
+        probe: probe.clone(),
+    });
+    InvertedIndex::load(probed, None, &LanceCache::no_cache())
+        .await
+        .unwrap()
+}
+
+/// Columns of two segments each, segment stores reporting
+/// `io_parallelism(column)`, with `stale_rows` made stale in every column.
+async fn probed_combined_columns(
+    num_columns: usize,
+    io_parallelism: impl Fn(usize) -> usize,
+    stale_rows: Option<Arc<RowAddrTreeMap>>,
+    probe: &Arc<FileReadProbe>,
+) -> Vec<crate::scalar::inverted::CombinedFieldColumn> {
+    let mut columns = Vec::new();
+    for column in 0..num_columns {
+        let mut indices = Vec::new();
+        for segment in 0..2 {
+            indices.push(
+                probed_two_partition_index(
+                    &format!("col{column}/seg{segment}"),
+                    io_parallelism(column),
+                    probe,
+                )
+                .await,
+            );
+        }
+        columns.push(crate::scalar::inverted::CombinedFieldColumn {
+            column: format!("col{column}"),
+            weight: 1.0,
+            indices,
+            stale_rows: stale_rows.clone(),
+        });
+    }
+    columns
+}
+
+/// Build the combined scorer for `alpha beta` over `columns`, returning the
+/// peak number of files read at once and the scorer's statistics.
+async fn combined_scorer_read_peak(
+    columns: &[crate::scalar::inverted::CombinedFieldColumn],
+    probe: &FileReadProbe,
+) -> (usize, (usize, u32, Vec<(String, usize)>)) {
+    probe.take_peak();
+    let scorer = crate::scalar::inverted::build_combined_bm25_scorer(
+        columns,
+        &Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text),
+        crate::scalar::inverted::CombinedCorpusStats::IndexOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut doc_freq = scorer
+        .doc_freq()
+        .iter()
+        .map(|(term, freq)| (term.clone(), *freq))
+        .collect::<Vec<_>>();
+    doc_freq.sort();
+    let stats = (
+        scorer.doc_count(),
+        scorer.avg_doc_length().to_bits(),
+        doc_freq,
+    );
+    (probe.take_peak(), stats)
+}
+
+/// One semaphore sized by the tightest store bounds every partition's
+/// statistics read across all columns and segments, so a column on a slow
+/// store caps the whole fold, not only its own reads.
+#[tokio::test]
+async fn test_combined_scorer_stats_reads_share_the_tightest_store_cap() {
+    let probe = Arc::new(FileReadProbe::default());
+    let columns =
+        probed_combined_columns(4, |column| if column == 3 { 2 } else { 8 }, None, &probe).await;
+    let (peak, stats) = combined_scorer_read_peak(&columns, &probe).await;
+    assert_eq!(
+        peak, 2,
+        "statistics reads must reach and keep to the cap of 2"
+    );
+
+    let serial = probed_combined_columns(4, |_| 1, None, &probe).await;
+    let (serial_peak, serial_stats) = combined_scorer_read_peak(&serial, &probe).await;
+    assert_eq!(serial_peak, 1);
+    assert_eq!(stats, serial_stats);
+}
+
+/// The reads that subtract overlay-stale rows take their permits from the same
+/// semaphore as the base statistics they run beside.
+#[tokio::test]
+async fn test_combined_scorer_stale_overlay_reads_honor_the_cap() {
+    let probe = Arc::new(FileReadProbe::default());
+    let stale_rows = Some(Arc::new(RowAddrTreeMap::from_iter([0u64, 1u64 << 32])));
+    let columns = probed_combined_columns(2, |_| 2, stale_rows.clone(), &probe).await;
+    let (peak, stats) = combined_scorer_read_peak(&columns, &probe).await;
+    assert_eq!(
+        peak, 2,
+        "stale overlay reads must reach and keep to the cap of 2"
+    );
+
+    let serial = probed_combined_columns(2, |_| 1, stale_rows, &probe).await;
+    let (serial_peak, serial_stats) = combined_scorer_read_peak(&serial, &probe).await;
+    assert_eq!(serial_peak, 1);
+    assert_eq!(stats, serial_stats);
+    // Each column has 2 segments of 2 partitions of 8 rows, and row 0 of each
+    // of the 4 partitions is stale.
+    let (doc_count, _, _) = stats;
+    assert_eq!(doc_count, 2 * 2 * 8 - 2 * 2);
+}
+
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
     let index = Arc::get_mut(index).expect("test index should have one owner");
     let partition =

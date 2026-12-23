@@ -230,12 +230,13 @@ fn with_member_split_probe(index: &InvertedIndex, probe: &Arc<AtomicUsize>) -> A
 
 /// Index `generate_same_position_corpus(seed)` as code with identifiers split
 /// and their originals kept, in `num_partitions` partitions of postings in
-/// blocks of `block_size`.
+/// blocks of `block_size`. The index holds its posting cache weakly, so the
+/// returned cache must outlive the searches.
 async fn same_position_index(
     seed: u64,
     num_partitions: u64,
     block_size: usize,
-) -> (Arc<InvertedIndex>, InvertedIndexParams) {
+) -> (Arc<InvertedIndex>, InvertedIndexParams, LanceCache) {
     let docs = generate_same_position_corpus(seed);
     let params = InvertedIndexParams::code()
         .split_identifiers(true)
@@ -253,7 +254,7 @@ async fn same_position_index(
     // the sweep's searches would decode them from the store again.
     let cache = LanceCache::with_capacity(1 << 24);
     let index = InvertedIndex::load(store, None, &cache).await.unwrap();
-    (index, params)
+    (index, params, cache)
 }
 
 /// Compare the lazily iterated same-position group with the eager union on
@@ -266,7 +267,7 @@ async fn assert_same_position_union_matches_eager(
     block_size: usize,
     phrase_slop: Option<u32>,
 ) -> usize {
-    let (lazy, params) = same_position_index(seed, num_partitions, block_size).await;
+    let (lazy, params, _cache) = same_position_index(seed, num_partitions, block_size).await;
     let eager = with_eager_same_position_union(&lazy);
 
     let mut tokenizer = params.build().unwrap();
@@ -415,7 +416,7 @@ async fn compound_hits(
 #[case::two_partitions(2)]
 #[tokio::test]
 async fn test_member_split_matches_eager_union_under_a_boolean_query(#[case] num_partitions: u64) {
-    let (index, _) = same_position_index(2, num_partitions, 128).await;
+    let (index, _, _cache) = same_position_index(2, num_partitions, 128).await;
     let probe = Arc::new(AtomicUsize::new(0));
     let split = with_member_split_probe(&index, &probe);
     let eager = with_eager_same_position_union(&index);

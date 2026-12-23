@@ -2985,8 +2985,10 @@ mod tests {
             RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(texts)]).unwrap()
         };
 
-        // Write fragment 0 with enough unique tokens to force >= 2 partitions at 1 MiB.
-        let batch0 = make_batch(0, 600);
+        // 200 documents of unique tokens force at least two partitions at
+        // 1 MiB, the smallest public limit; byte-sized limits are unit-tested
+        // in lance-index.
+        let batch0 = make_batch(0, 200);
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
             dir.as_str(),
@@ -3023,7 +3025,7 @@ mod tests {
         );
 
         // Append fragment 1 and create a second segment via optimize append.
-        let batch1 = make_batch(600, 100);
+        let batch1 = make_batch(200, 20);
         dataset
             .append(
                 RecordBatchIterator::new(vec![Ok(batch1.clone())], batch1.schema()),
@@ -3063,7 +3065,7 @@ mod tests {
 
         // 2. Test `optimize_indices` merging both segments + a newly appended fragment
         //    also leaves `index_cache` free of FTS segment/partition entries.
-        let batch2 = make_batch(700, 50);
+        let batch2 = make_batch(220, 10);
         dataset
             .append(
                 RecordBatchIterator::new(vec![Ok(batch2.clone())], batch2.schema()),
@@ -3118,7 +3120,7 @@ mod tests {
         }
 
         let hits = fts_hits_by_id(&dataset, "text", "sharedanchor").await;
-        assert_eq!(hits.len(), 750);
+        assert_eq!(hits.len(), 230);
     }
 
     #[derive(Debug, Clone)]
