@@ -1210,9 +1210,10 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
     }
 
     let backing = memory_backend();
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    registry.insert("hf", Arc::new(FakeHfProvider(backing.clone())));
-    let session = Arc::new(Session::new(0, 0, registry));
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("hf", Arc::new(FakeHfProvider(backing.clone())));
     let primary_uri = "hf://datasets/fixture/repo/table";
     let base_uri = "hf://datasets/fixture/repo/external";
     let options = HashMap::from([("hf_revision".to_owned(), "pinned".to_owned())]);

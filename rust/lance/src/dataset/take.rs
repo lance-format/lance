@@ -1361,7 +1361,10 @@ mod test {
         config.io_parallelism = 8;
         config.is_local = false;
         config.is_remote = true;
-        let registry = TestObjectStoreProvider(config).registry();
+        let session = Arc::new(Session::default());
+        session
+            .store_registry()
+            .insert("s3", Arc::new(TestObjectStoreProvider(config)));
         let data = test_batch(0..9);
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(data.clone())], data.schema()),
@@ -1369,7 +1372,7 @@ mod test {
             Some(WriteParams {
                 max_rows_per_file: 3,
                 data_storage_version: Some(LanceFileVersion::Stable),
-                session: Some(Arc::new(Session::new(0, 0, registry))),
+                session: Some(session),
                 commit_handler: Some(Arc::new(
                     lance_table::io::commit::ConditionalPutCommitHandler,
                 )),

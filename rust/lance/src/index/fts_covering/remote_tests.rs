@@ -36,9 +36,11 @@ async fn fixture_with_columns(
 ) -> Result<(Payload, Uuid, u64, Arc<DelayedBackend>)> {
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(DelayedBackend::new(memory_backend(), Default::default()));
-    let registry =
-        TestObjectStoreProvider(BackendConfig::new(backing.clone(), "s3").with_block_size(64))
-            .registry();
+    let session = Arc::new(Session::default());
+    let config = BackendConfig::new(backing.clone(), "s3").with_block_size(64);
+    session
+        .store_registry()
+        .insert("s3", Arc::new(TestObjectStoreProvider(config)));
     let store = ObjectStoreParams {
         block_size: Some(64),
         ..Default::default()
@@ -66,7 +68,7 @@ async fn fixture_with_columns(
         uri,
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
-            session: Some(Arc::new(Session::new(0, 0, registry))),
+            session: Some(session),
             store_params: Some(store),
             commit_handler: Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
