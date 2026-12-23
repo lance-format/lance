@@ -108,8 +108,9 @@ impl WriteSeedHook for LanceWriteSeedHook {
 /// Compute the tightest `io_parallelism` across the distinct object stores
 /// backing `indices`, resolving bases in traversal order.
 ///
-/// Unresolvable bases are ignored so metadata discovery never aborts a write;
-/// if none resolve, falls back to the primary dataset store's `io_parallelism`.
+/// Any base resolution error fails closed to `1` so metadata discovery never
+/// aborts a write and cannot exceed a source store's `io_parallelism` if a
+/// subsequent `open_index_store` retry succeeds.
 async fn seed_metadata_concurrency(dataset: &Dataset, indices: &[&IndexMetadata]) -> usize {
     if indices.len() <= 1 {
         return 1;
@@ -119,16 +120,15 @@ async fn seed_metadata_concurrency(dataset: &Dataset, indices: &[&IndexMetadata]
     for idx in indices {
         if !seen_bases.contains(&idx.base_id) {
             seen_bases.push(idx.base_id);
-            if let Ok(store) = dataset.object_store_for_index(idx).await {
-                min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+            match dataset.object_store_for_index(idx).await {
+                Ok(store) => {
+                    min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+                }
+                Err(_) => return 1,
             }
         }
     }
-    if min_parallelism == usize::MAX {
-        dataset.table_state.object_store.io_parallelism().max(1)
-    } else {
-        min_parallelism.min(indices.len()).max(1)
-    }
+    min_parallelism.min(indices.len()).max(1)
 }
 
 /// Resolves the finest seeded ZoneMap `rows_per_zone` per column across all
@@ -970,6 +970,140 @@ mod tests {
         assert_eq!(
             peak_no_files, 1,
             "expected source base io_parallelism=1 to be respected without files metadata, got peak {peak_no_files}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_seed_writers_for_shallow_clone_transient_base_lookup_falls_back_to_serial() {
+        use lance_io::object_store::{ObjectStore, ObjectStoreProvider, ObjectStoreRegistry};
+        use url::Url;
+
+        #[derive(Debug)]
+        struct FailOnceBaseProvider {
+            inner: Arc<dyn ObjectStoreProvider>,
+            target_path: String,
+            source_attempts: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ObjectStoreProvider for FailOnceBaseProvider {
+            async fn new_store(
+                &self,
+                base_path: Url,
+                params: &ObjectStoreParams,
+            ) -> Result<ObjectStore> {
+                if base_path.path().contains(&self.target_path) {
+                    let attempt = self.source_attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return Err(lance_core::Error::io(
+                            "transient base store lookup failure".to_string(),
+                        ));
+                    }
+                }
+                self.inner.new_store(base_path, params).await
+            }
+        }
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let clone_dir = tempfile::tempdir().unwrap();
+        let source_uri = source_dir.path().to_str().unwrap();
+        let clone_uri = clone_dir.path().to_str().unwrap();
+
+        let mut source = create_multi_col_dataset(source_uri, 2, 32).await;
+        for i in 0..2 {
+            let col = format!("c{i}");
+            source
+                .create_index(
+                    &[col.as_str()],
+                    IndexType::ZoneMap,
+                    Some(format!("zm_c{i}")),
+                    &zone_map_params(8, true, true),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let source_version = source.version_id();
+        source
+            .shallow_clone(clone_uri, source_version, None)
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let file_provider = registry
+            .get_provider("file")
+            .expect("default registry should have file provider");
+        let source_attempts = Arc::new(AtomicUsize::new(0));
+        registry.insert(
+            "file",
+            Arc::new(FailOnceBaseProvider {
+                inner: file_provider,
+                target_path: source_uri.to_string(),
+                source_attempts: source_attempts.clone(),
+            }),
+        );
+        let session = Arc::new(Session::new(0, 0, registry));
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let zonemap_gets = Arc::new(AtomicUsize::new(0));
+        let wrapper = Arc::new(ConcurrencyTrackingWrapper {
+            delay: Duration::from_millis(25),
+            in_flight,
+            max_in_flight: max_in_flight.clone(),
+            zonemap_gets: zonemap_gets.clone(),
+        });
+
+        let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
+            .with_session(session)
+            .with_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    io_parallelism: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .with_base_store_params(
+                source_uri,
+                ObjectStoreParams {
+                    io_parallelism: Some(1),
+                    object_store_wrapper: Some(wrapper),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(clone.table_state.object_store.io_parallelism(), 2);
+
+        let mut indices = (*load_all_indices(&clone).await.unwrap()).clone();
+        for idx in &mut indices {
+            idx.files = None;
+        }
+        let writers = seed_writers_for(
+            &clone,
+            &indices,
+            clone.schema(),
+            None,
+            ZoneMapSeedVersion::V1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writers.len(), 2);
+        let attempts = source_attempts.load(Ordering::SeqCst);
+        assert!(
+            attempts >= 2,
+            "expected initial lookup to fail once and retry to succeed, got {attempts} attempts"
+        );
+        let gets = zonemap_gets.load(Ordering::SeqCst);
+        assert!(
+            gets >= 2,
+            "expected at least 2 zonemap requests, got {gets}"
+        );
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert_eq!(
+            peak, 1,
+            "expected source base io_parallelism=1 after transient lookup failure, got peak {peak}"
         );
     }
 
