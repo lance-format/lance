@@ -12,6 +12,7 @@ pub(crate) mod index;
 mod lineage;
 mod migration;
 mod publish;
+mod read_snapshot;
 mod transaction;
 mod transactions;
 
@@ -46,6 +47,7 @@ pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
     write_transaction_file,
 };
+pub use read_snapshot::ReadSnapshot;
 pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use transaction::{

@@ -897,6 +897,7 @@ fn rescore_folds_positions_in_term_index_order() {
                 document: 42u64,
                 freqs,
                 doc_length,
+                score: 0.0,
             }],
         },
         &scorer,

@@ -14,6 +14,7 @@ use super::route::{
     self, EngineRoute, LegacyJoin, LegacyRoute, MergeRoute, PlanRoute, SchemaComparison,
     SourceShape, TargetFacts,
 };
+use super::update_fragments::PartialStruct;
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
@@ -57,6 +58,7 @@ use datafusion::{
         session_state::SessionStateBuilder,
     },
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
+    optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
         coalesce_partitions::CoalescePartitionsExec, display::DisplayableExecutionPlan,
@@ -85,6 +87,7 @@ use lance_datafusion::{
         OneShotExec, analyze_plan_report_with_error, analyze_plan_with_context,
         new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
     },
+    membership::protect_memberships,
     spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
 };
@@ -270,7 +273,7 @@ impl MergeInsertJob {
         indexed_keys: Vec<(String, IndexMetadata)>,
         source_projection: Option<Arc<Schema>>,
         source_comparison: SchemaComparison,
-        condition_columns: &[String],
+        update_condition: Option<&MergerCondition>,
     ) -> Result<SendableRecordBatchStream> {
         // This relies on a few non-standard physical operators and so we cannot use the
         // datafusion dataframe API and need to construct the plan manually :'(
@@ -425,7 +428,17 @@ impl MergeInsertJob {
 
         // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
         //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
-        //     condition may read target columns the source omits.
+        //     condition may read target columns the source omits, and fields
+        //     of a struct the source supplies in part. A nested path the
+        //     dataset does not have is left for planning to reject.
+        let (condition_columns, condition_nested_fields) = update_condition
+            .map(|condition| {
+                (
+                    condition.target_only_columns.as_slice(),
+                    condition.target_nested_fields.as_slice(),
+                )
+            })
+            .unwrap_or_default();
         let projection = self
             .dataset
             .empty_projection()
@@ -435,7 +448,8 @@ impl MergeInsertJob {
                     .iter()
                     .map(|name| format_field_path(&[name.as_str()])),
                 OnMissing::Error,
-            )?;
+            )?
+            .union_columns(condition_nested_fields, OnMissing::Ignore)?;
         let mut target = versions::merge_insert_indexed_take(
             self.dataset
                 .manifest()
@@ -686,17 +700,19 @@ impl MergeInsertJob {
         let session_ctx = merge_session_context(self, Some(1), true);
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
+        // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let join_cols = self
             .params
             .on // columns to join on
             .iter()
-            .map(|c| c.as_str())
-            .collect::<Vec<_>>(); // vector of strings of col names to join
+            .map(|c| format!("\"{}\"", c))
+            .collect::<Vec<_>>();
+        let join_cols = join_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let target_cols = self
             .params
             .on
             .iter()
-            .map(|c| format!("target_{}", c))
+            .map(|c| format!("\"target_{}\"", c))
             .collect::<Vec<_>>();
         let target_cols = target_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
@@ -1291,10 +1307,34 @@ impl MergeInsertJob {
             // The deletion writer needs only its physical address, even with stable row IDs.
             df.select_columns(&[ROW_ADDR])?
         } else {
-            df.with_column(
-                MERGE_ACTION_COLUMN,
-                merge_insert_action(&self.params, update_condition, delete_condition)?,
-            )?
+            // The session optimizer below simplifies the conditions folded into
+            // the action. It folds `now()` to this session's start time, so the
+            // lists have to be combined with that value in place too.
+            let (state, plan) = df.into_parts();
+            let schema = plan.schema().clone();
+            let simplifier = ExprSimplifier::new(
+                SimplifyContext::builder()
+                    .with_schema(schema.clone())
+                    .with_config_options(state.config_options().clone())
+                    .with_query_execution_start_time(
+                        state.execution_props().query_execution_start_time,
+                    )
+                    .build(),
+            );
+            let protect = |condition: Option<Expr>| {
+                condition
+                    .map(|condition| {
+                        let condition = simplifier.coerce(condition, &schema)?;
+                        protect_memberships(condition, &schema, &|part| simplifier.simplify(part))
+                    })
+                    .transpose()
+            };
+            let action = merge_insert_action(
+                &self.params,
+                protect(update_condition)?,
+                protect(delete_condition)?,
+            )?;
+            DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
         };
 
         // Partial-schema upsert: fill the dataset columns the source does not
@@ -1745,7 +1785,9 @@ impl MergeInsertJob {
                     indexed_keys,
                     source_projection,
                     source_comparison,
-                    &condition_columns,
+                    // This join projects a struct to the source's fields, so it
+                    // also takes the nested fields the condition reads.
+                    update_condition.as_ref(),
                 )
                 .await?
             }
@@ -1764,6 +1806,13 @@ impl MergeInsertJob {
             .primary_key_field_ids(full_schema)
             .filter(|_| self.params.insert_not_matched)
             .map(KeyExistenceFilterBuilder::new);
+        // A partly supplied struct only reaches this engine, so the check on
+        // its target rows lives in the merger.
+        let partial_structs = PartialStruct::from_source(
+            source_schema.fields(),
+            &self.params.on,
+            &full_schema.fields,
+        );
         let merger = Merger::try_new(
             self.params.clone(),
             update_condition,
@@ -1772,6 +1821,7 @@ impl MergeInsertJob {
             !is_full_schema,
             self.dataset.manifest.uses_stable_row_ids(),
             inserted_rows_filter,
+            partial_structs,
         )?;
         let merge_statistics = merger.merge_stats.clone();
         let deleted_rows = merger.deleted_rows.clone();

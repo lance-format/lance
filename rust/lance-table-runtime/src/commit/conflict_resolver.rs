@@ -28,6 +28,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
+use lance_table::transaction::action::Action;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -502,6 +503,73 @@ pub(crate) fn refuse_field_identity_change(
         ));
     }
     Ok(())
+}
+
+/// The first commit in `committed` that brings back a field id the appended
+/// `fragments` write after an earlier commit since `since` dropped it.
+///
+/// While field ids are reusable, dropping the highest-id column can free its
+/// id, and the next column added takes it. The appended files would then read
+/// back as that column: the dropped column's values under another name, or
+/// data the new column's type cannot decode. A drop alone stays compatible;
+/// the appended values are dropped with the column.
+///
+/// `Project` and `Merge` carry the schema they leave. An action set does not:
+/// its `AddField` ids are only minted when it applies, so one that adds a
+/// field while the id is gone counts as bringing it back once a later schema,
+/// or `latest`, shows the id again.
+fn readded_written_field<'t>(
+    fragments: &[Fragment],
+    since: &Manifest,
+    latest: &Manifest,
+    committed: &[(u64, &'t Transaction)],
+) -> Option<(u64, &'t Transaction)> {
+    let written = fragments
+        .iter()
+        .flat_map(|fragment| &fragment.files)
+        .flat_map(|file| file.fields.iter().copied())
+        .filter(|field_id| *field_id >= 0)
+        .collect::<HashSet<_>>();
+    written
+        .into_iter()
+        .filter_map(|field_id| {
+            let mut present = since.schema.field_by_id(field_id).is_some();
+            // An action set that may have minted the id while it was gone.
+            let mut may_have_readded = None;
+            for &(version, transaction) in committed {
+                match &transaction.operation {
+                    Operation::Project { schema, .. } | Operation::Merge { schema, .. } => {
+                        let now_present = schema.field_by_id(field_id).is_some();
+                        if now_present && !present {
+                            return Some(may_have_readded.unwrap_or((version, transaction)));
+                        }
+                        present = now_present;
+                        may_have_readded = None;
+                    }
+                    Operation::CompositeOperation(composite) => {
+                        for action in composite.iter_actions() {
+                            match action {
+                                Action::DropField(dropped)
+                                    if dropped.field().committed() == Some(field_id) =>
+                                {
+                                    present = false;
+                                }
+                                Action::AddField(_) if !present => {
+                                    may_have_readded.get_or_insert((version, transaction));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !present && latest.schema.field_by_id(field_id).is_some() {
+                return may_have_readded.or_else(|| committed.last().copied());
+            }
+            None
+        })
+        .min_by_key(|(version, _)| *version)
 }
 
 /// Every field of `read` is still the same field under the same id in

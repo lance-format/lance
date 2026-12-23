@@ -73,6 +73,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -118,10 +119,16 @@ class AggregateSplitPlanTest {
   }
 
   private void write(BufferAllocator allocator, VectorSchemaRoot root, int cap) throws Exception {
+    write(allocator, root, cap, false);
+  }
+
+  private void write(BufferAllocator allocator, VectorSchemaRoot root, int cap, boolean stableIds)
+      throws Exception {
     Dataset.write()
         .allocator(allocator)
         .uri(path.toString())
         .schema(root.getSchema())
+        .enableStableRowIds(stableIds)
         .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
         .execute()
         .close();
@@ -218,7 +225,8 @@ class AggregateSplitPlanTest {
   }
 
   // Use the same six fragments as the Rust and Python prefix scans.
-  private Dataset partiallyIndexedDataset(BufferAllocator allocator) throws Exception {
+  private Dataset partiallyIndexedDataset(BufferAllocator allocator, boolean stableIds)
+      throws Exception {
     Schema schema =
         new Schema(
             List.of(
@@ -241,7 +249,7 @@ class AggregateSplitPlanTest {
       root.setRowCount(ids.length);
       try (VectorSchemaRoot indexed = root.slice(0, 16);
           VectorSchemaRoot tail = root.slice(16, 8)) {
-        write(allocator, indexed, 4);
+        write(allocator, indexed, 4, stableIds);
         try (Dataset dataset = Dataset.open(path.toString(), allocator)) {
           IndexParams params =
               IndexParams.builder()
@@ -250,6 +258,98 @@ class AggregateSplitPlanTest {
           dataset.createIndex(IndexOptions.builder(List.of("id"), IndexType.BTREE, params).build());
           return append(allocator, tail, 4, dataset.version());
         }
+      }
+    }
+  }
+
+  private static byte[] rowIds(Dataset dataset, String filter) throws Exception {
+    ScanOptions options =
+        new ScanOptions.Builder().filter(filter).columns(List.of("seq")).withRowId(true).build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      List<Long> ids = new ArrayList<>();
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      while (reader.loadNextBatch()) {
+        for (int i = 0; i < root.getRowCount(); i++) {
+          ids.add((Long) root.getVector("_rowid").getObject(i));
+        }
+      }
+      return LanceScanner.serializeRowIds(ids.stream().mapToLong(Long::longValue).toArray());
+    }
+  }
+
+  private static List<Integer> splitSequences(
+      Dataset dataset, ScanOptions scan, List<List<FragmentSlice>> splits) throws Exception {
+    List<Integer> seq = new ArrayList<>();
+    for (List<FragmentSlice> split : splits) {
+      ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(split).build();
+      try (LanceScanner reader = dataset.newScan(task);
+          ArrowReader batches = reader.scanBatches()) {
+        for (List<Object> row : rows(batches)) {
+          seq.add((Integer) row.get(0));
+        }
+      }
+    }
+    Collections.sort(seq);
+    return seq;
+  }
+
+  private static Stream<Arguments> rowIdMasks() {
+    String allow = "seq IN (0, 1, 3, 5, 8, 9, 17, 20, 22)";
+    String block = "seq IN (3, 8, 17)";
+    return Stream.of(
+        Arguments.of(
+            false, allow, null, List.of(0, 3, 8, 9, 17, 22), List.of(6L, 5L, 59L, 59.0 / 6)),
+        Arguments.of(
+            true, null, block, List.of(0, 6, 9, 14, 15, 19, 22), List.of(7L, 7L, 85L, 85.0 / 7)),
+        Arguments.of(true, allow, block, List.of(0, 9, 22), List.of(3L, 3L, 31L, 31.0 / 3)),
+        Arguments.of(false, "seq < 0", null, List.of(), Arrays.asList(0L, 0L, null, null)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("rowIdMasks")
+  void maskedRowsAndAggregatesAcrossSplits(
+      boolean stableIds, String allow, String block, List<Integer> expected, List<Object> totals)
+      throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = partiallyIndexedDataset(allocator, stableIds)) {
+      String filter = "id LIKE 'abc%'";
+      ScanOptions.Builder read = new ScanOptions.Builder().columns(List.of("seq")).filter(filter);
+      ScanOptions.Builder aggregate = aggregateScan("index_splits").filter(filter);
+      if (allow != null) {
+        byte[] ids = rowIds(dataset, allow);
+        read.rowIdAllowlist(ids);
+        aggregate.rowIdAllowlist(ids);
+      }
+      if (block != null) {
+        byte[] ids = rowIds(dataset, block);
+        read.rowIdBlocklist(ids);
+        aggregate.rowIdBlocklist(ids);
+      }
+      dataset.delete("seq IN (5, 20)");
+      ScanOptions scan = read.build();
+      ScanOptions agg = aggregate.build();
+      SplitOptions caps = SplitOptions.builder().indexedMaxFragments(3).unindexedMaxRows(2).build();
+      try (LanceScanner planner = dataset.newScan(scan);
+          LanceScanner aggregatePlanner = dataset.newScan(agg);
+          AggregateSplitPlan plan = aggregatePlanner.planAggregateSplits(caps);
+          ArrowReader ordinary = planner.scanBatches();
+          ArrowReader unsplit = aggregatePlanner.scanBatches();
+          LanceScanner worker = dataset.newScan(new ScanOptions.Builder(agg).build());
+          ArrowReader merged = plan.merge(exchange(allocator, worker, plan))) {
+        List<List<FragmentSlice>> splits = planner.planSplits(caps);
+        // All six four-row fragments use the unindexed cap, including the indexed prefix.
+        assertEquals(12, splits.size());
+        assertEquals(splits, plan.getSplits());
+        assertEquals(List.of(totals), rows(unsplit));
+        assertEquals(List.of(totals), rows(merged));
+        assertEquals(expected, splitSequences(dataset, scan, splits));
+        assertEquals(
+            expected,
+            rows(ordinary).stream()
+                .map(row -> (Integer) row.get(0))
+                .sorted()
+                .collect(Collectors.toList()));
       }
     }
   }
@@ -278,7 +378,7 @@ class AggregateSplitPlanTest {
     ScanOptions read = new ScanOptions.Builder().filter(filter).columns(List.of("seq")).build();
     ScanOptions aggregate = aggregateScan("index_splits").filter(filter).build();
     try (BufferAllocator allocator = new RootAllocator();
-        Dataset dataset = partiallyIndexedDataset(allocator)) {
+        Dataset dataset = partiallyIndexedDataset(allocator, false)) {
       dataset.delete("seq IN (5, 20)");
       ReadOptions version = new ReadOptions.Builder().setVersion(dataset.version()).build();
       List<Fragment> fragments = dataset.getFragments();
@@ -315,18 +415,8 @@ class AggregateSplitPlanTest {
             LanceScanner worker = snapshot.newScan(aggregate);
             ArrowReader result = plan.merge(exchange(allocator, worker, plan))) {
           assertEquals(totals, rows(result));
-          List<Integer> seq = new ArrayList<>();
-          for (List<FragmentSlice> split : splits) {
-            ScanOptions task = new ScanOptions.Builder(read).fragmentSlices(split).build();
-            try (LanceScanner reader = snapshot.newScan(task);
-                ArrowReader batches = reader.scanBatches()) {
-              for (List<Object> row : rows(batches)) {
-                seq.add((Integer) row.get(0));
-              }
-            }
-          }
-          Collections.sort(seq);
-          assertEquals(List.of(0, 3, 6, 8, 9, 14, 15, 17, 19, 22), seq);
+          assertEquals(
+              List.of(0, 3, 6, 8, 9, 14, 15, 17, 19, 22), splitSequences(snapshot, read, splits));
         }
       }
     }

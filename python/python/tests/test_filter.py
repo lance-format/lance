@@ -124,7 +124,17 @@ def test_pyarrow_isin_null_value_set(
             )
             assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
     else:
-        assert dataset.to_table(filter=expr) == table.filter(expr)
+        # A null value is not in the set, so PyArrow keeps null rows under ~isin.
+        for predicate in [
+            expr,
+            ~expr,
+            ~(expr | (pc.field("i") == 2)),
+            expr == pc.scalar(False),
+            ~expr.isin([False]),
+        ]:
+            expected = table.filter(predicate)
+            assert dataset.to_table(filter=predicate) == expected
+            assert dataset.count_rows(filter=predicate) == expected.num_rows
 
     assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
         value for value in values if value == 1

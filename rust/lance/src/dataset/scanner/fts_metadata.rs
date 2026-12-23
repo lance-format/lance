@@ -14,7 +14,6 @@ use lance_core::ROW_ID;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_datafusion::exec::execute_plan_with_context;
-use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::InvertedIndex;
 use lance_index::scalar::inverted::document_tokenizer::{DocType, LanceTokenizer};
@@ -31,7 +30,7 @@ use crate::dataset::index::IndexReadSchedulers;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::loading::load_all_indices;
 use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
-use crate::index::scalar::open_scalar_index_from_metadata;
+use crate::index::scalar::open_scalar_index_for_pruning;
 use crate::io::exec::fts::default_text_tokenizer;
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -398,13 +397,13 @@ impl Scanner {
         stored: &[IndexMetadata],
         schedulers: &IndexReadSchedulers,
     ) -> Result<Arc<InvertedIndex>> {
-        let index = open_scalar_index_from_metadata(
+        let index = open_scalar_index_for_pruning(
             &self.dataset,
             column,
             segment,
             stored,
+            None,
             Some(schedulers),
-            &NoOpMetricsCollector,
         )
         .await?;
         let inverted = index

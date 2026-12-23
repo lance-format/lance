@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::format::pb;
 
 type ExpectedPage = (Option<&'static str>, Result<ListTableVersionsResponse>);
 
@@ -185,6 +186,7 @@ use ManifestNamingScheme::{V1, V2};
 #[case::unregistered_branch(HistoryCase::UnregisteredBranch, Some("dev"), V2, Ok(2))]
 #[case::lost_branch(HistoryCase::LostBranch, Some("dev"), V2, Err("missing chain"))]
 #[case::sparse(HistoryCase::Sparse, Some("dev"), V2, Ok(2))]
+#[case::sparse_main(HistoryCase::Sparse, None, V2, Ok(2))]
 #[case::empty(HistoryCase::Empty, None, V2, Ok(2))]
 #[case::shadowed(HistoryCase::Shadowed, None, V2, Ok(1))]
 #[case::archive(HistoryCase::Archive, None, V1, Ok(1))]
@@ -227,6 +229,8 @@ async fn managed_as_of(
         let mut manifest = table.manifest.as_ref().clone();
         manifest.branch = target.branch.clone();
         manifest.version = version;
+        manifest.transaction_section = None;
+        manifest.transaction_file = None;
         manifest.set_timestamp(version as u128);
         let mut path = scheme.manifest_path(&state.base, version);
         if version == 3 && matches!(case, HistoryCase::Unboarded) {
@@ -285,7 +289,15 @@ async fn managed_as_of(
             }
         }
         if version != 2 || !matches!(case, HistoryCase::Missing) {
-            write_manifest_file_to_path(store, &mut manifest, None, &path, None)
+            let inline = (version == 2 && matches!(case, HistoryCase::Shadowed)).then(|| {
+                pb::Transaction {
+                    read_version: 1,
+                    operation: Some(pb::transaction::Operation::Append(Default::default())),
+                    ..Default::default()
+                }
+                .into()
+            });
+            write_manifest_file_to_path(store, &mut manifest, None, &path, inline)
                 .await
                 .unwrap();
         }
@@ -391,7 +403,7 @@ async fn managed_as_of(
     // Reuse the catalog fixture for a bounded read before the timestamp lookup.
     let page_expected = match case {
         HistoryCase::Unboarded => Some((5, 3, 3)),
-        HistoryCase::Migrated => Some((3, 2, 2)),
+        HistoryCase::Migrated | HistoryCase::Sparse if branch.is_none() => Some((3, 2, 2)),
         HistoryCase::Archive => Some((3, 1, 1)),
         HistoryCase::Shadowed | HistoryCase::Duplicate => Some((3, 2, 4)),
         _ => None,
@@ -399,9 +411,15 @@ async fn managed_as_of(
     if page_expected.is_some() {
         let replay: Vec<_> = pages
             .iter()
-            .map(|(token, page)| (*token, Ok(page.as_ref().unwrap().clone())))
+            .map(|(token, page)| (*token, page.as_ref().unwrap().clone()))
             .collect();
-        pages.extend(replay);
+        for _ in 0..2 {
+            pages.extend(
+                replay
+                    .iter()
+                    .map(|(token, page)| (*token, Ok(page.clone()))),
+            );
+        }
     }
     let before = store.read_one_all(&preserved).await.unwrap();
     let catalog = Arc::new(AsOfHistory {
@@ -452,6 +470,29 @@ async fn managed_as_of(
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].version, version);
         assert_eq!(page[0].timestamp.timestamp_subsec_nanos(), nanos);
+
+        let mut head = table.manifest.as_ref().clone();
+        head.version = 3;
+        let head = Arc::new(head);
+        let view = crate::TableView::new(&state, &head, &table.refs);
+        let audit = view
+            .transaction_history(1, Some(upper.min(4)), &[])
+            .await
+            .unwrap();
+        assert_eq!(audit.entries.len(), 1);
+        let entry = &audit.entries[0];
+        assert_eq!(entry.version, version);
+        assert_eq!(entry.timestamp, page[0].timestamp);
+        if matches!(case, HistoryCase::Shadowed) {
+            assert_eq!(entry.operation.as_deref(), Some("Append"));
+        } else {
+            assert!(entry.operation.is_none());
+        }
+        if version == 1 {
+            assert_eq!(audit.gaps, [2..=2]);
+        } else {
+            assert!(audit.gaps.is_empty());
+        }
     }
     if matches!(case, HistoryCase::Predicate) {
         let actual = state

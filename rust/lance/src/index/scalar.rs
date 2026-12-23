@@ -21,7 +21,7 @@ pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
-use super::frag_reuse::ResolvedRemapping;
+use super::frag_reuse::{ResolvedRemapping, SegmentRemappingPlan};
 #[doc(hidden)]
 pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
@@ -1287,6 +1287,7 @@ pub(crate) async fn open_scalar_index_from_metadata(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
@@ -1295,6 +1296,7 @@ pub(crate) async fn open_scalar_index_from_metadata(
         column,
         index,
         stored,
+        plan,
         shared,
         metrics,
         || async {},
@@ -1309,6 +1311,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     open_scalar_index_from_metadata(
@@ -1316,6 +1319,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
         column,
         index,
         stored,
+        plan,
         shared,
         &NoOpMetricsCollector,
     )
@@ -1333,6 +1337,7 @@ pub(crate) async fn open_scalar_index_from_metadata_admitted<G, F, Fut, R>(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
     metrics: &dyn MetricsCollector,
     admit_cold_load: F,
@@ -1348,7 +1353,7 @@ where
         dataset,
         index,
         stored,
-        None,
+        plan,
         super::frag_reuse::OpenPurpose::Query,
         metrics,
     )

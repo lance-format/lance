@@ -51,6 +51,7 @@ use lance_io::object_store::ObjectStore;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sort::hilbert_sort::HilbertSorter;
 use std::any::Any;
 use std::collections::HashMap;
@@ -203,6 +204,34 @@ fn page_layout(metadata: &HashMap<String, String>, rows: usize) -> Result<PageLa
     })
 }
 
+/// Read the bounds of a stored total bbox, in `minx, miny, maxx, maxy` order.
+/// A bound that was written as JSON null (a non-finite value) is `None`.
+///
+/// The number text is parsed with `str::parse`, which is exact. serde_json
+/// rounds while it parses unless its `float_roundtrip` feature is on, and can
+/// return the float next to the one that was written. A bbox read back one
+/// step too small hides the rows on its edge.
+fn stored_bbox_bounds(encoded: &str) -> std::result::Result<[Option<f64>; 4], String> {
+    let fields: HashMap<String, Box<RawValue>> =
+        serde_json::from_str(encoded).map_err(|error| format!("invalid bbox: {error}"))?;
+    let mut bounds = [None; 4];
+    for (key, bound) in ["minx", "miny", "maxx", "maxy"]
+        .into_iter()
+        .zip(&mut bounds)
+    {
+        *bound = match fields.get(key).map(|raw| raw.get()) {
+            // JSON serializes non-finite floating point coordinates as null.
+            Some("null") => None,
+            // Every other JSON value starts with a letter, a quote or a bracket.
+            Some(number) if number.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
+                number.parse().ok()
+            }
+            _ => return Err(format!("invalid bbox coordinate {key} in {encoded}")),
+        };
+    }
+    Ok(bounds)
+}
+
 /// Inspect stored RTree structure without reading nodes or leaf items.
 pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
     let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
@@ -219,25 +248,9 @@ pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScan
         .get("bbox")
         .filter(|_| rows != 0)
         .map(|encoded| {
-            let bbox: serde_json::Value = serde_json::from_str(encoded)
-                .map_err(|error| corrupt(format!("invalid bbox: {error}")))?;
-            let mut coords = [None; 4];
-            for (key, coord) in ["minx", "miny", "maxx", "maxy"]
-                .into_iter()
-                .zip(&mut coords)
-            {
-                match bbox.get(key) {
-                    // JSON serializes non-finite floating point coordinates as null.
-                    Some(serde_json::Value::Null) => {}
-                    Some(value) if value.is_number() => *coord = value.as_f64(),
-                    _ => {
-                        return Err(corrupt(format!(
-                            "invalid bbox coordinate {key} in {encoded}"
-                        )));
-                    }
-                }
-            }
-            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] = coords else {
+            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] =
+                stored_bbox_bounds(encoded).map_err(corrupt)?
+            else {
                 return Ok(None);
             };
             let lower = [minx, miny];
@@ -436,7 +449,16 @@ impl RTreeMetadata {
         // cannot be read must cover every query instead of none.
         metadata
             .get("bbox")
-            .and_then(|bs| serde_json::from_str(bs).ok())
+            .and_then(|bs| match stored_bbox_bounds(bs) {
+                Ok([Some(minx), Some(miny), Some(maxx), Some(maxy)])
+                    if [minx, miny, maxx, maxy]
+                        .iter()
+                        .all(|bound| bound.is_finite()) =>
+                {
+                    Some(BoundingBox::from_bounds(minx, miny, maxx, maxy))
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| {
                 BoundingBox::new_with_coords(&[
                     Coord {
@@ -2347,6 +2369,45 @@ mod tests {
                 .unwrap(),
             expected
         );
+    }
+
+    /// serde_json can parse a stored bound to the float next to the one that was
+    /// written. A total bbox read back one step too small made a search skip
+    /// the rows on its edge after a reload.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_search_edge_rows_after_reload() {
+        // serde_json parses each of these to its neighbour nearer zero unless
+        // its `float_roundtrip` feature is on.
+        let (min, max) = (-122.41941550000001, 94.60000000000001);
+        let mut builder = PointBuilder::new(PointType::new(Dimension::XY, Default::default()));
+        for edge in [min, 1.0, max] {
+            builder.push_point(Some(&geo_types::point!(x: edge, y: edge)));
+        }
+        let points = builder.finish();
+
+        let (index, store, _tmpdir) = train_index(&points, Some(4)).await;
+
+        for (row, edge) in [(0, min), (2, max)] {
+            let query = BoundingBox::new_with_coords(&[coord! { x: edge, y: edge }]);
+            let mut expected = RowAddrTreeMap::new();
+            expected.insert(row);
+            assert_eq!(
+                index
+                    .search_bbox(query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let bbox = index.metadata.bbox;
+        assert_eq!(
+            [bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()].map(f64::to_bits),
+            [min, min, max, max].map(f64::to_bits)
+        );
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.bounds, Some(([min, min], [max, max])));
     }
 
     #[rstest::rstest]

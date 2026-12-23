@@ -948,9 +948,16 @@ async fn test_versions_before_rejects_changed_table_uuid(
     std::fs::rename(&path, dir.std_path().join("old")).unwrap();
     let new = write(replacement).await.unwrap();
     assert_ne!(dataset.uuid(), new.uuid());
+    let error = dataset.transaction_history(1, None, &[]).await.unwrap_err();
+    assert!(error.to_string().contains("expected table UUID"), "{error}");
     let error = dataset.versions_before(2, None).await.unwrap_err();
     assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     assert!(error.to_string().contains("expected table UUID"), "{error}");
+    let error = dataset
+        .checkout_as_of_matching(|_| Ok::<_, ()>(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::VersionNotFound { .. }), "{error}");
 }
 
 #[tokio::test]
@@ -1496,6 +1503,8 @@ async fn test_copy_of_detached_version_is_rejected(
         .checkout_version(reference(detached_version))
         .await
         .unwrap();
+    let error = staged.transaction_history(1, None, &[]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     staged.restore().await.unwrap();
     let restored = staged.version().version;
     let copied = match copy {
@@ -3847,13 +3856,38 @@ async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm
         .with_serialized_manifest(&saved)
         .unwrap();
     let selected = if warm {
-        reader
+        let mut restored = reader.clone().load().await.unwrap();
+        assert!(restored.manifest_location().e_tag.is_some());
+        let listing_scope = |ds: &Dataset| {
+            ds.table_state
+                .index_listing_cache(&ds.manifest, &ds.index_cache)
+                .unwrap()
+                .namespace()
+        };
+        let private = listing_scope(&restored);
+        assert_eq!(listing_scope(&restored.clone()), private);
+        let independent = reader
+            .with_session(restored.session())
             .load()
             .await
-            .unwrap()
-            .checkout_version("pin")
-            .await
-            .unwrap()
+            .unwrap();
+        assert_ne!(listing_scope(&independent), private);
+        assert_ne!(private, restored.index_cache.namespace());
+        let (rows, etag) = restored
+            .table_state
+            .row_visibility_cache(&restored.manifest, &restored.index_cache);
+        assert!(etag.is_none());
+        assert_eq!(rows.namespace(), private);
+        drop(rows);
+
+        let tagged = restored.checkout_version("pin").await.unwrap();
+        let numbered = restored.checkout_version(2).await.unwrap();
+        assert_eq!(numbered.count_rows(None).await.unwrap(), 4);
+        assert_eq!(restored.count_rows(None).await.unwrap(), 2);
+        restored.checkout_latest().await.unwrap();
+        assert_eq!(restored.count_rows(None).await.unwrap(), 4);
+        assert_eq!(listing_scope(&restored), restored.index_cache.namespace());
+        tagged
     } else {
         reader.with_tag("pin").load().await.unwrap()
     };

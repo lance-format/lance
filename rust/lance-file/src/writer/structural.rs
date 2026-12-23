@@ -13,11 +13,14 @@ use std::{
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
+use futures::{
+    FutureExt, Stream, StreamExt,
+    stream::{self, BoxStream, FuturesOrdered},
+};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::bit::pad_bytes,
+    utils::{bit::pad_bytes, tokio::get_num_compute_intensive_cpus},
 };
 use lance_encoding::{
     decoder::PageEncoding,
@@ -55,8 +58,123 @@ const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 // retained as a best-effort memory bound and is not a grammar decision.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
+// Pages encoded ahead of the writer, about 512 MiB at the default page size. Large
+// pages also split their compression across the CPU pool, so more slots add memory
+// faster than throughput on large hosts.
+const MAX_IN_FLIGHT_PAGES: usize = 16;
+
 // Total in-memory budget for serialized page metadata before spill.
 const DEFAULT_SPILL_BUFFER_LIMIT: usize = 256 * 1024;
+
+// Upper bounds on concurrently prefetched spilled metadata chunks and their
+// combined in-flight byte size.
+const MAX_SPILL_PREFETCH_CHUNKS: usize = 64;
+const MAX_SPILL_PREFETCH_BYTES: usize = 16 * 1024 * 1024;
+
+struct SpillChunkPrefetcher<'a> {
+    reader: &'a dyn lance_io::traits::Reader,
+    chunks: &'a [Vec<(u64, usize)>],
+    next_col: usize,
+    next_chunk: usize,
+    in_flight: FuturesOrdered<futures::future::BoxFuture<'static, (usize, Result<Bytes>)>>,
+    in_flight_bytes: usize,
+    max_concurrency: usize,
+    max_bytes: usize,
+}
+
+impl<'a> SpillChunkPrefetcher<'a> {
+    fn new(
+        reader: &'a dyn lance_io::traits::Reader,
+        chunks: &'a [Vec<(u64, usize)>],
+        io_parallelism: usize,
+    ) -> Self {
+        Self::with_limits(
+            reader,
+            chunks,
+            io_parallelism.clamp(1, MAX_SPILL_PREFETCH_CHUNKS),
+            MAX_SPILL_PREFETCH_BYTES,
+        )
+    }
+
+    fn with_limits(
+        reader: &'a dyn lance_io::traits::Reader,
+        chunks: &'a [Vec<(u64, usize)>],
+        max_concurrency: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            reader,
+            chunks,
+            next_col: 0,
+            next_chunk: 0,
+            in_flight: FuturesOrdered::new(),
+            in_flight_bytes: 0,
+            max_concurrency: max_concurrency.max(1),
+            max_bytes,
+        }
+    }
+
+    fn fill(&mut self) {
+        while self.in_flight.len() < self.max_concurrency {
+            let Some((offset, len)) = self.peek_next() else {
+                break;
+            };
+            if !self.in_flight.is_empty()
+                && self.in_flight_bytes.saturating_add(len) > self.max_bytes
+            {
+                break;
+            }
+            self.advance();
+            self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
+            let fut = self.reader.get_range_u64(offset..offset + len as u64);
+            self.in_flight.push_back(
+                async move {
+                    let result = fut.await.map_err(|error| Error::io_source(Box::new(error)));
+                    (len, result)
+                }
+                .boxed(),
+            );
+        }
+    }
+
+    fn peek_next(&mut self) -> Option<(u64, usize)> {
+        while self.next_col < self.chunks.len() {
+            if let Some(&entry) = self.chunks[self.next_col].get(self.next_chunk) {
+                return Some(entry);
+            }
+            self.next_col += 1;
+            self.next_chunk = 0;
+        }
+        None
+    }
+
+    fn advance(&mut self) {
+        self.next_chunk += 1;
+        if self.next_chunk >= self.chunks[self.next_col].len() {
+            self.next_col += 1;
+            self.next_chunk = 0;
+        }
+    }
+
+    async fn next_column_pages(
+        &mut self,
+        num_chunks: usize,
+    ) -> Result<Vec<pbfile::column_metadata::Page>> {
+        let mut pages = Vec::new();
+        for _ in 0..num_chunks {
+            self.fill();
+            let (len, result) = self
+                .in_flight
+                .next()
+                .await
+                .ok_or_else(|| Error::internal("spill chunk prefetcher exhausted early"))?;
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
+            let data = result?;
+            pages.extend(decode_spilled_chunk(&data)?);
+        }
+        Ok(pages)
+    }
+}
 
 struct PageMetadataSpill {
     writer: Box<dyn ObjectWriter>,
@@ -437,7 +555,7 @@ impl StructuralFileSink {
     #[instrument(skip_all, level = "debug")]
     pub async fn write_pages(
         &mut self,
-        mut encoding_tasks: FuturesOrdered<EncodeTask>,
+        mut encoded_pages: impl Stream<Item = Result<EncodedPage>> + Unpin,
     ) -> Result<()> {
         self.check_no_active_gbo_stream()?;
         let guard = self.arm_poison_guard()?;
@@ -445,11 +563,11 @@ impl StructuralFileSink {
         // Dropping them on the first error would detach that work. Stop writes
         // after failure but retain and drain every accepted encoder join.
         let mut first_error = None;
-        while let Some(encoding_task) = encoding_tasks.next().await {
+        while let Some(encoded_page) = encoded_pages.next().await {
             if first_error.is_some() {
                 continue;
             }
-            let result = match encoding_task {
+            let result = match encoded_page {
                 Ok(page) => self.write_page(page).await,
                 Err(error) => Err(error),
             };
@@ -608,29 +726,28 @@ impl StructuralFileSink {
         let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
         let spill_state = self.page_spill.take();
-        let (spill_chunks, spill_reader) =
+        let (spill_chunks, spill_reader, spill_io_parallelism) =
             if let Some(PageSpillState::Active(mut spill)) = spill_state {
                 spill.shutdown_writer().await?;
                 let reader = spill.object_store.open(&spill.path).await?;
+                let io_parallelism = spill.object_store.io_parallelism();
                 let chunks = std::mem::take(&mut spill.column_chunks);
-                (chunks, Some(reader))
+                (chunks, Some(reader), io_parallelism)
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, 1)
             };
+
+        let mut prefetcher = spill_reader
+            .as_deref()
+            .map(|reader| SpillChunkPrefetcher::new(reader, &spill_chunks, spill_io_parallelism));
 
         let mut metadata_positions = Vec::with_capacity(metadatas.len());
         let mut staged = Vec::with_capacity(METADATA_FLUSH_THRESHOLD.min(metadatas.len() * 256));
         for (column_index, mut metadata) in metadatas.into_iter().enumerate() {
-            if let Some(reader) = &spill_reader {
-                let mut pages = Vec::new();
-                for &(offset, len) in &spill_chunks[column_index] {
-                    let data = reader
-                        .get_range_u64(offset..offset + len as u64)
-                        .await
-                        .map_err(|error| Error::io_source(Box::new(error)))?;
-                    pages.extend(decode_spilled_chunk(&data)?);
-                }
-                metadata.pages = pages;
+            if let Some(prefetcher) = prefetcher.as_mut() {
+                metadata.pages = prefetcher
+                    .next_column_pages(spill_chunks[column_index].len())
+                    .await?;
             }
             if let Some(tail) = &self.page_buffer_tail {
                 tail.relocate(column_index as u32, &mut metadata.pages)?;
@@ -961,7 +1078,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
         match self.schedule_batch(batch, sink, false, false).await? {
-            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            Some(encoded_pages) => sink.write_pages(encoded_pages).await,
             None => Ok(()),
         }
     }
@@ -991,7 +1108,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
         pages_pending: bool,
         eager: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, false)
             .await
     }
@@ -1003,7 +1120,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, flush_tail_before_write)
             .await
     }
@@ -1015,7 +1132,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         sink.check_no_active_gbo_stream()?;
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
@@ -1068,11 +1185,16 @@ impl EncodingPipeline {
         for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .map(|task| if eager { spawn_eagerly(task) } else { task })
-            .collect::<FuturesOrdered<_>>();
+        let encoded_pages = if eager {
+            encoding_tasks
+                .into_iter()
+                .flatten()
+                .map(spawn_eagerly)
+                .collect::<FuturesOrdered<_>>()
+                .boxed()
+        } else {
+            encode_in_order(encoding_tasks)
+        };
 
         if self.rows_written.checked_add(num_rows).is_none() {
             return Err(Error::invalid_input_source(format!(
@@ -1084,7 +1206,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        Ok(Some(encoding_tasks))
+        Ok(Some(encoded_pages))
     }
 
     pub async fn write_column(
@@ -1129,16 +1251,12 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .collect::<FuturesOrdered<_>>();
         for (field_index, array) in &fields {
             let new_total = self.field_rows_written[*field_index] + array.len() as u64;
             self.field_rows_written[*field_index] = new_total;
             self.rows_written = self.rows_written.max(new_total);
         }
-        sink.write_pages(encoding_tasks).await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn flush(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1153,13 +1271,7 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        sink.write_pages(
-            encoding_tasks
-                .into_iter()
-                .flatten()
-                .collect::<FuturesOrdered<_>>(),
-        )
-        .await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn finish_encoders(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1622,6 +1734,18 @@ mod tests {
     }
 }
 
+/// Encoded pages in write order.
+pub type EncodedPages = BoxStream<'static, Result<EncodedPage>>;
+
+/// Encodes pages in write order. Finished pages waiting for an earlier page count
+/// towards the window, so a large batch cannot hold all of its pages in memory.
+fn encode_in_order(tasks: Vec<Vec<EncodeTask>>) -> EncodedPages {
+    let window = get_num_compute_intensive_cpus().clamp(1, MAX_IN_FLIGHT_PAGES);
+    stream::iter(tasks.into_iter().flatten())
+        .buffered(window)
+        .boxed()
+}
+
 /// Starts `task` on the runtime now and returns a task that waits for its result.
 ///
 /// Dropping the returned task does not cancel the encode.
@@ -1648,7 +1772,9 @@ pub fn unusable_writer_error() -> Error {
 /// Called after a failed write so that no spawned encode outlives the call that
 /// failed (matching the care `write_pages` takes for the batch it was writing).
 /// Errors from the drained encodes are ignored; the caller returns the first error.
-pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+pub async fn drain_pending_encodes(
+    pending: &mut VecDeque<impl Stream<Item = Result<EncodedPage>> + Unpin>,
+) {
     while let Some(mut tasks) = pending.pop_front() {
         while tasks.next().await.is_some() {}
     }
@@ -1662,6 +1788,42 @@ mod eager_tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn encode_in_order_bounds_started_pages() {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tasks = (0..5)
+            .map(|page| {
+                let (started, release) = (started.clone(), release.clone());
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if page == 0 {
+                        release.notified().await;
+                    }
+                    Err(Error::execution(page.to_string()))
+                }
+                .boxed()
+            })
+            .collect();
+        let limit = std::num::NonZeroUsize::new(2).unwrap();
+        let (mut pages, window) =
+            lance_core::utils::tokio::with_compute_concurrency(limit, async {
+                (
+                    encode_in_order(vec![tasks]),
+                    get_num_compute_intensive_cpus(),
+                )
+            })
+            .await;
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert_eq!(started.load(Ordering::SeqCst), window);
+        release.notify_one();
+        for page in 0..5 {
+            let error = pages.next().await.unwrap().err().unwrap();
+            assert!(error.to_string().contains(&page.to_string()));
+        }
+    }
 
     /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
     #[tokio::test]
@@ -2014,7 +2176,7 @@ mod eager_tests {
         let mut sink =
             super::StructuralFileSink::new(Box::new(FailFlushWriter { inner, fail_flush }));
         sink.initialize_columns(1);
-        let flush_err = sink.write_pages(FuturesOrdered::new()).await.unwrap_err();
+        let flush_err = sink.write_pages(stream::empty()).await.unwrap_err();
         assert!(
             flush_err
                 .to_string()
@@ -2167,5 +2329,196 @@ mod eager_tests {
 
         // Retrying `write_pending()` must fail rather than returning Ok(()).
         assert!(writer.write_pending().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_spill_chunk_prefetcher_order_bounds_and_errors() {
+        use std::ops::Range;
+        use std::sync::atomic::AtomicUsize;
+
+        use bytes::Bytes;
+        use futures::future::BoxFuture;
+        use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
+        use lance_io::storage::{Error as StorageError, Path, Result as StorageResult};
+        use lance_io::traits::Reader;
+
+        #[derive(Debug)]
+        struct FakeSpillReader {
+            data: Bytes,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            fail_offset: Option<u64>,
+            delay: std::time::Duration,
+        }
+
+        impl DeepSizeOf for FakeSpillReader {
+            fn deep_size_of_children(&self, _ctx: &mut DeepSizeContext) -> usize {
+                0
+            }
+        }
+
+        impl Reader for FakeSpillReader {
+            fn path(&self) -> &Path {
+                unreachable!()
+            }
+
+            fn block_size(&self) -> usize {
+                1024
+            }
+
+            fn io_parallelism(&self) -> usize {
+                8
+            }
+
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+                let len = self.data.len();
+                async move { Ok(len) }.boxed()
+            }
+
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                self.get_range_u64(range.start as u64..range.end as u64)
+            }
+
+            fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                let data = self.data.clone();
+                let in_flight = self.in_flight.clone();
+                let max_in_flight = self.max_in_flight.clone();
+                let fail_offset = self.fail_offset;
+                let delay = self.delay;
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    if fail_offset == Some(range.start) {
+                        return Err(StorageError::Generic {
+                            store: "fake",
+                            source: Box::new(std::io::Error::other("injected chunk read error")),
+                        });
+                    }
+                    Ok(data.slice(range.start as usize..range.end as usize))
+                }
+                .boxed()
+            }
+
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+                unreachable!()
+            }
+        }
+
+        fn assert_send<F: std::future::Future + Send>(_f: &F) {}
+
+        // Build 3 columns with empty column in the middle and interleaved chunks.
+        let mut raw = Vec::new();
+        let mut chunks: Vec<Vec<(u64, usize)>> = vec![Vec::new(); 4];
+        let encode_page = |buf: &mut Vec<u8>, row_offset: u64| {
+            let page = pbfile::column_metadata::Page {
+                buffer_offsets: vec![row_offset],
+                buffer_sizes: vec![16],
+                length: 1,
+                encoding: None,
+                priority: row_offset,
+            };
+            page.encode_length_delimited(buf).unwrap();
+        };
+
+        let mut push_chunk = |col: usize, priorities: &[u64]| {
+            let start = raw.len() as u64;
+            for &p in priorities {
+                encode_page(&mut raw, p);
+            }
+            let len = raw.len() - start as usize;
+            chunks[col].push((start, len));
+        };
+
+        // col 0: 3 chunks, col 1: empty, col 2: 2 chunks, col 3: 1 chunk
+        push_chunk(0, &[1, 2]);
+        push_chunk(2, &[10]);
+        push_chunk(0, &[3]);
+        push_chunk(3, &[100, 101]);
+        push_chunk(2, &[11, 12]);
+        push_chunk(0, &[4, 5]);
+        let data = Bytes::from(raw);
+
+        // 1) Normal bounded concurrency across columns + exact ordering + Send check.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let reader = FakeSpillReader {
+            data: data.clone(),
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            fail_offset: None,
+            delay: std::time::Duration::from_millis(5),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 4, 1024);
+        {
+            let fut = prefetcher.next_column_pages(chunks[0].len());
+            assert_send(&fut);
+            let col0 = fut.await.unwrap();
+            assert_eq!(
+                col0.iter().map(|p| p.priority).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5]
+            );
+        }
+        assert!(
+            prefetcher
+                .next_column_pages(chunks[1].len())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let col2 = prefetcher.next_column_pages(chunks[2].len()).await.unwrap();
+        assert_eq!(
+            col2.iter().map(|p| p.priority).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        let col3 = prefetcher.next_column_pages(chunks[3].len()).await.unwrap();
+        assert_eq!(
+            col3.iter().map(|p| p.priority).collect::<Vec<_>>(),
+            vec![100, 101]
+        );
+        assert!(
+            max_in_flight.load(Ordering::Acquire) >= 2
+                && max_in_flight.load(Ordering::Acquire) <= 4,
+            "expected bounded concurrent prefetch, got max_in_flight={}",
+            max_in_flight.load(Ordering::Acquire)
+        );
+
+        // 2) Byte budget = 1 throttles concurrency to 1 while still admitting oversized chunks.
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let reader = FakeSpillReader {
+            data: data.clone(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: max_in_flight.clone(),
+            fail_offset: None,
+            delay: std::time::Duration::from_millis(2),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 8, 1);
+        let col0 = prefetcher.next_column_pages(chunks[0].len()).await.unwrap();
+        assert_eq!(col0.len(), 5);
+        assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
+
+        // 3) Chunk read error propagates and fails cleanly.
+        let fail_offset = chunks[2][0].0;
+        let reader = FakeSpillReader {
+            data,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fail_offset: Some(fail_offset),
+            delay: std::time::Duration::from_millis(1),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 4, 1024);
+        assert!(prefetcher.next_column_pages(chunks[0].len()).await.is_ok());
+        assert!(prefetcher.next_column_pages(chunks[1].len()).await.is_ok());
+        let err = prefetcher
+            .next_column_pages(chunks[2].len())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected chunk read error"),
+            "unexpected: {err}"
+        );
     }
 }

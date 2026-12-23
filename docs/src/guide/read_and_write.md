@@ -715,8 +715,55 @@ filter and columns. Bind values such as `now()` as literals first.
     ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
     ```
 
-Searches, limits, offsets, pagination, ordering, aggregates, row
-allowlists and blocklists, existing fragment slices and legacy storage are
+Use `row_addr_allowlist` and `row_addr_blocklist` in Python,
+`with_row_id_prefilter` in Rust, or `rowIdAllowlist` and `rowIdBlocklist`
+in Java to filter by `_rowid` values from the same dataset version. With
+stable row IDs enabled, these values can differ from physical addresses
+(`_rowaddr`). An empty allowlist selects no rows. An empty blocklist excludes
+no rows. If a row appears in both lists, the blocklist wins.
+
+In Python, `to_table()`, `to_batches()` and `to_pandas()` accept the same
+row ID lists as `scanner()`. This example keeps IDs 2 and 7 if they exist
+in the snapshot.
+
+```python
+import lance
+
+mask = {
+    "row_addr_allowlist": lance.serialize_row_addrs([2, 5, 7]),
+    "row_addr_blocklist": lance.serialize_row_addrs([5]),
+}
+table = ds.to_table(**mask)
+for split in ds.scanner(**mask).plan_splits(max_rows=100_000):
+    part = ds.to_table(fragment_slices=split, **mask)
+```
+
+For a [Substrait aggregate](#aggregate-scan-splits-in-python), use
+`ds.to_table(substrait_aggregate=aggregate_bytes, **mask)` for a single
+read. For distributed aggregation, pass the same arguments to
+`ds.scanner()` on the coordinator and every worker.
+
+In Java, serialize the IDs once and reuse the bytes for ordinary reads,
+split scans and aggregates. This example keeps IDs 2 and 7 from a candidate
+set of 2, 5 and 7.
+
+```java
+byte[] allowed = LanceScanner.serializeRowIds(new long[] {2, 5, 7});
+byte[] blocked = LanceScanner.serializeRowIds(new long[] {5});
+ScanOptions masked = new ScanOptions.Builder(scan)
+    .rowIdAllowlist(allowed)
+    .rowIdBlocklist(blocked)
+    .build();
+```
+
+Give every worker the same mask, including for aggregate splits. The
+slices carry only physical ranges. Workers intersect those ranges with
+the mask and apply the scan filter before aggregating. Split caps do not
+limit the size of the mask. Each worker processes the full mask, including
+resolving stable row IDs to physical addresses when needed.
+
+Searches, limits, offsets, pagination, ordering, aggregates, existing
+physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
@@ -792,7 +839,9 @@ fit in one.
 The planner uses the indices selected for the scan filter. A fragment
 needs known coverage by every selected search to qualify, including for
 `OR`. Fragments with overlays, missing coverage or no applicable search
-use the unindexed limits. A filter on an individual aggregate has no
+use the unindexed limits. Scans with a row ID mask also use these limits
+because workers apply the filter to masked rows without searching the
+scalar index. A filter on an individual aggregate has no
 effect on coverage. Workers still apply the same scan filter at the same
 dataset version.
 
@@ -808,6 +857,39 @@ state.
 A group with no limits gets one split per nonempty fragment. Omitting
 all four index-specific limits preserves the original split boundaries.
 
+### Scan splits from a partial table state in Rust
+
+A worker that opens the dataset reads the full manifest, which grows with
+the number of fragments. The experimental
+`Dataset::serialize_partial_state` encodes only the fragments a split
+names. A worker passes the bytes to `scan_partial_state` with a
+`DatasetBuilder` for the URI and storage options and gets a stream.
+
+```rust
+use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::scanner::scan_partial_state;
+
+// On the coordinator:
+let state: Vec<u8> = ds.serialize_partial_state(&split)?;
+
+// On a worker:
+let stream = scan_partial_state(
+    DatasetBuilder::from_uri(uri).with_storage_options(options),
+    &state,
+    &["image"],
+    Some("label = 2"),
+)
+.await?;
+```
+
+The worker sends one request to locate the manifest version but does not
+download the manifest. Any version, branch or tag on the builder is
+replaced by the encoded snapshot. Filters use no scalar indices, the
+session caches are neither read nor filled, and `_rowoffset` is rejected.
+The bytes are not a stable format: use them only with the same Lance
+version and the table they came from. Unpublished datasets and legacy
+storage are rejected, and the fragment slice restrictions above apply.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
@@ -820,6 +902,14 @@ These functions accept `ORDER BY` inside the aggregate, including with
 both include a non-null price even when `ts` is null. As in a single scan,
 Lance validates the sort keys but does not sort the inputs. Floating-point
 sums and means can still round differently across splits.
+
+For variability across workers, use `VAR_SAMP` or `STDDEV_SAMP` for a sample
+and `VAR_POP` or `STDDEV_POP` for a population. Workers exchange a count,
+mean and sum of squared deviations per group, not their input rows or
+final variances. Nulls do not count: all four return null for no values;
+one value gives zero for population measures and null for sample measures.
+These split measures do not accept `DISTINCT` or aggregate `ORDER BY`.
+Floating-point rounding can differ from a single scan.
 
 `FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
 For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
@@ -972,6 +1062,11 @@ If there are no splits, call `plan.merge([])` to get the empty-input result.
 
 ### Aggregate results across languages
 
+A Substrait scanner aggregate can group by any number of keys in a single
+grouping set. Plans with multiple grouping sets, such as a regional subtotal
+and a grand total from `ROLLUP(region)`, are rejected rather than returning only
+the subtotals. This applies to both single scans and distributed scans.
+
 Single-stage scans in Python, Java and Rust share the following rules
 with distributed scans in Python and Rust. These rules apply with or without
 an aggregate `ORDER BY`. Result schemas are unchanged.
@@ -1031,7 +1126,9 @@ in the Substrait plan. An embedded input filter causes
 `UnsupportedOperationException` when you call `dataset.newScan(scan)`.
 
 Pin the dataset version and send each worker its assignment, the dataset
-URI and version, and the same scan options.
+URI and version, and the same scan options, including any serialized row
+ID allowlist and blocklist. The worker applies both before computing partial
+aggregates.
 Keep the plan on the coordinator and use the same Lance build throughout.
 
 ```java

@@ -2193,8 +2193,13 @@ impl RepDefUnraveler {
         levels_to_rep.push(0);
         for meaning in def_meaning.as_ref() {
             match meaning {
-                DefinitionInterpretation::AllValidItem | DefinitionInterpretation::AllValidList => {
+                DefinitionInterpretation::AllValidItem => {
                     // There is no corresponding level, so nothing to put in levels_to_rep
+                }
+                DefinitionInterpretation::AllValidList => {
+                    // No level of its own, but it is still a list layer.  `unravel_offsets`
+                    // counts it in `current_rep_cmp`, so the layers above must count it too.
+                    rep_counter += 1;
                 }
                 DefinitionInterpretation::NullableItem => {
                     // Some null structs are not visible at inner rep levels in cases like LIST<STRUCT<LIST<...>>>
@@ -4279,6 +4284,55 @@ mod tests {
         let (off, val) = unraveler.unravel_offsets::<i32>().unwrap();
         assert_eq!(off.inner(), offsets_32(&[0, 4]).inner());
         assert_eq!(val, None);
+    }
+
+    #[test]
+    fn test_repdef_all_valid_list_below_nullable_struct() {
+        // List<Struct<List<List<i32>>>> with the rows [{[[10, 11]]}], NULL, [NULL-STRUCT].
+        // The inner list layer has no level of its own.  It must still count as a list
+        // layer, or the null outer list shows up as a third struct.
+        let mut builder = RepDefBuilder::default();
+        builder.add_offsets(
+            offsets_32(&[0, 1, 1, 2]),
+            Some(validity(&[true, false, true])),
+        );
+        builder.add_validity_bitmap(validity(&[true, false]));
+        builder.add_offsets(offsets_32(&[0, 1, 1]), Some(validity(&[true, false])));
+        builder.add_offsets(offsets_32(&[0, 2]), None);
+        builder.add_no_null(2);
+
+        let repdefs = RepDefBuilder::serialize(vec![builder]);
+        assert_eq!(
+            repdefs.def_meaning,
+            vec![
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+                DefinitionInterpretation::NullableList,
+                DefinitionInterpretation::NullableItem,
+                DefinitionInterpretation::NullableList,
+            ]
+        );
+        let mut unraveler = CompositeRepDefUnraveler::new(vec![RepDefUnraveler::new(
+            repdefs.repetition_levels.map(|levels| levels.to_vec()),
+            repdefs.definition_levels.map(|levels| levels.to_vec()),
+            repdefs.def_meaning.into(),
+            2,
+        )]);
+
+        assert_eq!(unraveler.unravel_validity(2).unwrap(), None);
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 2]).inner());
+        assert_eq!(nulls, None);
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 1, 1]).inner());
+        assert_eq!(nulls, Some(validity(&[true, false])));
+        assert_eq!(
+            unraveler.unravel_validity(2).unwrap(),
+            Some(validity(&[true, false]))
+        );
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 1, 1, 2]).inner());
+        assert_eq!(nulls, Some(validity(&[true, false, true])));
     }
 
     #[test]

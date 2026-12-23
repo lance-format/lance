@@ -32,9 +32,7 @@ use serde_json::json;
 use tokio::runtime::{Handle, Id as RuntimeId};
 
 use crate::dataset::Dataset;
-use crate::index::loading::{
-    DatasetIndexInternalExt, load_all_indices, open_legacy_frag_reuse_index_from_metadata,
-};
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, open_v0_fri};
 use crate::index::scalar::{
     fetch_index_details, index_details_type_matches, open_scalar_index_from_metadata,
 };
@@ -723,7 +721,7 @@ async fn bloom_query_reads_physical_addresses(
     if fri.index_version != 0 {
         return Ok(false);
     }
-    let history = open_legacy_frag_reuse_index_from_metadata(dataset, fri, metrics).await?;
+    let history = open_v0_fri(dataset, fri, metrics).await?;
     Ok(history.details.versions.is_empty() && history.is_empty())
 }
 
@@ -741,8 +739,10 @@ async fn open_logical_segments(
             let index = &indices[i];
             async move {
                 let opened = if let Some(stored) = stored {
-                    open_scalar_index_from_metadata(dataset, column, index, stored, None, metrics)
-                        .await?
+                    open_scalar_index_from_metadata(
+                        dataset, column, index, stored, None, None, metrics,
+                    )
+                    .await?
                 } else {
                     dataset
                         .open_scalar_index(column, &index.uuid, metrics)

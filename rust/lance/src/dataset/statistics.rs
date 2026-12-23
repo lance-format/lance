@@ -1451,6 +1451,7 @@ where
                 &field_path,
                 idx,
                 stored,
+                None,
                 Some(schedulers),
                 &NoOpMetricsCollector,
                 || async move {
@@ -1611,7 +1612,7 @@ async fn load_segment_value_bitmaps(
 ) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
     let opened = match shared {
         Some((stored, schedulers)) => {
-            open_scalar_index_for_pruning(dataset, field_path, idx, stored, Some(schedulers))
+            open_scalar_index_for_pruning(dataset, field_path, idx, stored, None, Some(schedulers))
                 .await?
         }
         None => {

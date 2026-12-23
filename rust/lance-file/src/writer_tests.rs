@@ -5823,6 +5823,234 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// How the items of [`null_list_of_structs`] hold their fields.
+    #[derive(Clone, Copy, Debug)]
+    enum Items {
+        /// The items are nullable and the last one is null.
+        Nullable,
+        /// Like `Nullable`, with the fields in a required struct inside each item.
+        Nested,
+        /// The items are required, so none is null.
+        Required,
+    }
+
+    /// A column of fixed-size lists of two struct items. The first list is null.
+    fn null_list_of_structs(
+        (fields, children): (Vec<ArrowField>, Vec<ArrayRef>),
+        items: Items,
+        null_parent_struct: bool,
+    ) -> RecordBatch {
+        let num_items = children[0].len();
+        let (fields, children) = match items {
+            Items::Nested => {
+                let inner = StructArray::new(fields.into(), children, None);
+                (
+                    vec![ArrowField::new("inner", inner.data_type().clone(), false)],
+                    vec![Arc::new(inner) as ArrayRef],
+                )
+            }
+            _ => (fields, children),
+        };
+        let item_nullable = !matches!(items, Items::Required);
+        let item_validity = item_nullable
+            .then(|| NullBuffer::from_iter((0..num_items).map(|item| item != num_items - 1)));
+        let items = StructArray::new(fields.into(), children, item_validity);
+        let item_field = Arc::new(ArrowField::new(
+            "item",
+            items.data_type().clone(),
+            item_nullable,
+        ));
+        let validity = Some(NullBuffer::from_iter(
+            (0..num_items / 2).map(|row| row != 0),
+        ));
+        let list_validity = validity.clone().filter(|_| !null_parent_struct);
+        let lists = FixedSizeListArray::new(item_field, 2, Arc::new(items), list_validity);
+        let column: ArrayRef = if null_parent_struct {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![Arc::new(lists)],
+                validity,
+            ))
+        } else {
+            Arc::new(lists)
+        };
+        RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap()
+    }
+
+    /// A required `x` beside a nullable `score`, for six items.
+    fn x_and_score(score: ArrayRef) -> (Vec<ArrowField>, Vec<ArrayRef>) {
+        (
+            vec![
+                ArrowField::new("x", DataType::Float32, false),
+                ArrowField::new("score", DataType::Float32, true),
+            ],
+            vec![
+                Arc::new(Float32Array::from(vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5])) as ArrayRef,
+                score,
+            ],
+        )
+    }
+
+    /// `[[{a: 1, l: [[10]]}], null, [null]]` with a required `l`.
+    fn required_nested_list_under_null_item() -> RecordBatch {
+        let inner = ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(Int32Array::from(vec![10])),
+            None,
+        );
+        let l = ListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 0]),
+            Arc::new(inner),
+            None,
+        );
+        let items = StructArray::new(
+            vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("l", l.data_type().clone(), false),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![Some(1), None])), Arc::new(l)],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let lists = ListArray::new(
+            Arc::new(ArrowField::new("item", items.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 0, 1]),
+            Arc::new(items),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        RecordBatch::try_from_iter_with_nullable([("a", Arc::new(lists) as ArrayRef, true)])
+            .unwrap()
+    }
+
+    async fn write_then_read(
+        fs: &FsFixture,
+        batches: Vec<RecordBatch>,
+        version: ConcreteFileVersion,
+        options: FileWriterOptions,
+    ) -> RecordBatch {
+        let schema = batches[0].schema();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+            fs,
+            version,
+            options,
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        arrow_select::concat::concat_batches(&schema, &output).unwrap()
+    }
+
+    /// Sibling pages can disagree about the slots that a null list hides. The page of
+    /// the required child marks them null once any item is null. The sparse page that
+    /// 2.3 writes for an all-null or constant sibling keeps them valid, and the struct
+    /// takes its validity from that page.
+    #[rstest]
+    #[case::all_null(Arc::new(Float32Array::from(vec![None::<f32>; 6])))]
+    #[case::constant(Arc::new(Float32Array::from(vec![1.0; 6])))]
+    #[tokio::test]
+    async fn test_required_child_beside_sparse_sibling_under_null_fixed_size_list(
+        #[case] score: ArrayRef,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        let expected = null_list_of_structs(x_and_score(score), items, null_parent_struct);
+        let fs = FsFixture::default();
+        let options = FileWriterOptions::default();
+        let actual = write_then_read(&fs, vec![expected.clone()], version, options).await;
+        assert_eq!(actual, expected);
+    }
+
+    /// The wide first child is flushed after every batch and the required child is
+    /// written as one page. Only the last batch has a null item, so the first page of
+    /// the wide child keeps the slots of the null list valid, while the page of the
+    /// required child makes them null.
+    #[rstest]
+    #[tokio::test]
+    async fn test_required_child_under_null_fixed_size_list_with_uneven_pages(
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        const ROWS: usize = 20;
+        let wide = StringArray::from_iter_values(
+            (0..ROWS * 2).map(|i| format!("{i:04}{}", "v".repeat(600))),
+        );
+        let x = Int32Array::from_iter_values(0..(ROWS * 2) as i32);
+        let children = (
+            vec![
+                ArrowField::new("wide", DataType::Utf8, true),
+                ArrowField::new("x", DataType::Int32, false),
+            ],
+            vec![Arc::new(wide) as ArrayRef, Arc::new(x) as ArrayRef],
+        );
+        let expected = null_list_of_structs(children, items, null_parent_struct);
+
+        let fs = FsFixture::default();
+        let batches = (0..ROWS / 4)
+            .map(|batch| expected.slice(batch * 4, 4))
+            .collect();
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(4096),
+            ..Default::default()
+        };
+        let actual = write_then_read(&fs, batches, version, options).await;
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&file_scheduler)
+            .await
+            .unwrap();
+        let pages: Vec<_> = metadata
+            .column_infos
+            .iter()
+            .map(|column| column.page_infos.len())
+            .collect();
+        assert!(
+            pages.len() == 2 && pages[0] > 1 && pages[1] == 1,
+            "`wide` must have several pages and `x` one page, got {pages:?}"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// Shapes close to the failing ones that hold no hidden null in a required child:
+    /// required items under a null list, and a required list of lists under a null item.
+    #[rstest]
+    #[case::required_item(null_list_of_structs(
+        x_and_score(Arc::new(Float32Array::from(vec![None::<f32>; 6]))),
+        Items::Required,
+        false
+    ))]
+    #[case::required_item_under_null_struct(null_list_of_structs(
+        x_and_score(Arc::new(Float32Array::from(vec![None::<f32>; 6]))),
+        Items::Required,
+        true
+    ))]
+    #[case::required_nested_list(required_nested_list_under_null_item())]
+    #[tokio::test]
+    async fn test_required_child_without_hidden_nulls(
+        #[case] expected: RecordBatch,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let options = FileWriterOptions::default();
+        let actual = write_then_read(&fs, vec![expected.clone()], version, options).await;
+        assert_eq!(actual, expected);
+    }
+
     fn pq_code_batches(
         arrow_schema: &Arc<Schema>,
         num_batches: u64,

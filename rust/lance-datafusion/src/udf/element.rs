@@ -828,6 +828,157 @@ pub(super) fn count_elements_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CountElements::default())
 }
 
+/// Return the offset of the first set bit in `bits[offset..offset + len]`.
+#[inline]
+fn find_first_set_bit(bits: &BooleanBuffer, offset: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let raw = bits.values();
+    let start = bits.offset() + offset;
+    let mut byte_idx = start >> 3;
+    let bit_off = start & 7;
+    let mut remaining = len;
+    let mut rel = 0;
+    if bit_off != 0 {
+        let first_bits = 8 - bit_off;
+        let check_bits = remaining.min(first_bits);
+        let mask = ((1u16 << check_bits) - 1) as u8;
+        let first = (raw[byte_idx] >> bit_off) & mask;
+        if first != 0 {
+            return Some(offset + first.trailing_zeros() as usize);
+        }
+        remaining -= check_bits;
+        rel += check_bits;
+        byte_idx += 1;
+    }
+    while remaining >= 64 {
+        let word = u64::from_le_bytes(raw[byte_idx..byte_idx + 8].try_into().unwrap());
+        if word != 0 {
+            return Some(offset + rel + word.trailing_zeros() as usize);
+        }
+        byte_idx += 8;
+        rel += 64;
+        remaining -= 64;
+    }
+    while remaining >= 8 {
+        let byte = raw[byte_idx];
+        if byte != 0 {
+            return Some(offset + rel + byte.trailing_zeros() as usize);
+        }
+        byte_idx += 1;
+        rel += 8;
+        remaining -= 8;
+    }
+    if remaining > 0 {
+        let mask = (1u8 << remaining) - 1;
+        let byte = raw[byte_idx] & mask;
+        if byte != 0 {
+            return Some(offset + rel + byte.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+/// Return the offset of the first valid set bit in `[offset..offset + len]`.
+#[inline]
+fn find_first_valid_set_bit(
+    values: &BooleanBuffer,
+    validity: &BooleanBuffer,
+    offset: usize,
+    len: usize,
+) -> Option<usize> {
+    let v_raw = values.values();
+    let m_raw = validity.values();
+    let mut v_pos = values.offset() + offset;
+    let mut m_pos = validity.offset() + offset;
+    let mut rem = len;
+    let mut rel = 0;
+    while rem > 0 {
+        let chunk = rem.min(8);
+        let v = read_byte_shifted(v_raw, v_pos, chunk);
+        let m = read_byte_shifted(m_raw, m_pos, chunk);
+        let hit = v & m;
+        if hit != 0 {
+            return Some(offset + rel + hit.trailing_zeros() as usize);
+        }
+        v_pos += chunk;
+        m_pos += chunk;
+        rel += chunk;
+        rem -= chunk;
+    }
+    None
+}
+
+/// Build the per-row first-match element index array for `find_element`.
+/// `matched` holds only the visible (non-NULL list) elements in row order.
+fn find_element_indices<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    matched: &BooleanArray,
+) -> arrow_array::UInt64Array {
+    let offsets = list.value_offsets();
+    let list_nulls = list.nulls().filter(|nulls| nulls.null_count() > 0);
+    let matched_values = matched.values();
+    let matched_nulls = matched
+        .nulls()
+        .filter(|nulls| nulls.null_count() > 0)
+        .map(NullBuffer::inner);
+    let mut indices = UInt64Builder::with_capacity(list.len());
+    let mut position = 0;
+
+    match (list_nulls, matched_nulls) {
+        (None, None) => {
+            for window in offsets.windows(2) {
+                let len = window[1].as_usize() - window[0].as_usize();
+                match find_first_set_bit(matched_values, position, len) {
+                    Some(index) => indices.append_value(index as u64),
+                    None => indices.append_null(),
+                }
+                position += len;
+            }
+        }
+        (Some(list_nulls), None) => {
+            for row in 0..list.len() {
+                if list_nulls.is_null(row) {
+                    indices.append_null();
+                    continue;
+                }
+                let len = offsets[row + 1].as_usize() - offsets[row].as_usize();
+                match find_first_set_bit(matched_values, position, len) {
+                    Some(index) => indices.append_value(index as u64),
+                    None => indices.append_null(),
+                }
+                position += len;
+            }
+        }
+        (None, Some(matched_valid)) => {
+            for window in offsets.windows(2) {
+                let len = window[1].as_usize() - window[0].as_usize();
+                match find_first_valid_set_bit(matched_values, matched_valid, position, len) {
+                    Some(index) => indices.append_value(index as u64),
+                    None => indices.append_null(),
+                }
+                position += len;
+            }
+        }
+        (Some(list_nulls), Some(matched_valid)) => {
+            for row in 0..list.len() {
+                if list_nulls.is_null(row) {
+                    indices.append_null();
+                    continue;
+                }
+                let len = offsets[row + 1].as_usize() - offsets[row].as_usize();
+                match find_first_valid_set_bit(matched_values, matched_valid, position, len) {
+                    Some(index) => indices.append_value(index as u64),
+                    None => indices.append_null(),
+                }
+                position += len;
+            }
+        }
+    }
+    indices.finish()
+}
+
 /// Return the first element of `list` whose predicate is TRUE, per list.
 fn find_element<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
@@ -852,33 +1003,12 @@ fn find_element<O: OffsetSizeTrait>(
         elements = filter(&elements, &visible.finish())?;
     }
     let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
-    // One index per row: the first TRUE element's position within `elements`,
-    // or NULL when the list is NULL or no element matches.
-    let mut indices = UInt64Builder::with_capacity(list.len());
-    let mut position = 0;
-    for row in 0..list.len() {
-        if list.is_null(row) {
-            indices.append_null();
-            continue;
-        }
-        let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
-        let last = position + length;
-        let mut found = None;
-        for element in position..last {
-            if matched.is_valid(element) && matched.value(element) {
-                found = Some(element as u64);
-                break;
-            }
-        }
-        match found {
-            Some(index) => indices.append_value(index),
-            None => indices.append_null(),
-        }
-        position = last;
-    }
     // A NULL struct can match TRUE or IS NULL. Preserve first-match order,
     // but mask its children (including nested structs) before field access.
-    with_nulls_pushed_down(&take(&elements, &indices.finish(), None)?, None)
+    with_nulls_pushed_down(
+        &take(&elements, &find_element_indices(list, &matched), None)?,
+        None,
+    )
 }
 
 /// `find_element(list, predicate)`; the first element whose predicate is TRUE,
@@ -2611,5 +2741,191 @@ mod tests {
         assert!(matched_all_valid.nulls().is_some());
         assert_fold_matches_oracle(&sliced32, &matched_all_valid, "sliced_i32_all_valid_bitmap");
         assert_fold_matches_oracle(&sliced64, &matched_all_valid, "sliced_i64_all_valid_bitmap");
+    }
+
+    fn oracle_find_element_indices<O: OffsetSizeTrait>(
+        list: &GenericListArray<O>,
+        matched: &BooleanArray,
+    ) -> arrow_array::UInt64Array {
+        let offsets = list.value_offsets();
+        let mut indices = UInt64Builder::with_capacity(list.len());
+        let mut position = 0;
+        for row in 0..list.len() {
+            if list.is_null(row) {
+                indices.append_null();
+                continue;
+            }
+            let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
+            let last = position + length;
+            let mut found = None;
+            for element in position..last {
+                if matched.is_valid(element) && matched.value(element) {
+                    found = Some(element as u64);
+                    break;
+                }
+            }
+            match found {
+                Some(index) => indices.append_value(index),
+                None => indices.append_null(),
+            }
+            position = last;
+        }
+        indices.finish()
+    }
+
+    fn assert_find_indices_match_oracle<O: OffsetSizeTrait>(
+        list: &GenericListArray<O>,
+        matched: &BooleanArray,
+        label: &str,
+    ) {
+        let expected = oracle_find_element_indices(list, matched);
+        let actual = find_element_indices(list, matched);
+        assert_eq!(actual, expected, "find_element_indices mismatch on {label}");
+    }
+
+    #[test]
+    fn test_find_element_indices_matches_oracle_across_patterns_and_offsets() {
+        let lengths = vec![
+            Some(0),
+            None,
+            Some(1),
+            Some(2),
+            Some(7),
+            Some(8),
+            Some(9),
+            Some(63),
+            Some(64),
+            Some(65),
+            Some(130),
+            None,
+            Some(0),
+            Some(17),
+        ];
+        let (list32, visible_len) = make_test_list::<i32>(&lengths);
+        let (list64, _) = make_test_list::<i64>(&lengths);
+        let (no_null_list32, no_null_len) =
+            make_test_list::<i32>(&[Some(0), Some(1), Some(7), Some(64), Some(65), Some(130)]);
+        let (no_null_list64, _) =
+            make_test_list::<i64>(&[Some(0), Some(1), Some(7), Some(64), Some(65), Some(130)]);
+
+        // Test unaligned bit offsets including 1, 7, 13, 63, 65.
+        for bit_offset in [0usize, 1, 7, 13, 63, 65] {
+            for (len, l32, l64, tag) in [
+                (visible_len, &list32, &list64, "with_list_nulls"),
+                (
+                    no_null_len,
+                    &no_null_list32,
+                    &no_null_list64,
+                    "no_list_nulls",
+                ),
+            ] {
+                let total = len + bit_offset + 16;
+                // All false, all true, sparse late-match, early-match, cross-word.
+                for (name, pred) in [
+                    ("all_false", (0..total).map(|_| false).collect::<Vec<_>>()),
+                    ("all_true", (0..total).map(|_| true).collect::<Vec<_>>()),
+                    (
+                        "sparse_late",
+                        (0..total).map(|i| i % 67 == 62).collect::<Vec<_>>(),
+                    ),
+                    (
+                        "early_match",
+                        (0..total).map(|i| i % 11 == 2).collect::<Vec<_>>(),
+                    ),
+                    (
+                        "word_boundary",
+                        (0..total)
+                            .map(|i| i % 64 == 63 || i % 64 == 0)
+                            .collect::<Vec<_>>(),
+                    ),
+                ] {
+                    let values = BooleanBuffer::from(pred).slice(bit_offset, len);
+                    let label = format!("{tag}_{name}_off{bit_offset}");
+
+                    // 0% matched nulls
+                    let non_null = BooleanArray::new(values.clone(), None);
+                    assert_find_indices_match_oracle(l32, &non_null, &format!("{label}_i32_nn"));
+                    assert_find_indices_match_oracle(l64, &non_null, &format!("{label}_i64_nn"));
+
+                    // ~5% matched nulls with shifted validity offset
+                    let validity = BooleanBuffer::from(
+                        (0..len + bit_offset + 23)
+                            .map(|i| i % 20 != 0)
+                            .collect::<Vec<_>>(),
+                    )
+                    .slice(bit_offset + 3, len);
+                    let nullable =
+                        BooleanArray::new(values.clone(), Some(NullBuffer::new(validity)));
+                    assert_find_indices_match_oracle(l32, &nullable, &format!("{label}_i32_null5"));
+                    assert_find_indices_match_oracle(l64, &nullable, &format!("{label}_i64_null5"));
+
+                    // All-null matched
+                    let all_null = BooleanArray::new(values, Some(NullBuffer::new_null(len)));
+                    assert_find_indices_match_oracle(
+                        l32,
+                        &all_null,
+                        &format!("{label}_i32_allnull"),
+                    );
+                    assert_find_indices_match_oracle(
+                        l64,
+                        &all_null,
+                        &format!("{label}_i64_allnull"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_element_indices_all_null_and_sliced_lists() {
+        // All-null list with zero visible elements.
+        let (all_null32, vis) = make_test_list::<i32>(&[None, None, None]);
+        let (all_null64, _) = make_test_list::<i64>(&[None, None, None]);
+        assert_eq!(vis, 0);
+        let empty = BooleanArray::new(BooleanBuffer::new_unset(0), None);
+        assert_find_indices_match_oracle(&all_null32, &empty, "all_null_i32");
+        assert_find_indices_match_oracle(&all_null64, &empty, "all_null_i64");
+
+        // Sliced list with all-valid bitmap (null_count == 0) and non-zero offset.
+        let lengths = vec![None, Some(3), Some(64), Some(5), None];
+        let (full32, _) = make_test_list::<i32>(&lengths);
+        let (full64, _) = make_test_list::<i64>(&lengths);
+        let sliced32 = full32.slice(1, 3);
+        let sliced64 = full64.slice(1, 3);
+        assert_eq!(sliced32.null_count(), 0);
+        assert!(sliced32.nulls().is_some());
+        let vis_len = 3 + 64 + 5;
+        let values =
+            BooleanBuffer::from((0..vis_len + 17).map(|i| i % 13 == 12).collect::<Vec<_>>())
+                .slice(7, vis_len);
+        let validity = BooleanBuffer::new_set(vis_len + 19).slice(13, vis_len);
+        let matched = BooleanArray::new(values, Some(NullBuffer::new(validity)));
+        assert_eq!(matched.null_count(), 0);
+        assert_find_indices_match_oracle(&sliced32, &matched, "sliced_all_valid_i32");
+        assert_find_indices_match_oracle(&sliced64, &matched, "sliced_all_valid_i64");
+
+        // Null list row with a non-empty hidden child range in the backing ListArray.
+        let values_struct = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", values_struct.data_type().clone(), true));
+        let hidden_list = GenericListArray::<i32>::new(
+            item,
+            OffsetBuffer::new(vec![0, 2, 4].into()),
+            Arc::new(values_struct),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let batch_hidden =
+            RecordBatch::try_from_iter(vec![("items", Arc::new(hidden_list) as ArrayRef)]).unwrap();
+        let res = evaluate_projection(
+            &batch_hidden,
+            "get_field(find_element(items, 'x > 2'), 'x')",
+        )
+        .unwrap();
+        assert_eq!(
+            res.as_ref(),
+            &arrow_array::Int32Array::from(vec![None, Some(3)])
+        );
     }
 }
