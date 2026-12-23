@@ -717,111 +717,90 @@ is an example:</p>
 (integers, floats, booleans, small strings, etc.) that Parquet and related formats already handle well. As is no
 surprise, the approach used is pretty similar to those formats.</p>
 <p><img alt="Mini Block Layout" src="../../../images/miniblock.png" /></p>
-<p>The data is divided into small mini-blocks. Each mini-block should contain a power-of-two number of values (except
-for the last mini-block) and should be less than 32KiB of compressed data. We have to read an entire mini-block to
-get a single value so we want to keep the mini-block size small. Mini blocks are padded to 8 byte boundaries. This
-helps to avoid alignment issues. Each mini-block starts with a small header which helps us figure out how much
-padding has been applied.</p>
+<p>Each mini-block contains a power-of-two number of values, except for the last mini-block. Readers fetch an entire
+mini-block to read one value, so smaller blocks reduce the cost of random access. Each block starts with a header
+that records buffer lengths, and each buffer is padded to an 8-byte boundary.</p>
+<p><code>MiniBlockLayout.has_large_chunk</code> determines the width of each value-buffer length in the header and each
+mini-block metadata word. Lance 2.1 leaves the flag false and stores both as little-endian <code>u16</code>.
+A padded mini-block can occupy up to 32 KiB in 2.1. Lance 2.2 requires the flag to be true and stores both
+as little-endian <code>u32</code>, even for small blocks. Repetition and definition buffer lengths use <code>u16</code> in both
+versions. In memory, <code>MiniBlockChunk.buffer_sizes</code> holds <code>u32</code> lengths. The reader widens the 2.1 lengths
+to <code>u32</code> when it decodes the header.</p>
+<p>Lance 2.3 <code>ChunkedValues</code> pages share the Lance 2.2 layout for buffers 0 and 1.
+See <a href="#planar-chunked-framing">Planar Chunked Framing</a>.</p>
 <p>The repetition and definition levels are sliced up and stored in the mini-blocks along with the compressed buffers.
 Since we need to read an entire mini-block there is no need to zip up the various buffers and they are stored
 one after the other (repetition, definition, values, ...).</p>
 <h4 id="buffer-1-mini-blocks">Buffer 1 (Mini Blocks)<a class="headerlink" href="#buffer-1-mini-blocks" title="Permanent link">&para;</a></h4>
-<p>For Lance 2.1 small-chunk pages (<code>has_large_chunk = false</code>), each mini-block starts with a little-endian <code>u16</code>
-level event count (<code>num_levels</code>, <code>0</code> when there are no rep/def levels), followed by a <code>u16</code> length for each
-present repetition/definition buffer (as declared in the page metadata) and a <code>u16</code> length for each value buffer,
-with 8-byte alignment padding (<code>0xFE</code>) after the header and after every buffer:</p>
+<p>Each mini-block starts with the following little-endian header fields, in order.
+The page's <code>MiniBlockLayout</code> specifies which level buffers are present and how many value buffers follow.</p>
 <table>
 <thead>
 <tr>
-<th>Bytes</th>
+<th>Header field</th>
+<th>Bytes in 2.1</th>
+<th>Bytes in 2.2</th>
 <th>Meaning</th>
 </tr>
 </thead>
 <tbody>
 <tr>
+<td>Level count</td>
 <td>2</td>
-<td><code>num_levels</code> (little-endian <code>u16</code> rep/def event count, or 0)</td>
-</tr>
-<tr>
-<td>0/2</td>
-<td>Size of repetition buffer (if <code>rep_compression</code> is present)</td>
-</tr>
-<tr>
-<td>0/2</td>
-<td>Size of definition buffer (if <code>def_compression</code> is present)</td>
-</tr>
-<tr>
 <td>2</td>
-<td>Size of value buffer 0</td>
+<td><code>num_levels</code> (repetition/definition events, zero if none)</td>
 </tr>
 <tr>
-<td>...</td>
-<td>...</td>
-</tr>
-<tr>
+<td>Repetition buffer length</td>
 <td>2</td>
-<td>Size of value buffer N</td>
+<td>2</td>
+<td>Byte length, present only when <code>rep_compression</code> is set</td>
 </tr>
 <tr>
-<td>0-7</td>
-<td>Padding (<code>0xFE</code>) to ensure 8 byte alignment</td>
+<td>Definition buffer length</td>
+<td>2</td>
+<td>2</td>
+<td>Byte length, present only when <code>def_compression</code> is set</td>
 </tr>
 <tr>
-<td>*</td>
-<td>Repetition / definition / value buffers (each 8-byte aligned)</td>
+<td>Value-buffer length</td>
+<td>2</td>
+<td>4</td>
+<td>Byte length of one value buffer, repeated <code>num_buffers</code> times</td>
 </tr>
 </tbody>
 </table>
-<p>Note: It is natural to explain this buffer first but it is actually the second buffer in the page.
-Lance 2.2 (<code>has_large_chunk = true</code>, required by 2.2 readers) and Lance 2.3 planar <code>ChunkedValues</code> pages use
-4-byte chunk metadata words and <code>u32</code> value-buffer lengths; see <a href="#planar-chunked-framing">Planar Chunked Framing</a>.</p>
+<p>The repetition and definition buffers, when present, precede the value buffers in header order.
+Pad the header and each buffer to an 8-byte boundary with <code>0xFE</code> bytes. Buffer lengths exclude this padding.</p>
 <h4 id="buffer-0-mini-block-metadata">Buffer 0 (Mini Block Metadata)<a class="headerlink" href="#buffer-0-mini-block-metadata" title="Permanent link">&para;</a></h4>
-<p><img alt="Mini Block Layout" src="../../../images/miniblock_meta.png" /></p>
-<p>To enable random access, Lance 2.1 small-chunk pages (<code>has_large_chunk = false</code>) store two bytes per
-mini-block telling us how many bytes are in each mini-block and how many items are in it. This metadata lookup
-must be loaded at initialization time and placed in the search cache. (Lance 2.2 and Lance 2.3 <code>ChunkedValues</code>
-use four-byte little-endian <code>u32</code> words; see <a href="#planar-chunked-framing">Planar Chunked Framing</a>.)</p>
+<p>Buffer 0 contains one little-endian metadata word per mini-block, in the same order as Buffer 1.
+Readers load this lookup into the search cache at initialization.</p>
 <table>
 <thead>
 <tr>
-<th>Bits (not bytes)</th>
+<th>Bits in 2.1</th>
+<th>Bits in 2.2</th>
 <th>Meaning</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>12</td>
-<td>Number of 8-byte words in block 0</td>
+<td>Upper 12</td>
+<td>Upper 28</td>
+<td>Number of 8-byte words in the padded block, minus one</td>
 </tr>
 <tr>
-<td>4</td>
-<td>Log2 of number of values in block 0</td>
-</tr>
-<tr>
-<td>12</td>
-<td>Number of 8-byte words in block 1</td>
-</tr>
-<tr>
-<td>4</td>
-<td>Log2 of number of values in block 1</td>
-</tr>
-<tr>
-<td>...</td>
-<td>...</td>
-</tr>
-<tr>
-<td>12</td>
-<td>Number of 8-byte words in block N</td>
-</tr>
-<tr>
-<td>4</td>
-<td>Log2 of number of values in block N</td>
+<td>Lower 4</td>
+<td>Lower 4</td>
+<td><code>log2(num_values)</code>, or zero for the final block</td>
 </tr>
 </tbody>
 </table>
-<p>For all chunks except the last, the lower 4 bits store <code>log2(num_values)</code> and <code>num_values</code> must be a power of two.
-For the last chunk, these bits are set to <code>0</code>. The protobuf stores the total number of values in the page, so readers
-can derive the final chunk size by subtracting the values from earlier chunks.</p>
+<p>The padded block size in bytes is <code>((word &gt;&gt; 4) + 1) * 8</code>. A zero size field therefore means 8 bytes,
+including for the final block. Add this size to the block's start offset to locate the next block.</p>
+<p>The lower four bits must be nonzero for every non-final block. To get the final block's value count,
+subtract the preceding blocks' counts from <code>MiniBlockLayout.num_items</code>. If the final block's lower four bits
+are nonzero, they must encode that count.</p>
 <h4 id="buffer-2-dictionary-optional">Buffer 2 (Dictionary, optional)<a class="headerlink" href="#buffer-2-dictionary-optional" title="Permanent link">&para;</a></h4>
 <p>Dictionary encoding is an encoding that can be applied at many different levels throughout a file. For example,
 it could be used as a compressive encoding or it could even be entirely external to the file. We've found the
@@ -2542,6 +2521,9 @@ For full-zip layouts with large values (≥32KiB), compression is automatically 
 <p>Higher compression levels generally provide better compression at the cost of slower encoding speed. Decoding speed
 is typically less affected by the compression level.</p>
 <h4 id="miniblock-chunk-size">MiniBlock Chunk Size<a class="headerlink" href="#miniblock-chunk-size" title="Permanent link">&para;</a></h4>
+<p>For binary and string fields, the MiniBlock encoder targets 4 KiB per chunk by default. For plain values,
+the target includes the value bytes and their offsets. In Lance 2.2, set the field metadata
+<code>lance-encoding:minichunk-size</code> to <code>65536</code> to request a 64 KiB target, or use a larger byte count.</p>
 <p>Lance 2.2 and later apply <code>lance-encoding:minichunk-size</code> to flat fixed-width,
 plain fixed-size-list, and byte-stream-split MiniBlock values. Lance 2.3 also
 applies it to Pcodec. Set it on the field that owns the value buffers.
