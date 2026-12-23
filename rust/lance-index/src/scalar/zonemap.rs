@@ -45,6 +45,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::index_seed::{
     ZONEMAP_SEED_FORMAT_VERSION as SEED_FORMAT_VERSION,
@@ -1638,6 +1639,8 @@ pub async fn merge_zonemap_indices(
     merge_zonemap_indices_with_filters(&sources, dest_store).await
 }
 
+const MAX_MERGE_NULL_PRELOAD_CONCURRENCY: usize = 16;
+
 /// Merge caller-selected segments, keeping only the fragments listed for each source.
 /// If a source is remapped, its filter names the destination fragments.
 ///
@@ -1654,13 +1657,40 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    let mut preloaded_nulls = Vec::with_capacity(sources.len());
-    for &(source, fragment_filter) in sources {
-        if source.batch_remapper.is_some() || (!fragment_filter.is_empty() && source.fri.is_some())
-        {
-            preloaded_nulls.push(source.load_null_rows(None).await?);
-        } else {
-            preloaded_nulls.push(None);
+    let mut preloaded_nulls: Vec<Option<Arc<RowAddrTreeMap>>> = vec![None; sources.len()];
+    let qualifying: Vec<(usize, &ZoneMapIndex)> = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(source, fragment_filter))| {
+            (source.batch_remapper.is_some()
+                || (!fragment_filter.is_empty() && source.fri.is_some()))
+            .then_some((idx, source))
+        })
+        .collect();
+    let concurrency = qualifying
+        .iter()
+        .map(|(_, source)| source.store.io_parallelism())
+        .fold(dest_store.io_parallelism(), usize::min)
+        .clamp(1, MAX_MERGE_NULL_PRELOAD_CONCURRENCY)
+        .min(qualifying.len());
+
+    if qualifying.len() <= 1 || concurrency == 1 {
+        for (idx, source) in qualifying {
+            preloaded_nulls[idx] = source.load_null_rows(None).await?;
+        }
+    } else {
+        // Materialize futures in source order and drive them through `buffered` so
+        // the earliest qualifying source error wins deterministically.
+        let loads: Vec<_> = qualifying
+            .into_iter()
+            .map(|(idx, source)| async move {
+                let null_rows = source.load_null_rows(None).await?;
+                Ok::<_, Error>((idx, null_rows))
+            })
+            .collect();
+        let mut stream = stream::iter(loads).buffered(concurrency);
+        while let Some((idx, null_rows)) = stream.try_next().await? {
+            preloaded_nulls[idx] = null_rows;
         }
     }
     collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))?
