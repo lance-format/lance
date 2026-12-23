@@ -7509,6 +7509,230 @@ async fn test_append_converts_map_string_representations() {
     );
 }
 
+/// A struct with the named fields, each set to the row's id.
+fn id_struct(ids: &[i32], fields: &[&str]) -> StructArray {
+    let fields = fields
+        .iter()
+        .map(|name| ArrowField::new(*name, DataType::Int32, true))
+        .collect::<Vec<_>>();
+    let columns = fields
+        .iter()
+        .map(|_| Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef)
+        .collect();
+    StructArray::new(fields.into(), columns, None)
+}
+
+/// Rows of `id` and a column `c` that Lance writes and reads as a whole: a
+/// map `{"k": value}` whose value struct holds the named fields, or a packed
+/// struct of them.
+fn whole_column_batch(map: bool, ids: &[i32], fields: &[&str]) -> RecordBatch {
+    let values = id_struct(ids, fields);
+    let column = if map {
+        let entry_fields = vec![
+            ArrowField::new("keys", DataType::Utf8, false),
+            ArrowField::new("values", values.data_type().clone(), true),
+        ];
+        let entries = StructArray::new(
+            entry_fields.clone().into(),
+            vec![
+                Arc::new(StringArray::from(vec!["k"; ids.len()])),
+                Arc::new(values),
+            ],
+            None,
+        );
+        let entries_field = Arc::new(ArrowField::new(
+            "entries",
+            DataType::Struct(entry_fields.into()),
+            false,
+        ));
+        let maps = arrow_array::MapArray::try_new(
+            entries_field,
+            arrow_buffer::OffsetBuffer::from_lengths(vec![1; ids.len()]),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        Arc::new(maps) as ArrayRef
+    } else {
+        Arc::new(values) as ArrayRef
+    };
+    let mut field = ArrowField::new("c", column.data_type().clone(), true);
+    if !map {
+        field = field.with_metadata(HashMap::from([(
+            "lance-encoding:packed".to_string(),
+            "true".to_string(),
+        )]));
+    }
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        field,
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(ids.to_vec())), column],
+    )
+    .unwrap()
+}
+
+/// Maps and packed structs are stored and read as a whole. A write that
+/// omitted a nullable field inside one used to commit a file that no scan of
+/// the column could read; it is now rejected before anything is committed.
+#[rstest::rstest]
+#[case::map(true)]
+#[case::packed_struct(false)]
+#[tokio::test]
+async fn test_write_rejects_whole_column_missing_field(#[case] map: bool) {
+    use crate::dataset::MergeInsertBuilder;
+    use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
+
+    let complete = whole_column_batch(map, &[0, 1], &["a", "b"]);
+    let schema = complete.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(complete.clone())], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let partial = whole_column_batch(map, &[2], &["a"]);
+    let append = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(partial.clone())], partial.schema()),
+        Arc::new(dataset.clone()),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(append.is_err(), "append of a partial column was accepted");
+
+    for when_matched in [WhenMatched::UpdateAll, WhenMatched::DoNothing] {
+        let merge = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(when_matched)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .try_build()
+            .unwrap()
+            .execute_reader(RecordBatchIterator::new(
+                vec![Ok(whole_column_batch(map, &[1, 2], &["a"]))],
+                partial.schema(),
+            ))
+            .await;
+        assert!(
+            merge.is_err(),
+            "merge_insert of a partial column was accepted"
+        );
+    }
+
+    let mut dataset = dataset;
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.latest_version_id().await.unwrap(), 1);
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(result.columns(), complete.columns());
+
+    // A complete column still appends, and the table reads back in full.
+    let more = whole_column_batch(map, &[2], &["a", "b"]);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(more.clone())], schema.clone()),
+        Arc::new(dataset),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        result.columns(),
+        concat_batches(&schema, &[complete, more])
+            .unwrap()
+            .columns()
+    );
+}
+
+/// A struct is read field by field, so an append may still omit a nullable
+/// struct field; those rows read it back as null.
+#[tokio::test]
+async fn test_append_struct_missing_field_reads_null() {
+    let full_fields = vec![
+        ArrowField::new("a", DataType::Int32, true),
+        ArrowField::new("b", DataType::Int32, true),
+    ];
+    let full = StructArray::new(
+        full_fields.clone().into(),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![1])),
+        ],
+        None,
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "s",
+        full.data_type().clone(),
+        true,
+    )]));
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(full)],
+            )
+            .unwrap())],
+            schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let partial = StructArray::new(
+        vec![full_fields[0].clone()].into(),
+        vec![Arc::new(Int32Array::from(vec![2]))],
+        None,
+    );
+    let partial_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "s",
+        partial.data_type().clone(),
+        true,
+    )]));
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(RecordBatch::try_new(
+                partial_schema.clone(),
+                vec![Arc::new(partial)],
+            )
+            .unwrap())],
+            partial_schema,
+        ),
+        Arc::new(dataset),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    let s = result["s"].as_struct();
+    assert_eq!(
+        s.column_by_name("a").unwrap().as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![1, 2])
+    );
+    assert_eq!(
+        s.column_by_name("b").unwrap().as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![Some(1), None])
+    );
+}
+
 /// An all-null dictionary has no values; it appends as nulls in every
 /// representation.
 #[rstest::rstest]

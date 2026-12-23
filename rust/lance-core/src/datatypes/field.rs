@@ -4,6 +4,7 @@
 //! Lance Schema Field
 
 use std::{
+    borrow::Cow,
     cmp::{Ordering, max},
     collections::{HashMap, VecDeque},
     fmt,
@@ -131,7 +132,7 @@ fn has_blob_v2_extension(field: &ArrowField) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub enum NullabilityComparison {
     // If the nullabilities don't match then the fields don't match
     #[default]
@@ -142,7 +143,7 @@ pub enum NullabilityComparison {
     Ignore,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SchemaCompareOptions {
     /// Should the metadata be compared (default false)
     pub compare_metadata: bool,
@@ -430,19 +431,20 @@ impl Field {
                 self_name
             ));
         }
+        let children_options = self.children_compare_options(expected, options);
         let children_differences =
             if let Some(shared_child_count) = self.blob_v2_logical_shared_child_count(expected) {
                 explain_fields_difference(
                     &self.children[..shared_child_count],
                     &expected.children[..shared_child_count],
-                    options,
+                    &children_options,
                     Some(&self_name),
                 )
             } else {
                 explain_fields_difference(
                     &self.children,
                     &expected.children,
-                    options,
+                    &children_options,
                     Some(&self_name),
                 )
             };
@@ -482,17 +484,44 @@ impl Field {
         }
     }
 
+    /// The options to compare the children of this field with.
+    ///
+    /// Maps and packed structs are written and read as a whole, so they must
+    /// carry every child of the expected field even where the options allow
+    /// missing fields. Otherwise a write that omits a nullable field inside
+    /// one stores a column that no reader can decode.
+    fn children_compare_options<'a>(
+        &self,
+        expected: &Self,
+        options: &'a SchemaCompareOptions,
+    ) -> Cow<'a, SchemaCompareOptions> {
+        let whole =
+            self.logical_type.is_map() || self.is_packed_struct() || expected.is_packed_struct();
+        if whole && (options.allow_missing_if_nullable || options.allow_subschema) {
+            Cow::Owned(SchemaCompareOptions {
+                allow_missing_if_nullable: false,
+                allow_subschema: false,
+                ..options.clone()
+            })
+        } else {
+            Cow::Borrowed(options)
+        }
+    }
+
     pub fn compare_with_options(&self, expected: &Self, options: &SchemaCompareOptions) -> bool {
+        let children_options = self.children_compare_options(expected, options);
         let children_match = self
             .blob_v2_logical_shared_child_count(expected)
             .map(|shared_child_count| {
                 compare_fields(
                     &self.children[..shared_child_count],
                     &expected.children[..shared_child_count],
-                    options,
+                    &children_options,
                 )
             })
-            .unwrap_or_else(|| compare_fields(&self.children, &expected.children, options));
+            .unwrap_or_else(|| {
+                compare_fields(&self.children, &expected.children, &children_options)
+            });
         self.name == expected.name
             && self.logical_type == expected.logical_type
             && Self::compare_nullability(expected.nullable, self.nullable, options)
@@ -1573,6 +1602,80 @@ mod tests {
             )]))
             .try_into()
             .unwrap()
+    }
+
+    #[test]
+    fn map_children_must_be_complete() {
+        fn map_of_values(value_fields: &[&str]) -> Field {
+            let values = DataType::Struct(
+                value_fields
+                    .iter()
+                    .map(|name| ArrowField::new(*name, DataType::Int32, true))
+                    .collect(),
+            );
+            let entries = ArrowField::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("key", DataType::Utf8, false),
+                    ArrowField::new("value", values, true),
+                ])),
+                false,
+            );
+            let map = ArrowField::new("m", DataType::Map(Arc::new(entries), false), true);
+            ArrowField::new("s", DataType::Struct(vec![map].into()), true)
+                .try_into()
+                .unwrap()
+        }
+
+        let complete = map_of_values(&["a", "b"]);
+        let partial = map_of_values(&["a"]);
+        for options in [
+            SchemaCompareOptions {
+                allow_missing_if_nullable: true,
+                ..Default::default()
+            },
+            SchemaCompareOptions {
+                allow_subschema: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(complete.compare_with_options(&complete, &options));
+            assert!(!partial.compare_with_options(&complete, &options));
+            let difference = partial.explain_difference(&complete, &options).unwrap();
+            assert!(difference.contains("s.m.entries.value"), "{difference}");
+
+            // Outside a map a missing nullable field is still allowed.
+            let struct_of = |names: &[&str]| -> Field {
+                ArrowField::new(
+                    "s",
+                    DataType::Struct(
+                        names
+                            .iter()
+                            .map(|name| ArrowField::new(*name, DataType::Int32, true))
+                            .collect(),
+                    ),
+                    true,
+                )
+                .try_into()
+                .unwrap()
+            };
+            assert!(struct_of(&["a"]).compare_with_options(&struct_of(&["a", "b"]), &options));
+
+            // A packed struct is stored as one column, so it must be complete
+            // too, whether or not the source carries the packed metadata.
+            let mut packed = struct_of(&["a", "b"]);
+            packed
+                .metadata
+                .insert("packed".to_string(), "true".to_string());
+            assert!(packed.is_packed_struct());
+            assert!(struct_of(&["a", "b"]).compare_with_options(&packed, &options));
+            assert!(!struct_of(&["a"]).compare_with_options(&packed, &options));
+            assert!(
+                struct_of(&["a"])
+                    .explain_difference(&packed, &options)
+                    .is_some_and(|difference| difference.contains("s.b"))
+            );
+        }
     }
 
     #[test]
