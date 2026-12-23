@@ -84,6 +84,47 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("f32").isin([0.1, 0.7]), id="float32"),
+        pytest.param(~pc.field("f32").isin([0.1]), id="float32_not"),
+        pytest.param(
+            (pc.field("f32") > 0.5) & pc.field("f32").isin([0.7]), id="float32_and"
+        ),
+        pytest.param(pc.field("i64").isin([float(2**53)]), id="int64"),
+        pytest.param(pc.field("u64").isin([float(2**53)]), id="uint64"),
+        pytest.param(pc.field("s", "f32").isin([0.1]), id="struct_field"),
+    ],
+)
+@pytest.mark.parametrize("use_index", [False, True])
+def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
+    """PyArrow casts an `isin` value set to the column's type. Widening the
+    column to float64 instead makes 0.1 miss the float32 nearest to it, and
+    makes 2**53 match 2**53 + 1 as well."""
+    table = pa.table(
+        {
+            "id": range(4),
+            "f32": pa.array([0.1, 0.5, 0.7, 1.0], pa.float32()),
+            "i64": pa.array([1, 2**53, 2**53 + 1, 5], pa.int64()),
+            "u64": pa.array([1, 2**53, 2**53 + 1, 5], pa.uint64()),
+            "s": pa.array(
+                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0]],
+                pa.struct([("f32", pa.float32())]),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if use_index:
+        for column in ["f32", "i64", "u64"]:
+            dataset.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(dataset.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert dataset.count_rows(filter=expr) == len(expected)
+
+
 @pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
 @pytest.mark.parametrize("skip_nulls", [False, True])
 @pytest.mark.parametrize("use_index", [False, True])
