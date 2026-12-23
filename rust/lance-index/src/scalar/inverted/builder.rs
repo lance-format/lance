@@ -654,8 +654,13 @@ impl InvertedIndexBuilder {
                             self.partition_id_allocator()
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         });
+                        let stream_budget_bytes =
+                            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes);
+                        let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
+                            || self.params.memory_limit_mb.is_some()
+                            || lance_core::memory::cgroup_memory_limit_bytes().is_some();
                         if let Some(rewritten_files) = partition
-                            .stream_filter_rewrite_to(
+                            .stream_filter_rewrite_to_with_budget(
                                 dest_store.as_ref(),
                                 new_id,
                                 &posting_file_path(new_id),
@@ -666,6 +671,8 @@ impl InvertedIndexBuilder {
                                 policy.write_options.posting_batch_bytes,
                                 *LANCE_FTS_POSTING_BATCH_ROWS,
                                 read_chunk_target_bytes,
+                                Some(stream_budget_bytes),
+                                stream_strict_limit,
                             )
                             .await?
                         {
@@ -1201,14 +1208,14 @@ impl InvertedIndexBuilder {
             .map(|files| files.into_iter().map(|f| (f.path, f.size_bytes)).collect())
             .unwrap_or_default();
 
-        let max_concurrency = if policy.write_options.sequential_writes {
+        let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
             1
         } else {
             get_num_compute_intensive_cpus()
                 .min(self.partitions.len())
                 .max(1)
         };
-        let initial_exclusive = max_concurrency <= 1;
+        let initial_exclusive = max_concurrency <= 1 || !can_copy;
 
         enum PartitionRemapResult {
             Done(Vec<IndexFile>),
@@ -1269,7 +1276,8 @@ impl InvertedIndexBuilder {
                     (segment_format, segment_block_size)
                 };
 
-                let can_stream = is_modern_posting
+                let can_stream = can_copy
+                    && is_modern_posting
                     && !is_legacy_positions
                     && (!part_with_position || part_format_version.uses_shared_position_stream());
 

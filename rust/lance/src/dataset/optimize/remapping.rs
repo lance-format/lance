@@ -125,7 +125,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
 async fn remap_index_v0_with_snapshot(
     dataset: &mut Dataset,
     curr_index_meta: IndexMetadata,
-    frag_reuse_index: &crate::index::frag_reuse::CompactFragReuseIndex,
+    frag_reuse_index: &lance_index::frag_reuse::CompactFragReuseIndex,
 ) -> Result<()> {
     let index_id = curr_index_meta.uuid;
     let index_id = &index_id;
@@ -1148,7 +1148,7 @@ pub async fn remap_column_index(
         },
         V0 {
             raw_indices: Vec<IndexMetadata>,
-            frag_reuse_index: crate::index::frag_reuse::CompactFragReuseIndex,
+            frag_reuse_index: lance_index::frag_reuse::CompactFragReuseIndex,
         },
     }
 
@@ -5742,8 +5742,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Append a second fragment that is NOT covered by `text_idx`, then
-            // compact both fragments together (`{0, 1} -> {2}`) with deferred remap.
+            // Append a second fragment NOT covered by `text_idx`, then commit a
+            // v0 FRI rewrite group spanning both `{0, 1} -> {2}` directly so we
+            // exercise the partial-coverage split error regardless of planner
+            // separation.
             dataset
                 .append(
                     RecordBatchIterator::new(vec![Ok(make_batch(2))], schema.clone()),
@@ -5751,16 +5753,46 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            compact_files(
-                &mut dataset,
-                CompactionOptions {
-                    defer_index_remap: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
+            let mut empty_changed = Vec::new();
+            RoaringTreemap::new()
+                .serialize_into(&mut empty_changed)
+                .unwrap();
+            let details = FragReuseIndexDetails {
+                versions: vec![FragReuseVersion {
+                    dataset_version: dataset.manifest.version,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs: empty_changed,
+                        old_frags: vec![
+                            FragDigest::from(&dataset.manifest.fragments[0]),
+                            FragDigest::from(&dataset.manifest.fragments[1]),
+                        ],
+                        new_frags: vec![FragDigest {
+                            id: 2,
+                            physical_rows: 4,
+                            num_deleted_rows: 0,
+                        }],
+                    }],
+                }],
+            };
+            let frag_reuse_index =
+                build_frag_reuse_index_metadata(&dataset, None, details, RoaringBitmap::new())
+                    .await
+                    .unwrap();
+            dataset
+                .apply_commit(
+                    Transaction::new(
+                        dataset.manifest.version,
+                        Operation::CreateIndex {
+                            new_indices: vec![frag_reuse_index],
+                            removed_indices: vec![],
+                        },
+                        None,
+                    ),
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
 
             let err = remap_column_index(&mut dataset, &["text"], None)
                 .await

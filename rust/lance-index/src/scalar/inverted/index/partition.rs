@@ -1954,6 +1954,39 @@ impl InvertedPartition {
         posting_batch_rows: usize,
         read_chunk_target_bytes: u64,
     ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
+        self.stream_filter_rewrite_to_with_budget(
+            dest_store,
+            partition_id,
+            posting_path,
+            token_path,
+            doc_path,
+            format_version,
+            old_data_filter,
+            posting_batch_bytes,
+            posting_batch_rows,
+            read_chunk_target_bytes,
+            None,
+            lance_core::memory::cgroup_memory_limit_bytes().is_some(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) async fn stream_filter_rewrite_to_with_budget(
+        self,
+        dest_store: &dyn IndexStore,
+        partition_id: u64,
+        posting_path: &str,
+        token_path: &str,
+        doc_path: &str,
+        format_version: InvertedListFormatVersion,
+        old_data_filter: Option<&crate::scalar::OldIndexDataFilter>,
+        posting_batch_bytes: usize,
+        posting_batch_rows: usize,
+        read_chunk_target_bytes: u64,
+        explicit_budget_bytes: Option<u64>,
+        strict_memory_limit: bool,
+    ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
         if self.is_legacy() {
             return Err(Error::internal(
                 "stream_filter_rewrite_to requires a modern compressed FTS partition".to_owned(),
@@ -2021,11 +2054,23 @@ impl InvertedPartition {
             && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
             && self.inverted_list.block_size() == block_size
         {
+            let docs_resident_bytes = docs.deep_size_of();
+            let removed_docs_bytes = removed.len().saturating_mul(4);
+            let tokens_resident_bytes = self.tokens.deep_size_of();
+            let raw_budget = explicit_budget_bytes
+                .and_then(|b| usize::try_from(b).ok())
+                .or_else(|| {
+                    lance_core::memory::cgroup_memory_limit_bytes()
+                        .map(|limit| (limit / 2) as usize)
+                })
+                .unwrap_or(usize::MAX);
+            let budget = raw_budget.saturating_sub(
+                docs_resident_bytes
+                    .saturating_add(removed_docs_bytes)
+                    .saturating_add(tokens_resident_bytes),
+            );
             let docs_arc = Arc::new(docs);
             let removed_arc = Arc::new(removed);
-            let budget = lance_core::memory::cgroup_memory_limit_bytes()
-                .map(|limit| (limit / 2) as usize)
-                .unwrap_or(usize::MAX);
             let config = posting_remap::StreamRemapConfig {
                 format_version,
                 posting_batch_bytes: posting_batch_bytes.max(1),
@@ -2040,7 +2085,7 @@ impl InvertedPartition {
                 own_pipeline_bytes: 0,
                 available_budget_bytes: budget,
                 exclusive_mode: true,
-                strict_memory_limit: lance_core::memory::cgroup_memory_limit_bytes().is_some(),
+                strict_memory_limit,
                 #[cfg(test)]
                 on_oversized_entered: None,
             };

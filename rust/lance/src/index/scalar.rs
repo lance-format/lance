@@ -1384,7 +1384,7 @@ pub(crate) async fn open_scalar_index_without_cache_admission(
     }
 
     let index_version = u32::try_from(index.index_version).unwrap_or(0);
-    let no_cache = LanceCache::no_cache();
+    let no_cache = lance_core::cache::LanceCache::no_cache();
 
     let opened = match batch_remapping {
         Some(remapping) => {
