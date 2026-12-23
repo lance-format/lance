@@ -1734,6 +1734,93 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 
+/// What the cleaned-up version did before a stale index commit.
+enum Hidden {
+    CreatedIndex(&'static str),
+    ProjectedTo(&'static str),
+}
+
+/// An index commit cannot see the transaction of a cleaned-up version. It is
+/// refused when the index it creates changed there, or when the field it is
+/// built on was dropped there, and lands otherwise.
+#[rstest::rstest]
+#[case::same_name_index_created(
+    Hidden::CreatedIndex("by_a"),
+    Some("indices it creates or removes")
+)]
+#[case::other_index_created(Hidden::CreatedIndex("other"), None)]
+#[case::indexed_field_dropped(Hidden::ProjectedTo("b"), Some("schema changes"))]
+#[case::other_field_dropped(Hidden::ProjectedTo("a"), None)]
+#[tokio::test]
+async fn index_commit_checks_what_a_cleaned_up_version_hides(
+    #[case] hidden: Hidden,
+    #[case] refusal: Option<&str>,
+) {
+    let read = test_commit_table(4, 2).await;
+    let hidden = match hidden {
+        Hidden::CreatedIndex(name) => Operation::CreateIndex {
+            new_indices: vec![opaque_segment(name, Some(RoaringBitmap::from_iter([0, 1])))],
+            removed_indices: vec![],
+        },
+        Hidden::ProjectedTo(column) => Operation::Project {
+            schema: read.schema().project(&[column]).unwrap(),
+            preserves_nullability: true,
+        },
+    };
+    let hidden = CommitBuilder::new(Arc::new(read.clone()))
+        .execute(Transaction::new_from_version(read.version_id(), hidden))
+        .await
+        .unwrap();
+    let latest = CommitBuilder::new(Arc::new(hidden.clone()))
+        .execute(Transaction::new_from_version(
+            hidden.version_id(),
+            Operation::ReserveFragments { num_fragments: 1 },
+        ))
+        .await
+        .unwrap();
+    read.state
+        .object_store
+        .delete(&hidden.manifest_location().path)
+        .await
+        .unwrap();
+
+    // The segment claims no coverage: without a commit index hook, coverage
+    // cannot be verified across the missing version and is refused anyway.
+    let segment = opaque_segment("by_a", None);
+    let result = CommitBuilder::new(Arc::new(read.clone()))
+        .execute(Transaction::new_from_version(
+            read.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![segment.clone()],
+                removed_indices: vec![],
+            },
+        ))
+        .await;
+
+    if let Some(reason) = refusal {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("were cleaned up") && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(read.latest_version_id().await.unwrap(), latest.version_id());
+    } else {
+        let committed = result.unwrap();
+        assert_eq!(committed.version_id(), latest.version_id() + 1);
+        assert!(
+            read_stored_indices(&committed)
+                .await
+                .iter()
+                .any(|index| index.uuid == segment.uuid)
+        );
+    }
+}
+
 mod initial_history;
 #[rstest::rstest]
 #[case::attached(false)]

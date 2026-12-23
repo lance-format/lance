@@ -5458,6 +5458,108 @@ def test_append_replay_with_a_gap_in_history(tmp_path, remove_winner):
     assert latest.to_table().sort_by("id") == pa.table({"id": [0, 1, 2, 3]})
 
 
+def _create_val_index(dataset):
+    dataset.create_scalar_index("val", "BTREE", name="val_idx")
+
+
+def _replace_vec_index(dataset):
+    dataset.create_index(
+        "vec", "IVF_FLAT", num_partitions=1, name="vec_idx", replace=True
+    )
+
+
+@pytest.mark.parametrize(
+    "before, in_gap, stale_op, refused",
+    [
+        pytest.param(
+            None, _create_val_index, _create_val_index, True, id="same_index_created"
+        ),
+        pytest.param(
+            _create_val_index,
+            lambda ds: ds.optimize.compact_files(),
+            lambda ds: ds.drop_index("val_idx"),
+            True,
+            id="index_remapped_then_dropped",
+        ),
+        pytest.param(
+            None,
+            lambda ds: ds.drop_columns(["val"]),
+            _create_val_index,
+            True,
+            id="column_dropped",
+        ),
+        pytest.param(
+            None,
+            lambda ds: ds.alter_columns({"path": "val", "data_type": pa.int32()}),
+            _create_val_index,
+            True,
+            id="column_cast",
+        ),
+        pytest.param(
+            _replace_vec_index,
+            _replace_vec_index,
+            _replace_vec_index,
+            True,
+            id="vector_index_replaced",
+        ),
+        pytest.param(
+            None,
+            lambda ds: ds.create_scalar_index("id", "BTREE", name="id_idx"),
+            _create_val_index,
+            False,
+            id="other_index_created",
+        ),
+        pytest.param(
+            None,
+            lambda ds: ds.alter_columns({"path": "val", "name": "value"}),
+            _create_val_index,
+            False,
+            id="column_renamed",
+        ),
+    ],
+)
+def test_index_commit_with_a_gap_in_history(
+    tmp_path, before, in_gap, stale_op, refused
+):
+    # A cleaned-up version hides its transaction from a commit that read an
+    # earlier version. An index commit must not land over an index or a column
+    # that such a version changed.
+    rows = 24
+    table = pa.table(
+        {
+            "id": range(rows),
+            "val": [10 * i for i in range(rows)],
+            "vec": pa.array(
+                [[float(i), 0.0, 0.0, 1.0] for i in range(rows)],
+                pa.list_(pa.float32(), 4),
+            ),
+        }
+    )
+    stale = lance.write_dataset(table, tmp_path, max_rows_per_file=8)
+    if before is not None:
+        before(stale)
+        stale = lance.dataset(tmp_path)
+    in_gap(lance.dataset(tmp_path))
+    hidden = list(range(stale.version + 1, lance.dataset(tmp_path).version + 1))
+    lance.dataset(tmp_path).update_config({"note": "kept"})
+    head = lance.dataset(tmp_path)
+    assert head.cleanup_old_versions(versions=hidden).old_versions == len(hidden)
+
+    if refused:
+        with pytest.raises(lance.commit.CommitConflictError, match="cleaned up"):
+            stale_op(stale)
+        assert lance.dataset(tmp_path).version == head.version
+        return
+
+    stale_op(stale)
+    latest = lance.dataset(tmp_path)
+    assert latest.version == head.version + 1
+    assert "val_idx" in {index.name for index in latest.describe_indices()}
+    latest.validate()
+    column = "value" if "value" in latest.schema.names else "val"
+    assert latest.to_table(filter=f"{column} = 30")["id"].to_pylist() == [3]
+
+
 @pytest.mark.parametrize("removal", ["delete", "restore"])
 def test_append_replay_after_removing_the_winning_rows(tmp_path, removal):
     base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
