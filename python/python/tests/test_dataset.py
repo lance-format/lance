@@ -372,20 +372,35 @@ def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
         assert write().to_table().to_pylist() == [row.model_dump() for row in rows]
 
 
-def test_pydantic_serialized_record_keys(tmp_path):
-    from pydantic import ConfigDict, computed_field
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_serialized_record_keys(tmp_path, entry_point):
+    from pydantic import ConfigDict, computed_field, field_serializer
 
     class Row(BaseModel):
         model_config = ConfigDict(extra="allow")
         price: int
+        optional: int | None = None
+        discount: int = 0
+
+        @field_serializer("discount")
+        def serialize_discount(self, value):
+            return value or None
 
         @computed_field
         @property
         def dollars(self) -> float:
             return self.price / 100
 
-    rows = [Row(price=175), Row(price=240, note="paid")]
-    ds = lance.write_dataset(rows, tmp_path)
+    rows = [Row(price=175), Row(price=240, discount=10, note="paid")]
+    if entry_point == "write_dataset":
+        lance.write_dataset(rows, tmp_path)
+    else:
+        lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path)
+    ds = lance.dataset(tmp_path)
+    assert not ds.schema.field("price").nullable
+    assert ds.schema.field("optional") == pa.field("optional", pa.int64())
+    assert ds.schema.field("discount").nullable
+    assert ds.schema.field("note").nullable
     assert ds.to_table().to_pylist() == [
         dict(rows[0].model_dump(), note=None),
         rows[1].model_dump(),

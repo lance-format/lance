@@ -801,23 +801,31 @@ def _serialized_table(model, data, schema):
         field.serialization_alias or name: field
         for name, field in model.model_fields.items()
     }
-    columns = {}
+    columns = []
+    inferred_fields = []
     for name in dict.fromkeys(key for row in rows for key in row):
         values = [row.get(name) for row in rows]
         field = model.model_fields.get(name) or fields.get(name)
         dtype = None
+        column = None
+        nullable = True
         if field is not None:
             try:
                 dtype = _pydantic_to_arrow_type(field)
-                columns[name] = _serialized_column(name, values, dtype)
-                continue
+                column = _serialized_column(name, values, dtype)
             except (TypeError, ValueError, NotImplementedError):
                 pass
-        column = _serialized_column(name, values, None)
-        if isinstance(dtype, pa.FixedSizeListType) and pa.types.is_list(column.type):
-            column = column.cast(pa.list_(column.type.value_type, dtype.list_size))
-        columns[name] = column
-    return pa.table(columns)
+            else:
+                nullable = is_nullable(field) or column.null_count > 0
+        if column is None:
+            column = _serialized_column(name, values, None)
+            if isinstance(dtype, pa.FixedSizeListType) and pa.types.is_list(
+                column.type
+            ):
+                column = column.cast(pa.list_(column.type.value_type, dtype.list_size))
+        columns.append(column)
+        inferred_fields.append(pa.field(name, column.type, nullable=nullable))
+    return pa.Table.from_arrays(columns, schema=pa.schema(inferred_fields))
 
 
 def _use_declared_names(model, schema: pa.Schema) -> bool:
