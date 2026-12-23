@@ -375,14 +375,13 @@ mod tests {
     use lance_index::vector::pq::PQBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
     use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, VectorIndex};
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-    use lance_linalg::distance::MetricType;
-    use object_store::path::Path as OSPath;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        RenameOptions, Result as OSResult,
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as OSPath, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
     };
+    use lance_linalg::distance::MetricType;
     use rstest::rstest;
     use tempfile::tempdir;
 
@@ -588,7 +587,7 @@ mod tests {
 
     #[derive(Debug)]
     struct DelayedObjectStore {
-        inner: Arc<dyn OSObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         delay: Duration,
         stats: Arc<DelayedStoreStats>,
     }
@@ -605,30 +604,22 @@ mod tests {
         stats: Arc<DelayedStoreStats>,
     }
 
-    impl WrappingObjectStore for DelayedStoreWrapper {
+    impl BackendWrapper for DelayedStoreWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn OSObjectStore>,
-        ) -> Arc<dyn OSObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(DelayedObjectStore {
                 inner: original,
                 delay: self.delay,
                 stats: self.stats.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
     }
 
     #[lance_derive::async_trait]
-    impl OSObjectStore for DelayedObjectStore {
+    impl StorageBackend for DelayedObjectStore {
         async fn put_opts(
             &self,
             location: &OSPath,
@@ -687,6 +678,14 @@ mod tests {
             offset: &OSPath,
         ) -> BoxStream<'static, OSResult<ObjectMeta>> {
             self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&OSPath>) -> OSResult<ListResult> {
@@ -802,7 +801,7 @@ mod tests {
         );
         let delayed_ds = DatasetBuilder::from_uri(uri)
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(wrapper),
+                backend_wrappers: vec![wrapper],
                 ..Default::default()
             })
             .with_session(session)

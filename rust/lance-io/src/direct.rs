@@ -41,12 +41,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::storage::{Path, Result as StorageResult};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 use tracing::instrument;
 
@@ -512,11 +512,11 @@ impl Reader for DirectObjectReader {
         self.io_parallelism
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
         Box::pin(async move { checked_usize(self.size_u64().await?) })
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
         Box::pin(async move {
             let file = self.file.clone();
             self.size
@@ -532,12 +532,12 @@ impl Reader for DirectObjectReader {
         })
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
         let file = self.file.clone();
         let io_tracker = self.io_tracker.clone();
         let path = self.path.clone();
@@ -559,7 +559,7 @@ impl Reader for DirectObjectReader {
         })
     }
 
-    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_stream(&self) -> BoxFuture<'_, StorageResult<ByteStream>> {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
@@ -578,17 +578,11 @@ impl Reader for DirectObjectReader {
         })
     }
 
-    fn get_range_stream(
-        &self,
-        range: Range<usize>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream(&self, range: Range<usize>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         self.get_range_stream_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
@@ -603,7 +597,7 @@ impl Reader for DirectObjectReader {
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
         Box::pin(async move {
             let size = self.size_u64().await?;
 
@@ -635,7 +629,7 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
 
-    async fn collect_stream(mut stream: ByteStream) -> object_store::Result<Vec<u8>> {
+    async fn collect_stream(mut stream: ByteStream) -> StorageResult<Vec<u8>> {
         let mut out = Vec::new();
         while let Some(chunk) = stream.try_next().await? {
             out.extend_from_slice(&chunk);
@@ -857,7 +851,7 @@ mod tests {
             .unwrap();
         let err = collect_stream(stream).await.unwrap_err();
         let source = match err {
-            object_store::Error::Generic { source, .. } => source,
+            crate::storage::Error::Generic { source, .. } => source,
             other => panic!("unexpected error: {other}"),
         };
         let io_err = source

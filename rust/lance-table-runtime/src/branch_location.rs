@@ -3,7 +3,7 @@
 
 use crate::refs::Branches;
 use lance_core::{Error, Result};
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 pub const BRANCH_DIR: &str = "tree";
 
@@ -187,7 +187,7 @@ impl BranchLocation {
 mod tests {
     use crate::branch_location::BranchLocation;
     use lance_core::utils::tempfile::TempStdDir;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use rstest::rstest;
     use std::fs;
     use std::path::PathBuf;

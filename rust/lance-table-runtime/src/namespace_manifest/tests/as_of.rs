@@ -219,11 +219,7 @@ async fn managed_as_of(
     let target = root.find_branch(branch).unwrap();
     let mut state = table.state;
     let store = &state.object_store;
-    store
-        .inner
-        .delete(&state.manifest_location.path)
-        .await
-        .unwrap();
+    store.delete(&state.manifest_location.path).await.unwrap();
     state.uri = target.uri;
     state.base = target.path;
     let mut records = Vec::new();

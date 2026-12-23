@@ -314,7 +314,7 @@ pub struct PyPackedBlobWriter {
 impl PyPackedBlobWriter {
     pub(crate) async fn try_new(
         object_store: Arc<lance_io::object_store::ObjectStore>,
-        data_file_path: object_store::path::Path,
+        data_file_path: lance_io::storage::Path,
         blob_id: u32,
     ) -> PyResult<Self> {
         let inner =
@@ -480,7 +480,7 @@ pub struct PyManagedBlobWriter {
 impl PyManagedBlobWriter {
     pub(crate) async fn try_new(
         object_store: Arc<lance_io::object_store::ObjectStore>,
-        base_path: object_store::path::Path,
+        base_path: lance_io::storage::Path,
         base_id: Option<u32>,
     ) -> PyResult<Self> {
         let inner = ManagedBlobWriter::try_new(object_store.as_ref().clone(), base_path, base_id)
@@ -586,7 +586,7 @@ pub struct PyDedicatedBlobWriter {
 impl PyDedicatedBlobWriter {
     pub(crate) async fn try_new(
         object_store: Arc<lance_io::object_store::ObjectStore>,
-        data_file_path: object_store::path::Path,
+        data_file_path: lance_io::storage::Path,
         blob_id: u32,
     ) -> PyResult<Self> {
         let inner =

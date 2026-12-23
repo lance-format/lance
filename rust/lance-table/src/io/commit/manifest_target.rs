@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::{ManifestLocation, ManifestNamingScheme, write_version_hint};
 

@@ -1318,7 +1318,7 @@ pub(crate) mod tests {
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             object_store: &ObjectStore,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,

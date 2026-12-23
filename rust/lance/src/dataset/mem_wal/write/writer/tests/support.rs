@@ -11,7 +11,7 @@ use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 

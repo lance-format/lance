@@ -299,7 +299,7 @@ async fn expired_manifest_size_tolerates_a_vanished_manifest(#[case] is_wrapped:
         Arc::new(ObjectStoreRegistry::default()),
         "memory://",
         &ObjectStoreParams {
-            object_store_wrapper: Some(wrapper.clone()),
+            backend_wrappers: vec![wrapper.clone()],
             ..Default::default()
         },
     )
@@ -880,7 +880,7 @@ async fn test_a_manifest_that_fails_to_delete_keeps_its_record() {
     });
     let mock_store = Arc::new(MockObjectStore::new());
     let os_params = ObjectStoreParams {
-        object_store_wrapper: Some(mock_store.clone()),
+        backend_wrappers: vec![mock_store.clone()],
         ..Default::default()
     };
     let uri = TempStrDir::default();

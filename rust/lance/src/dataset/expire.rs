@@ -485,7 +485,7 @@ mod tests {
     use arrow_array::{RecordBatch, RecordBatchIterator, UInt32Array};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
     use super::*;
     use crate::dataset::{CommitBuilder, DeleteBuilder, WriteParams};
@@ -591,7 +591,7 @@ mod tests {
         )
         .await;
 
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
             "fail_hint_read",
             Arc::new(|method, path| {
@@ -602,9 +602,11 @@ mod tests {
                 }
             }),
         );
-        let original = dataset.table_state.object_store.inner.clone();
-        let object_store = Arc::make_mut(&mut dataset.table_state.object_store);
-        object_store.inner = Arc::new(ProxyObjectStore::new(original, policy));
+        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let error = expire_versions(
             &dataset,
@@ -736,7 +738,7 @@ mod tests {
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let data_before = count_data_files(&dataset).await;
 
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
             "reject_manifest_reads",
             Arc::new(|method, path| {
@@ -753,9 +755,11 @@ mod tests {
                 }
             }),
         );
-        let original = dataset.table_state.object_store.inner.clone();
-        let object_store = Arc::make_mut(&mut dataset.table_state.object_store);
-        object_store.inner = Arc::new(ProxyObjectStore::new(original, policy));
+        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let stats = expire_versions(
             &dataset,

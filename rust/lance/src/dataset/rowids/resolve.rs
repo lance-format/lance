@@ -3139,8 +3139,8 @@ mod tests {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         let store_local = lance_io::object_store::ObjectStore::local();
-        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
-        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let path_a = lance_io::storage::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = lance_io::storage::Path::from_absolute_path(dir_b.path()).unwrap();
         let del_a = lance_table::io::deletion::write_deletion_file(
             &path_a,
             0,
@@ -3370,8 +3370,8 @@ mod tests {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         let store_local = lance_io::object_store::ObjectStore::local();
-        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
-        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let path_a = lance_io::storage::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = lance_io::storage::Path::from_absolute_path(dir_b.path()).unwrap();
         let del_a = lance_table::io::deletion::write_deletion_file(
             &path_a,
             65,
@@ -3511,21 +3511,25 @@ mod tests {
     async fn dataset_cross_bucket_manifest_views_isolate_base_object_stores() {
         #[derive(Debug)]
         struct MultiBucketMemoryProvider {
-            buckets: std::collections::HashMap<String, lance_io::object_store::ObjectStore>,
+            buckets: std::collections::HashMap<String, Arc<dyn lance_io::storage::StorageBackend>>,
         }
 
         #[lance_derive::async_trait]
         impl lance_io::object_store::ObjectStoreProvider for MultiBucketMemoryProvider {
-            async fn new_store(
+            async fn new_backend(
                 &self,
                 base_path: url::Url,
                 _params: &lance_io::object_store::ObjectStoreParams,
-            ) -> Result<lance_io::object_store::ObjectStore> {
+            ) -> Result<lance_io::storage::BackendConfig> {
                 let host = base_path.host_str().unwrap_or_default();
-                self.buckets
-                    .get(host)
-                    .cloned()
-                    .ok_or_else(|| Error::invalid_input(format!("unknown mock bucket {host}")))
+                let backend =
+                    self.buckets.get(host).cloned().ok_or_else(|| {
+                        Error::invalid_input(format!("unknown mock bucket {host}"))
+                    })?;
+                let mut config = lance_io::storage::BackendConfig::new(backend, "mockbucket");
+                config.store_prefix = Some(format!("mockbucket${host}"));
+                config.list_is_lexically_ordered = true;
+                Ok(config)
             }
 
             fn calculate_object_store_prefix(
@@ -3537,9 +3541,35 @@ mod tests {
             }
         }
 
-        let store_a = lance_io::object_store::ObjectStore::memory();
-        let store_b = lance_io::object_store::ObjectStore::memory();
-        let root = object_store::path::Path::from("root");
+        let backend_a = lance_io::utils::testing::memory_backend();
+        let backend_b = lance_io::utils::testing::memory_backend();
+        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+        registry.insert(
+            "mockbucket",
+            Arc::new(MultiBucketMemoryProvider {
+                buckets: [
+                    ("bucket-a".to_owned(), backend_a),
+                    ("bucket-b".to_owned(), backend_b),
+                ]
+                .into_iter()
+                .collect(),
+            }),
+        );
+        let (store_a, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            registry.clone(),
+            "mockbucket://bucket-a/root",
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let (store_b, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            registry.clone(),
+            "mockbucket://bucket-b/root",
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let root = lance_io::storage::Path::from("root");
 
         let del_a = lance_table::io::deletion::write_deletion_file(
             &root,
@@ -3569,18 +3599,6 @@ mod tests {
         store_b.copy(&src_b, &dst_b).await.unwrap();
 
         let base = super::super::cache::tests::dataset(false).await;
-        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
-        registry.insert(
-            "mockbucket",
-            Arc::new(MultiBucketMemoryProvider {
-                buckets: [
-                    ("bucket-a".to_owned(), store_a),
-                    ("bucket-b".to_owned(), store_b),
-                ]
-                .into_iter()
-                .collect(),
-            }),
-        );
         let session = Arc::new(Session::new(4 << 20, 4 << 20, registry));
         let mut view_a = base;
         view_a.index_cache = Arc::new(session.index_cache.for_dataset(&view_a.table_state.uri));

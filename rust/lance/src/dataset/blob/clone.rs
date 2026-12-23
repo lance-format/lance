@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_io::object_store::{ObjectStore, is_local_storage_uri};
+use lance_io::storage::Path;
 use lance_table::format::Manifest;
 use lance_table::io::commit::InitialHistoryLock;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::managed::blob_descriptor_stream;

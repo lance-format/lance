@@ -21,8 +21,8 @@ use lance_index::scalar::minhash_lsh::{
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use object_store::path::Path;
 
 fn bench_minhash_lsh(c: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_multi_thread()

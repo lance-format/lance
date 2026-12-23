@@ -610,9 +610,9 @@ mod tests {
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::writer::FileWriterOptions;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_io::traits::Reader;
     use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, segment::U64Segment};
-    use object_store::path::Path;
 
     #[derive(Debug)]
     struct ReorderedPageReader {
@@ -643,21 +643,21 @@ mod tests {
         }
 
         #[allow(deprecated)]
-        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
             self.inner.size()
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             self.get_range_u64(range.start as u64..range.end as u64)
         }
 
         fn get_range_u64(
             &self,
             range: Range<u64>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             let is_first = range == self.first;
             let is_second = range == self.second;
             let second_ready = self.second_ready.clone();
@@ -669,7 +669,7 @@ mod tests {
                     second_ready.notified().await;
                 }
                 let result = if reject {
-                    Err(object_store::Error::NotFound {
+                    Err(lance_io::storage::Error::NotFound {
                         path,
                         source: Box::new(std::io::Error::other("second row-ID page failed")),
                     })
@@ -684,7 +684,7 @@ mod tests {
             .boxed()
         }
 
-        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
             self.inner.get_all()
         }
     }

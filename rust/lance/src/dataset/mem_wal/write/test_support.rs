@@ -14,7 +14,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::{Result, datatypes::Schema};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
 

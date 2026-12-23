@@ -40,6 +40,7 @@ use lance_index::{
         v3::subindex::SubIndexType,
     },
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
@@ -51,7 +52,6 @@ use lance_table::{
     format::{IndexMetadata as TableIndexMetadata, Manifest},
     transaction::action::Action,
 };
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::v2::{IVFIndex, IvfOpenContext};
@@ -312,9 +312,9 @@ impl TailCachedRangeReader {
     }
 
     fn stitch_prefix_and_tail(
-        prefix_fut: BoxFuture<'static, object_store::Result<Bytes>>,
+        prefix_fut: BoxFuture<'static, lance_io::storage::Result<Bytes>>,
         tail_suffix: Bytes,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         async move {
             let prefix = prefix_fut.await?;
             let mut out = BytesMut::with_capacity(prefix.len() + tail_suffix.len());
@@ -340,31 +340,34 @@ impl Reader for TailCachedRangeReader {
     }
 
     #[allow(deprecated)]
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         let len = self.file_len;
-        futures::future::ready(
-            usize::try_from(len).map_err(|_| object_store::Error::Generic {
+        futures::future::ready(usize::try_from(len).map_err(|_| {
+            lance_io::storage::Error::Generic {
                 store: "TailCachedRangeReader",
                 source: format!("file length {len} exceeds usize::MAX").into(),
-            }),
-        )
+            }
+        }))
         .boxed()
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         futures::future::ready(Ok(self.file_len)).boxed()
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         self.slice_from_tail(&range).map(Ok)
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
 
     #[allow(deprecated)]
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let u64_range = range.start as u64..range.end as u64;
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
@@ -378,7 +381,10 @@ impl Reader for TailCachedRangeReader {
         self.inner.get_range(range)
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
         }
@@ -396,7 +402,7 @@ impl Reader for TailCachedRangeReader {
         &self,
         range: Range<usize>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let u64_range = range.start as u64..range.end as u64;
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
@@ -414,7 +420,7 @@ impl Reader for TailCachedRangeReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
         }

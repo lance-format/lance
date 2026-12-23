@@ -390,6 +390,65 @@ where
     }
 }
 
+/// A test-only [`ObjectStoreProvider`](crate::object_store::ObjectStoreProvider) returning a
+/// fixed [`BackendConfig`](crate::storage::BackendConfig).
+#[derive(Debug, Clone)]
+pub struct TestObjectStoreProvider(pub crate::storage::BackendConfig);
+
+#[async_trait]
+impl crate::object_store::ObjectStoreProvider for TestObjectStoreProvider {
+    async fn new_backend(
+        &self,
+        _url: url::Url,
+        _params: &crate::object_store::ObjectStoreParams,
+    ) -> Result<crate::storage::BackendConfig> {
+        Ok(self.0.clone())
+    }
+
+    fn calculate_object_store_prefix(
+        &self,
+        url: &url::Url,
+        options: Option<&HashMap<String, String>>,
+    ) -> Result<String> {
+        match crate::object_store::ObjectStoreRegistry::default().get_provider(url.scheme()) {
+            Some(provider) => provider.calculate_object_store_prefix(url, options),
+            None => Ok(format!("{}${}", url.scheme(), url.authority())),
+        }
+    }
+}
+
+impl TestObjectStoreProvider {
+    /// Register the fixture under its scheme in an isolated registry.
+    pub fn registry(&self) -> Arc<crate::object_store::ObjectStoreRegistry> {
+        let registry = Arc::new(crate::object_store::ObjectStoreRegistry::default());
+        registry.insert(&self.0.scheme, Arc::new(self.clone()));
+        registry
+    }
+
+    /// Build a fresh fixture with production parameter validation and wrappers.
+    pub fn build(
+        &self,
+        url: url::Url,
+        params: &crate::object_store::ObjectStoreParams,
+    ) -> crate::object_store::ObjectStore {
+        use futures::FutureExt;
+        self.registry()
+            .new_store(url, params)
+            .now_or_never()
+            .expect("static test provider is synchronous")
+            .expect("valid test storage configuration")
+            .as_ref()
+            .clone()
+    }
+}
+
+/// Construct a fresh in-memory [`StorageBackend`] for tests.
+pub fn memory_backend() -> Arc<dyn StorageBackend> {
+    crate::storage::backend::object_store::from_object_store(Arc::new(
+        object_store::memory::InMemory::new(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

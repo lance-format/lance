@@ -265,6 +265,46 @@ pub fn struct_target_columns(condition: &Expr) -> Result<Vec<String>> {
     Ok(columns)
 }
 
+/// The nested `target` fields a condition bound by [`bind_struct_columns`]
+/// reads, each as the field names from the top-level column down, in order
+/// of first reference. A read of a whole column is not listed.
+pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>> {
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    condition.apply(|expr| {
+        let mut names = Vec::new();
+        let mut root = expr;
+        while let Expr::ScalarFunction(function) = root
+            && function.func.name() == "get_field"
+            && let Some((base, fields)) = function.args.split_first()
+        {
+            names.extend(fields.iter().rev());
+            root = base;
+        }
+        let path = names
+            .iter()
+            .rev()
+            .map(|name| match name {
+                Expr::Literal(name, _) => name.try_as_str().flatten().map(str::to_string),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Expr::Column(root) = root
+            && root.relation.is_none()
+            && root.name == "target"
+            && let Some(path) = path
+            && path.len() > 1
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+            // The fields inside this path are part of the same read.
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(paths)
+}
+
 /// Transforms merge insert parameters into a logical expression. The output
 /// is a single "action" column, that describes what to do with each row.
 ///

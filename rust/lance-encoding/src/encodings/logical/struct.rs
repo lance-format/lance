@@ -25,6 +25,7 @@ use crate::{
     repdef::{CompositeRepDefUnraveler, RepDefBuilder},
 };
 use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Fields, SchemaRef};
 use futures::{
     FutureExt, StreamExt, TryStreamExt,
@@ -383,6 +384,9 @@ pub struct StructuralStructDecoder {
     is_root: bool,
     // Includes inherited Struct nulls, which do not change the child schema.
     nullable: bool,
+    // The struct is an item of a fixed-size list that can be null, or sits in a
+    // struct inside such an item. A null fixed-size list keeps its items.
+    in_nullable_fsl: bool,
     // Column context for top-level fields, if known.
     column_contexts: Option<Arc<[ColumnContext]>>,
 }
@@ -403,6 +407,24 @@ impl StructuralStructDecoder {
         should_validate: bool,
         is_root: bool,
         nullable: bool,
+    ) -> Result<Self> {
+        Self::new_impl(
+            fields,
+            view_schema,
+            should_validate,
+            is_root,
+            nullable,
+            false,
+        )
+    }
+
+    fn new_impl(
+        fields: Fields,
+        view_schema: Option<SchemaRef>,
+        should_validate: bool,
+        is_root: bool,
+        nullable: bool,
+        in_nullable_fsl: bool,
     ) -> Result<Self> {
         let nullable = !is_root && nullable;
         let output = view_schema
@@ -431,7 +453,7 @@ impl StructuralStructDecoder {
                             .with_byte_views(),
                     ) as Box<dyn StructuralFieldDecoder>);
                 }
-                Self::field_to_decoder(field, should_validate, nullable)
+                Self::field_to_decoder(field, should_validate, nullable, in_nullable_fsl)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -443,6 +465,7 @@ impl StructuralStructDecoder {
             view_schema,
             is_root,
             nullable,
+            in_nullable_fsl,
             column_contexts: None,
         })
     }
@@ -463,6 +486,7 @@ impl StructuralStructDecoder {
         field: &Arc<arrow_schema::Field>,
         should_validate: bool,
         parent_nullable: bool,
+        in_nullable_fsl: bool,
     ) -> Result<Box<dyn StructuralFieldDecoder>> {
         match field.data_type() {
             DataType::Struct(fields) => {
@@ -471,16 +495,19 @@ impl StructuralStructDecoder {
                         .with_nullable_ancestor(parent_nullable);
                     Ok(Box::new(decoder))
                 } else {
-                    Ok(Box::new(Self::new(
+                    Ok(Box::new(Self::new_impl(
                         fields.clone(),
+                        None,
                         should_validate,
                         false,
                         field.is_nullable() || parent_nullable,
+                        in_nullable_fsl,
                     )?))
                 }
             }
             DataType::List(child_field) | DataType::LargeList(child_field) => {
-                let child_decoder = Self::field_to_decoder(child_field, should_validate, false)?;
+                let child_decoder =
+                    Self::field_to_decoder(child_field, should_validate, false, false)?;
                 Ok(Box::new(StructuralListDecoder::new(
                     child_decoder,
                     field.data_type().clone(),
@@ -498,11 +525,9 @@ impl StructuralStructDecoder {
                 // FixedSizeList containing Struct needs structural decoding
                 // Null FSL rows can mask null Struct/items even if their fields
                 // are non-nullable, so their estimates must allow those bitmaps.
-                let child_decoder = Self::field_to_decoder(
-                    child_field,
-                    should_validate,
-                    field.is_nullable() || parent_nullable,
-                )?;
+                let nullable = field.is_nullable() || parent_nullable;
+                let child_decoder =
+                    Self::field_to_decoder(child_field, should_validate, nullable, nullable)?;
                 Ok(Box::new(StructuralFixedSizeListDecoder::new(
                     child_decoder,
                     field.data_type().clone(),
@@ -516,7 +541,8 @@ impl StructuralStructDecoder {
                             .into(),
                     ));
                 }
-                let child_decoder = Self::field_to_decoder(entries_field, should_validate, false)?;
+                let child_decoder =
+                    Self::field_to_decoder(entries_field, should_validate, false, false)?;
                 Ok(Box::new(StructuralMapDecoder::new(
                     child_decoder,
                     field.data_type().clone(),
@@ -586,6 +612,7 @@ impl StructuralFieldDecoder for StructuralStructDecoder {
             child_fields: self.child_fields.clone(),
             column_contexts: self.column_contexts.clone(),
             is_root: self.is_root,
+            in_nullable_fsl: self.in_nullable_fsl,
             num_rows,
         }))
     }
@@ -650,6 +677,7 @@ struct RepDefStructDecodeTask {
     child_fields: Fields,
     column_contexts: Option<Arc<[ColumnContext]>>,
     is_root: bool,
+    in_nullable_fsl: bool,
     num_rows: u64,
 }
 
@@ -728,7 +756,32 @@ impl StructuralDecodeArrayTask for RepDefStructDecodeTask {
             repdef.ensure_exhausted()?;
             None
         } else {
-            repdef.unravel_validity(length)?
+            let validity = repdef.unravel_validity(length)?;
+            // A null fixed-size list keeps its items, and a required child can be null
+            // in those hidden slots: its dense page marks them null once the page holds
+            // a null struct. The struct validity comes from the pages of one child,
+            // which may keep the same slots valid. A sparse page always does, and so
+            // does a dense page without a null struct. Arrow rejects a null in a
+            // required child unless the struct is null there too, so make the struct
+            // null wherever a required child is. Only a struct inside such a list has
+            // hidden slots, so every other struct keeps Arrow's check. A validity of
+            // the wrong length is left for `StructArray::try_new` to report.
+            if self.in_nullable_fsl
+                && validity
+                    .as_ref()
+                    .is_none_or(|validity| validity.len() == length)
+            {
+                self.child_fields
+                    .iter()
+                    .zip(&children)
+                    .filter(|(field, _)| !field.is_nullable())
+                    .filter_map(|(_, child)| child.nulls().filter(|nulls| nulls.null_count() > 0))
+                    .fold(validity, |validity, nulls| {
+                        NullBuffer::union(validity.as_ref(), Some(nulls))
+                    })
+            } else {
+                validity
+            }
         };
 
         let array = StructArray::try_new(self.child_fields, children, validity)

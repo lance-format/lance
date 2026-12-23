@@ -662,13 +662,21 @@ def _serialize_expression(
 
 
 def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
-    """Encode row addresses for ``row_addr_allowlist`` / ``row_addr_blocklist``.
+    """Encode logical row IDs for ``row_addr_allowlist`` or ``row_addr_blocklist``.
 
-    Those parameters take a serialized roaring treemap over ``_rowid``; this is
-    the way to produce one from Python.
+    Use ``_rowid`` values from the dataset version being scanned. With stable
+    row IDs enabled, these can differ from physical addresses (``_rowaddr``).
+    An empty allowlist selects no rows. An empty blocklist excludes no rows.
 
-    >>> blob = serialize_row_addrs([0, 2, 4])                    # doctest: +SKIP
-    >>> ds.scanner(row_addr_allowlist=blob).to_table()           # doctest: +SKIP
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as uri:
+    ...     ds = lance.write_dataset(pa.table({"id": [10, 20, 30]}), uri)
+    ...     ids = ds.to_table(with_row_id=True)["_rowid"].to_pylist()
+    ...     allowed = lance.serialize_row_addrs(ids[::2])
+    ...     ds.to_table(row_addr_allowlist=allowed)["id"].to_pylist()
+    [10, 30]
     """
     return _serialize_row_addrs(list(addrs))
 
@@ -2534,12 +2542,17 @@ class LanceScanner(pa.dataset.Scanner):
         they fit the caps, and a larger fragment is cut into ranges of physical
         rows. A worker scans a split with ``fragment_slices=split``, at the same
         dataset version and with the same filter and columns as this scanner.
+        If the scan uses ``row_addr_allowlist`` or ``row_addr_blocklist``, pass
+        the same lists to :meth:`LanceDataset.scanner` or :meth:`LanceDataset.to_table`
+        on each worker. The splits do not contain the row ID mask.
 
         Set any keyword-only cap to group fragments by scalar index coverage.
         A fragment counts as indexed if all indices selected for the scan
         filter cover it. Fragments with overlays, unknown coverage or no
-        applicable index use the unindexed caps. Each change in coverage
-        starts a new split in manifest order.
+        applicable index use the unindexed caps. Scans with a row ID mask
+        also use the unindexed caps because workers filter the masked rows
+        without searching the index. Each change in coverage starts a new
+        split in manifest order.
 
         The general caps ``max_rows`` and ``max_bytes`` apply to both groups.
         All caps must be positive integers that fit in an unsigned 64-bit
@@ -2621,9 +2634,11 @@ class LanceScanner(pa.dataset.Scanner):
         """Plan a distributed aggregate with the caps of :meth:`plan_splits`.
 
         Configure ``substrait_aggregate`` on :meth:`LanceDataset.scanner`.
-        Only the scan filter determines index coverage. Filters on individual
-        aggregates still contribute to the byte estimate, along with grouping,
-        argument and sort columns. The byte cap does not bound aggregate state.
+        As in :meth:`plan_splits`, give each worker the same row ID mask
+        if one is set. Masked scans use the unindexed caps. Filters on
+        individual aggregates contribute to the byte estimate but do not
+        affect index coverage. The estimate also includes grouping, argument
+        and sort columns. The byte cap does not bound aggregate state.
 
         For example, group indexed fragments and cap unindexed rows per split::
 

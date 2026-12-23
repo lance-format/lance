@@ -14,11 +14,11 @@ use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
 use lance_io::object_store::throttle::is_throttle_error;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
+use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Path;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
-use object_store::Error as ObjectStoreError;
-use object_store::path::Path;
 
 use super::{DirectoryNamespace, TableStatus, manifest};
 

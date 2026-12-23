@@ -9,9 +9,9 @@ use lance_core::{
     Error, Result,
     deepsize::{Context, DeepSizeOf},
 };
+use lance_io::storage::Path;
 use lance_io::{object_store::ObjectStore, spill::SpillStore, traits::Reader};
 use lance_table::io::commit::ManifestLocation;
-use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use super::tagged_manifest::read_range;
@@ -110,10 +110,13 @@ impl Reader for TaggedReader {
             Source::Tail(_) => 1,
         }
     }
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         Box::pin(async { Ok(self.size) })
     }
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let reader = self.clone();
         Box::pin(async move {
             if range.start > range.end || range.end > reader.size {
@@ -168,7 +171,7 @@ impl Reader for TaggedReader {
             }
         })
     }
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.get_range_u64(0..self.size as u64)
     }
 }
@@ -179,7 +182,7 @@ pub(super) async fn dictionary_snapshot_with_meta(
     store: &ObjectStore,
     location: &ManifestLocation,
     spills: &dyn SpillStore,
-) -> Result<(object_store::ObjectMeta, Box<dyn Reader>)> {
+) -> Result<(lance_io::storage::ObjectMeta, Box<dyn Reader>)> {
     let (meta, _, body) = store
         .read_object_stream(&location.path, Default::default())
         .await?;
@@ -187,7 +190,7 @@ pub(super) async fn dictionary_snapshot_with_meta(
 }
 
 pub(super) async fn spill_snapshot(
-    mut body: impl futures::Stream<Item = object_store::Result<Bytes>> + Send + Unpin,
+    mut body: impl futures::Stream<Item = lance_io::storage::Result<Bytes>> + Send + Unpin,
     spills: &dyn SpillStore,
 ) -> Result<Box<dyn Reader>> {
     let (mut writer, spill) = spills.new_spill().await?;

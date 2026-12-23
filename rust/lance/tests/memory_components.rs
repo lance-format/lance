@@ -25,10 +25,10 @@ use lance::memory::{
 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context, new_session_context};
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 use metrics::Unit;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-use object_store::path::Path;
 use uuid::Uuid;
 
 /// Refreshes the gauges and returns the component gauges, by label value.

@@ -659,7 +659,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
-    file_dir: &object_store::path::Path,
+    file_dir: &lance_io::storage::Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::pb::vector_index_details::*;
@@ -806,7 +806,7 @@ enum CompressionKind {
 
 async fn open_lance_file(
     dataset: &Dataset,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
 ) -> Result<lance_file::reader::FileReader> {
     let scheduler = ScanScheduler::new(
         dataset.table_state.object_store.clone(),

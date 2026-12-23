@@ -3,7 +3,6 @@
 
 use futures::future::BoxFuture;
 use object_store::path::Path;
-use object_store::{PutMode, PutOptions};
 use tokio::task::JoinHandle;
 
 /// Marks a snapshot replacement whose acknowledgement cannot safely be replayed.
@@ -167,10 +166,10 @@ pub(in crate::object_store) struct MultipartUpdate {
 
 impl MultipartUpdate {
     pub(in crate::object_store) fn for_payload(
-        options: &PutOptions,
+        options: &crate::storage::PutOptions,
         size: usize,
-    ) -> object_store::Result<Option<Self>> {
-        let PutMode::Update(version) = &options.mode else {
+    ) -> crate::storage::Result<Option<Self>> {
+        let crate::storage::PutMode::Update(version) = &options.mode else {
             return Ok(None);
         };
         let initial = crate::object_writer::initial_upload_size();
@@ -179,7 +178,7 @@ impl MultipartUpdate {
         };
         let concurrency = crate::object_writer::max_upload_parallelism();
         if concurrency == 0 {
-            return Err(object_store::Error::Generic {
+            return Err(crate::storage::Error::Generic {
                 store: "S3 conditional update",
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
@@ -337,7 +336,7 @@ mod tests {
 
     #[test]
     fn multipart_update_fits_large_objects_within_s3_part_limit() {
-        let options = PutMode::Update(object_store::UpdateVersion {
+        let options = crate::storage::PutMode::Update(crate::storage::UpdateVersion {
             e_tag: Some("\"original\"".into()),
             version: None,
         })
@@ -356,7 +355,7 @@ mod tests {
             assert!((initial..=(5_usize << 30)).contains(&update.part_size));
         }
         assert!(
-            MultipartUpdate::for_payload(&PutMode::Create.into(), 6_usize << 30)
+            MultipartUpdate::for_payload(&crate::storage::PutMode::Create.into(), 6_usize << 30)
                 .unwrap()
                 .is_none()
         );

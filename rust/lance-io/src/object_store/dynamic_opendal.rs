@@ -366,7 +366,7 @@ mod tests {
         let dynamic = Arc::new(store);
         let (mut object_store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let object_store_mut = Arc::get_mut(&mut object_store).unwrap();
-        object_store_mut.inner = dynamic.clone();
+        object_store_mut.inner = crate::storage::backend::object_store::from_object_store(dynamic);
         first
             .put(
                 &Path::from("dataset/file"),

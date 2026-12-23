@@ -15,7 +15,7 @@ use lance_core::{
     datatypes::{Field, Schema},
 };
 use lance_file::{concat::BlobTargetId, format::pb, version::ConcreteFileVersion};
-use object_store::path::{Path, PathPart};
+use lance_io::storage::{Path, PathPart};
 use prost::Message;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

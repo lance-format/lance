@@ -14,8 +14,10 @@ use lance_core::{
 };
 use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
+    ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor,
 };
+use lance_io::storage::BackendWrapper;
+use lance_io::storage::Path;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
@@ -26,7 +28,6 @@ use lance_table::io::{
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -471,7 +472,7 @@ impl<'a> TableView<'a> {
                 .resolve_version_location(
                     &new_location.path,
                     version_number,
-                    &self.state.object_store.inner,
+                    &self.state.object_store,
                 )
                 .await?
         } else {
@@ -760,7 +761,7 @@ impl<'a> TableView<'a> {
             .version_exists(
                 &self.state.base,
                 next_version,
-                self.state.object_store.inner.as_ref(),
+                self.state.object_store.as_ref(),
                 self.state.manifest_location.naming_scheme,
             )
             .await?;
@@ -1917,7 +1918,7 @@ impl Table {
     /// object store params used when additional base stores are opened later.
     pub fn with_object_store_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
         self.view().with_object_store_wrappers(wrappers)
     }

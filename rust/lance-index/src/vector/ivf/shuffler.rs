@@ -42,12 +42,12 @@ use lance_file::writer::FileWriterOptions;
 use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStream;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::io::manifest::ManifestDescribing;
 use log::info;
-use object_store::path::Path;
 
 use crate::vector::PART_ID_COLUMN;
 use crate::vector::ivf::IvfTransformer;

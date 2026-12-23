@@ -5064,7 +5064,7 @@ mod tests {
     use lance_core::utils::tokio::with_compute_concurrency;
     use lance_core::{ROW_ADDR, cache::LanceCache};
     use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use std::{num::NonZeroUsize, sync::Arc};
 
     use crate::scalar::lance_format::LanceIndexStore;

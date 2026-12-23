@@ -14,7 +14,7 @@ use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 
 use super::Wand;
 use super::doc_source::WandDocuments;
-use super::posting::{PositionCursor, PostingIterator};
+use super::posting::{PackedDeltaSeek, PositionCursor, PostingIterator};
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn current_doc_postings(&self) -> Vec<&PostingIterator> {
@@ -33,17 +33,35 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     }
 
     pub(super) fn check_positions(&self, slop: u32) -> Result<bool> {
+        self.check_positions_with_seeks(slop, None)
+    }
+
+    /// Phrase confirmation. `seeks` is aligned with `lead` when a shared or
+    /// wide-window caller already copied PackedDelta ranges; `None` is the
+    /// original no-seek path.
+    pub(super) fn check_positions_with_seeks(
+        &self,
+        slop: u32,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
         if slop == 0 {
+            if seeks.is_some() {
+                return self.exact_lead_positions_match(seeks);
+            }
             return self.check_exact_positions();
         }
 
         let slop = i64::from(slop);
-        let postings = self.current_doc_postings();
+        let postings = if seeks.is_some() {
+            self.lead.iter().map(|posting| posting.as_ref()).collect()
+        } else {
+            self.current_doc_postings()
+        };
         let scratch = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             scratch.as_ref(),
@@ -52,7 +70,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         )?;
         let mut position_iters = postings
             .into_iter()
-            .map(PostingIterator::position_cursor)
+            .enumerate()
+            .map(|(index, posting)| {
+                posting.position_cursor_with_seek(
+                    seeks.and_then(|seeks| seeks.get(index).copied().flatten()),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         if position_iters.len() < 2 {
             return Ok(position_iters
@@ -90,11 +113,27 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// is a parked `lead` iterator. Semantically identical to
     /// [`Self::check_exact_positions`].
     pub(super) fn check_exact_positions_bulk(&self) -> Result<bool> {
+        self.check_exact_positions_bulk_with_seeks(None)
+    }
+
+    /// Exact-phrase check that may use PackedDelta seeks copied for this call.
+    /// `seeks` is aligned with `lead` when present.
+    pub(super) fn check_exact_positions_bulk_with_seeks(
+        &self,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
+        self.exact_lead_positions_match(seeks)
+    }
+
+    fn exact_lead_positions_match(
+        &self,
+        seeks: Option<&[Option<PackedDeltaSeek>]>,
+    ) -> Result<bool> {
         let scratch = self.memory.map(FtsSearchMemory::reservation);
         exact_phrase_positions_match(
             self.lead.len(),
@@ -105,7 +144,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .map(|doc| doc.frequency())
                     .unwrap_or(u32::MAX)
             },
-            |index| self.lead[index].position_cursor(),
+            |index| {
+                self.lead[index].position_cursor_with_seek(
+                    seeks.and_then(|seeks| seeks.get(index).copied().flatten()),
+                )
+            },
         )
     }
 

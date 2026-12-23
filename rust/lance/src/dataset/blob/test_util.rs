@@ -118,7 +118,7 @@ impl TrackedExternalBlob {
 
     pub(crate) fn store_params(&self) -> ObjectStoreParams {
         ObjectStoreParams {
-            object_store_wrapper: Some(self.tracker.clone()),
+            backend_wrappers: vec![self.tracker.clone()],
             ..Default::default()
         }
     }

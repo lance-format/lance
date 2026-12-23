@@ -10,7 +10,7 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use lance_arrow::FieldExt;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use roaring::RoaringBitmap;
 use url::Url;
 
@@ -477,7 +477,11 @@ mod tests {
 
     #[async_trait]
     impl ObjectStoreProvider for ReferenceProbeProvider {
-        async fn new_store(&self, _uri: Url, _params: &ObjectStoreParams) -> Result<ObjectStore> {
+        async fn new_backend(
+            &self,
+            _uri: Url,
+            _params: &ObjectStoreParams,
+        ) -> Result<lance_io::storage::BackendConfig> {
             panic!("resolving an external reference must not open a store");
         }
 

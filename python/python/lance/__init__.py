@@ -13,7 +13,7 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
-from ._dataset.scanner import AggregateSplitPlan, LanceScanner
+from ._dataset.scanner import AggregateSplitPlan, LanceScanner, serialize_row_addrs
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -54,6 +54,7 @@ from .lance import (
     ManifestInfo,
     ManifestWriterVersion,
     QueryCancelledError,
+    ReadSnapshot,
     ScanStatistics,
     bytes_read_counter,
     iops_counter,
@@ -130,6 +131,7 @@ __all__ = [
     "LanceScanner",
     "MergeInsertBuilder",
     "ObjectStoreRegistry",
+    "ReadSnapshot",
     "ScanStatistics",
     "Transaction",
     "__version__",
@@ -140,6 +142,7 @@ __all__ = [
     "iops_counter",
     "json_to_schema",
     "schema_to_json",
+    "serialize_row_addrs",
     "set_logger",
     "simd_info",
     "tokenize",

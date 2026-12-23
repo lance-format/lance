@@ -191,8 +191,8 @@ async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_vers
 async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::index::loading::DatasetIndexInternalExt;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::metrics::NoOpMetricsCollector;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
     let mut table = write_staged_publication_fixture("memory://").await;
     let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -206,7 +206,7 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
         )
         .await
         .unwrap();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "unversioned FTS metadata",
         Arc::new(|_, mut meta| {
@@ -218,9 +218,9 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
         }),
     );
     let store = Arc::make_mut(&mut table.table_state.object_store);
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(std::sync::Mutex::new(policy)),
+    let policy = Arc::new(std::sync::Mutex::new(policy));
+    store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
     ));
     let params = InvertedIndexParams::default();
     let staged = CreateIndexBuilder::new(&mut table, &["text"], IndexType::Inverted, &params)
