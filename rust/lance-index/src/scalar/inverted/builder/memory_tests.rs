@@ -2279,3 +2279,715 @@ async fn test_remap_v2_2_constant_encoded_oversized_positions_monotonic_across_6
     }
     Ok(())
 }
+
+/// Regression test for single-partition high-cardinality copy-only and
+/// all-deleted remaps under a strict 4 MiB budget: public `remap()` passes no
+/// existing tokens and skips upfront `list_files_with_sizes()` for a single
+/// partition, so charging the 64 B/term fallback dictionary estimate before
+/// checking `removed.is_empty()` / `docs.is_empty()` would falsely return
+/// `Error::Backpressure` (32,768 * 64 * 4 = 8 MiB > 4 MiB).
+#[tokio::test]
+async fn test_remap_single_partition_high_cardinality_copy_only_strict_budget() -> Result<()> {
+    let src_dir = TempDir::default();
+    let src_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let docs_per_partition = 2_048u32;
+    let tokens_per_doc = 16usize; // 32,768 singleton terms in 1 partition
+    let build_params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format = build_params.resolved_format_version();
+    let block_size = build_params.posting_block_size();
+
+    let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        false,
+        TokenSetFormat::Fst,
+        format,
+        block_size,
+    );
+    let mut identity_mapping = HashMap::new();
+    let mut delete_all_mapping = HashMap::new();
+    for d in 0..docs_per_partition {
+        let addr = u64::from(RowAddress::new_from_parts(0, d));
+        let doc_id = partition.docs.append(addr, tokens_per_doc as u32);
+        identity_mapping.insert(addr, Some(addr));
+        delete_all_mapping.insert(addr, None);
+        for t in 0..tokens_per_doc {
+            let tok = format!("sp0d{d:04}t{t:02}");
+            partition.tokens.get_or_add(&tok);
+            let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+            posting.add(doc_id, PositionRecorder::Count(1));
+            partition.posting_lists.push(posting);
+        }
+    }
+    partition.write(src_store.as_ref()).await?;
+    InvertedIndexBuilder::new(build_params)
+        .write_metadata(src_store.as_ref(), &[0])
+        .await?;
+
+    // Subcase A: identity mapping with distinct dest store must take Fast Path 1
+    // (3-file copy) under strict 4 MiB budget without false Backpressure.
+    let dest_copy_dir = TempDir::default();
+    let dest_copy_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        dest_copy_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let remap_params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .memory_limit_mb(4)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut copy_remapper = InvertedIndexBuilder::from_existing_index(
+        remap_params.clone(),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    copy_remapper
+        .remap(
+            &lance_core::utils::row_addr_remap::RowAddrRemap::direct(identity_mapping),
+            src_store.clone(),
+            dest_copy_store.as_ref(),
+        )
+        .await?;
+    let copied = InvertedIndex::load(dest_copy_store, None, &LanceCache::no_cache()).await?;
+    let hits = run_fts_query(&copied, &["sp0d0007t03"], Operator::Or, false).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, u64::from(RowAddress::new_from_parts(0, 7)));
+
+    // Subcase B: all-deleted partition must take Fast Path 2 (empty files)
+    // under the same strict 4 MiB budget without false Backpressure.
+    let dest_empty_dir = TempDir::default();
+    let dest_empty_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        dest_empty_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut empty_remapper = InvertedIndexBuilder::from_existing_index(
+        remap_params,
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    empty_remapper
+        .remap(
+            &lance_core::utils::row_addr_remap::RowAddrRemap::direct(delete_all_mapping),
+            src_store,
+            dest_empty_store.as_ref(),
+        )
+        .await?;
+    let emptied = InvertedIndex::load(dest_empty_store, None, &LanceCache::no_cache()).await?;
+    let empty_hits = run_fts_query(&emptied, &["sp0d0007t03"], Operator::Or, false).await;
+    assert!(empty_hits.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()> {
+    let local_src_dir = TempDir::default();
+    let local_dest_dir = TempDir::default();
+    let local_src = LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        local_src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let local_dest = LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        local_dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    );
+    assert!(index_file_copy_uses_native_local_copy(
+        &local_src,
+        &local_dest
+    ));
+    assert!(index_file_write_uses_local_writer(&local_dest));
+    assert_eq!(
+        index_file_copy_memory_bound_bytes(&local_src, &local_dest, Some(60 << 20)),
+        0
+    );
+    assert_eq!(
+        index_file_copy_memory_bound_bytes(&local_src, &local_dest, None),
+        0
+    );
+    assert_eq!(
+        index_file_write_upload_bound_bytes(&local_dest, Some(60 << 20)),
+        (256 << 10) + (2 << 20)
+    );
+
+    // Durable local store (`local_fsync = true`): streaming copy uses
+    // `LocalWriter` (256 KiB `BufWriter` + up to 2 MiB Tokio `fs::File` copy
+    // buffer), NOT `ObjectWriter` multipart buffers.
+    // - An 8 MiB copy charges 8 MiB + 2.25 MiB = 10.25 MiB (> 9 MiB budget).
+    // - A 60 MiB copy charges 32 MiB + 2.25 MiB = 34.25 MiB (< 64 MiB budget).
+    let fsync_dest_dir = TempDir::default();
+    let fsync_params = lance_io::object_store::ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
+                "local_fsync".to_owned(),
+                "true".to_owned(),
+            )])),
+        )),
+        ..Default::default()
+    };
+    let (fsync_obj, fsync_path) = ObjectStore::from_uri_and_params(
+        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        &fsync_dest_dir.path_str(),
+        &fsync_params,
+    )
+    .await?;
+    let fsync_dest = LanceIndexStore::new(fsync_obj, fsync_path, Arc::new(LanceCache::no_cache()));
+    assert!(!index_file_copy_uses_native_local_copy(
+        &local_src,
+        &fsync_dest
+    ));
+    assert!(index_file_write_uses_local_writer(&fsync_dest));
+    let local_max_iop = ObjectStore::local().max_iop_size();
+    let local_writer_max = (256u64 << 10) + (2u64 << 20);
+    let expected_fsync_8m =
+        ((8u64 << 20).min(local_max_iop.saturating_mul(2)) + local_writer_max) as usize;
+    assert_eq!(
+        index_file_copy_memory_bound_bytes(&local_src, &fsync_dest, Some(8 << 20)),
+        expected_fsync_8m
+    );
+    if local_max_iop >= (8 << 20) {
+        assert!(expected_fsync_8m > (9 << 20));
+    }
+    let expected_fsync_60m =
+        ((60u64 << 20).min(local_max_iop.saturating_mul(2)) + local_writer_max) as usize;
+    assert_eq!(
+        index_file_copy_memory_bound_bytes(&local_src, &fsync_dest, Some(60 << 20)),
+        expected_fsync_60m
+    );
+    if local_max_iop == (16 << 20) {
+        assert_eq!(expected_fsync_60m, (32 << 20) + (2 << 20) + (256 << 10));
+        assert!(expected_fsync_60m < (64 << 20));
+    }
+    assert_eq!(
+        index_file_write_upload_bound_bytes(&fsync_dest, Some(60 << 20)),
+        local_writer_max as usize
+    );
+
+    let mem_obj = Arc::new(ObjectStore::memory());
+    let mem_src = LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("copy_bound_src"),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let mem_dest = LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("copy_bound_dest"),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let (shared_mem_obj, shared_mem_path) = ObjectStore::from_uri_and_params(
+        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        "shared-memory://copy-bound-test/dest",
+        &lance_io::object_store::ObjectStoreParams::default(),
+    )
+    .await?;
+    let shared_mem_dest = LanceIndexStore::new(
+        shared_mem_obj,
+        shared_mem_path,
+        Arc::new(LanceCache::no_cache()),
+    );
+    assert!(!index_file_copy_uses_native_local_copy(&mem_src, &mem_dest));
+    assert!(!index_file_write_uses_local_writer(&mem_dest));
+    assert!(!index_file_copy_uses_native_local_copy(
+        &mem_src,
+        &shared_mem_dest
+    ));
+
+    let max_iop = mem_obj.max_iop_size();
+    let initial_part = lance_io::object_writer::initial_upload_size() as u64;
+    let max_parallel = lance_io::object_writer::max_upload_parallelism() as u64;
+
+    // Small single-PUT file (< initial_upload_size and <= max_iop_size):
+    // 1 read chunk + 1 lazy staging buffer = 2 * file_size.
+    let small = (1u64 << 20)
+        .min(initial_part.saturating_sub(1))
+        .min(max_iop);
+    if small > 0 {
+        assert_eq!(
+            index_file_copy_memory_bound_bytes(&mem_src, &mem_dest, Some(small)),
+            (small * 2) as usize
+        );
+        assert_eq!(
+            index_file_write_upload_bound_bytes(&mem_dest, Some(small)),
+            (small * 2).min(initial_part) as usize
+        );
+    }
+
+    // Both `memory://` and `shared-memory://` use `InMemoryUpload`, which
+    // retains all submitted part capacity (up to `file_size + part_size`) and
+    // allocates a second contiguous `file_size` buffer in `complete()`.
+    // For 61 MiB with 5 MiB parts, retained capacity (65 MiB) + assembly
+    // (61 MiB) = 126 MiB, covered by `2 * file_size + part_size` (127 MiB).
+    let large = initial_part
+        .saturating_mul(max_parallel.saturating_add(2))
+        .max(61 << 20);
+    for dest in [&mem_dest, &shared_mem_dest] {
+        let large_copy_bound = index_file_copy_memory_bound_bytes(&mem_src, dest, Some(large));
+        assert!(
+            large_copy_bound >= (large * 2 + initial_part) as usize,
+            "in-memory multipart copy bound ({large_copy_bound}) must cover 2*file_size + part_size"
+        );
+        let large_write_bound = index_file_write_upload_bound_bytes(dest, Some(large));
+        assert!(
+            large_write_bound >= (large * 2 + initial_part) as usize,
+            "in-memory multipart write bound ({large_write_bound}) must cover 2*file_size + part_size"
+        );
+        if max_iop == (16 << 20) && initial_part == (5 << 20) && max_parallel == 10 {
+            assert_eq!(
+                index_file_copy_memory_bound_bytes(&mem_src, dest, Some(60 << 20)),
+                125 << 20
+            );
+            assert_eq!(
+                index_file_copy_memory_bound_bytes(&mem_src, dest, Some(61 << 20)),
+                127 << 20
+            );
+        }
+    }
+
+    // Unknown file size on a streaming store must fail closed.
+    assert_eq!(
+        index_file_copy_memory_bound_bytes(&mem_src, &mem_dest, None),
+        usize::MAX
+    );
+    assert_eq!(
+        index_file_write_upload_bound_bytes(&mem_dest, None),
+        usize::MAX
+    );
+    Ok(())
+}
+
+/// Regression test for doc-rewrite upload-buffer accounting in Fast Path 1:
+/// a zero-delete row-ID change with tiny postings/tokens and a large (> 5 MiB)
+/// covering payload in `docs.lance` must:
+/// - succeed under a strict 4 MiB budget on `ObjectStore::local()` (`LocalWriter`
+///   256 KiB buffer), and
+/// - return `Error::Backpressure` before rewriting on `ObjectStore::memory()`
+///   where `ObjectWriter` multipart upload buffers exceed 4 MiB.
+#[tokio::test]
+async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<()> {
+    #[derive(Debug)]
+    struct WideIncompressibleCovering;
+
+    #[async_trait]
+    impl crate::scalar::lance_format::FtsDocumentColumns for WideIncompressibleCovering {
+        fn schema(&self, documents: &Schema) -> Arc<Schema> {
+            let mut fields = documents.fields.to_vec();
+            fields.push(Arc::new(Field::new(
+                "wide",
+                DataType::FixedSizeBinary(4096),
+                false,
+            )));
+            let mut metadata = documents.metadata.clone();
+            metadata.insert("covering_field_ids".into(), "1".into());
+            Arc::new(Schema::new_with_metadata(fields, metadata))
+        }
+
+        async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch> {
+            let ids = documents[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+            let mut wide =
+                arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(ids.len(), 4096);
+            for &id in ids.values() {
+                let mut buf = [0u8; 4096];
+                let mut state = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                for chunk in buf.chunks_exact_mut(8) {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    chunk.copy_from_slice(&z.to_le_bytes());
+                }
+                wide.append_value(buf)?;
+            }
+            let mut arrays = documents.columns().to_vec();
+            arrays.push(Arc::new(wide.finish()));
+            Ok(RecordBatch::try_new(schema, arrays)?)
+        }
+    }
+
+    let local_src_dir = TempDir::default();
+    let local_src_store = Arc::new(
+        LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            local_src_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(WideIncompressibleCovering)),
+    );
+
+    let num_docs = 1_500u32;
+    let mut rows = Vec::with_capacity(num_docs as usize);
+    let mut moved_mapping = HashMap::with_capacity(num_docs as usize);
+    for d in 0..num_docs {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        let new_addr = u64::from(RowAddress::new_from_parts(2, d));
+        rows.push((old_addr, "coveranchor".to_owned()));
+        moved_mapping.insert(old_addr, Some(new_addr));
+    }
+    let build_params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .num_workers(1)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut builder = InvertedIndexBuilder::new(build_params);
+    builder
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            local_src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    let doc_path = doc_file_path(0);
+    let src_files = local_src_store.list_files_with_sizes().await?;
+    let on_disk_doc_bytes = src_files
+        .iter()
+        .find(|f| f.path == doc_path)
+        .map(|f| f.size_bytes)
+        .expect("part_0_docs.lance must exist");
+    assert!(
+        on_disk_doc_bytes >= (5 << 20),
+        "covering fixture must produce >= 5 MiB docs.lance, got {on_disk_doc_bytes} bytes"
+    );
+
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(moved_mapping);
+
+    // Local store (`LocalWriter` 256 KiB BufWriter + up to 2 MiB Tokio File
+    // buffer) succeeds under strict 6 MiB budget even with 1 worker thread
+    // (`LANCE_CPU_THREADS=1`, where `covering_read_bytes` is 1.5 MiB).
+    let local_dest_dir = TempDir::default();
+    let local_dest_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        local_dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut local_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(6)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(local_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    local_remapper
+        .remap_with(
+            (&remap_map).into(),
+            local_src_store.clone(),
+            local_dest_store.as_ref(),
+            &[1],
+        )
+        .await?;
+    let remapped = InvertedIndex::load(local_dest_store, None, &LanceCache::no_cache()).await?;
+    let hits = run_fts_query(&remapped, &["coveranchor"], Operator::Or, false).await;
+    assert_eq!(hits.len(), num_docs as usize);
+    assert!(
+        hits.iter()
+            .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 2)
+    );
+
+    // Stage the same files into `ObjectStore::memory()` (`ObjectWriter`).
+    let mem_obj = Arc::new(ObjectStore::memory());
+    let mem_src_store = Arc::new(LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("covering_upload_mem_src"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    for file in &src_files {
+        local_src_store
+            .copy_index_file(&file.path, mem_src_store.as_ref())
+            .await?;
+    }
+    let mem_dest_store = Arc::new(LanceIndexStore::new(
+        mem_obj,
+        lance_io::storage::Path::from("covering_upload_mem_dest"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut remote_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(mem_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remote_remapper
+        .remap_with(
+            (&remap_map).into(),
+            mem_src_store,
+            mem_dest_store.as_ref(),
+            &[1],
+        )
+        .await
+        .expect_err("remote doc rewrite with >= 5 MiB covering payload must fail under 4 MiB");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    let dest_files = mem_dest_store.list_files_with_sizes().await?;
+    assert!(
+        !dest_files.iter().any(|f| f.path == doc_path),
+        "rejected remote doc rewrite must not have written {doc_path}"
+    );
+
+    // Subcase 3: tiny non-covering source remapped via public `remap()` into a
+    // destination store that attaches `WideIncompressibleCovering` (~6 MiB
+    // appended) must also reject with `Error::Backpressure` under strict 4 MiB
+    // budget before writing `docs.lance`.
+    let plain_mem_obj = Arc::new(ObjectStore::memory());
+    let plain_src_store = Arc::new(LanceIndexStore::new(
+        plain_mem_obj.clone(),
+        lance_io::storage::Path::from("plain_src_for_dest_covering"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut plain_builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    plain_builder
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            plain_src_store.as_ref(),
+            None,
+        )
+        .await?;
+    let plain_src_doc_bytes = plain_src_store
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .find(|f| f.path == doc_path)
+        .map(|f| f.size_bytes)
+        .expect("plain part_0_docs.lance must exist");
+    assert!(
+        plain_src_doc_bytes < (512 << 10),
+        "plain source docs.lance must be tiny (< 512 KiB), got {plain_src_doc_bytes} bytes"
+    );
+
+    let dest_with_covering = Arc::new(
+        LanceIndexStore::new(
+            plain_mem_obj,
+            lance_io::storage::Path::from("dest_with_new_covering"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(WideIncompressibleCovering)),
+    );
+    let mut dest_covering_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(plain_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = dest_covering_remapper
+        .remap(&remap_map, plain_src_store, dest_with_covering.as_ref())
+        .await
+        .expect_err(
+            "public remap appending >= 5 MiB destination covering payload must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    let dest_covering_files = dest_with_covering.list_files_with_sizes().await?;
+    assert!(
+        !dest_covering_files.iter().any(|f| f.path == doc_path),
+        "rejected destination-covering remap must not have written {doc_path}"
+    );
+    Ok(())
+}
+
+/// Regression test for backend-aware Fast Path 1 copy accounting:
+/// - A large (> 5 MiB) posting file copied on native local storage
+///   (`ObjectStore::local()`, `std::fs::copy`) must succeed under a strict
+///   4 MiB budget instead of being falsely rejected.
+/// - The exact same > 5 MiB posting file copied on a remote/streaming store
+///   (`ObjectStore::memory()`, `ObjectWriter` multipart upload) must return
+///   `Error::Backpressure` before copying when the streaming copy bound
+///   exceeds the strict memory budget.
+#[tokio::test]
+async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_strict_budget()
+-> Result<()> {
+    let local_src_dir = TempDir::default();
+    let local_src_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        local_src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let num_docs = 4_096u32;
+    let num_tokens = 200u32;
+    let build_params = InvertedIndexParams::default()
+        .with_position(true)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format = build_params.resolved_format_version();
+    let block_size = build_params.posting_block_size();
+
+    let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::Fst,
+        format,
+        block_size,
+    );
+    let mut identity_mapping = HashMap::with_capacity(num_docs as usize);
+    for d in 0..num_docs {
+        let addr = u64::from(RowAddress::new_from_parts(0, d));
+        partition.docs.append(addr, num_tokens * 5);
+        identity_mapping.insert(addr, Some(addr));
+    }
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_delta = || -> u32 {
+        rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        1 + ((z as u32) & 0x7fff)
+    };
+    for t in 0..num_tokens {
+        partition.tokens.get_or_add(&format!("large_tok_{t:03}"));
+        let mut posting = PostingListBuilder::new_with_block_size(true, block_size);
+        for d in 0..num_docs {
+            let p0 = next_delta();
+            let p1 = p0 + next_delta();
+            let p2 = p1 + next_delta();
+            let p3 = p2 + next_delta();
+            let p4 = p3 + next_delta();
+            posting.add(
+                d,
+                PositionRecorder::Position(vec![p0, p1, p2, p3, p4].into()),
+            );
+        }
+        partition.posting_lists.push(posting);
+    }
+    partition.write(local_src_store.as_ref()).await?;
+    InvertedIndexBuilder::new(build_params)
+        .write_metadata(local_src_store.as_ref(), &[0])
+        .await?;
+
+    let posting_path = posting_file_path(0);
+    let src_files = local_src_store.list_files_with_sizes().await?;
+    let on_disk_posting_bytes = src_files
+        .iter()
+        .find(|f| f.path == posting_path)
+        .map(|f| f.size_bytes)
+        .expect("part_0_invert.lance must exist");
+    assert!(
+        on_disk_posting_bytes >= (5 << 20),
+        "test fixture must produce a >= 5 MiB posting file to exercise multipart copy accounting, \
+         got {on_disk_posting_bytes} bytes"
+    );
+
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(identity_mapping);
+
+    // Subcase A: native local-to-local copy (`std::fs::copy`) succeeds under
+    // strict 4 MiB budget even though `part_0_invert.lance` is > 5 MiB.
+    let local_dest_dir = TempDir::default();
+    let local_dest_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        local_dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut local_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(local_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    local_remapper
+        .remap(
+            &remap_map,
+            local_src_store.clone(),
+            local_dest_store.as_ref(),
+        )
+        .await?;
+    let copied = InvertedIndex::load(local_dest_store, None, &LanceCache::no_cache()).await?;
+    let hits = run_fts_query(&copied, &["large_tok_000"], Operator::Or, false).await;
+    assert_eq!(hits.len(), num_docs as usize);
+
+    // Stage the exact same index files into an in-memory (remote/streaming)
+    // `ObjectStore::memory()` store so copy uses `copy_via_stream_inner` +
+    // `ObjectWriter`.
+    let mem_obj = Arc::new(ObjectStore::memory());
+    let mem_src_store = Arc::new(LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("large_copy_mem_src"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    for file in &src_files {
+        local_src_store
+            .copy_index_file(&file.path, mem_src_store.as_ref())
+            .await?;
+    }
+
+    // Subcase B & C: remote streaming copy exceeds strict 4 MiB and 10 MiB
+    // budgets (posting file >= 5 MiB requires >= 15 MiB for read + 2x5 MiB
+    // multipart upload buffers) and must fail with Backpressure before copying.
+    for budget_mb in [4u64, 10u64] {
+        let mem_dest_store = Arc::new(LanceIndexStore::new(
+            mem_obj.clone(),
+            lance_io::storage::Path::from(format!("large_copy_mem_dest_{budget_mb}")),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let mut remote_remapper = InvertedIndexBuilder::from_existing_index(
+            InvertedIndexParams::default()
+                .with_position(true)
+                .stem(false)
+                .memory_limit_mb(budget_mb)
+                .format_version(InvertedListFormatVersion::V2),
+            Some(mem_src_store.clone()),
+            vec![0],
+            TokenSetFormat::Fst,
+            None,
+            RoaringBitmap::new(),
+        );
+        let err = remote_remapper
+            .remap(&remap_map, mem_src_store.clone(), mem_dest_store.as_ref())
+            .await
+            .expect_err(&format!(
+                "remote streaming copy of {on_disk_posting_bytes}-byte posting file must be \
+                 rejected under strict {budget_mb} MiB budget"
+            ));
+        assert!(
+            matches!(err, Error::Backpressure { .. }),
+            "expected Backpressure under {budget_mb} MiB budget, got {err:?}"
+        );
+        let dest_files = mem_dest_store.list_files_with_sizes().await?;
+        assert!(
+            !dest_files.iter().any(|f| f.path == posting_path),
+            "rejected remote copy must not have copied {posting_path}"
+        );
+    }
+
+    Ok(())
+}

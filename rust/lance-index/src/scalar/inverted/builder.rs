@@ -12,7 +12,11 @@ use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
-use crate::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
+use crate::scalar::lance_format::{
+    FtsDocumentColumns, LanceIndexStore, index_file_copy_memory_bound_bytes,
+    index_file_copy_uses_native_local_copy, index_file_write_unknown_covering_upload_bound_bytes,
+    index_file_write_upload_bound_bytes, index_file_write_uses_local_writer,
+};
 use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
 use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
@@ -1436,7 +1440,7 @@ impl InvertedIndexBuilder {
         self.validate_build()?;
         let can_copy = !src_store.is_same_storage_binding(dest_store);
         let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
-        let covering_read_bytes = if covered.is_empty() {
+        let covering_read_bytes = if covered.is_empty() && document_columns(dest_store).is_none() {
             None
         } else {
             policy.covering_read_bytes
@@ -1567,6 +1571,10 @@ impl InvertedIndexBuilder {
                 .get(&posting_file_path(part_id))
                 .copied()
                 .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let known_doc_file_bytes = file_sizes
+                .get(&doc_file_path(part_id))
+                .copied()
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
             let known_stored_bytes: Option<u64> = (!file_sizes.is_empty()).then(|| {
                 PARTITION_FILE_SUFFIXES
                     .iter()
@@ -1684,9 +1692,18 @@ impl InvertedIndexBuilder {
                 let removed_docs_bytes = doc_rows.saturating_mul(4);
                 // `DocSet::load_for_remap` streams `docs.lance` in 65_536-row chunks,
                 // keeping transient Arrow decode buffers bounded to one chunk.
+                // `remap_streaming_with_changed` runs after load completes and, for
+                // `Batch` translators, holds up to two overlapping `Vec<Option<u64>>`
+                // buffers of up to 65_536 rows (`remap_row_ids_async`).
                 let doc_load_chunk_bytes = doc_rows.min(65_536).saturating_mul(doc_row_bytes);
+                let translation_peak_bytes = match mapping {
+                    RowAddrTranslatorRef::Sync(_) => 0usize,
+                    _ => doc_rows
+                        .min(65_536)
+                        .saturating_mul(std::mem::size_of::<Option<u64>>().saturating_mul(2)),
+                };
                 let doc_load_peak_bytes = doc_resident_bytes
-                    .saturating_add(doc_load_chunk_bytes)
+                    .saturating_add(doc_load_chunk_bytes.max(translation_peak_bytes))
                     .saturating_add(removed_docs_bytes);
                 let removed_tokens_bytes = posting_rows.saturating_mul(4);
                 let token_phase_bytes = existing_token_set
@@ -1711,14 +1728,14 @@ impl InvertedIndexBuilder {
                     .unwrap_or(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES)
                     .min(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES);
                 let StreamRemapKnobPlan {
-                    target_chunk_bytes,
-                    posting_batch_bytes,
-                    write_queue_size,
-                    max_chunk_tokens,
-                    posting_batch_rows,
+                    mut target_chunk_bytes,
+                    mut posting_batch_bytes,
+                    mut write_queue_size,
+                    mut max_chunk_tokens,
+                    mut posting_batch_rows,
                     read_window_bytes: _,
-                    output_pipeline_bytes,
-                    needed_bytes,
+                    mut output_pipeline_bytes,
+                    mut needed_bytes,
                 } = plan_stream_remap_knobs(&StreamRemapKnobInputs {
                     can_stream,
                     exclusive_mode,
@@ -1742,16 +1759,44 @@ impl InvertedIndexBuilder {
                     partition_pool_bytes,
                 });
 
-                // Pre-admission strict budget enforcement: reject or defer BEFORE
-                // acquiring semaphore permits or loading `DocSet` so irreducible
-                // partitions never OOM-kill under strict cgroup / explicit limits.
-                if needed_bytes > available_budget_bytes {
+                // Lightweight doc-only working set needed to check whether
+                // Fast Path 1 (copy-only) or Fast Path 2 (all-deleted) applies
+                // without charging a full token/posting rewrite upfront.
+                // `doc_load_chunk_bytes` is dropped before `write_docs_inner`
+                // runs, so doc rewrite takes the max of load peak and write peak.
+                let doc_check_bytes = doc_load_peak_bytes.saturating_add(scratch_overhead_bytes);
+                let doc_rewrite_bytes = doc_load_peak_bytes
+                    .max(
+                        doc_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(doc_write_phase_bytes)
+                            .saturating_add(covering_bytes),
+                    )
+                    .saturating_add(scratch_overhead_bytes);
+
+                // Pre-admission strict budget enforcement: on the common path
+                // (`needed_bytes <= available_budget_bytes`) reserve the full
+                // rewrite budget once before loading `DocSet`. Only when strict
+                // enforcement would reject the full rewrite do we admit a
+                // bounded doc-only check (`doc_check_bytes`) so zero-delete
+                // copy-only or all-deleted partitions are never falsely rejected
+                // with `Backpressure`.
+                let mut reserved_full_rewrite = true;
+                let reserve_bytes = if needed_bytes > available_budget_bytes {
                     if strict_memory_limit {
-                        return Err(Error::backpressure(format!(
-                            "FTS remap partition {part_id} requires {needed_bytes} bytes \
-                             (docs={doc_resident_bytes}, writer_retained={writer_retained_bytes}), \
-                             exceeding strict memory budget of {available_budget_bytes} bytes"
-                        )));
+                        if doc_check_bytes > available_budget_bytes {
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} requires {needed_bytes} bytes \
+                                 (doc_check={doc_check_bytes}, docs={doc_resident_bytes}, \
+                                 writer_retained={writer_retained_bytes}), \
+                                 exceeding strict memory budget of {available_budget_bytes} bytes"
+                            )));
+                        }
+                        if !exclusive_mode && doc_check_bytes > partition_pool_bytes {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                        reserved_full_rewrite = false;
+                        doc_check_bytes
                     } else if !exclusive_mode {
                         return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                     } else {
@@ -1761,17 +1806,20 @@ impl InvertedIndexBuilder {
                             available_budget_bytes,
                             "FTS remap partition working set exceeds unconstrained budget; running exclusively"
                         );
+                        needed_bytes
                     }
                 } else if !exclusive_mode && needed_bytes > partition_pool_bytes {
                     return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
-                }
+                } else {
+                    needed_bytes
+                };
 
                 // Tier 1: Acquire budget_semaphore ONCE before DocSet load;
                 // never acquire additional permits while holding permits.
                 let _budget_permit = if exclusive_mode {
                     None
                 } else {
-                    let permits = needed_bytes.div_ceil(1 << 20).clamp(1, total_permits);
+                    let permits = reserve_bytes.div_ceil(1 << 20).clamp(1, total_permits);
                     Some(
                         budget_semaphore
                             .acquire_many(permits as u32)
@@ -1807,6 +1855,107 @@ impl InvertedIndexBuilder {
                                     covered,
                                 )
                             {
+                                // `docs` is no longer needed for a 3-file copy;
+                                // drop it before checking/running file copies so
+                                // doc memory does not overlap streaming buffers.
+                                drop(docs);
+                                if strict_memory_limit {
+                                    let copy_bounds = if index_file_copy_uses_native_local_copy(
+                                        src_store.as_ref(),
+                                        dest_store,
+                                    ) {
+                                        [0usize; 3]
+                                    } else {
+                                        let (p_sz, t_sz, d_sz) = match (
+                                            known_posting_file_bytes,
+                                            known_tokens_file_bytes,
+                                            known_doc_file_bytes,
+                                        ) {
+                                            (Some(p), Some(t), Some(d)) => {
+                                                (Some(p as u64), Some(t as u64), Some(d as u64))
+                                            }
+                                            _ => match src_store.list_files_with_sizes().await {
+                                                Ok(files) => {
+                                                    let sizes: HashMap<String, u64> = files
+                                                        .into_iter()
+                                                        .map(|f| (f.path, f.size_bytes))
+                                                        .collect();
+                                                    (
+                                                        sizes.get(&posting_src).copied(),
+                                                        sizes.get(&token_src).copied(),
+                                                        sizes.get(&doc_src).copied(),
+                                                    )
+                                                }
+                                                Err(_) => (None, None, None),
+                                            },
+                                        };
+                                        [
+                                            index_file_copy_memory_bound_bytes(
+                                                src_store.as_ref(),
+                                                dest_store,
+                                                p_sz,
+                                            ),
+                                            index_file_copy_memory_bound_bytes(
+                                                src_store.as_ref(),
+                                                dest_store,
+                                                t_sz,
+                                            ),
+                                            index_file_copy_memory_bound_bytes(
+                                                src_store.as_ref(),
+                                                dest_store,
+                                                d_sz,
+                                            ),
+                                        ]
+                                    };
+                                    let parallel_copy_peak = copy_bounds
+                                        .into_iter()
+                                        .fold(0usize, usize::saturating_add)
+                                        .saturating_add(scratch_overhead_bytes);
+                                    let allowed_parallel_bytes = if exclusive_mode {
+                                        available_budget_bytes
+                                    } else {
+                                        reserve_bytes
+                                    };
+                                    if parallel_copy_peak > allowed_parallel_bytes {
+                                        let sequential_copy_peak = copy_bounds
+                                            .into_iter()
+                                            .max()
+                                            .unwrap_or(0)
+                                            .saturating_add(scratch_overhead_bytes);
+                                        if sequential_copy_peak > available_budget_bytes {
+                                            return Err(Error::backpressure(format!(
+                                                "FTS remap partition {part_id} streaming file copy \
+                                                 requires ~{sequential_copy_peak} bytes, exceeding \
+                                                 strict memory budget of {available_budget_bytes} \
+                                                 bytes"
+                                            )));
+                                        }
+                                        if !exclusive_mode && sequential_copy_peak > reserve_bytes {
+                                            drop(_budget_permit);
+                                            return Result::Ok(
+                                                PartitionRemapResult::NeedsExclusiveRetry,
+                                            );
+                                        }
+                                        let posting_file = src_store
+                                            .copy_index_file_to(
+                                                &posting_src,
+                                                &posting_src,
+                                                dest_store,
+                                            )
+                                            .await?;
+                                        let token_file = src_store
+                                            .copy_index_file_to(&token_src, &token_src, dest_store)
+                                            .await?;
+                                        let doc_file = src_store
+                                            .copy_index_file_to(&doc_src, &doc_src, dest_store)
+                                            .await?;
+                                        return Result::Ok(PartitionRemapResult::Done(vec![
+                                            posting_file,
+                                            token_file,
+                                            doc_file,
+                                        ]));
+                                    }
+                                }
                                 let (posting_file, token_file, doc_file) = tokio::try_join!(
                                     src_store.copy_index_file_to(
                                         &posting_src,
@@ -1823,6 +1972,204 @@ impl InvertedIndexBuilder {
                                     doc_file,
                                 ]));
                             } else {
+                                if strict_memory_limit {
+                                    let need_copy_sizes = !index_file_copy_uses_native_local_copy(
+                                        src_store.as_ref(),
+                                        dest_store,
+                                    );
+                                    let need_doc_size =
+                                        !index_file_write_uses_local_writer(write_store);
+                                    let (p_sz, t_sz, d_sz) = if !need_copy_sizes && !need_doc_size {
+                                        (None, None, None)
+                                    } else {
+                                        let missing_copy = need_copy_sizes
+                                            && (known_posting_file_bytes.is_none()
+                                                || known_tokens_file_bytes.is_none());
+                                        let missing_doc =
+                                            need_doc_size && known_doc_file_bytes.is_none();
+                                        if missing_copy || missing_doc {
+                                            match src_store.list_files_with_sizes().await {
+                                                Ok(files) => {
+                                                    let sizes: HashMap<String, u64> = files
+                                                        .into_iter()
+                                                        .map(|f| (f.path, f.size_bytes))
+                                                        .collect();
+                                                    (
+                                                        known_posting_file_bytes
+                                                            .map(|b| b as u64)
+                                                            .or_else(|| {
+                                                                sizes.get(&posting_src).copied()
+                                                            }),
+                                                        known_tokens_file_bytes
+                                                            .map(|b| b as u64)
+                                                            .or_else(|| {
+                                                                sizes.get(&token_src).copied()
+                                                            }),
+                                                        known_doc_file_bytes
+                                                            .map(|b| b as u64)
+                                                            .or_else(|| {
+                                                                sizes.get(&doc_src).copied()
+                                                            }),
+                                                    )
+                                                }
+                                                Err(_) => (
+                                                    known_posting_file_bytes.map(|b| b as u64),
+                                                    known_tokens_file_bytes.map(|b| b as u64),
+                                                    known_doc_file_bytes.map(|b| b as u64),
+                                                ),
+                                            }
+                                        } else {
+                                            (
+                                                known_posting_file_bytes.map(|b| b as u64),
+                                                known_tokens_file_bytes.map(|b| b as u64),
+                                                known_doc_file_bytes.map(|b| b as u64),
+                                            )
+                                        }
+                                    };
+                                    let copy_bounds = if need_copy_sizes {
+                                        [
+                                            index_file_copy_memory_bound_bytes(
+                                                src_store.as_ref(),
+                                                dest_store,
+                                                p_sz,
+                                            ),
+                                            index_file_copy_memory_bound_bytes(
+                                                src_store.as_ref(),
+                                                dest_store,
+                                                t_sz,
+                                            ),
+                                        ]
+                                    } else {
+                                        [0usize; 2]
+                                    };
+                                    let doc_upload_bound = if covered.is_empty()
+                                        && let Some((doc_cols, _)) = document_columns(write_store)
+                                    {
+                                        let base_schema = docs.batch_schema(docs.identity_column());
+                                        let full_schema = doc_cols.schema(&base_schema);
+                                        let fixed_extra_row_bytes: Option<usize> = full_schema
+                                            .fields
+                                            .iter()
+                                            .skip(base_schema.fields.len())
+                                            .try_fold(0usize, |acc, field| {
+                                                acc.checked_add(fixed_data_type_width(
+                                                    field.data_type(),
+                                                )?)
+                                            });
+                                        let base_bytes =
+                                            d_sz.unwrap_or(0).max(doc_resident_bytes as u64);
+                                        match fixed_extra_row_bytes {
+                                            Some(extra_per_row) => {
+                                                let est_output = base_bytes.saturating_add(
+                                                    (doc_rows as u64)
+                                                        .saturating_mul(extra_per_row as u64),
+                                                );
+                                                index_file_write_upload_bound_bytes(
+                                                    write_store,
+                                                    Some(est_output),
+                                                )
+                                            }
+                                            None => {
+                                                index_file_write_unknown_covering_upload_bound_bytes(
+                                                    write_store,
+                                                    base_bytes,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        let doc_output_size = if !covered.is_empty() {
+                                            d_sz.map(|s| s.max(doc_resident_bytes as u64))
+                                        } else {
+                                            Some(d_sz.unwrap_or(0).max(doc_resident_bytes as u64))
+                                        };
+                                        index_file_write_upload_bound_bytes(
+                                            write_store,
+                                            doc_output_size,
+                                        )
+                                    };
+                                    let doc_rewrite_with_upload_bytes = doc_load_peak_bytes
+                                        .max(
+                                            doc_resident_bytes
+                                                .saturating_add(removed_docs_bytes)
+                                                .saturating_add(doc_write_phase_bytes)
+                                                .saturating_add(covering_bytes)
+                                                .saturating_add(doc_upload_bound),
+                                        )
+                                        .saturating_add(scratch_overhead_bytes);
+                                    let parallel_copy_peak = doc_rewrite_with_upload_bytes
+                                        .saturating_add(copy_bounds[0])
+                                        .saturating_add(copy_bounds[1]);
+                                    let allowed_parallel_bytes = if exclusive_mode {
+                                        available_budget_bytes
+                                    } else {
+                                        reserve_bytes
+                                    };
+                                    if !reserved_full_rewrite
+                                        || parallel_copy_peak > allowed_parallel_bytes
+                                    {
+                                        let sequential_copy_peak = copy_bounds
+                                            .into_iter()
+                                            .max()
+                                            .unwrap_or(0)
+                                            .saturating_add(scratch_overhead_bytes);
+                                        let combined_phase_peak =
+                                            doc_rewrite_with_upload_bytes.max(sequential_copy_peak);
+                                        if combined_phase_peak > available_budget_bytes {
+                                            return Err(Error::backpressure(format!(
+                                                "FTS remap partition {part_id} copy+doc-rewrite \
+                                                 requires {combined_phase_peak} bytes \
+                                                 (doc_rewrite={doc_rewrite_with_upload_bytes}, \
+                                                 doc_upload={doc_upload_bound}, \
+                                                 copy_peak={sequential_copy_peak}), exceeding \
+                                                 strict memory budget of {available_budget_bytes} \
+                                                 bytes"
+                                            )));
+                                        }
+                                        if !exclusive_mode && combined_phase_peak > reserve_bytes {
+                                            drop(docs);
+                                            drop(_budget_permit);
+                                            return Result::Ok(
+                                                PartitionRemapResult::NeedsExclusiveRetry,
+                                            );
+                                        }
+                                        // Run doc write first, drop `docs`, then
+                                        // copy posting/token files sequentially so
+                                        // doc and copy buffers never overlap.
+                                        let carried =
+                                            (!covered.is_empty()).then(|| RemappedColumns {
+                                                reader: doc_reader.clone(),
+                                                fields: covered,
+                                                removed: &[],
+                                                batch_bytes: covering_read_bytes,
+                                            });
+                                        let doc_file = InnerBuilder::write_docs_inner(
+                                            part_id,
+                                            docs.identity_column(),
+                                            write_store,
+                                            &docs,
+                                            &doc_src,
+                                            carried,
+                                            None,
+                                        )
+                                        .await?;
+                                        drop(docs);
+                                        let posting_file = src_store
+                                            .copy_index_file_to(
+                                                &posting_src,
+                                                &posting_src,
+                                                dest_store,
+                                            )
+                                            .await?;
+                                        let token_file = src_store
+                                            .copy_index_file_to(&token_src, &token_src, dest_store)
+                                            .await?;
+                                        return Result::Ok(PartitionRemapResult::Done(vec![
+                                            posting_file,
+                                            token_file,
+                                            doc_file,
+                                        ]));
+                                    }
+                                }
                                 let carried = (!covered.is_empty()).then(|| RemappedColumns {
                                     reader: doc_reader.clone(),
                                     fields: covered,
@@ -1860,6 +2207,20 @@ impl InvertedIndexBuilder {
                 // Fast Path 2: all-deleted partition — emit valid empty files
                 // without reading invert.lance or tokens.lance.
                 if docs.is_empty() {
+                    if !reserved_full_rewrite {
+                        if doc_rewrite_bytes > available_budget_bytes {
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} empty-partition write requires \
+                                 {doc_rewrite_bytes} bytes, exceeding strict memory budget \
+                                 of {available_budget_bytes} bytes"
+                            )));
+                        }
+                        if !exclusive_mode && doc_rewrite_bytes > reserve_bytes {
+                            drop(docs);
+                            drop(_budget_permit);
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                    }
                     drop(posting_reader_raw);
                     let empty_posting_batch = RecordBatch::new_empty(target_posting_schema.clone());
                     let empty_token_batch = TokenSet::empty_batch(token_set_format)?;
@@ -1901,6 +2262,105 @@ impl InvertedIndexBuilder {
                         token_file,
                         doc_file,
                     ]));
+                }
+
+                // A full posting + token rewrite is genuinely required. If we
+                // only admitted `doc_check_bytes` under `strict_memory_limit`,
+                // refine single-partition fallback heuristics using actual file
+                // sizes (lazily, so the normal path still avoids extra S3 LISTs)
+                // before enforcing `Error::backpressure`.
+                if !reserved_full_rewrite {
+                    if known_tokens_file_bytes.is_none()
+                        && existing_token_set.is_none()
+                        && let Ok(files) = src_store.list_files_with_sizes().await
+                    {
+                        let by_path: HashMap<String, u64> =
+                            files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                        let refined_tokens_bytes = by_path
+                            .get(&token_src)
+                            .copied()
+                            .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+                            .unwrap_or(tokens_file_bytes);
+                        let refined_posting_bytes = by_path
+                            .get(&posting_src)
+                            .copied()
+                            .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+                            .or(known_posting_file_bytes);
+                        let refined_stored_bytes: u64 = if stored_bytes > 0 {
+                            stored_bytes
+                        } else {
+                            PARTITION_FILE_SUFFIXES
+                                .iter()
+                                .map(|suffix| {
+                                    by_path
+                                        .get(&partition_file_path(part_id, suffix))
+                                        .copied()
+                                        .unwrap_or(0)
+                                })
+                                .sum()
+                        };
+                        let refined_token_writer_retained = match applied_write_buffer_bytes {
+                            Some(capped) => capped,
+                            None => (2usize.saturating_mul(8 << 20))
+                                .min(refined_tokens_bytes.saturating_mul(4).max(1 << 20)),
+                        };
+                        let refined_token_phase = refined_tokens_bytes
+                            .saturating_mul(4)
+                            .saturating_add(refined_token_writer_retained);
+                        let refined_post_stream = if serialize_token_and_doc_writes {
+                            refined_token_phase.max(doc_write_phase_bytes)
+                        } else {
+                            refined_token_phase.saturating_add(doc_write_phase_bytes)
+                        };
+                        let refined_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+                            can_stream,
+                            exclusive_mode,
+                            max_concurrency,
+                            posting_rows,
+                            known_posting_file_bytes: refined_posting_bytes,
+                            stored_bytes: refined_stored_bytes,
+                            doc_load_peak_bytes,
+                            doc_resident_bytes,
+                            removed_docs_bytes,
+                            removed_tokens_bytes,
+                            writer_retained_bytes,
+                            post_stream_phase_bytes: refined_post_stream,
+                            covering_bytes,
+                            scratch_overhead_bytes,
+                            base_chunk_bytes,
+                            base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
+                            base_write_queue_size: policy.write_options.write_queue_size,
+                            base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                            available_budget_bytes,
+                            partition_pool_bytes,
+                        });
+                        if refined_plan.needed_bytes <= available_budget_bytes {
+                            if exclusive_mode {
+                                target_chunk_bytes = refined_plan.target_chunk_bytes;
+                                posting_batch_bytes = refined_plan.posting_batch_bytes;
+                                write_queue_size = refined_plan.write_queue_size;
+                                max_chunk_tokens = refined_plan.max_chunk_tokens;
+                                posting_batch_rows = refined_plan.posting_batch_rows;
+                                output_pipeline_bytes = refined_plan.output_pipeline_bytes;
+                                reserved_full_rewrite = true;
+                            } else {
+                                drop(docs);
+                                drop(_budget_permit);
+                                return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                        } else {
+                            needed_bytes = refined_plan.needed_bytes;
+                        }
+                    }
+                    if !reserved_full_rewrite {
+                        drop(docs);
+                        drop(_budget_permit);
+                        return Err(Error::backpressure(format!(
+                            "FTS remap partition {part_id} requires {needed_bytes} bytes \
+                             (docs={doc_resident_bytes}, writer_retained={writer_retained_bytes}), \
+                             exceeding strict memory budget of {available_budget_bytes} bytes"
+                        )));
+                    }
                 }
 
                 // Fast Path 3: Modern streaming remap (no whole-partition
@@ -3170,6 +3630,26 @@ impl InnerBuilder {
                 docs.total_tokens_num().to_string(),
             )]))
             .await
+    }
+}
+
+fn fixed_data_type_width(dt: &arrow_schema::DataType) -> Option<usize> {
+    if let Some(width) = dt.primitive_width() {
+        return Some(width);
+    }
+    match dt {
+        arrow_schema::DataType::Null => Some(0),
+        arrow_schema::DataType::Boolean => Some(1),
+        arrow_schema::DataType::FixedSizeBinary(len) => usize::try_from(*len).ok(),
+        arrow_schema::DataType::FixedSizeList(field, len) => {
+            let elem = fixed_data_type_width(field.data_type())?;
+            let count = usize::try_from(*len).ok()?;
+            elem.checked_mul(count)
+        }
+        arrow_schema::DataType::Struct(fields) => fields.iter().try_fold(0usize, |acc, f| {
+            acc.checked_add(fixed_data_type_width(f.data_type())?)
+        }),
+        _ => None,
     }
 }
 

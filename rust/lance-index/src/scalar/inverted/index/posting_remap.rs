@@ -1630,29 +1630,42 @@ fn exact_largest_block_bytes(pos_offsets: &[u32], payload_len: usize) -> usize {
     max_len.max(last)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PostingChunkPlan {
+    tok_start: usize,
+    tok_end: usize,
+    est_stage1_bytes: usize,
+    is_oversized_stage1: bool,
+}
+
 /// Stream-plan `(tok_start, tok_end)` chunks by reading `LENGTH_COL` in
 /// 65,536-row windows (256 KiB RAM) without calling `ensure_metadata_loaded`.
 async fn plan_posting_chunks(
     reader: &dyn IndexReader,
     block_size: usize,
+    with_position: bool,
     max_chunk_tokens: usize,
     target_chunk_bytes: usize,
-) -> Result<Vec<(usize, usize)>> {
+) -> Result<Vec<PostingChunkPlan>> {
     let total_tokens = reader.num_rows();
     if total_tokens == 0 {
         return Ok(Vec::new());
     }
     let max_chunk_tokens = max_chunk_tokens.max(1);
     let max_children = POSTING_READ_MAX_LIST_CHILDREN.max(1);
-    // Posting columns average <= ~8 B per posting entry; bound Stage 1 chunk
-    // reads by `target_chunk_bytes` while always admitting at least 1 token.
+    // Posting columns average <= ~8 B per posting entry; preserve the exact
+    // normal multi-token chunk boundaries while flagging single-token chunks
+    // whose Stage 1 payload exceeds `target_chunk_bytes`.
     let target_entries = (target_chunk_bytes / 8).max(block_size) as u64;
+    let block_overhead = if with_position { 36usize } else { 32usize };
+    let token_overhead = if with_position { 20usize } else { 12usize };
 
     let mut chunks = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_tokens = 0usize;
     let mut cur_children = 0u64;
     let mut cur_entries = 0u64;
+    let mut cur_stage1_bytes = 0usize;
 
     for win_start in (0..total_tokens).step_by(LENGTH_SCAN_WINDOW_ROWS) {
         let win_end = (win_start + LENGTH_SCAN_WINDOW_ROWS).min(total_tokens);
@@ -1668,24 +1681,48 @@ async fn plan_posting_chunks(
             let tok = win_start + i;
             let len = lengths.value(i) as u64;
             let blocks = len.div_ceil(block_size as u64).max(1);
+            // Conservative upper bound on materialized Stage 1 bytes:
+            // posting blocks (<= 8 B/posting for doc_id + freq) plus list/binary
+            // offsets, length column, and (when positional) block-offset column.
+            let tok_stage1_bytes = usize::try_from(len)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(8)
+                .saturating_add(
+                    usize::try_from(blocks)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(block_overhead),
+                )
+                .saturating_add(token_overhead);
             if cur_tokens > 0
                 && (cur_tokens >= max_chunk_tokens
                     || cur_children.saturating_add(blocks) > max_children
                     || cur_entries.saturating_add(len) > target_entries)
             {
-                chunks.push((cur_start, tok));
+                chunks.push(PostingChunkPlan {
+                    tok_start: cur_start,
+                    tok_end: tok,
+                    est_stage1_bytes: cur_stage1_bytes,
+                    is_oversized_stage1: cur_tokens == 1 && cur_stage1_bytes > target_chunk_bytes,
+                });
                 cur_start = tok;
                 cur_tokens = 0;
                 cur_children = 0;
                 cur_entries = 0;
+                cur_stage1_bytes = 0;
             }
             cur_tokens += 1;
             cur_children = cur_children.saturating_add(blocks);
             cur_entries = cur_entries.saturating_add(len);
+            cur_stage1_bytes = cur_stage1_bytes.saturating_add(tok_stage1_bytes);
         }
     }
     if cur_tokens > 0 {
-        chunks.push((cur_start, total_tokens));
+        chunks.push(PostingChunkPlan {
+            tok_start: cur_start,
+            tok_end: total_tokens,
+            est_stage1_bytes: cur_stage1_bytes,
+            is_oversized_stage1: cur_tokens == 1 && cur_stage1_bytes > target_chunk_bytes,
+        });
     }
     Ok(chunks)
 }
@@ -1782,6 +1819,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
     let chunks = plan_posting_chunks(
         raw_reader.as_ref(),
         block_size,
+        with_position,
         config.max_chunk_tokens,
         config.target_chunk_bytes,
     )
@@ -1874,7 +1912,64 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
         let mut tmp_doc_ids = Vec::with_capacity(block_size);
         let mut tmp_freqs = Vec::with_capacity(block_size);
 
-        for (tok_start, tok_end) in chunks {
+        for chunk in chunks {
+            let tok_start = chunk.tok_start;
+            let tok_end = chunk.tok_end;
+
+            // If a single high-frequency term exceeds the reserved Stage 1
+            // `target_chunk_bytes` window, enforce budget/headroom and
+            // serialize behind `oversized_gate` BEFORE `read_range` allocates
+            // its posting blocks and position offsets. Declared before
+            // `stage1_batch` so the guard is only released after `stage1_batch`
+            // drops.
+            let _stage1_oversized_guard = if chunk.is_oversized_stage1 {
+                if chunk.est_stage1_bytes > config.available_budget_bytes {
+                    if config.strict_memory_limit {
+                        return Err(Error::backpressure(format!(
+                            "FTS remap oversized Stage 1 token {tok_start} requires ~{} bytes, \
+                             exceeding available memory budget {} bytes",
+                            chunk.est_stage1_bytes, config.available_budget_bytes
+                        )));
+                    }
+                    if !config.exclusive_mode {
+                        return Ok(StreamRemapOutcome::NeedsExclusiveRetry);
+                    }
+                    tracing::warn!(
+                        token_id = tok_start,
+                        est_stage1_bytes = chunk.est_stage1_bytes,
+                        available_budget_bytes = config.available_budget_bytes,
+                        "FTS remap oversized Stage 1 token exceeds estimated budget on unconstrained host; proceeding exclusively"
+                    );
+                }
+                let stage1_est_overshoot = chunk
+                    .est_stage1_bytes
+                    .saturating_sub(config.target_chunk_bytes);
+                if !config.exclusive_mode
+                    && stage1_est_overshoot
+                        > config
+                            .oversized_headroom_bytes
+                            .saturating_add(config.own_pipeline_bytes)
+                {
+                    return Ok(StreamRemapOutcome::NeedsExclusiveRetry);
+                }
+                flush_builder_to_writer(
+                    batch_builder.as_mut().unwrap(),
+                    &tx,
+                    #[cfg(test)]
+                    config.on_batch_emitted.as_ref(),
+                )
+                .await?;
+                drain_writer(&tx).await?;
+                let guard = config.oversized_gate.lock().await;
+                #[cfg(test)]
+                if let Some(hook) = &config.on_oversized_entered {
+                    hook(tok_start as u32).await;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
             // Stage 1: read ONLY posting blocks, lengths, and (if positional)
             // block offsets — never MAX_SCORE_COL, IMPACT_COL, or unbounded
             // COMPRESSED_POSITION_COL.
@@ -2376,23 +2471,30 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
 
                         // Flush normal builder BEFORE acquiring oversized_gate
                         // and drain own writer so 0 other output batches are live.
-                        flush_builder_to_writer(
-                            batch_builder.as_mut().unwrap(),
-                            &tx,
-                            #[cfg(test)]
-                            config.on_batch_emitted.as_ref(),
-                        )
-                        .await?;
-                        drain_writer(&tx).await?;
+                        // Skip re-draining/re-locking when `_stage1_oversized_guard`
+                        // already drained and acquired `oversized_gate` before Stage 1.
+                        let _gate = if _stage1_oversized_guard.is_none() {
+                            flush_builder_to_writer(
+                                batch_builder.as_mut().unwrap(),
+                                &tx,
+                                #[cfg(test)]
+                                config.on_batch_emitted.as_ref(),
+                            )
+                            .await?;
+                            drain_writer(&tx).await?;
 
-                        // Strict lock hierarchy: `oversized_gate` is strictly
-                        // below `budget_semaphore` and never awaits any
-                        // semaphore permits.
-                        let _gate = config.oversized_gate.lock().await;
-                        #[cfg(test)]
-                        if let Some(hook) = &config.on_oversized_entered {
-                            hook(token_id).await;
-                        }
+                            // Strict lock hierarchy: `oversized_gate` is strictly
+                            // below `budget_semaphore` and never awaits any
+                            // semaphore permits.
+                            let guard = config.oversized_gate.lock().await;
+                            #[cfg(test)]
+                            if let Some(hook) = &config.on_oversized_entered {
+                                hook(token_id).await;
+                            }
+                            Some(guard)
+                        } else {
+                            None
+                        };
 
                         // R5 Refinement 3: Check absolute strict limit FIRST
                         // (including actual live Stage 1 chunk + RowPlan
@@ -2401,10 +2503,11 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                         // can never bypass the strict memory ceiling via
                         // `headroom + own_pipeline`. If the oversized token
                         // itself fits within `available_budget_bytes` and the
-                        // Stage 1 read chunk can still shrink, retry with a
-                        // smaller read chunk before returning `Backpressure` so
-                        // increasing the strict budget never rejects a token
-                        // that passes at a smaller budget.
+                        // Stage 1 read chunk contains > 1 token and can still
+                        // shrink, retry with a smaller read chunk before
+                        // returning `Backpressure` so increasing the strict
+                        // budget never rejects a token that passes at a smaller
+                        // budget (while never looping futilely on 1-token chunks).
                         let stage1_resident_bytes = stage1_batch
                             .get_array_memory_size()
                             .saturating_add(
@@ -2420,7 +2523,8 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                         if total_oversized_bytes > config.available_budget_bytes {
                             if config.strict_memory_limit {
                                 drop(_gate);
-                                if singleton_workspace_bytes < config.available_budget_bytes
+                                if chunk_rows > 1
+                                    && singleton_workspace_bytes < config.available_budget_bytes
                                     && (config.target_chunk_bytes > (32 << 10)
                                         || config.max_chunk_tokens > 256)
                                 {
@@ -2443,12 +2547,15 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 );
                             }
                         }
+                        let stage1_overshoot =
+                            stage1_resident_bytes.saturating_sub(config.target_chunk_bytes);
                         let effective_oversized_budget = if config.exclusive_mode {
                             config.available_budget_bytes
                         } else {
                             config
                                 .oversized_headroom_bytes
                                 .saturating_add(config.own_pipeline_bytes)
+                                .saturating_sub(stage1_overshoot)
                                 .min(
                                     config
                                         .available_budget_bytes
@@ -4228,6 +4335,251 @@ mod tests {
         assert!(
             buffer_cap <= payload_len.saturating_add(payload_len / 4),
             "singleton position buffer retained excessive slack: len={payload_len}, cap={buffer_cap}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_oversized_stage1_single_term_enforces_backpressure_and_serializes_before_read() {
+        struct Stage1PostingReadObserver {
+            inner: Arc<dyn IndexReader>,
+            posting_reads: Arc<AtomicUsize>,
+            active_posting_reads: Arc<AtomicUsize>,
+            max_concurrent_posting_reads: Arc<AtomicUsize>,
+            yield_on_posting_read: bool,
+        }
+
+        #[lance_derive::async_trait]
+        impl IndexReader for Stage1PostingReadObserver {
+            async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+                self.inner.read_record_batch(n, batch_size).await
+            }
+            async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+                self.inner.read_global_buffer(index).await
+            }
+            async fn read_range(
+                &self,
+                range: Range<usize>,
+                projection: Option<&[&str]>,
+            ) -> Result<RecordBatch> {
+                let reads_postings = projection.is_none_or(|cols| cols.contains(&POSTING_COL));
+                if reads_postings {
+                    self.posting_reads.fetch_add(1, Ordering::SeqCst);
+                    let active = self.active_posting_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_posting_reads
+                        .fetch_max(active, Ordering::SeqCst);
+                    if self.yield_on_posting_read {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let res = self.inner.read_range(range, projection).await;
+                    self.active_posting_reads.fetch_sub(1, Ordering::SeqCst);
+                    return res;
+                }
+                self.inner.read_range(range, projection).await
+            }
+            async fn num_batches(&self, batch_size: u64) -> u32 {
+                self.inner.num_batches(batch_size).await
+            }
+            fn num_rows(&self) -> usize {
+                self.inner.num_rows()
+            }
+            fn schema(&self) -> &lance_core::datatypes::Schema {
+                self.inner.schema()
+            }
+        }
+
+        let num_docs = 4_096usize;
+        let docs = make_doc_set(num_docs);
+        let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            InvertedListFormatVersion::V2.posting_tail_codec(),
+            128,
+        );
+        for d in 0..num_docs as u32 {
+            pb.add(d, PositionRecorder::Count((d % 5) + 1));
+        }
+        let (src_store, _) = build_single_partition_posting_store(
+            &docs,
+            vec![pb],
+            InvertedListFormatVersion::V2,
+            128,
+            false,
+        )
+        .await;
+        let raw_reader = src_store
+            .open_index_file(&posting_file_path(0))
+            .await
+            .unwrap();
+
+        let make_observed_reader = |yield_on_posting_read: bool| {
+            let inner = raw_reader.clone();
+            async move {
+                let posting_reads = Arc::new(AtomicUsize::new(0));
+                let active = Arc::new(AtomicUsize::new(0));
+                let max_concurrent = Arc::new(AtomicUsize::new(0));
+                let wrapped: Arc<dyn IndexReader> = Arc::new(Stage1PostingReadObserver {
+                    inner,
+                    posting_reads: posting_reads.clone(),
+                    active_posting_reads: active.clone(),
+                    max_concurrent_posting_reads: max_concurrent.clone(),
+                    yield_on_posting_read,
+                });
+                let reader = PostingListReader::try_new(wrapped, &LanceCache::no_cache())
+                    .await
+                    .unwrap();
+                (reader, posting_reads, active, max_concurrent)
+            }
+        };
+
+        let posting_path = posting_file_path(0);
+
+        // Subcase A: single term est_stage1_bytes (~33.8 KiB) exceeds strict
+        // 16 KiB available_budget_bytes -> must return Backpressure BEFORE any
+        // Stage 1 POSTING_COL read (never allocating or looping on chunk-halving).
+        let (reader_a, reads_a, _, _) = make_observed_reader(false).await;
+        let dst_a = make_mem_store();
+        let err_a = stream_remap_posting_file(
+            &reader_a,
+            dst_a.as_ref(),
+            &posting_path,
+            Arc::new(docs.clone()),
+            num_docs as u32,
+            Arc::new(Vec::new()),
+            StreamRemapConfig {
+                format_version: InvertedListFormatVersion::V2,
+                posting_batch_bytes: 16 * 1024,
+                posting_batch_rows: 128,
+                write_queue_size: 1,
+                target_chunk_bytes: 16 * 1024,
+                max_chunk_tokens: 128,
+                oversized_gate: Arc::new(Mutex::new(())),
+                oversized_headroom_bytes: 0,
+                own_pipeline_bytes: 0,
+                available_budget_bytes: 16 * 1024,
+                exclusive_mode: true,
+                strict_memory_limit: true,
+                on_oversized_entered: None,
+                on_batch_emitted: None,
+            },
+        )
+        .await
+        .err()
+        .expect("oversized Stage 1 single term must reject with Backpressure");
+        assert!(matches!(err_a, Error::Backpressure { .. }), "got {err_a:?}");
+        assert_eq!(
+            reads_a.load(Ordering::SeqCst),
+            0,
+            "strict pre-Stage-1 check must reject before reading POSTING_COL"
+        );
+
+        // Subcase B: concurrent mode with insufficient oversized headroom for
+        // Stage 1 overshoot -> must return NeedsExclusiveRetry BEFORE reading.
+        let (reader_b, reads_b, _, _) = make_observed_reader(false).await;
+        let dst_b = make_mem_store();
+        let outcome_b = stream_remap_posting_file(
+            &reader_b,
+            dst_b.as_ref(),
+            &posting_path,
+            Arc::new(docs.clone()),
+            num_docs as u32,
+            Arc::new(Vec::new()),
+            StreamRemapConfig {
+                format_version: InvertedListFormatVersion::V2,
+                posting_batch_bytes: 16 * 1024,
+                posting_batch_rows: 128,
+                write_queue_size: 1,
+                target_chunk_bytes: 16 * 1024,
+                max_chunk_tokens: 128,
+                oversized_gate: Arc::new(Mutex::new(())),
+                oversized_headroom_bytes: 512,
+                own_pipeline_bytes: 512,
+                available_budget_bytes: 64 << 20,
+                exclusive_mode: false,
+                strict_memory_limit: true,
+                on_oversized_entered: None,
+                on_batch_emitted: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome_b, StreamRemapOutcome::NeedsExclusiveRetry));
+        assert_eq!(
+            reads_b.load(Ordering::SeqCst),
+            0,
+            "concurrent headroom check must defer before reading POSTING_COL"
+        );
+
+        // Subcase C: two concurrent partitions reading an oversized Stage 1
+        // term must serialize behind `oversized_gate` BEFORE reading POSTING_COL.
+        let shared_reads = Arc::new(AtomicUsize::new(0));
+        let shared_active = Arc::new(AtomicUsize::new(0));
+        let shared_max_concurrent = Arc::new(AtomicUsize::new(0));
+        let shared_gate = Arc::new(Mutex::new(()));
+        let make_shared_reader = || {
+            let inner = raw_reader.clone();
+            let posting_reads = shared_reads.clone();
+            let active_posting_reads = shared_active.clone();
+            let max_concurrent_posting_reads = shared_max_concurrent.clone();
+            async move {
+                let wrapped: Arc<dyn IndexReader> = Arc::new(Stage1PostingReadObserver {
+                    inner,
+                    posting_reads,
+                    active_posting_reads,
+                    max_concurrent_posting_reads,
+                    yield_on_posting_read: true,
+                });
+                PostingListReader::try_new(wrapped, &LanceCache::no_cache())
+                    .await
+                    .unwrap()
+            }
+        };
+        let (r1, r2) = tokio::join!(make_shared_reader(), make_shared_reader());
+        let dst_c1 = make_mem_store();
+        let dst_c2 = make_mem_store();
+        let cfg_c = || StreamRemapConfig {
+            format_version: InvertedListFormatVersion::V2,
+            posting_batch_bytes: 64 * 1024,
+            posting_batch_rows: 128,
+            write_queue_size: 1,
+            target_chunk_bytes: 16 * 1024,
+            max_chunk_tokens: 128,
+            oversized_gate: shared_gate.clone(),
+            oversized_headroom_bytes: 128 * 1024,
+            own_pipeline_bytes: 128 * 1024,
+            available_budget_bytes: 64 << 20,
+            exclusive_mode: false,
+            strict_memory_limit: true,
+            on_oversized_entered: None,
+            on_batch_emitted: None,
+        };
+        let docs_arc = Arc::new(docs);
+        let removed_arc = Arc::new(Vec::new());
+        let (res1, res2) = tokio::join!(
+            stream_remap_posting_file(
+                &r1,
+                dst_c1.as_ref(),
+                &posting_path,
+                docs_arc.clone(),
+                num_docs as u32,
+                removed_arc.clone(),
+                cfg_c(),
+            ),
+            stream_remap_posting_file(
+                &r2,
+                dst_c2.as_ref(),
+                &posting_path,
+                docs_arc,
+                num_docs as u32,
+                removed_arc,
+                cfg_c(),
+            ),
+        );
+        assert!(matches!(res1.unwrap(), StreamRemapOutcome::Completed(_)));
+        assert!(matches!(res2.unwrap(), StreamRemapOutcome::Completed(_)));
+        assert_eq!(shared_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            shared_max_concurrent.load(Ordering::SeqCst),
+            1,
+            "oversized Stage 1 reads must be serialized behind oversized_gate"
         );
     }
 }
