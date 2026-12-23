@@ -14,7 +14,6 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use futures::{FutureExt, future::try_join_all};
 use lance_core::cache::LanceCache;
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::Index;
 use lance_index::scalar::inverted::{
     DocSet, FTS_FORMAT_VERSION_KEY, InvertedIndex, InvertedIndexParams, InvertedIndexPlugin,
@@ -24,30 +23,19 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, registry::ScalarIndexPlugin};
-use lance_io::object_store::{ObjectStore, WrappingObjectStore};
-use object_store::{list::PaginatedListStore, path::Path};
+use lance_io::object_store::ObjectStore;
+use lance_io::storage::{BackendWrapper, Path, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 #[derive(Debug)]
 struct RequestWrapper;
 
-impl WrappingObjectStore for RequestWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(
+impl BackendWrapper for RequestWrapper {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(
             original,
-            Arc::new(Mutex::new(ProxyObjectStorePolicy::new())),
+            Arc::new(Mutex::new(ProxyBackendPolicy::new())),
         ))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        _original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
     }
 }
 

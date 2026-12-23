@@ -9,17 +9,16 @@ use std::{
     },
 };
 
-use object_store::path::Path;
-use url::Url;
-
-use crate::object_store::WrappingObjectStore;
 use crate::object_store::uri_to_url;
 use crate::scheduler::SchedulerErrorMode;
+use crate::storage::Path;
 
 use super::{
     LocalDirOperations, MutationBackend, ObjectStore, ObjectStoreParams, StorageOptions,
-    tracing::ObjectStoreTracingExt,
+    tracing::StorageBackendTracingExt,
 };
+use url::Url;
+
 use lance_core::error::{Error, LanceOptionExt, Result};
 
 /// How local filesystem reads and writes are dispatched for a [`BackendConfig`].
@@ -43,8 +42,9 @@ pub enum LocalIo {
 /// and per-binding IO tracking.
 #[derive(Clone)]
 pub struct BackendConfig {
-    /// The underlying storage backend.
+    /// Replacing the backend invalidates capabilities specific to the original implementation.
     pub backend: Arc<dyn crate::storage::StorageBackend>,
+    capability_owner: Weak<dyn crate::storage::StorageBackend>,
     /// Optional delete-only view of directory marker keys (wrapped alongside `backend`).
     pub(crate) directory_backend: Option<Arc<dyn crate::storage::StorageBackend>>,
     /// Stable identity prefix for cache keys; defaults to the provider's calculated prefix.
@@ -87,6 +87,7 @@ impl BackendConfig {
         scheme: impl Into<String>,
     ) -> Self {
         Self {
+            capability_owner: Arc::downgrade(&backend),
             backend,
             directory_backend: None,
             store_prefix: None,
@@ -111,6 +112,13 @@ impl BackendConfig {
             native_s3_lister_backend: false,
             builtin_physical_store: None,
         }
+    }
+
+    /// Set an explicit block size on this backend configuration.
+    pub fn with_block_size(mut self, block_size: usize) -> Self {
+        self.block_size = block_size;
+        self.has_explicit_block_size = true;
+        self
     }
 }
 
@@ -203,32 +211,13 @@ impl BuiltinPhysicalProviderToken {
 
 #[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
-
-    /// Build a store for an authorized table or base read.
-    ///
-    /// Providers whose resolved target can drift across credential refreshes
-    /// (such as unpinned Hugging Face stores) can override this to pin the
-    /// initial revision.
-    async fn new_store_for_authorized_read(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
-        self.new_store(base_path, params).await
-    }
-
     /// Construct the physical [`crate::storage::StorageBackend`] and its capability metadata
     /// without installing caller wrappers or IO tracking.
     async fn new_backend(
         &self,
-        _base_path: Url,
-        _params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
-        Err(Error::not_supported(
-            "ObjectStoreProvider::new_backend is not implemented for this provider yet",
-        ))
-    }
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig>;
 
     /// Build a backend for an authorized table or base read.
     ///
@@ -577,88 +566,147 @@ impl ObjectStoreRegistry {
     }
 
     async fn build_store(
-        &self,
         provider: Arc<dyn ObjectStoreProvider>,
         base_path: Url,
         params: &ObjectStoreParams,
         metrics_base: &str,
+        store_prefix: &str,
         scheduler_error_mode: SchedulerErrorMode,
         authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
-        let mut store = if authorized_read {
+        let mut config = if authorized_read {
             provider
-                .new_store_for_authorized_read(base_path, params)
+                .new_backend_for_authorized_read(base_path, params)
                 .await?
         } else {
-            provider.new_store(base_path, params).await?
+            provider.new_backend(base_path, params).await?
         };
-        let mutation_backend = store.selected_mutation_backend();
-        let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
-        let native_s3_lister_backend = store.has_native_s3_lister();
+        // A custom provider can delegate construction to a built-in and then
+        // substitute its own backend. Never bypass that backend via native I/O
+        // or assume it shares the original provider's publication and listing rules.
+        if !config
+            .capability_owner
+            .ptr_eq(&Arc::downgrade(&config.backend))
+        {
+            config.local_io = LocalIo::Backend;
+            config.direct_local_io = false;
+            config.local_dir_operations = None;
+            config.directory_backend = None;
+            config.mutation_backend = None;
+            config.commit_handler_type = None;
+            config.native_s3_lister_backend = false;
+            config.builtin_physical_store = None;
+            config.opendal_path_encoding = false;
+        }
         let builtin_physical_store = provider
             .builtin_physical_provider_token()
             .map(BuiltinPhysicalProviderToken::kind)
-            .filter(|kind| store.builtin_physical_store_kind() == Some(*kind));
+            .filter(|kind| config.builtin_physical_store == Some(*kind));
+        let commit_handler_type = provider
+            .commit_handler()
+            .or(config.commit_handler_type)
+            .unwrap_or_default();
+
+        let mut store = Self::assemble(config, params, store_prefix, scheduler_error_mode)?;
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
             store.block_size = block_size;
             store.has_explicit_block_size = true;
         }
-        // Also apply the option to out-of-tree providers that construct a store
-        // without consulting these params. Built-in providers already set it.
-        if let Some(io_parallelism) = params.io_parallelism
-            && store.io_parallelism.configured.get() != Some(&Some(io_parallelism))
-        {
-            store = store.with_io_parallelism(io_parallelism)?;
-        }
-        // Providers construct the physical store, while the registry owns policies
-        // that affect how the shared store is consumed. Applying the validated mode
-        // here covers built-in and out-of-tree providers uniformly.
-        store.scheduler_error_mode = scheduler_error_mode;
+        store.commit_handler_type = Some(commit_handler_type);
+        store.builtin_physical_store = builtin_physical_store;
 
-        let commit_handler_type = provider
-            .commit_handler()
-            .or_else(|| store.commit_handler_type())
-            .unwrap_or_default();
-
-        let mut directory_store = store.selected_directory_store().map(|store| store.traced());
         store.inner = store.inner.traced();
+        if let Some(directory_backend) = store.directory_backend.take() {
+            store.directory_backend = Some(directory_backend.traced());
+        }
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
         // `az$container@account`) so multiple stores on one cloud differ, or by
         // the dataset URI when the label mode asks for it.
         crate::object_store::meter_store(&mut store.inner, &mut store.io_tracker, metrics_base);
-
-        if let Some(directory_store) = &mut directory_store {
-            crate::object_store::meter_store(directory_store, &mut store.io_tracker, metrics_base);
+        if let Some(directory_backend) = &mut store.directory_backend {
+            crate::object_store::meter_store(
+                directory_backend,
+                &mut store.io_tracker,
+                metrics_base,
+            );
         }
-        store.set_directory_store(directory_store);
 
-        if let Some(wrapper) = &params.object_store_wrapper {
+        for wrapper in &params.backend_wrappers {
             store.apply_wrapper(wrapper.as_ref());
         }
 
         // Always wrap with IO tracking
-        if let Some(external) = &mut store.external_blob_inner {
-            external.inner = store.io_tracker.wrap("", external.inner.clone());
-        }
-        let directory_store = store
-            .selected_directory_store()
-            .map(|inner| store.io_tracker.wrap("", inner));
-        store.inner = store.io_tracker.wrap("", store.inner);
-        store.set_directory_store(directory_store);
-        store.set_opendal_path_encoding(uses_opendal_path_encoding);
-        store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
-        store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
-        store.set_builtin_physical_store(builtin_physical_store);
-        if let Some(kind) = mutation_backend
-            && !store.has_wrapper()
-        {
-            store.mutation_backend = Some((kind, Arc::downgrade(&store.inner)));
-        }
+        store.track_io();
 
         Ok(Arc::new(store))
+    }
+
+    // Both asynchronous providers and infallible built-ins finish through this path.
+    pub(crate) fn assemble(
+        config: BackendConfig,
+        params: &ObjectStoreParams,
+        store_prefix: &str,
+        scheduler_error_mode: SchedulerErrorMode,
+    ) -> Result<ObjectStore> {
+        super::validate_io_parallelism(config.io_parallelism)?;
+        let io_parallelism = params.resolved_io_parallelism(config.io_parallelism)?;
+        let download_retry_count =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default())
+                .download_retry_count();
+        Ok(ObjectStore {
+            inner: config.backend,
+            external_blob_inner: None,
+            _external_blob_origin: None,
+            mutation_backend: config.mutation_backend,
+            opendal_path_encoding: config.opendal_path_encoding,
+            commit_handler_type: config.commit_handler_type,
+            native_s3_lister_backend: config.native_s3_lister_backend,
+            builtin_physical_store: config.builtin_physical_store,
+            local_dir_operations: config.local_dir_operations,
+            directory_backend: config.directory_backend,
+            local_fsync: config.local_fsync,
+            direct_local_io: config.direct_local_io,
+            local_io: config.local_io,
+            is_local: config.is_local,
+            is_remote: config.is_remote,
+            prefers_lite_scheduler: config.prefers_lite_scheduler,
+            max_single_copy_size: config.max_single_copy_size,
+            scheme: config.scheme,
+            block_size: config.block_size,
+            has_explicit_block_size: config.has_explicit_block_size,
+            max_iop_size: config.max_iop_size,
+            use_constant_size_upload_parts: config.use_constant_size_upload_parts,
+            list_is_lexically_ordered: config.list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            scheduler_error_mode,
+            io_tracker: Default::default(),
+            store_prefix: config
+                .store_prefix
+                .unwrap_or_else(|| store_prefix.to_owned()),
+        })
+    }
+
+    pub(super) fn local() -> ObjectStore {
+        Self::builtin(local::FileStoreProvider::default_backend())
+    }
+
+    pub(super) fn memory() -> ObjectStore {
+        Self::builtin(memory::MemoryStoreProvider::default_backend())
+    }
+
+    fn builtin(config: BackendConfig) -> ObjectStore {
+        let prefix = config.scheme.clone();
+        Self::assemble(
+            config,
+            &ObjectStoreParams::default(),
+            &prefix,
+            SchedulerErrorMode::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Build a fresh object store without consulting or populating the cache.
@@ -703,11 +751,12 @@ impl ObjectStoreRegistry {
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let metrics_base = crate::object_store::metrics_base(&store_prefix, &base_path);
 
-        self.build_store(
+        Self::build_store(
             provider,
             base_path,
             params,
             &metrics_base,
+            &store_prefix,
             scheduler_error_mode,
             authorized_read,
         )
@@ -865,16 +914,16 @@ impl ObjectStoreRegistry {
 
         self.misses.fetch_add(1, Ordering::Relaxed);
 
-        let store = self
-            .build_store(
-                provider,
-                base_path,
-                params,
-                &metrics_base,
-                scheduler_error_mode,
-                authorized_read,
-            )
-            .await?;
+        let store = Self::build_store(
+            provider,
+            base_path,
+            params,
+            &metrics_base,
+            &store_prefix,
+            scheduler_error_mode,
+            authorized_read,
+        )
+        .await?;
 
         {
             // Insert the store into the cache
@@ -925,7 +974,7 @@ impl Default for ObjectStoreRegistry {
         providers.insert("file".into(), Arc::new(local::FileStoreProvider));
         // The "file" scheme has special optimized code paths that bypass
         // the ObjectStore API for better performance. However, this can make it
-        // hard to test when using ObjectStore wrappers, such as IOTrackingStore.
+        // hard to test when using backend wrappers, such as IOTracker.
         // So we provide a "file-object-store" scheme that uses the ObjectStore API.
         // The specialized code paths are differentiated by the scheme name.
         providers.insert(
@@ -992,12 +1041,10 @@ mod tests {
 
     use super::*;
     use crate::object_store::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION;
-    use object_store::ObjectStore as OSObjectStore;
-
     use crate::object_store::providers::memory::MemoryStoreProvider;
     use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
     use crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION;
-    use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
+    use crate::storage::{BackendWrapper, StorageBackend};
     use rstest::rstest;
 
     /// `file+direct` bypasses the page cache and must never be reachable unless the
@@ -1015,6 +1062,25 @@ mod tests {
         }
         registry.insert("file+direct", Arc::new(local::FileStoreProvider));
         assert!(registry.get_provider("file+direct").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_replaced_local_backend_cannot_bypass_the_provider() {
+        let dir = lance_core::utils::tempfile::TempStdDir::default();
+        let url = Url::from_directory_path(&dir).unwrap();
+        let params = ObjectStoreParams::default();
+        let mut config = local::FileStoreProvider
+            .new_backend(url.clone(), &params)
+            .await
+            .unwrap();
+        config.backend = crate::utils::testing::memory_backend();
+        let store = crate::utils::testing::TestObjectStoreProvider(config).build(url, &params);
+        let path = Path::from_absolute_path(dir.join("data")).unwrap();
+        store.put_payload(&path, "in memory".into()).await.unwrap();
+        std::fs::write(dir.join("data"), b"on disk").unwrap();
+
+        assert_eq!(store.read_one_all(&path).await.unwrap(), "in memory");
+        assert!(store.native_initial_manifest_fsync().is_none());
     }
 
     #[tokio::test]
@@ -1059,11 +1125,11 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for DummyProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
             _base_path: Url,
             _params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
+        ) -> Result<BackendConfig> {
             unreachable!("This test doesn't create stores")
         }
     }
@@ -1087,43 +1153,51 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for SchedulerModeIgnoringStoreProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
             _base_path: Url,
             _params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
-            Ok(ObjectStore::memory())
+        ) -> Result<BackendConfig> {
+            Ok(MemoryStoreProvider::default_backend())
         }
     }
 
-    /// A lister that exists only to be handed to a wrapper.
-    struct StubLister;
+    /// A failed page request must never be retried as a full listing.
+    struct DeniedLister;
 
     #[lance_derive::async_trait]
-    impl PaginatedListStore for StubLister {
+    impl object_store::list::PaginatedListStore for DeniedLister {
         async fn list_paginated(
             &self,
             _prefix: Option<&str>,
-            _opts: PaginatedListOptions,
-        ) -> object_store::Result<PaginatedListResult> {
-            unimplemented!("this lister exists to be wrapped, not to list")
+            _opts: object_store::list::PaginatedListOptions,
+        ) -> object_store::Result<object_store::list::PaginatedListResult> {
+            Err(object_store::Error::PermissionDenied {
+                path: "protected".into(),
+                source: "page access denied".into(),
+            })
         }
     }
 
-    /// A provider whose stores come with a paginated lister, which the memory store does not.
+    /// A provider whose backend supports paginated listing, which the memory store does not.
     #[derive(Debug)]
     struct PaginatedProvider;
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for PaginatedProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
-            base_path: Url,
-            params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
-            let mut store = MemoryStoreProvider.new_store(base_path, params).await?;
-            store.paginated_lister = Some(Arc::new(StubLister));
-            Ok(store)
+            _base_path: Url,
+            _params: &ObjectStoreParams,
+        ) -> Result<BackendConfig> {
+            let mem = Arc::new(object_store::memory::InMemory::new());
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                mem,
+                Arc::new(DeniedLister),
+            );
+            let mut config = BackendConfig::new(backend, "memory");
+            config.store_prefix = Some("memory".to_string());
+            Ok(config)
         }
 
         fn calculate_object_store_prefix(
@@ -1135,50 +1209,45 @@ mod tests {
         }
     }
 
-    /// Swaps the store out for an empty one, the way a wrapper enforcing visibility would, and
-    /// records the prefix each call was labelled with. `keep_pushdown` is what it answers when
-    /// asked about the lister.
+    /// Swaps the backend out for an empty one (giving up pushdown) or keeps the original
+    /// (retaining pushdown), recording the prefix each call was labelled with.
     #[derive(Debug)]
     struct RecordingWrapper {
         keep_pushdown: bool,
         prefixes: Mutex<Vec<String>>,
     }
 
-    impl WrappingObjectStore for RecordingWrapper {
+    impl BackendWrapper for RecordingWrapper {
         fn wrap(
             &self,
             store_prefix: &str,
-            _original: Arc<dyn OSObjectStore>,
-        ) -> Arc<dyn OSObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             self.prefixes
                 .lock()
                 .unwrap()
                 .push(format!("wrap@{store_prefix}"));
-            Arc::new(object_store::memory::InMemory::new())
-        }
-
-        fn wrap_paginated(
-            &self,
-            store_prefix: &str,
-            original: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            self.prefixes
-                .lock()
-                .unwrap()
-                .push(format!("wrap_paginated@{store_prefix}"));
-            self.keep_pushdown.then_some(original)
+            if self.keep_pushdown {
+                original
+            } else {
+                crate::storage::backend::object_store::from_object_store(Arc::new(
+                    object_store::memory::InMemory::new(),
+                ))
+            }
         }
     }
 
-    /// A decorator supplied through [`ObjectStoreParams`] has to reach the paginated lister
-    /// too, or `read_dir_page` would talk to the backend behind its back — and a decorator
-    /// that gives the pushdown up gets a store with no lister, so its listings go through the
-    /// wrapped `inner` and see what the wrapper allows rather than what the backend holds.
+    /// A decorator supplied through [`ObjectStoreParams`] wraps the backend directly so
+    /// `read_dir_page` always passes through it — when the wrapper replaces the backend
+    /// without implementing `list_paginated`, listings fall back to full listing through
+    /// the wrapped backend rather than bypassing it.
     #[rstest]
     #[case::keeps_the_pushdown(true)]
     #[case::gives_up_the_pushdown(false)]
     #[tokio::test]
-    async fn test_the_registry_hands_the_lister_to_the_wrapper(#[case] keep_pushdown: bool) {
+    async fn test_pagination_falls_back_only_when_the_wrapped_backend_lacks_support(
+        #[case] keep_pushdown: bool,
+    ) {
         let wrapper = Arc::new(RecordingWrapper {
             keep_pushdown,
             prefixes: Mutex::new(Vec::new()),
@@ -1190,26 +1259,23 @@ mod tests {
             .get_store(
                 Url::parse("pagmem:///").unwrap(),
                 &ObjectStoreParams {
-                    object_store_wrapper: Some(wrapper.clone()),
+                    backend_wrappers: vec![wrapper.clone()],
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
 
-        assert_eq!(store.paginated_lister.is_some(), keep_pushdown);
-        // Both halves of the store are labelled with the same prefix.
-        assert_eq!(
-            *wrapper.prefixes.lock().unwrap(),
-            vec!["wrap@memory", "wrap_paginated@memory"]
-        );
-        if !keep_pushdown {
-            // `StubLister` panics if it is ever asked to list, so reaching a page at all is
-            // the other half of the assertion.
-            let page = store
-                .read_dir_page(Path::from(""), Default::default())
-                .await
-                .unwrap();
+        assert_eq!(*wrapper.prefixes.lock().unwrap(), vec!["wrap@memory"]);
+        let page = store
+            .read_dir_page(Path::from(""), Default::default())
+            .await;
+        if keep_pushdown {
+            let error = page.unwrap_err();
+            assert!(matches!(error, lance_core::Error::IO { .. }), "{error}");
+            assert!(error.to_string().contains("page access denied"), "{error}");
+        } else {
+            let page = page.unwrap();
             assert!(page.result.common_prefixes.is_empty());
             assert!(page.result.objects.is_empty());
         }
@@ -1427,17 +1493,17 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for SlowProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
             base_path: Url,
             params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
+        ) -> Result<BackendConfig> {
             self.builds.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(100)).await;
             if self.fail {
                 return Err(Error::io("build failed"));
             }
-            MemoryStoreProvider.new_store(base_path, params).await
+            MemoryStoreProvider.new_backend(base_path, params).await
         }
     }
 
@@ -1730,12 +1796,12 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for UnsafeMemoryProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
             base_path: Url,
             params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
-            MemoryStoreProvider.new_store(base_path, params).await
+        ) -> Result<BackendConfig> {
+            MemoryStoreProvider.new_backend(base_path, params).await
         }
 
         fn commit_handler(&self) -> Option<CommitHandlerType> {
@@ -1778,10 +1844,6 @@ mod tests {
             cached.commit_handler_type(),
             Some(CommitHandlerType::Unsafe)
         );
-
-        let mut rebound = cached.as_ref().clone();
-        rebound.inner = replacement.inner.clone();
-        assert_eq!(rebound.commit_handler_type(), None);
     }
 
     #[cfg(feature = "tencent")]

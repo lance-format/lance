@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use lance_core::cache::LanceCache;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{Error as StorageError, GetOptions, Result as StorageResult};
 use lance_io::traits::Reader;
 use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct_from_buf,
@@ -17,7 +18,6 @@ use lance_table::feature_flags::CoveringContract;
 use lance_table::format::{IndexMetadata, MAGIC, Manifest, pb};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::transaction::Transaction;
-use object_store::{GetOptions, GetRange};
 use prost::Message;
 
 use crate::{TableState, TableView, VersionTransaction, caches::TransactionKey};
@@ -56,6 +56,29 @@ fn changed(location: &ManifestLocation) -> Error {
     }
 }
 
+async fn collect_stream_bytes(
+    mut stream: impl futures::Stream<Item = StorageResult<Bytes>> + Unpin,
+    size_hint: Option<u64>,
+) -> StorageResult<Bytes> {
+    let Some(first) = stream.try_next().await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = stream.try_next().await? else {
+        return Ok(first);
+    };
+    let mut buf = BytesMut::with_capacity(
+        size_hint
+            .and_then(|s| usize::try_from(s).ok())
+            .unwrap_or(first.len() + second.len()),
+    );
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
 /// A numbered history lookup on a tagged branch observes the current record,
 /// including when a namespace has republished the same version.
 pub(super) async fn read_version_record(
@@ -67,7 +90,7 @@ pub(super) async fn read_version_record(
     let store = &state.object_store;
     let location = state
         .commit_handler
-        .resolve_version_location(&state.base, version, &store.inner)
+        .resolve_version_location(&state.base, version, store)
         .await?;
     let record = read_record_at(state, &location, |manifest, _| {
         if manifest.branch != view.manifest.branch || manifest.version != version {
@@ -94,27 +117,22 @@ pub async fn read_record_at(
     validate: impl Fn(&Manifest, u64) -> Result<()>,
 ) -> Result<VersionTransaction> {
     let store = &state.object_store;
-    let mut range = GetRange::Suffix(store.block_size().max(20) as u64);
+    let mut options = GetOptions {
+        suffix: Some(store.block_size().max(20) as u64),
+        ..Default::default()
+    };
     // A small tail can require widening first to the manifest, then to its
     // inline transaction. Reparse the footer on each read: offsets alone do
     // not identify an object after its version has been republished.
     for _ in 0..3 {
         let (_, observed, body) = store
-            .read_object_stream(
-                &location.path,
-                GetOptions {
-                    range: Some(range),
-                    ..Default::default()
-                },
-            )
+            .read_object_stream(&location.path, options.clone())
             .await
             .map_err(|err| match err {
-                object_store::Error::NotFound { path, source } => {
-                    Error::dataset_not_found(path, source)
-                }
+                StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
                 other => Error::from(other),
             })?;
-        let tail = object_store::collect_bytes(body, Some(observed.end - observed.start)).await?;
+        let tail = collect_stream_bytes(body, Some(observed.end - observed.start)).await?;
         if tail.len() < 16 || !tail.ends_with(MAGIC) {
             return Err(Error::corrupt_file(
                 location.path.clone(),
@@ -129,7 +147,10 @@ pub async fn read_record_at(
             ));
         }
         if header < observed.start {
-            range = GetRange::Offset(header);
+            options = GetOptions {
+                range: Some(header..u64::MAX),
+                ..Default::default()
+            };
             continue;
         }
         let pos = (header - observed.start) as usize;
@@ -144,7 +165,10 @@ pub async fn read_record_at(
                 ));
             }
             if offset < observed.start {
-                range = GetRange::Offset(offset);
+                options = GetOptions {
+                    range: Some(offset..u64::MAX),
+                    ..Default::default()
+                };
                 continue;
             }
             let frame = tail.slice((offset - observed.start) as usize..pos);
@@ -170,24 +194,24 @@ pub(super) async fn read_range(
     location: &ManifestLocation,
     range: Range<u64>,
     etag: Option<&str>,
-) -> object_store::Result<Bytes> {
+) -> StorageResult<Bytes> {
     let (meta, observed, body) = store
         .read_object_stream(
             &location.path,
             GetOptions {
-                range: Some(GetRange::Bounded(range.clone())),
+                range: Some(range.clone()),
                 if_match: etag.map(str::to_owned),
                 ..Default::default()
             },
         )
         .await?;
     if observed != range || etag.is_some_and(|expected| meta.e_tag.as_deref() != Some(expected)) {
-        return Err(object_store::Error::Precondition {
+        return Err(StorageError::Precondition {
             path: location.path.to_string(),
             source: changed(location).into(),
         });
     }
-    object_store::collect_bytes(body, Some(range.end - range.start)).await
+    collect_stream_bytes(body, Some(range.end - range.start)).await
 }
 
 impl Frame {
@@ -195,7 +219,7 @@ impl Frame {
         let location = &state.manifest_location;
         let store = &state.object_store;
         let read_error = |error| match error {
-            object_store::Error::Precondition { .. } => changed(location),
+            StorageError::Precondition { .. } => changed(location),
             other => Error::from(other),
         };
         match self {
@@ -215,8 +239,8 @@ impl Frame {
                     .map_err(|error| match &error {
                         Error::IO { source, .. }
                             if matches!(
-                                source.downcast_ref::<object_store::Error>(),
-                                Some(object_store::Error::Precondition { .. })
+                                source.downcast_ref::<StorageError>(),
+                                Some(StorageError::Precondition { .. })
                             ) =>
                         {
                             changed(location)
@@ -373,7 +397,7 @@ impl TaggedManifest {
                         .read_object_stream(
                             &location.path,
                             GetOptions {
-                                range: Some(GetRange::Offset(first as u64)),
+                                range: Some(first as u64..u64::MAX),
                                 ..Default::default()
                             },
                         )

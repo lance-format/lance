@@ -28,12 +28,12 @@ use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::QueryId;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StoreResult, StorageBackend,
 };
 use serde_json::json;
 
@@ -135,26 +135,18 @@ impl OpenProbe {
 #[derive(Debug)]
 struct ProbeWrapper(Arc<OpenProbe>);
 
-impl WrappingObjectStore for ProbeWrapper {
-    fn wrap(&self, _store_prefix: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ProbeWrapper {
+    fn wrap(&self, _store_prefix: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ProbedStore {
             store,
             probe: Arc::clone(&self.0),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        store: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(store)
-    }
 }
 
 #[derive(Debug)]
 struct ProbedStore {
-    store: Arc<dyn ObjectStore>,
+    store: Arc<dyn StorageBackend>,
     probe: Arc<OpenProbe>,
 }
 
@@ -165,7 +157,7 @@ impl fmt::Display for ProbedStore {
 }
 
 #[async_trait]
-impl ObjectStore for ProbedStore {
+impl StorageBackend for ProbedStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
         let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
         let is_zonemap = is_zonemap_path && !options.head;
@@ -278,6 +270,26 @@ impl ObjectStore for ProbedStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
         self.store.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.store.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StoreResult<PaginatedListResult> {
+        self.store.list_paginated(prefix, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
+        self.store.rename_opts(from, to, options).await
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
@@ -649,7 +661,7 @@ async fn test_unknown_size_files_none_serialized_across_concurrent_calls() {
         .with_session(session.clone())
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(8),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&probe)))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
         })
         .load()
@@ -707,7 +719,7 @@ async fn test_concurrent_calls_and_high_compression_respect_shared_constrained_l
         .with_session(session.clone())
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(16),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&probe)))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
         })
         .load()
@@ -755,7 +767,7 @@ async fn test_explicit_large_session_budget_keeps_ample_concurrency() {
         .with_session(session.clone())
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(8),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&probe)))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
         })
         .load()
@@ -827,7 +839,7 @@ async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_
             .with_session(session.clone())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(parallelism),
-                object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&probe)))),
+                backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
                 ..Default::default()
             })
             .load()
@@ -893,7 +905,7 @@ async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_
         .with_session(err_session.clone())
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(64),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&err_probe)))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&err_probe)))],
             ..Default::default()
         })
         .load()

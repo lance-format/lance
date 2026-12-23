@@ -3,7 +3,7 @@
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::sync::Arc;
 use url::Url;
 
@@ -24,7 +24,7 @@ pub(crate) async fn get_object_store_and_path(source: &String) -> Result<(Arc<Ob
     if let Ok(mut url) = Url::parse(source)
         && url.scheme().len() > 1
     {
-        let path = object_store::path::Path::parse(url.path()).map_err(Error::from)?;
+        let path = Path::parse(url.path()).map_err(Error::from)?;
         let (parent_path, filename) = path_to_parent(&path)?;
         url.set_path(parent_path.as_ref());
         let object_store_registry = Arc::new(ObjectStoreRegistry::default());
@@ -49,8 +49,7 @@ mod tests {
 
     #[test]
     fn test_path_to_parent() {
-        let (parent_path, filename) =
-            path_to_parent(&object_store::path::Path::parse("/a/b/c").unwrap()).unwrap();
+        let (parent_path, filename) = path_to_parent(&Path::parse("/a/b/c").unwrap()).unwrap();
         assert_eq!("c", filename);
         let parts: Vec<_> = parent_path.parts().collect();
         assert_eq!(2, parts.len());

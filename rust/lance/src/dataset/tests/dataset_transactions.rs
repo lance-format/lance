@@ -16,6 +16,7 @@ use crate::io::ObjectStoreParams;
 use crate::session::Session;
 use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
+use lance_io::storage::Path;
 use lance_table::feature_flags::{
     FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
 };
@@ -27,7 +28,6 @@ use lance_table::io::commit::{
 use lance_table::transaction::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref, UserStep,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -49,9 +49,9 @@ use lance_core::Error;
 use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datagen::{BatchCount, RowCount, array};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 use crate::datafusion::LanceTableProvider;
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -62,7 +62,6 @@ use lance_datafusion::udf::register_functions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::tracking_store::IoStats;
-use object_store::ObjectStoreExt;
 
 #[tokio::test]
 async fn test_read_transaction_properties() {
@@ -211,9 +210,11 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .same_backend(&dataset2.table_state.object_store)
     );
 
     // If we create another with **different parameters**, it should create a new store.
@@ -231,9 +232,11 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .same_backend(&dataset3.table_state.object_store)
     );
 
     // Remove both datasets
@@ -406,7 +409,6 @@ async fn test_read_inline_transaction_from_deprecated_field() {
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&tx_path)
         .await
         .unwrap();
@@ -731,7 +733,7 @@ async fn test_inline_transaction() {
                 .clone()
                 .join(TRANSACTIONS_DIR)
                 .join(tx_file.as_str());
-            let _ = ds.table_state.object_store.inner.delete(&tx_path).await; // ignore errors
+            let _ = ds.table_state.object_store.delete(&tx_path).await; // ignore errors
         }
     }
 
@@ -1397,7 +1399,7 @@ async fn test_read_version_transaction_on_branch_during_recreation(
     let replace = Arc::new(AtomicBool::new(false));
     let pending = replace.clone();
     let writer = root.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "no_etag",
         Arc::new(|_, mut meta| {
@@ -1424,9 +1426,9 @@ async fn test_read_version_transaction_on_branch_during_recreation(
         }),
     );
     let store = Arc::make_mut(&mut reader.table_state.object_store);
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
     ));
     let cached = reader.checkout_version(2).await.unwrap();
     assert!(cached.manifest_location().size.is_some());
@@ -1702,12 +1704,7 @@ async fn test_large_transaction_spills_to_external_file() {
     let sidecar = ds
         .transactions_dir()
         .join(first.manifest.transaction_file.as_deref().unwrap());
-    ds.table_state
-        .object_store
-        .inner
-        .delete(&sidecar)
-        .await
-        .unwrap();
+    ds.table_state.object_store.delete(&sidecar).await.unwrap();
     assert_eq!(ds.versions_before(3, None).await.unwrap().len(), 2);
     assert_eq!(
         ds.transaction_history(1, None, &[]).await.unwrap().entries[0].version,

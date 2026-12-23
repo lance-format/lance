@@ -19,7 +19,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use crate::reader::{
     BufferDescriptor, CachedFileMetadata, FOOTER_LEN, FileMetadataIndex, FileReader, Footer,
@@ -1053,16 +1053,17 @@ mod tests {
         }
     }
 
-    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore};
-    use object_store::list::PaginatedListStore;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-        ObjectMeta, ObjectStore as OSStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StorageResult, StorageBackend,
     };
 
     #[derive(Debug)]
     struct CountingStore {
-        inner: Arc<dyn OSStore>,
+        inner: Arc<dyn StorageBackend>,
         get_ranges: Arc<AtomicUsize>,
         heads: Arc<AtomicUsize>,
         truncate_next_range: Arc<AtomicUsize>,
@@ -1076,32 +1077,28 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSStore for CountingStore {
+    impl StorageBackend for CountingStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             if options.head {
                 self.heads.fetch_add(1, Ordering::SeqCst);
             } else {
                 self.get_ranges.fetch_add(1, Ordering::SeqCst);
-                if let Some(object_store::GetRange::Bounded(r)) = &options.range {
+                if let Some(r) = &options.range {
                     self.recorded_ranges.lock().unwrap().push(r.clone());
                 }
             }
@@ -1134,31 +1131,57 @@ mod tests {
             }
             Ok(res)
         }
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+        ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
         fn list(
             &self,
             prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
+        }
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
         }
         async fn copy_opts(
             &self,
             from: &Path,
             to: &Path,
             options: CopyOptions,
-        ) -> object_store::Result<()> {
+        ) -> StorageResult<()> {
             self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -1170,8 +1193,12 @@ mod tests {
         recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
     }
 
-    impl WrappingObjectStore for CountingWrapper {
-        fn wrap(&self, _store_prefix: &str, original: Arc<dyn OSStore>) -> Arc<dyn OSStore> {
+    impl BackendWrapper for CountingWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(CountingStore {
                 inner: original,
                 get_ranges: self.get_ranges.clone(),
@@ -1179,14 +1206,6 @@ mod tests {
                 truncate_next_range: self.truncate_next_range.clone(),
                 recorded_ranges: self.recorded_ranges.clone(),
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            None
         }
     }
 
@@ -1205,12 +1224,12 @@ mod tests {
         let truncate_next_range = Arc::new(AtomicUsize::new(0));
         let recorded_ranges = Arc::new(Mutex::new(Vec::new()));
         let params = ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CountingWrapper {
+            backend_wrappers: vec![Arc::new(CountingWrapper {
                 get_ranges: get_ranges.clone(),
                 heads: heads.clone(),
                 truncate_next_range: truncate_next_range.clone(),
                 recorded_ranges: recorded_ranges.clone(),
-            })),
+            })],
             ..Default::default()
         };
         let registry = Arc::new(ObjectStoreRegistry::default());

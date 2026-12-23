@@ -18,7 +18,7 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
 };
 use lance_derive::async_trait;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use snafu::OptionExt;
 use tokio::sync::RwLock;
 use tracing::warn;

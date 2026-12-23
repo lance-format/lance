@@ -88,7 +88,7 @@ async fn test_provider_without_optional_fields() {
     assert_eq!(provider.name(), "unnamed");
     let store = open(provider).await;
     let read = store
-        .read_one_all(&Path::from("data/file.txt"))
+        .read_one_all(&lance_io::storage::Path::from("data/file.txt"))
         .await
         .unwrap();
     assert_eq!(read.as_ref(), b"hello");
@@ -114,7 +114,7 @@ async fn test_provider_with_unknown_appended_fields() {
     assert_eq!(provider.name(), "memory");
     let store = open(provider).await;
     let read = store
-        .read_one_all(&Path::from("data/file.txt"))
+        .read_one_all(&lance_io::storage::Path::from("data/file.txt"))
         .await
         .unwrap();
     assert_eq!(read.as_ref(), b"hello");
@@ -229,7 +229,7 @@ async fn test_store_without_optional_functions() {
 
     let store = open(provider).await;
     let read = store
-        .read_one_all(&Path::from("data/file.txt"))
+        .read_one_all(&lance_io::storage::Path::from("data/file.txt"))
         .await
         .unwrap();
     assert_eq!(read.as_ref(), b"hello");

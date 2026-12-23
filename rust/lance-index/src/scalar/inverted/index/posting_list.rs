@@ -789,6 +789,87 @@ impl CompressedPostingList {
     pub(super) fn shares_first_docs_with(&self, other: &Self) -> bool {
         self.first_docs.shares_state_with(&other.first_docs)
     }
+
+    /// Constant-time proof that two query views share one immutable posting
+    /// payload. Cache clones keep the same Arrow buffers; packed-group views
+    /// of one slot slice that buffer at the same offset and length. This does
+    /// not read posting bytes, unlike [`PartialEq`].
+    pub(in crate::scalar::inverted) fn shares_immutable_payload_with(&self, other: &Self) -> bool {
+        self.length == other.length
+            && self.block_size == other.block_size
+            && self.posting_tail_codec == other.posting_tail_codec
+            && self.max_score.to_bits() == other.max_score.to_bits()
+            && large_binary_same_view(&self.blocks, &other.blocks)
+            && impacts_same_view(self.impacts.as_ref(), other.impacts.as_ref())
+            && positions_same_view(self.positions.as_ref(), other.positions.as_ref())
+    }
+}
+
+fn large_binary_same_view(left: &LargeBinaryArray, right: &LargeBinaryArray) -> bool {
+    left.len() == right.len()
+        && left.offset() == right.offset()
+        && std::ptr::eq(left.values().as_ptr(), right.values().as_ptr())
+        && std::ptr::eq(
+            left.value_offsets().as_ptr(),
+            right.value_offsets().as_ptr(),
+        )
+}
+
+fn impacts_same_view(left: Option<&ImpactSkipData>, right: Option<&ImpactSkipData>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => large_binary_same_view(left.entries(), right.entries()),
+        _ => false,
+    }
+}
+
+fn positions_same_view(
+    left: Option<&CompressedPositionStorage>,
+    right: Option<&CompressedPositionStorage>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (
+            Some(CompressedPositionStorage::LegacyPerDoc(left)),
+            Some(CompressedPositionStorage::LegacyPerDoc(right)),
+        ) => list_same_view(left, right),
+        (
+            Some(CompressedPositionStorage::SharedStream(left)),
+            Some(CompressedPositionStorage::SharedStream(right)),
+        ) => {
+            left.codec() == right.codec()
+                && left.bytes().len() == right.bytes().len()
+                && std::ptr::eq(left.bytes().as_ptr(), right.bytes().as_ptr())
+                && std::ptr::eq(
+                    left.block_offsets().as_ptr(),
+                    right.block_offsets().as_ptr(),
+                )
+        }
+        _ => false,
+    }
+}
+
+fn list_same_view(left: &ListArray, right: &ListArray) -> bool {
+    left.len() == right.len()
+        && left.offset() == right.offset()
+        && std::ptr::eq(
+            left.value_offsets().as_ptr(),
+            right.value_offsets().as_ptr(),
+        )
+        && left.values().len() == right.values().len()
+        && left.values().offset() == right.values().offset()
+        && left
+            .values()
+            .to_data()
+            .buffers()
+            .iter()
+            .map(|buffer| buffer.as_ptr())
+            .eq(right
+                .values()
+                .to_data()
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.as_ptr()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

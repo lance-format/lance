@@ -345,7 +345,7 @@ mod tests {
     use futures::TryStreamExt;
     use lance_core::datatypes::BlobKind;
     use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use std::sync::Arc;
 
     fn recording_range_store_with_block_size(

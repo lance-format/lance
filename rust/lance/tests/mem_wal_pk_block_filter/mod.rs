@@ -30,14 +30,12 @@ use lance_core::cache::LanceCache;
 use lance_derive::async_trait;
 use lance_index::scalar::btree::train_btree_index;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
-};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as OSResult,
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
 use uuid::Uuid;
 
@@ -181,30 +179,22 @@ impl PkSidecarReadProbe {
     }
 }
 
-impl WrappingObjectStore for PkSidecarReadProbe {
+impl BackendWrapper for PkSidecarReadProbe {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(PkSidecarReadProbeStore {
             inner: original,
             state: self.state.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct PkSidecarReadProbeStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     state: Arc<ProbeState>,
 }
 
@@ -252,7 +242,7 @@ impl PkSidecarReadProbeStore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "PkSidecarReadProbeStore",
                 source: std::io::Error::other(message).into(),
             });
@@ -321,7 +311,7 @@ impl fmt::Display for PkSidecarReadProbeStore {
 }
 
 #[async_trait]
-impl OSObjectStore for PkSidecarReadProbeStore {
+impl StorageBackend for PkSidecarReadProbeStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -363,12 +353,32 @@ impl OSObjectStore for PkSidecarReadProbeStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -397,7 +407,7 @@ fn wrapped_store_params(
 ) -> ObjectStoreParams {
     ObjectStoreParams {
         io_parallelism: Some(io_parallelism),
-        object_store_wrapper: Some(probe),
+        backend_wrappers: vec![probe],
         ..Default::default()
     }
 }

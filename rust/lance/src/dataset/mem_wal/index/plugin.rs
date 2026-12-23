@@ -25,8 +25,8 @@ use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::expression::ScalarQueryParser;
 use lance_index::scalar::registry::TrainingCriteria;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::IndexMetadata;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::RowPosition;

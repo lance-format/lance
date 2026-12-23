@@ -1312,7 +1312,10 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
-        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        let deferred_filter_columns = filter_plan
+            .post_materialization_expr()
+            .map(Planner::column_names_in_expr);
+        let has_deferred_filter = deferred_filter_columns.is_some();
         if require_full
             && !empty_scope
             && (has_deferred_filter || !filter_plan.expr_filter_plan.is_exact_index_search())
@@ -1394,9 +1397,15 @@ impl Scanner {
                     is_index_ordered = prefix_fetch.is_none();
                     ordered_read.plan
                 } else {
+                    let mut projection = self.source_projection()?;
+                    if scan_deleted_storage_rows && let Some(columns) = &deferred_filter_columns {
+                        // Deleted rows have no row id for a later take to fetch predicate inputs.
+                        projection = projection.union_columns(columns, OnMissing::Ignore)?;
+                    }
                     let planned_read = self
                         .filtered_read_source(
                             &mut filter_plan.expr_filter_plan,
+                            projection,
                             has_deferred_filter,
                             session,
                         )
@@ -1520,12 +1529,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+            if let Some(columns) = deferred_filter_columns {
                 // The deferred predicate can reference columns the early read
                 // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
                 pre_filter_projection = pre_filter_projection
-                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
-                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
+                    .union_columns(columns, OnMissing::Ignore)?
+                    .with_row_addr();
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
@@ -2376,7 +2385,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2943,7 +2952,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = crate::dataset::builder::DatasetBuilder::from_uri(data_dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()

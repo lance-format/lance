@@ -203,7 +203,7 @@ async fn compaction_propagates_index_open_error(#[case] fail_after_planning: boo
     let failing = Arc::new(FailingProxyStore::new());
     let mut dataset = DatasetBuilder::from_uri(&uri)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(failing.clone()),
+            backend_wrappers: vec![failing.clone()],
             ..Default::default()
         })
         .load()

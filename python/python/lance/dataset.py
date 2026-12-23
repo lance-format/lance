@@ -5177,14 +5177,12 @@ class LanceDataset(pa.dataset.Dataset):
             if lance_field is None:
                 raise KeyError(f"{c} not found in schema")
             field = lance_field.to_arrow()
-            is_multivec = False
             if pa.types.is_fixed_size_list(field.type):
                 dimension = field.type.list_size
             elif pa.types.is_list(field.type) and pa.types.is_fixed_size_list(
                 field.type.value_type
             ):
                 dimension = field.type.value_type.list_size
-                is_multivec = True
             elif (
                 isinstance(field.type, pa.FixedShapeTensorType)
                 and len(field.type.shape) == 1
@@ -5200,17 +5198,6 @@ class LanceDataset(pa.dataset.Dataset):
                 raise ValueError(
                     f"dimension ({dimension}) must be divisible by num_sub_vectors"
                     f" ({num_sub_vectors})"
-                )
-
-            element_type = field.type.value_type
-            if is_multivec:
-                element_type = field.type.value_type.value_type
-            if not (
-                pa.types.is_floating(element_type) or pa.types.is_uint8(element_type)
-            ):
-                raise TypeError(
-                    f"Vector column {c} must have floating value type, "
-                    f"got {field.type.value_type}"
                 )
 
         if index_cache_size is not None:
@@ -5249,6 +5236,10 @@ class LanceDataset(pa.dataset.Dataset):
             raise NotImplementedError(
                 f"Only {valid_index_types} index types supported. Got {index_type}"
             )
+
+        # Accelerated builds train in Python before reaching Rust's build path.
+        for c in column:
+            self._ds.validate_vector_index(c, index_type, metric)
 
         # Handle timing for various parts of accelerated builds
         timers = {}
@@ -5657,6 +5648,9 @@ class LanceDataset(pa.dataset.Dataset):
             The type of the index. Vector index types are ``"IVF_FLAT"``,
             ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
             ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
+            Int8 index builds support L2 with IVF_PQ/IVF_HNSW_PQ and L2 or dot with
+            IVF_RQ/IVF_HNSW_RQ. UInt8 binary vectors support hamming with
+            IVF_FLAT/IVF_HNSW_FLAT. Multivectors require cosine distance.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.

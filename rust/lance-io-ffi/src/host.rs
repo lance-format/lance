@@ -29,8 +29,11 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::object_store::{
-    DEFAULT_CLOUD_IO_PARALLELISM, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
-    StorageOptions,
+    DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreProvider,
+};
+use lance_io::storage::BackendConfig;
+use lance_io::storage::backend::object_store::{
+    from_object_store, from_object_store_with_pagination,
 };
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::path::Path;
@@ -213,7 +216,11 @@ impl fmt::Debug for ForeignProvider {
 
 #[async_trait]
 impl ObjectStoreProvider for ForeignProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
         let storage_options = params.storage_options().cloned().unwrap_or_default();
         let store = self
             .open_store(base_path.as_str(), &storage_options)
@@ -233,25 +240,21 @@ impl ObjectStoreProvider for ForeignProvider {
                 store: store.clone(),
             }) as Arc<dyn PaginatedListStore>
         });
-        let download_retry_count = StorageOptions(storage_options).download_retry_count();
         let store_prefix =
             self.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let inner: Arc<dyn OSObjectStore> = Arc::new(ForeignStore { store });
-        let object_store = ObjectStore::try_new_for_provider(
-            inner,
-            base_path,
-            store_prefix,
-            block_size,
-            false,
-            is_list_lexically_ordered,
-            io_parallelism,
-            download_retry_count,
-            params.storage_options(),
-        )?;
-        Ok(match paginated_lister {
-            Some(lister) => object_store.with_paginated_lister(lister),
-            None => object_store,
-        })
+        let backend = match paginated_lister {
+            Some(lister) => from_object_store_with_pagination(inner, lister),
+            None => from_object_store(inner),
+        };
+        let mut config = BackendConfig::new(backend, base_path.scheme());
+        config.store_prefix = Some(store_prefix);
+        if let Some(block_size) = block_size {
+            config = config.with_block_size(block_size);
+        }
+        config.io_parallelism = io_parallelism;
+        config.list_is_lexically_ordered = is_list_lexically_ordered;
+        Ok(config)
     }
 }
 

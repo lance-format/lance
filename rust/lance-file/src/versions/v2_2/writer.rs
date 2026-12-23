@@ -11,8 +11,8 @@ use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
 };
+use lance_io::storage::Path;
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
-use object_store::path::Path;
 
 use crate::{
     format::{MAGIC, pbfile},

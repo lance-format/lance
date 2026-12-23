@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lance_core::Result;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use serde::{Deserialize, Serialize};
 
 use super::shuffler::{ShuffleReader, TwoFileShuffleReader};

@@ -4,57 +4,35 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::object_store::{
-    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_MAX_IOP_SIZE, MutationBackend,
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_LOCAL_BLOCK_SIZE, MutationBackend, ObjectStoreParams,
+    ObjectStoreProvider,
     providers::{BackendConfig, LocalIo},
 };
+use crate::storage::Path;
 use lance_core::error::Result;
-use object_store::{memory::InMemory, path::Path};
+use object_store::memory::InMemory;
 use url::Url;
 
-/// Provides a fresh in-memory object store for each call to `new_store`.
+/// Provides a fresh in-memory object store for each call to `new_backend`.
 #[derive(Default, Debug)]
 pub struct MemoryStoreProvider;
 
 impl MemoryStoreProvider {
-    pub(super) fn new_store_with_backend(
-        &self,
-        base_path: &Url,
-        params: &ObjectStoreParams,
-        backend: Arc<InMemory>,
-    ) -> Result<ObjectStore> {
-        let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
-        let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
-        let download_retry_count = storage_options.download_retry_count();
-        let inner: Arc<dyn object_store::ObjectStore> = backend;
-        Ok(ObjectStore {
-            mutation_backend: Some((MutationBackend::Memory, Arc::downgrade(&inner))),
-            opendal_path_encoding: None,
-            inner,
-            external_blob_inner: None,
-            _external_blob_origin: None,
-            local_dir_operations: None,
-            directory_store: None,
-            local_fsync: false,
-            scheme: String::from("memory"),
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: true,
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
-            download_retry_count,
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self
-                .calculate_object_store_prefix(base_path, params.storage_options())?,
-            // Listed in full: the store is already in memory, so a page costs no less than
-            // the directory does.
-            paginated_lister: None,
-            native_s3_lister_backend: None,
-            builtin_physical_store: None,
-            commit_handler_type: None,
-        })
+    pub(super) fn default_backend() -> BackendConfig {
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new())),
+            "memory",
+        );
+        config.store_prefix = Some("memory".to_owned());
+        config.block_size = DEFAULT_LOCAL_BLOCK_SIZE;
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.list_is_lexically_ordered = true;
+        config.local_io = LocalIo::Backend;
+        config.is_local = false;
+        config.is_remote = false;
+        config.prefers_lite_scheduler = true;
+        config.mutation_backend = Some(MutationBackend::Memory);
+        config
     }
 
     pub(super) fn new_backend_with_in_memory(
@@ -85,10 +63,6 @@ impl MemoryStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))
-    }
-
     async fn new_backend(
         &self,
         base_path: Url,

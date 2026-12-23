@@ -378,6 +378,7 @@ mod tests {
                 document: doc_id,
                 freqs: vec![(0, 2)],
                 doc_length: 2,
+                score: 0.0,
             }],
         };
         let (finish_loading, pending_load) = oneshot::channel::<()>();

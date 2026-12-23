@@ -14,6 +14,7 @@ use arrow_buffer::{Buffer, MutableBuffer};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::Schema;
+use lance_index::IndexType;
 use lance_linalg::distance::DistanceType;
 use log::{info, warn};
 use rand::rngs::SmallRng;
@@ -412,7 +413,7 @@ fn infer_vector_dim_impl(data_type: &arrow::datatypes::DataType, in_list: bool) 
 
 /// Checks whether the given column is with a valid vector type
 /// returns the vector type (FixedSizeList for vectors, or List for multivectors),
-/// and element type (Float16/Float32/Float64 or UInt8 for binary vectors).
+/// and element type (Float16/Float32/Float64/Int8 or UInt8 for binary vectors).
 pub fn get_vector_type(
     schema: &Schema,
     column: &str,
@@ -444,6 +445,9 @@ pub fn default_distance_type_for(element_type: &arrow_schema::DataType) -> Dista
 }
 
 /// Validate that the distance type is supported by the vector element type.
+///
+/// This checks distance computation only. It is necessary but not sufficient for
+/// building an index; use [`validate_vector_index`] to check build support.
 pub fn validate_distance_type_for(
     distance_type: DistanceType,
     element_type: &arrow_schema::DataType,
@@ -472,10 +476,79 @@ pub fn validate_distance_type_for(
     }
 }
 
-/// If the data type is a fixed size list or list of fixed size list return the inner element type
-/// and verify it is a type we can create a vector index on.
+/// Validate the column type and distance supported by a vector index build.
 ///
-/// Return an error if the data type is any other type
+/// This schema-only check runs before training and can also be used to validate
+/// requests before queuing them. Pass the concrete index type (for example,
+/// [`IndexType::IvfPq`]), rather than [`IndexType::Vector`]. Other build parameters,
+/// such as dimension divisibility and training data size, are checked separately.
+///
+/// Float16/Float32/Float64 support L2, cosine and dot on all vector index types.
+/// UInt8 supports hamming on IVF_FLAT and IVF_HNSW_FLAT. Int8 supports L2 on
+/// IVF_PQ/IVF_HNSW_PQ and L2/dot on IVF_RQ/IVF_HNSW_RQ. Multivectors require cosine.
+///
+/// ```
+/// use std::sync::Arc;
+/// use arrow_schema::{DataType, Field};
+/// use lance::index::vector::utils::validate_vector_index;
+/// use lance_index::IndexType;
+/// use lance_linalg::distance::DistanceType;
+///
+/// let column_type = DataType::FixedSizeList(
+///     Arc::new(Field::new("item", DataType::Int8, true)), 8,
+/// );
+/// assert!(validate_vector_index(IndexType::IvfPq, DistanceType::L2, &column_type).is_ok());
+/// assert!(validate_vector_index(IndexType::IvfFlat, DistanceType::L2, &column_type).is_err());
+/// ```
+pub fn validate_vector_index(
+    index_type: IndexType,
+    distance_type: DistanceType,
+    data_type: &DataType,
+) -> Result<()> {
+    let element_type = infer_vector_element_type(data_type)?;
+    if !vector_shape_supports_metric(data_type, distance_type) {
+        return Err(Error::invalid_input(format!(
+            "{index_type}: multivector type supports only cosine distance, got {distance_type} for {data_type}"
+        )));
+    }
+
+    let supported = match (&element_type, index_type) {
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64,
+            IndexType::IvfFlat
+            | IndexType::IvfPq
+            | IndexType::IvfSq
+            | IndexType::IvfRq
+            | IndexType::IvfHnswFlat
+            | IndexType::IvfHnswPq
+            | IndexType::IvfHnswSq
+            | IndexType::IvfHnswRq,
+        ) => validate_distance_type_for(distance_type, &element_type).is_ok(),
+        (DataType::UInt8, IndexType::IvfFlat | IndexType::IvfHnswFlat) => {
+            distance_type == DistanceType::Hamming
+        }
+        (DataType::Int8, IndexType::IvfPq | IndexType::IvfHnswPq) => {
+            distance_type == DistanceType::L2
+        }
+        (DataType::Int8, IndexType::IvfRq | IndexType::IvfHnswRq) => {
+            matches!(distance_type, DistanceType::L2 | DistanceType::Dot)
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "{index_type} does not support the {distance_type} metric for vector column type {data_type}"
+        )))
+    }
+}
+
+/// If the data type is a fixed size list or list of fixed size list return the inner element type
+/// and verify it is a supported vector element type.
+///
+/// Return an error if the data type is any other type. Use [`validate_vector_index`]
+/// to check whether a particular index type and distance can build this column.
 pub fn infer_vector_element_type(
     data_type: &arrow::datatypes::DataType,
 ) -> Result<arrow_schema::DataType> {
@@ -495,7 +568,7 @@ fn infer_vector_element_type_impl(
                 | arrow::datatypes::DataType::UInt8
                 | arrow::datatypes::DataType::Int8 => Ok(element_field.data_type().clone()),
                 _ => Err(Error::index(format!(
-                    "vector element is not expected type (Float16/Float32/Float64 or UInt8): {:?}",
+                    "vector element is not expected type (Float16/Float32/Float64/Int8 or UInt8): {:?}",
                     element_field.data_type()
                 ))),
             }
@@ -1868,6 +1941,72 @@ mod tests {
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{ArrayGeneratorExt, Dimension, RowCount, array, gen_batch};
+
+    #[rstest::rstest]
+    #[case::flat(IndexType::IvfFlat, &[], &[DistanceType::Hamming])]
+    #[case::pq(IndexType::IvfPq, &[DistanceType::L2], &[])]
+    #[case::sq(IndexType::IvfSq, &[], &[])]
+    #[case::rq(IndexType::IvfRq, &[DistanceType::L2, DistanceType::Dot], &[])]
+    #[case::hnsw_flat(IndexType::IvfHnswFlat, &[], &[DistanceType::Hamming])]
+    #[case::hnsw_pq(IndexType::IvfHnswPq, &[DistanceType::L2], &[])]
+    #[case::hnsw_sq(IndexType::IvfHnswSq, &[], &[])]
+    #[case::hnsw_rq(IndexType::IvfHnswRq, &[DistanceType::L2, DistanceType::Dot], &[])]
+    #[test]
+    fn test_validate_vector_index(
+        #[case] index_type: IndexType,
+        #[case] int8_metrics: &[DistanceType],
+        #[case] binary_metrics: &[DistanceType],
+        #[values(
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Int8,
+            DataType::UInt8
+        )]
+        element_type: DataType,
+        #[values(
+            DistanceType::L2,
+            DistanceType::Cosine,
+            DistanceType::Dot,
+            DistanceType::Hamming
+        )]
+        distance_type: DistanceType,
+        #[values(false, true)] is_multivector: bool,
+    ) {
+        let vector_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", element_type.clone(), true)), 8);
+        let data_type = if is_multivector {
+            DataType::List(Arc::new(Field::new("item", vector_type, true)))
+        } else {
+            vector_type
+        };
+        let expected = match element_type {
+            DataType::Int8 => int8_metrics.contains(&distance_type),
+            DataType::UInt8 => binary_metrics.contains(&distance_type),
+            _ => distance_type != DistanceType::Hamming,
+        } && (!is_multivector || distance_type == DistanceType::Cosine);
+        let result = validate_vector_index(index_type, distance_type, &data_type);
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+        if let Err(err) = result {
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            let message = err.to_string();
+            assert!(message.contains(&index_type.to_string()), "{message}");
+            assert!(message.contains(&distance_type.to_string()), "{message}");
+            assert!(message.contains(&data_type.to_string()), "{message}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::generic(IndexType::Vector)]
+    #[case::scalar(IndexType::BTree)]
+    #[test]
+    fn test_validate_vector_index_requires_concrete_vector_index(#[case] index_type: IndexType) {
+        let data_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 8);
+        let err = validate_vector_index(index_type, DistanceType::L2, &data_type).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains(&index_type.to_string()));
+    }
 
     #[rstest::rstest]
     #[case::f32_1024(DataType::Float32, 1024, 16_384)]

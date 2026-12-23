@@ -79,6 +79,68 @@ pub enum ImmediateCacheRead {
 /// Boxed loader accepted by cache backends.
 pub type CacheLoader<'a> = Pin<Box<dyn Future<Output = Result<(CacheEntry, usize)>> + Send + 'a>>;
 
+/// Lets a backend check whether any strong references to a cached value remain after eviction.
+///
+/// Use [`CacheOperationContext::holder_probe`] for a type-erased entry and
+/// [`HolderProbe::of`] when you already have the `Arc` readers receive.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance_core::cache::HolderProbe;
+/// let value: Arc<str> = Arc::from("cached");
+/// let probe = HolderProbe::of(&value);
+/// let reader = value.clone();
+/// drop(value);
+/// assert!(probe.is_held());
+/// assert_eq!(probe.id(), HolderProbe::of(&reader).id());
+/// drop(reader);
+/// assert!(!probe.is_held());
+/// ```
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct HolderProbe {
+    id: usize,
+    held: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl HolderProbe {
+    /// Tracks strong references to `value` using a weak reference.
+    ///
+    /// While the probe exists, [`Arc::get_mut`] returns `None` for this allocation.
+    /// Drop the probe once [`Self::is_held`] returns `false` so the allocation,
+    /// including any inline storage such as the elements of an `Arc<[T]>`, can be freed.
+    pub fn of<T: ?Sized + Send + Sync + 'static>(value: &Arc<T>) -> Self {
+        let id = Arc::as_ptr(value) as *const () as usize;
+        let value = Arc::downgrade(value);
+        Self {
+            id,
+            held: Arc::new(move || value.strong_count() > 0),
+        }
+    }
+
+    /// Process-local data address of the tracked `Arc`. The address can be
+    /// reused after deallocation.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Whether any strong references remain, including the cache's own reference.
+    /// The value can outlive the last reference if a reader moves it out with
+    /// [`Arc::try_unwrap`].
+    pub fn is_held(&self) -> bool {
+        (self.held)()
+    }
+}
+
+impl std::fmt::Debug for HolderProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HolderProbe")
+            .field("id", &self.id)
+            .field("held", &self.is_held())
+            .finish()
+    }
+}
+
 /// Low-level pluggable cache backend.
 ///
 /// Implementations store entries keyed by [`InternalCacheKey`] and return
@@ -203,8 +265,9 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
 
     /// Context-aware lookup used by typed cache wrappers.
     ///
-    /// The compatibility default delegates to [`get`](Self::get). Override it
-    /// only when the backend needs the stable type identity during lookup.
+    /// The default delegates to [`get`](Self::get). Before publishing a decoded
+    /// entry, a backend can call `context.holder_probe(&entry)` to track strong
+    /// references that survive eviction.
     async fn get_with_context(
         &self,
         key: &InternalCacheKey,

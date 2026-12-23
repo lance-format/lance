@@ -18,9 +18,9 @@ use lance_encoding::encoder::{
 };
 use lance_encoding::repdef::RepDefBuilder;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::traits::Writer as ObjectWriter;
 use log::{debug, warn};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::AsyncWrite;
@@ -1102,7 +1102,7 @@ mod tests {
     async fn page_encoder_failure_drains_remaining_work() {
         let store = lance_io::object_store::ObjectStore::memory();
         let writer = store
-            .create(&object_store::path::Path::from("failure.lance"))
+            .create(&lance_io::storage::Path::from("failure.lance"))
             .await
             .unwrap();
         let mut writer =

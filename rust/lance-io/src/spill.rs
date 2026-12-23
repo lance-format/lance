@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::storage::{Path, Result as StorageResult};
 use bytes::Bytes;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use bytes::BytesMut;
@@ -56,7 +57,6 @@ use futures::{StreamExt, future::BoxFuture};
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_derive::async_trait;
-use object_store::path::Path;
 use tokio::io::AsyncWrite;
 
 use lance_core::{Error, Result};
@@ -1160,7 +1160,7 @@ impl SpillReadFile {
         self: Arc<Self>,
         range: Range<u64>,
         #[allow(unused_variables)] probe_cache: bool,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         Box::pin(async move {
             let len = buffer_length(&range)?;
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -1259,24 +1259,24 @@ impl Reader for SpillReader {
         crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
         Box::pin(async move { checked_usize(self.size) })
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
         Box::pin(async move { Ok(self.size) })
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.file.clone().read_range(range, true)
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
         let len = match buffer_length(&range) {
             Ok(len) => len,
             Err(err) => return Some(Err(err)),
@@ -1299,7 +1299,7 @@ impl Reader for SpillReader {
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.file.clone().read_range(range, false)
     }
 
@@ -1307,29 +1307,23 @@ impl Reader for SpillReader {
         &self,
         range: Range<u64>,
         _stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.file.clone().read_range(range, false)
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
         self.get_range_u64(0..self.size)
     }
 
-    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_stream(&self) -> BoxFuture<'_, StorageResult<ByteStream>> {
         self.get_range_stream_u64(0..self.size)
     }
 
-    fn get_range_stream(
-        &self,
-        range: Range<usize>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream(&self, range: Range<usize>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         self.get_range_stream_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         Box::pin(async move {
             range_length(&range)?;
             Ok(self
@@ -2418,7 +2412,7 @@ mod tests {
         else {
             panic!("reversed range must fail");
         };
-        let object_store::Error::Generic {
+        let crate::storage::Error::Generic {
             store: store_name, ..
         } = err
         else {
@@ -2437,7 +2431,7 @@ mod tests {
             .get_range_after_sync_miss_u64(50..150)
             .await
             .unwrap_err();
-        let object_store::Error::Generic {
+        let crate::storage::Error::Generic {
             store: store_name,
             source,
         } = err

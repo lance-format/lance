@@ -27,9 +27,10 @@ use lance_file::versions as file_versions;
 use lance_index::{IndexType, progress::IndexBuildProgress};
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, StorageOptionsProvider, WrappingObjectStore,
+    StorageOptionsAccessor, StorageOptionsProvider,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::BackendWrapper;
 use lance_io::utils::CachedFileSize;
 use lance_namespace::LanceNamespace;
 use lance_table::format::{
@@ -42,6 +43,7 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance_io::storage::Path;
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
@@ -49,7 +51,6 @@ use lance_table_runtime::{Table, TableState, TableView};
 pub use lance_table_runtime::{
     TransactionHistoryPage, TransactionSummary, Version, VersionRef, VersionTransaction,
 };
-use object_store::path::Path;
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
 use rowids::get_row_id_index;
@@ -866,7 +867,7 @@ impl Dataset {
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
     ///
-    /// `dest` can be a `&str`, `object_store::path::Path` or `Arc<Dataset>`.
+    /// `dest` can be a `&str`, `lance_io::storage::Path` or `Arc<Dataset>`.
     ///
     /// Returns the newly created [`Dataset`].
     /// Or Returns [Error] if the dataset already exists.
@@ -2433,7 +2434,7 @@ impl Dataset {
     /// object store params used when additional base stores are opened later.
     pub fn with_object_store_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
         let table = self.table_view().with_object_store_wrappers(wrappers);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
@@ -3709,20 +3710,12 @@ impl Dataset {
 
         let store_params = match store_params {
             Some(params) => params,
-            None => {
-                let mut params = self
-                    .table_state
-                    .store_params
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                // Inherit the custom store, but not its source dataset location.
-                #[allow(deprecated)]
-                if let Some((_, location)) = params.object_store.as_mut() {
-                    *location = lance_io::object_store::uri_to_url(target_path)?;
-                }
-                params
-            }
+            None => self
+                .table_state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
         };
         let (target_store, _) = ObjectStore::from_uri_and_params(
             self.session.store_registry(),
@@ -4689,7 +4682,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
 }
 
 /// Whether `meta` names a manifest, using the same parsing that manifest discovery uses.
-fn is_manifest_location(meta: &object_store::ObjectMeta) -> bool {
+fn is_manifest_location(meta: &lance_io::storage::ObjectMeta) -> bool {
     if ManifestLocation::try_from(meta.clone()).is_ok() {
         return true;
     }
