@@ -950,14 +950,56 @@ async fn cancelled_sign_preparation_keeps_its_charge_until_cpu_work_ends() {
 
 #[tokio::test]
 async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
+    use super::super::aux_file_key;
     use super::native_storage_tests::search_global;
     use super::{
         Dimension, Float32Type, IndexType, IvfBuildParams, RQBuildParams, RecordBatchIterator,
         RowCount, Seed, VectorIndexParams, array, gen_batch,
     };
+    use crate::index::loading::IvfIndexStateCacheKey;
     use lance_core::cache::CacheBackend;
+    use lance_index::INDEX_FILE_NAME;
     use lance_index::vector::bq::planes::EntryColumns;
+    use lance_index::vector::storage::resident_store_is_live;
     use lance_linalg::distance::DistanceType;
+
+    // search_partitions returns heap iteration order. Compare the complete
+    // id/distance pairs, and separately check the scanner's ranked result.
+    async fn check_results(
+        dataset: &Dataset,
+        index: &Arc<dyn VectorIndex>,
+        query: &Query,
+    ) -> (Vec<u64>, Vec<u32>) {
+        let candidates = search_global(index, query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let ranked = dataset
+            .scan()
+            .nearest("vector", query.key.as_ref(), query.k)
+            .unwrap()
+            .nprobes(2)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let pairs = |batch: &RecordBatch| {
+            assert_eq!(batch.num_rows(), query.k);
+            let (ids, distances) = result_bits(batch);
+            let mut pairs: Vec<_> = ids.into_iter().zip(distances).collect();
+            pairs.sort_unstable();
+            assert!(pairs.windows(2).all(|pair| pair[0].0 != pair[1].0));
+            pairs
+        };
+        assert_eq!(pairs(&candidates), pairs(&ranked));
+        let result = result_bits(&ranked);
+        assert!(
+            result
+                .1
+                .windows(2)
+                .all(|d| f32::from_bits(d[0]) <= f32::from_bits(d[1]))
+        );
+        result
+    }
 
     // Real classic writer. Use explicit centroids and wide ex codes so the
     // two partitions have large gaps in the small-column projection.
@@ -987,10 +1029,18 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
         .create_index(&["vector"], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let indices = dataset.load_indices().await.unwrap();
+    let meta = &indices[0];
+    let uuid = meta.uuid;
+    let store = dataset.storage_for_index(meta).await.unwrap();
+    let index_dir = dataset.indice_files_dir(meta).unwrap();
+    let aux = aux_file_key(&store, &index_dir, &uuid);
+    let path = index_dir.join(uuid.to_string()).join(INDEX_FILE_NAME);
+    let state_key = IvfIndexStateCacheKey::new(&uuid, &store.store_prefix, path.as_ref());
     drop(dataset);
     let query = lazy_test_query(vectors.value(17), 10, 2);
     let mut reference = None;
+    let mut portable = None;
     let backend = Arc::new(QuickCacheBackend::with_shard_policy(
         32 << 20,
         QuickCacheShardPolicy::Single,
@@ -1015,7 +1065,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
         if let Some(layout) = layout {
             session = session.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
         }
-        let (_dataset, index) = open(dir.as_str(), uuid, session).await;
+        let (dataset, index) = open(dir.as_str(), uuid, session).await;
         let native = rabit_index(&index);
         assert_eq!(
             native.resident_columns_enabled(),
@@ -1030,13 +1080,17 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
                 EntryColumns::All
             }
         );
-        let actual = search_global(&index, &query, Arc::new(NoFilter))
-            .await
-            .unwrap();
-        assert_eq!(actual.num_rows(), query.k);
-        let bits = result_bits(&actual);
+        let cached = dataset.index_cache.get_with_key(&state_key).await.unwrap();
+        if let Some(first) = &portable {
+            assert!(Arc::ptr_eq(first, &cached), "portable state replaced");
+        } else {
+            portable = Some(cached);
+        }
+        let bits = check_results(&dataset, &index, &query).await;
         assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
     }
+    drop(portable);
+    drop(backend);
 
     // Reopen the same file without a portable entry, including the case
     // where the store cannot be admitted. On still owns its oversized store.
@@ -1045,6 +1099,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
         (64 << 10, Auto, false),
         (64 << 10, On, true),
     ] {
+        assert!(!resident_store_is_live(&aux));
         let backend = Arc::new(QuickCacheBackend::with_shard_policy(
             capacity,
             QuickCacheShardPolicy::Single,
@@ -1053,7 +1108,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             .with_index_origin_latency(Some(High))
             .with_index_resident_columns(setting)
             .with_rabit_scan_factory(Arc::new(DeclineScan::new(Planes)));
-        let (_dataset, index) = open(dir.as_str(), uuid, session).await;
+        let (dataset, index) = open(dir.as_str(), uuid, session).await;
         let native = rabit_index(&index);
         let size = native.resident_store_size().unwrap();
         assert_eq!(
@@ -1065,9 +1120,11 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             native.storage.resident_columns().loaded_bytes(),
             resident.then_some(size.bytes)
         );
-        let actual = search_global(&index, &query, Arc::new(NoFilter))
-            .await
-            .unwrap();
-        assert_eq!(Some(result_bits(&actual)), reference);
+        assert_eq!(resident_store_is_live(&aux), resident);
+        assert_eq!(
+            Some(check_results(&dataset, &index, &query).await),
+            reference
+        );
     }
+    assert!(!resident_store_is_live(&aux));
 }
