@@ -5,11 +5,10 @@ use std::{collections::VecDeque, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
-use futures::stream::FuturesOrdered;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
-    encoder::{BatchEncoder, EncodeTask, EncodedBatch},
+    encoder::{BatchEncoder, EncodedBatch},
 };
 use lance_io::storage::Path;
 use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
@@ -19,8 +18,8 @@ use crate::{
     writer::{
         FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
-            EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
-            encode_batch_body, unusable_writer_error,
+            EncodedBatchBody, EncodedPages, EncodingPipeline, StructuralFileSink,
+            drain_pending_encodes, encode_batch_body, unusable_writer_error,
         },
     },
 };
@@ -37,7 +36,7 @@ pub struct Writer {
     encoding: EncodingPipeline,
     compression: CompressionParams,
     /// Batches whose pages are being encoded but are not yet written.
-    pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    pending: VecDeque<EncodedPages>,
     /// Set when pending pages were discarded after a failed write.
     failed: bool,
 }

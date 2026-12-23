@@ -36,7 +36,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
-use lance_index::{IndexParams, IndexType};
+use lance_index::{FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions};
 use lance_linalg::distance::DistanceType;
 use lance_table::io::manifest::read_manifest_indexes;
 use std::collections::HashMap;
@@ -841,6 +841,64 @@ fn inner_drop_index(env: &mut JNIEnv, java_dataset: JObject, name: JString) -> R
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.drop_index(&name))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativePrewarmIndex(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    with_position: jboolean,
+    index_segments: JObject, // List<UUID>, null for every segment
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_prewarm_index(
+            &mut env,
+            java_dataset,
+            name,
+            with_position != 0,
+            index_segments
+        )
+    )
+}
+
+fn inner_prewarm_index(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    with_position: bool,
+    index_segments: JObject,
+) -> Result<()> {
+    let name: String = name.extract(env)?;
+    let segment_ids = if index_segments.is_null() {
+        None
+    } else {
+        Some(import_vec_to_rust(env, &index_segments, |env, segment| {
+            env.with_local_frame(8, |env| {
+                let segment = env.get_string_from_method(&segment, "toString")?;
+                Uuid::parse_str(&segment)
+                    .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))
+            })
+        })?)
+    };
+    let options =
+        with_position.then(|| PrewarmOptions::Fts(FtsPrewarmOptions::new().with_position(true)));
+    // Prewarming can take a while, so do not hold the handle lock during it.
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    block_on(async {
+        match (segment_ids.as_deref(), options.as_ref()) {
+            (Some(ids), Some(options)) => {
+                dataset
+                    .prewarm_index_segments_with_options(&name, ids, options)
+                    .await
+            }
+            (None, Some(options)) => dataset.prewarm_index_with_options(&name, options).await,
+            (Some(ids), None) => dataset.prewarm_index_segments(&name, ids).await,
+            (None, None) => dataset.prewarm_index(&name).await,
+        }
+    })?;
     Ok(())
 }
 

@@ -112,6 +112,7 @@ from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _check_io_parallelism,
     _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
@@ -206,6 +207,12 @@ def _snapshot_scan_scope_defaults(
             )
             options = {**options, key: selection}
     return options
+
+
+def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
+    # Existing scanner overrides may supply their own masks or aggregate when
+    # these keywords are absent. An empty byte string still needs validation.
+    return {key: value for key, value in options.items() if value is not None}
 
 
 class LanceDataset(pa.dataset.Dataset):
@@ -1148,13 +1155,13 @@ class LanceDataset(pa.dataset.Dataset):
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
         row_addr_allowlist: bytes, default None
-            Restrict the scan to these row addresses. A serialized roaring treemap
-            over ``_rowid`` (``RowAddrTreeMap::serialize_into`` output). Applied
+            Restrict the scan to logical ``_rowid`` values encoded with
+            :func:`lance.serialize_row_addrs` (``RowAddrTreeMap`` format). Applied
             before KNN / BM25 ranking, so top-k is computed over the surviving rows
             rather than filtered afterwards.
         row_addr_blocklist: bytes, default None
-            Exclude these row addresses, same encoding as ``row_addr_allowlist``.
-            Combined with it when both are given.
+            Exclude these logical row IDs, even if they also appear in
+            ``row_addr_allowlist``. Both lists use the same encoding.
         substrait_aggregate: bytes, default None
             Serialized Substrait plan rooted at an aggregate. Omit its input
             or use a table read that preserves the dataset's field positions.
@@ -1706,7 +1713,10 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
     ) -> pa.Table:
         """Read the data into memory as a :py:class:`pyarrow.Table`
 
@@ -1833,9 +1843,19 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
+        row_addr_allowlist: bytes, default None
+            Keep only the logical ``_rowid`` values encoded by
+            :func:`lance.serialize_row_addrs`. An empty set selects no rows.
+        row_addr_blocklist: bytes, default None
+            Exclude these encoded row IDs, including IDs in the allowlist.
+            An empty set excludes no rows.
         fragment_slices: iterable of FragmentSlice, default None
-            Restrict the scan to physical row ranges. See :meth:`scanner` for
-            details.
+            Restrict the scan to physical row ranges. For split reads, pass
+            the same row ID lists to every worker as to the planner.
+        substrait_aggregate: bytes, default None
+            Serialized Substrait aggregate to compute after applying the masks
+            and filter. For distributed aggregation use :meth:`scanner` and
+            :meth:`LanceScanner.plan_aggregate_splits`.
 
         Notes
         -----
@@ -1873,6 +1893,11 @@ class LanceDataset(pa.dataset.Dataset):
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
             fragment_slices=fragment_slices,
+            **_explicit_scan_options(
+                row_addr_allowlist=row_addr_allowlist,
+                row_addr_blocklist=row_addr_blocklist,
+                substrait_aggregate=substrait_aggregate,
+            ),
         ).to_table()
 
     def to_pandas(
@@ -1905,7 +1930,10 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
         **kwargs,
     ) -> "pd.DataFrame":
         """Read the data into a :py:class:`pandas.DataFrame`.
@@ -1917,9 +1945,15 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         batch_size_bytes: int, optional
             Approximate byte target per scan batch.
+        row_addr_allowlist, row_addr_blocklist: bytes, optional
+            Include or exclude logical row IDs encoded with
+            :func:`lance.serialize_row_addrs`. See :meth:`to_table` for details.
         fragment_slices: iterable of FragmentSlice, default None
             Restrict the scan to physical row ranges. See :meth:`scanner` for
             details.
+        substrait_aggregate: bytes, optional
+            Serialized Substrait aggregate to compute after applying the masks
+            and filter.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1957,6 +1991,11 @@ class LanceDataset(pa.dataset.Dataset):
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
             fragment_slices=fragment_slices,
+            **_explicit_scan_options(
+                row_addr_allowlist=row_addr_allowlist,
+                row_addr_blocklist=row_addr_blocklist,
+                substrait_aggregate=substrait_aggregate,
+            ),
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     @property
@@ -2524,23 +2563,53 @@ class LanceDataset(pa.dataset.Dataset):
         randomize_order: bool = True,
         **kwargs,
     ) -> pa.Table:
-        """Select a random sample of data
+        """Select a random sample of rows without replacement.
+
+        If the dataset was opened with default scan options that select rows,
+        such as a filter, a limit or offset, a fragment selection, a search or
+        ``include_deleted_rows``, the sample is drawn from the rows that scan
+        returns. For example,
+        ``lance.dataset(uri, default_scan_options={"filter": "x > 0"}).sample(10)``
+        returns ten rows that match ``x > 0``. :meth:`count_rows` without
+        arguments still ignores those options.
+
+        Sampling a saved scan needs NumPy and draws from NumPy's global random
+        state, so seed it with ``np.random.seed``. It reads the scan once and
+        holds up to about three times ``num_rows`` rows in memory. The result
+        has the schema of that scan, so saved options such as ``columns`` or
+        ``with_row_id`` change the columns returned. Sampling the whole
+        dataset uses the ``random`` module and :meth:`take`.
 
         Parameters
         ----------
         num_rows: int
-            number of rows to retrieve
+            number of rows to retrieve. Raises ``ValueError`` if fewer rows
+            are available.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
             All columns are fetched if None or unspecified.
+        randomize_order: bool, default True
+            If False, return the sampled rows in dataset order, or in scan
+            order when sampling a saved scan.
         **kwargs : dict, optional
-            see scanner() method for full parameter description.
+            ``io_parallelism`` is passed to :meth:`take`. It is checked but
+            has no effect when sampling a saved scan.
 
         Returns
         -------
         table : Table
         """
+        from .sampler import _has_saved_row_selection, _sample_saved_scan
+
+        defaults = self._default_scan_options or {}
+        if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
+            # Dataset.take uses positions in the whole dataset, not the saved scan.
+            for name in sorted(kwargs.keys() - {"io_parallelism"}):
+                raise TypeError(f"sample() got an unexpected keyword argument '{name}'")
+            _check_io_parallelism(kwargs.get("io_parallelism"))
+            return _sample_saved_scan(self, num_rows, columns, randomize_order)
+
         total_num_rows = self.count_rows()
         indices = random.sample(range(total_num_rows), num_rows)
         if not randomize_order:
@@ -2580,15 +2649,7 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : pyarrow.Table
         """
-        if io_parallelism is not None:
-            if isinstance(io_parallelism, bool):
-                raise TypeError("io_parallelism must be an integer, not bool")
-            try:
-                io_parallelism = operator.index(io_parallelism)
-            except TypeError as err:
-                raise TypeError("io_parallelism must be an integer") from err
-            if io_parallelism <= 0:
-                raise ValueError("io_parallelism must be greater than 0")
+        io_parallelism = _check_io_parallelism(io_parallelism)
         _check_take_indices(indices)
         columns_with_transform = None
         if isinstance(columns, dict):

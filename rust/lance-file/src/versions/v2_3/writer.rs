@@ -5,11 +5,10 @@ use std::{collections::VecDeque, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
-use futures::stream::FuturesOrdered;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
-    encoder::{BatchEncoder, EncodeTask, EncodedBatch},
+    encoder::{BatchEncoder, EncodedBatch},
 };
 use lance_io::storage::Path;
 use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
@@ -19,8 +18,8 @@ use crate::{
     writer::{
         FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
-            EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
-            encode_batch_body, unusable_writer_error,
+            EncodedBatchBody, EncodedPages, EncodingPipeline, StructuralFileSink,
+            drain_pending_encodes, encode_batch_body, unusable_writer_error,
         },
     },
 };
@@ -40,7 +39,7 @@ pub struct Writer {
     encoding: EncodingPipeline,
     compression: CompressionParams,
     /// Batches whose pages are being encoded but are not yet written.
-    pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    pending: VecDeque<EncodedPages>,
     /// Parallel flags indicating whether each pending batch ended a
     /// `prepare_for_flush()` boundary.
     pending_tail_flushes: VecDeque<bool>,
@@ -983,7 +982,7 @@ mod tests {
         use std::task::{Context, Poll};
 
         use arrow_schema::DataType;
-        use futures::FutureExt;
+        use futures::{FutureExt, StreamExt};
         use lance_derive::async_trait;
         use lance_io::object_writer::WriteResult;
         use tokio::io::AsyncWrite;
@@ -1087,14 +1086,15 @@ mod tests {
         let b_drained = Arc::new(AtomicBool::new(false));
         let b_drained_task = b_drained.clone();
         let error_injected_task = error_injected.clone();
-        writer.pending[0].push_back(
-            async move {
-                error_injected_task.notified().await;
-                b_drained_task.store(true, Ordering::SeqCst);
-                Err(Error::internal("synthetic drained encode"))
-            }
-            .boxed(),
-        );
+        let gated = async move {
+            error_injected_task.notified().await;
+            b_drained_task.store(true, Ordering::SeqCst);
+            Err(Error::internal("synthetic drained encode"))
+        };
+        let batch_b = writer.pending.pop_front().unwrap();
+        writer
+            .pending
+            .push_front(batch_b.chain(gated.into_stream()).boxed());
 
         fail_next_write.store(true, Ordering::Release);
         let err = writer.write_pending().await.unwrap_err();

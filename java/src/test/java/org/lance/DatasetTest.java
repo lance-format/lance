@@ -29,7 +29,9 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
+import org.lance.index.PrewarmOptions;
 import org.lance.index.scalar.BTreeIndexParams;
+import org.lance.index.scalar.InvertedIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.AggregateSplitPlan;
@@ -4607,6 +4609,147 @@ public class DatasetTest {
         List<String> indexNamesAfterDrop = dataset.listIndexes();
         assertFalse(indexNamesAfterDrop.contains("test_index"));
       }
+    }
+  }
+
+  @Test
+  void testPrewarmIndex(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("prewarm_index").toString();
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 10).close();
+      UUID textSegment;
+      List<UUID> idSegments = new ArrayList<>();
+      try (Dataset dataset = testDataset.write(2, 10)) {
+        IndexParams textParams =
+            IndexParams.builder()
+                .setScalarIndexParams(InvertedIndexParams.builder().withPosition(true).build())
+                .build();
+        textSegment =
+            dataset
+                .createIndex(
+                    IndexOptions.builder(
+                            Collections.singletonList("name"), IndexType.INVERTED, textParams)
+                        .withIndexName("text_index")
+                        .build())
+                .uuid();
+
+        ScalarIndexParams scalarParams = ScalarIndexParams.create("btree", "{\"zone_size\": 2048}");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+        List<Index> segments = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          segments.add(
+              dataset.createIndex(
+                  IndexOptions.builder(
+                          Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                      .withIndexName("id_index")
+                      .withFragmentIds(Collections.singletonList(fragment.getId()))
+                      .build()));
+        }
+        for (Index segment : dataset.commitExistingIndexSegments("id_index", "id", segments)) {
+          idSegments.add(segment.uuid());
+        }
+      }
+      assertEquals(2, idSegments.size());
+
+      // Only a prewarm loads index cache entries with the warm origin, and each call below gets
+      // its own empty session, so the counts show what that call loaded.
+      long oneSegmentLoads =
+          warmLoads(
+              datasetPath,
+              allocator,
+              "id_index",
+              PrewarmOptions.builder().indexSegments(idSegments.subList(0, 1)).build());
+      assertTrue(oneSegmentLoads > 0, "prewarming one segment should load its pages");
+      long allSegmentsLoads = warmLoads(datasetPath, allocator, "id_index", null);
+      assertTrue(
+          allSegmentsLoads > oneSegmentLoads,
+          allSegmentsLoads + " loads for two segments, " + oneSegmentLoads + " for one");
+      assertEquals(
+          0,
+          warmLoads(
+              datasetPath,
+              allocator,
+              "id_index",
+              PrewarmOptions.builder().indexSegments(Collections.emptyList()).build()));
+
+      PrewarmOptions withPosition = PrewarmOptions.builder().withPosition(true).build();
+      assertTrue(warmLoads(datasetPath, allocator, "text_index", withPosition) > 0);
+      PrewarmOptions textSegmentWithPosition =
+          PrewarmOptions.builder()
+              .withPosition(true)
+              .indexSegments(Collections.singletonList(textSegment))
+              .build();
+      assertTrue(warmLoads(datasetPath, allocator, "text_index", textSegmentWithPosition) > 0);
+
+      Dataset dataset = Dataset.open().allocator(allocator).uri(datasetPath).build();
+      try {
+        RuntimeException missingIndex =
+            assertThrows(RuntimeException.class, () -> dataset.prewarmIndex("missing"));
+        assertTrue(missingIndex.getMessage().contains("name=missing"), missingIndex.getMessage());
+
+        UUID unknown = UUID.randomUUID();
+        RuntimeException missingSegment =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    dataset.prewarmIndex(
+                        "id_index",
+                        PrewarmOptions.builder()
+                            .indexSegments(Collections.singletonList(unknown))
+                            .build()));
+        assertTrue(
+            missingSegment.getMessage().contains(unknown.toString()), missingSegment.getMessage());
+
+        // Positions belong to inverted indices, with or without a segment list.
+        PrewarmOptions idSegmentWithPosition =
+            PrewarmOptions.builder()
+                .withPosition(true)
+                .indexSegments(idSegments.subList(0, 1))
+                .build();
+        for (PrewarmOptions options : Arrays.asList(withPosition, idSegmentWithPosition)) {
+          IllegalArgumentException notInverted =
+              assertThrows(
+                  IllegalArgumentException.class, () -> dataset.prewarmIndex("id_index", options));
+          assertTrue(
+              notInverted.getMessage().contains("inverted indices"), notInverted.getMessage());
+        }
+      } finally {
+        dataset.close();
+      }
+      IllegalArgumentException closed =
+          assertThrows(IllegalArgumentException.class, () -> dataset.prewarmIndex("id_index"));
+      assertTrue(closed.getMessage().contains("Dataset is closed"), closed.getMessage());
+    }
+  }
+
+  /**
+   * Prewarms an index through a new session and returns how many index cache entries the prewarm
+   * loaded. A null {@code options} uses the overload without options.
+   */
+  private static long warmLoads(
+      String datasetPath, BufferAllocator allocator, String indexName, PrewarmOptions options) {
+    try (Session session = Session.builder().build();
+        Dataset dataset =
+            Dataset.open().allocator(allocator).uri(datasetPath).session(session).build()) {
+      CacheDiagnostics.WarmActivity before =
+          session.getCacheDiagnostics(true).getIndex().getActivity().getWarm();
+      if (options == null) {
+        dataset.prewarmIndex(indexName);
+      } else {
+        dataset.prewarmIndex(indexName, options);
+      }
+      CacheDiagnostics.WarmActivity after =
+          session.getCacheDiagnostics(true).getIndex().getActivity().getWarm();
+      long loads = after.getLoadsSucceeded() - before.getLoadsSucceeded();
+      assertEquals(
+          loads > 0,
+          after.getLoadBytes() > before.getLoadBytes(),
+          "warm load bytes should grow exactly when entries were loaded");
+      return loads;
     }
   }
 

@@ -3818,6 +3818,15 @@ def test_to_pandas_blob_only_fragment_slices(tmp_path):
     frame = ds.to_pandas(columns=["blob"], fragment_slices=split)
     assert [blob.readall() for blob in frame["blob"]] == [b"c", b"d"]
 
+    ids = ds.to_table(columns=["id"], with_row_id=True)["_rowid"].to_pylist()
+    masked = ds.to_pandas(
+        columns=["blob"],
+        fragment_slices=split,
+        row_addr_allowlist=lance.serialize_row_addrs(ids[1:]),
+        row_addr_blocklist=lance.serialize_row_addrs(ids[2:3]),
+    )
+    assert [blob.readall() for blob in masked["blob"]] == [b"d"]
+
 
 def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
     df = dataset_for_pandas_blob_tests.scanner(
