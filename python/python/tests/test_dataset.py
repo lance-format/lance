@@ -16649,6 +16649,39 @@ def test_concurrent_transaction_history_reads(tmp_path, method):
         assert [read.result() for read in reads] == [expected] * start.parties
 
 
+def test_retained_transactions(tmp_path):
+    table = pa.table({"id": range(4)})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    ds.tags.create("baseline", 1)
+    for job in ("old", "new"):
+        ds = lance.write_dataset(
+            table,
+            ds,
+            mode="append",
+            transaction_properties={"job": job, "extra": "omit"},
+        )
+    ds.cleanup_old_versions(retain_versions=1, error_if_tagged_old_versions=False)
+    ds = lance.dataset(tmp_path)
+    assert ds.transaction_history(0) == {"entries": [], "gaps": []}
+    assert ds.transaction_history(1)["entries"][0]["transaction_properties"] == {}
+    page = ds.transaction_history(1, property_keys=["job", "missing"])
+    assert page["gaps"] == []
+    assert page["entries"] == [
+        {
+            "version": 3,
+            "timestamp": ds.versions(descending=True)[0]["timestamp"],
+            "operation": "Append",
+            "transaction_properties": {"job": "new"},
+        }
+    ]
+    rest = ds.transaction_history(2, before_version=page["entries"][0]["version"])
+    assert rest["gaps"] == [(2, 2)]
+    assert [row["version"] for row in rest["entries"]] == [1]
+    assert rest["entries"][0]["operation"] == "Overwrite"
+    with pytest.raises(ValueError, match="before_version"):
+        ds.transaction_history(1, before_version=5)
+
+
 def test_get_transactions_on_branch(tmp_path):
     table = pa.table({"a": [1]})
     dataset = lance.write_dataset(table, tmp_path)

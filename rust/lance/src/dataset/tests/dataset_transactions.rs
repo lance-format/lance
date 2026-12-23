@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::vec;
 
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
@@ -336,6 +337,8 @@ async fn test_open_version_with_unknown_operation() {
     let tx = dataset.read_transaction().await.unwrap().unwrap();
     assert!(matches!(tx.operation, Operation::Unknown { .. }));
     assert_eq!(tx.uuid, "future");
+    let page = dataset.transaction_history(1, None, &[]).await.unwrap();
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Unknown"));
 
     // It can be neither re-encoded nor committed.
     assert!(lance_table::format::pb::Transaction::try_from(&tx).is_err());
@@ -613,6 +616,80 @@ async fn write_versions(uri: &str, versions: usize, enable_v2_manifest_paths: bo
         .unwrap();
     }
     ds
+}
+
+#[tokio::test]
+async fn test_retained_transactions_after_cleanup() {
+    let dir = TempStrDir::default();
+    let ds = write_versions(&dir, 10, true).await;
+    ds.tags().create("baseline", 1).await.unwrap();
+    let policy = || {
+        CleanupPolicyBuilder::default()
+            .versions((1..=8).collect())
+            .unwrap()
+            .error_if_tagged_old_versions(false)
+            .build()
+    };
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        7
+    );
+
+    let ds = reopen(&dir).await;
+    assert_eq!(ds.get_transactions(10).await.unwrap().len(), 2);
+    let delta = ds.delta().compared_against_version(1).build().unwrap();
+    assert!(matches!(
+        delta.list_transactions().await,
+        Err(Error::VersionNotFound { .. })
+    ));
+
+    let store = &ds.table_state.object_store;
+    store.io_stats_incremental();
+    let empty = ds.transaction_history(0, None, &[]).await.unwrap();
+    assert!(empty.entries.is_empty() && empty.gaps.is_empty());
+    assert!(store.io_stats_incremental().requests.is_empty());
+    let page = ds.transaction_history(2, None, &[]).await.unwrap();
+    let stats = store.io_stats_incremental();
+    let reads = stats
+        .requests
+        .iter()
+        .filter(|r| r.method == "get_opts")
+        .count();
+    assert_eq!(
+        reads, 2,
+        "expected one tail per selected manifest: {stats:?}"
+    );
+    assert_eq!(
+        page.entries.iter().map(|t| t.version).collect::<Vec<_>>(),
+        [10, 9]
+    );
+    assert!(page.gaps.is_empty());
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Append"));
+    assert_eq!(page.entries[0].timestamp, ds.version().timestamp);
+    let boundary = page.entries[1].version;
+    let last = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert_eq!(last.gaps, [2..=8]);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].version, 1);
+    assert_eq!(last.entries[0].operation.as_deref(), Some("Overwrite"));
+    let partial = ds.transaction_history(1, Some(6), &[]).await.unwrap();
+    assert_eq!(partial.gaps, [2..=5]);
+    assert!(ds.transaction_history(1, Some(12), &[]).await.is_err());
+
+    ds.tags().delete("baseline").await.unwrap();
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        1
+    );
+    let tail = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.gaps, [1..=8]);
 }
 
 #[tokio::test]
@@ -1298,10 +1375,14 @@ async fn test_read_version_transaction_on_branch() {
 }
 
 #[rstest::rstest]
-#[case::historical(false)]
-#[case::held(true)]
+#[case::historical(false, false)]
+#[case::held(true, false)]
+#[case::history(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_read_version_transaction_on_branch_during_recreation(#[case] held: bool) {
+async fn test_read_version_transaction_on_branch_during_recreation(
+    #[case] held: bool,
+    #[case] history: bool,
+) {
     use mock_instant::thread_local::MockClock;
     use prost::Message;
     use std::time::Duration;
@@ -1355,7 +1436,14 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     replace.store(true, Ordering::SeqCst);
     let in_flight = if held { &cached } else { &reader };
-    let result = in_flight.read_version_transaction(2).await;
+    let result = if history {
+        in_flight
+            .transaction_history(1, None, &[])
+            .await
+            .map(|_| ())
+    } else {
+        in_flight.read_version_transaction(2).await.map(|_| ())
+    };
     assert!(!replace.load(Ordering::SeqCst));
     assert!(matches!(result, Err(Error::RefNotFound { .. })));
 
@@ -1603,6 +1691,31 @@ async fn test_large_transaction_spills_to_external_file() {
     .unwrap();
     let ds = reopen(&test_uri).await;
     assert!(ds.manifest.transaction_section.is_some());
+
+    let page = ds
+        .transaction_history(1, Some(2), &["payload".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries[0].transaction_properties["payload"].len(),
+        2 * MAX_INLINE_TRANSACTION_BYTES
+    );
+    let first = ds.checkout_version(1).await.unwrap();
+    let sidecar = ds
+        .transactions_dir()
+        .join(first.manifest.transaction_file.as_deref().unwrap());
+    ds.table_state.object_store.delete(&sidecar).await.unwrap();
+    assert_eq!(ds.versions_before(3, None).await.unwrap().len(), 2);
+    assert_eq!(
+        ds.transaction_history(1, None, &[]).await.unwrap().entries[0].version,
+        2
+    );
+    assert!(
+        ds.transaction_history(2, None, &[])
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
 }
 
 /// With the transaction file disabled, the inline copy is the only durable

@@ -65,6 +65,22 @@ def _convert_version_timestamp(version: Version) -> Version:
     return version
 
 
+class TransactionSummary(TypedDict):
+    """A retained version and selected transaction properties."""
+
+    version: int
+    timestamp: int | datetime
+    operation: str | None
+    transaction_properties: dict[str, str]
+
+
+class TransactionHistoryPage(TypedDict):
+    """Descending retained versions and inclusive gaps in the scanned interval."""
+
+    entries: list[TransactionSummary]
+    gaps: list[tuple[int, int]]
+
+
 class VersionRef(TypedDict):
     version: int
 
