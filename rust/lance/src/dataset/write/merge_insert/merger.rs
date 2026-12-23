@@ -3,6 +3,7 @@
 
 use super::assign_action::{
     bind_struct_columns, null_fields_of_null_structs, struct_target_columns,
+    struct_target_nested_fields,
 };
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::{
@@ -27,6 +28,7 @@ use futures::{
     stream::{self},
 };
 use lance_arrow::SchemaExt;
+use lance_core::datatypes::format_field_path;
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result};
 use lance_datafusion::logical_expr::{coerce_filter_type_to_boolean, resolve_expr};
 use roaring::RoaringTreemap;
@@ -593,9 +595,9 @@ fn target_column_index(joined: &Schema, name: &str, num_source_columns: usize) -
 
 /// The target side of an "update if" condition: each source column's `target_<name>`
 /// field as the join emits it (the indexed take projects nested children to the source's
-/// subset), renamed and in source order, followed by the other target columns the
-/// condition reads. A name the join does not emit is left out, so planning the condition
-/// reports it as unknown.
+/// subset plus the nested fields the condition reads), renamed and in source order,
+/// followed by the other target columns the condition reads. A name the join does not
+/// emit is left out, so planning the condition reports it as unknown.
 fn target_schema_for(
     source: &Schema,
     condition_columns: &[String],
@@ -638,6 +640,10 @@ pub(super) struct MergerCondition {
     /// Dataset columns among `target_columns` that the source does not carry,
     /// which the join must take from the target as well.
     pub(super) target_only_columns: Vec<String>,
+    /// Field paths of the nested fields the condition reads inside dataset
+    /// columns the source carries. The indexed take projects such a column to
+    /// the source's fields, so it must take these as well.
+    pub(super) target_nested_fields: Vec<String>,
 }
 
 impl MergerCondition {
@@ -678,6 +684,11 @@ impl MergerCondition {
             _ => return Ok(None),
         };
         let target_columns = struct_target_columns(&expr)?;
+        let target_nested_fields = struct_target_nested_fields(&expr)?
+            .iter()
+            .filter(|path| source.column_with_name(&path[0]).is_some())
+            .map(|path| format_field_path(&path.iter().map(String::as_str).collect::<Vec<_>>()))
+            .collect();
         let expr = null_fields_of_null_structs(expr)?;
         let target_only_columns = target_columns
             .iter()
@@ -694,6 +705,7 @@ impl MergerCondition {
             expr,
             target_columns,
             target_only_columns,
+            target_nested_fields,
         }))
     }
 }
