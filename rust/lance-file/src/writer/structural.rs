@@ -13,11 +13,14 @@ use std::{
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
+use futures::{
+    FutureExt, Stream, StreamExt,
+    stream::{self, BoxStream, FuturesOrdered},
+};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::bit::pad_bytes,
+    utils::{bit::pad_bytes, tokio::get_num_compute_intensive_cpus},
 };
 use lance_encoding::{
     decoder::PageEncoding,
@@ -54,6 +57,11 @@ const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 // V2.1+ splits large pages on read instead of write. This write-time limit is
 // retained as a best-effort memory bound and is not a grammar decision.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
+
+// Pages encoded ahead of the writer, about 512 MiB at the default page size. Large
+// pages also split their compression across the CPU pool, so more slots add memory
+// faster than throughput on large hosts.
+const MAX_IN_FLIGHT_PAGES: usize = 16;
 
 // Total in-memory budget for serialized page metadata before spill.
 const DEFAULT_SPILL_BUFFER_LIMIT: usize = 256 * 1024;
@@ -547,7 +555,7 @@ impl StructuralFileSink {
     #[instrument(skip_all, level = "debug")]
     pub async fn write_pages(
         &mut self,
-        mut encoding_tasks: FuturesOrdered<EncodeTask>,
+        mut encoded_pages: impl Stream<Item = Result<EncodedPage>> + Unpin,
     ) -> Result<()> {
         self.check_no_active_gbo_stream()?;
         let guard = self.arm_poison_guard()?;
@@ -555,11 +563,11 @@ impl StructuralFileSink {
         // Dropping them on the first error would detach that work. Stop writes
         // after failure but retain and drain every accepted encoder join.
         let mut first_error = None;
-        while let Some(encoding_task) = encoding_tasks.next().await {
+        while let Some(encoded_page) = encoded_pages.next().await {
             if first_error.is_some() {
                 continue;
             }
-            let result = match encoding_task {
+            let result = match encoded_page {
                 Ok(page) => self.write_page(page).await,
                 Err(error) => Err(error),
             };
@@ -1070,7 +1078,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
         match self.schedule_batch(batch, sink, false, false).await? {
-            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            Some(encoded_pages) => sink.write_pages(encoded_pages).await,
             None => Ok(()),
         }
     }
@@ -1100,7 +1108,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
         pages_pending: bool,
         eager: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, false)
             .await
     }
@@ -1112,7 +1120,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, flush_tail_before_write)
             .await
     }
@@ -1124,7 +1132,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         sink.check_no_active_gbo_stream()?;
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
@@ -1177,11 +1185,16 @@ impl EncodingPipeline {
         for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .map(|task| if eager { spawn_eagerly(task) } else { task })
-            .collect::<FuturesOrdered<_>>();
+        let encoded_pages = if eager {
+            encoding_tasks
+                .into_iter()
+                .flatten()
+                .map(spawn_eagerly)
+                .collect::<FuturesOrdered<_>>()
+                .boxed()
+        } else {
+            encode_in_order(encoding_tasks)
+        };
 
         if self.rows_written.checked_add(num_rows).is_none() {
             return Err(Error::invalid_input_source(format!(
@@ -1193,7 +1206,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        Ok(Some(encoding_tasks))
+        Ok(Some(encoded_pages))
     }
 
     pub async fn write_column(
@@ -1238,16 +1251,12 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .collect::<FuturesOrdered<_>>();
         for (field_index, array) in &fields {
             let new_total = self.field_rows_written[*field_index] + array.len() as u64;
             self.field_rows_written[*field_index] = new_total;
             self.rows_written = self.rows_written.max(new_total);
         }
-        sink.write_pages(encoding_tasks).await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn flush(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1262,13 +1271,7 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        sink.write_pages(
-            encoding_tasks
-                .into_iter()
-                .flatten()
-                .collect::<FuturesOrdered<_>>(),
-        )
-        .await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn finish_encoders(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1731,6 +1734,18 @@ mod tests {
     }
 }
 
+/// Encoded pages in write order.
+pub type EncodedPages = BoxStream<'static, Result<EncodedPage>>;
+
+/// Encodes pages in write order. Finished pages waiting for an earlier page count
+/// towards the window, so a large batch cannot hold all of its pages in memory.
+fn encode_in_order(tasks: Vec<Vec<EncodeTask>>) -> EncodedPages {
+    let window = get_num_compute_intensive_cpus().clamp(1, MAX_IN_FLIGHT_PAGES);
+    stream::iter(tasks.into_iter().flatten())
+        .buffered(window)
+        .boxed()
+}
+
 /// Starts `task` on the runtime now and returns a task that waits for its result.
 ///
 /// Dropping the returned task does not cancel the encode.
@@ -1757,7 +1772,9 @@ pub fn unusable_writer_error() -> Error {
 /// Called after a failed write so that no spawned encode outlives the call that
 /// failed (matching the care `write_pages` takes for the batch it was writing).
 /// Errors from the drained encodes are ignored; the caller returns the first error.
-pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+pub async fn drain_pending_encodes(
+    pending: &mut VecDeque<impl Stream<Item = Result<EncodedPage>> + Unpin>,
+) {
     while let Some(mut tasks) = pending.pop_front() {
         while tasks.next().await.is_some() {}
     }
@@ -1771,6 +1788,42 @@ mod eager_tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn encode_in_order_bounds_started_pages() {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tasks = (0..5)
+            .map(|page| {
+                let (started, release) = (started.clone(), release.clone());
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if page == 0 {
+                        release.notified().await;
+                    }
+                    Err(Error::execution(page.to_string()))
+                }
+                .boxed()
+            })
+            .collect();
+        let limit = std::num::NonZeroUsize::new(2).unwrap();
+        let (mut pages, window) =
+            lance_core::utils::tokio::with_compute_concurrency(limit, async {
+                (
+                    encode_in_order(vec![tasks]),
+                    get_num_compute_intensive_cpus(),
+                )
+            })
+            .await;
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert_eq!(started.load(Ordering::SeqCst), window);
+        release.notify_one();
+        for page in 0..5 {
+            let error = pages.next().await.unwrap().err().unwrap();
+            assert!(error.to_string().contains(&page.to_string()));
+        }
+    }
 
     /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
     #[tokio::test]
@@ -2123,7 +2176,7 @@ mod eager_tests {
         let mut sink =
             super::StructuralFileSink::new(Box::new(FailFlushWriter { inner, fail_flush }));
         sink.initialize_columns(1);
-        let flush_err = sink.write_pages(FuturesOrdered::new()).await.unwrap_err();
+        let flush_err = sink.write_pages(stream::empty()).await.unwrap_err();
         assert!(
             flush_err
                 .to_string()
