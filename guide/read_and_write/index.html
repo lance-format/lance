@@ -1199,6 +1199,10 @@ The merge consumes and closes a supplied reader in the background. Avoid
 concurrent reads or closes. Propagate worker errors to the coordinator.
 If there are no splits, call <code>plan.merge([])</code> to get the empty-input result.</p>
 <h3 id="aggregate-results-across-languages">Aggregate results across languages<a class="headerlink" href="#aggregate-results-across-languages" title="Permanent link">&para;</a></h3>
+<p>A Substrait scanner aggregate can group by any number of keys in a single
+grouping set. Plans with multiple grouping sets, such as a regional subtotal
+and a grand total from <code>ROLLUP(region)</code>, are rejected rather than returning only
+the subtotals. This applies to both single scans and distributed scans.</p>
 <p>Single-stage scans in Python, Java and Rust share the following rules
 with distributed scans in Python and Rust. These rules apply with or without
 an aggregate <code>ORDER BY</code>. Result schemas are unchanged.
