@@ -225,12 +225,22 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
     );
 
     // For concurrent multi-partition remaps, fit each partition within its
-    // fair share of `partition_pool_bytes` by shrinking output batching first
-    // (zero extra object-store PUTs because `IndexWriter` buffers until
-    // `finish()`), then gently shrinking read chunks down to an S3-friendly
-    // 4 MiB floor.
+    // whole-MiB semaphore fair share of `partition_pool_bytes` (matching
+    // `total_permits = partition_pool_bytes >> 20` and `needed_bytes.div_ceil(1 << 20)`)
+    // while keeping `posting_batch_bytes >= 2 MiB` (`half_batch_bytes >= 1 MiB`)
+    // so frequent multi-occurrence terms stay on the parallel `NormalBatched`
+    // path instead of serializing behind `oversized_gate`. Step read chunks
+    // down by 25% per iteration (down to an S3-friendly 4 MiB floor) so
+    // partitions close to the permit boundary do not needlessly halve to 4 MiB.
     if inputs.can_stream && !inputs.exclusive_mode && inputs.max_concurrency > 1 {
-        let fair_share = inputs.partition_pool_bytes / inputs.max_concurrency.max(1);
+        let total_permits =
+            (inputs.partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let fair_permits = total_permits / inputs.max_concurrency.max(1);
+        let fair_share = if fair_permits > 0 {
+            fair_permits.saturating_mul(1 << 20)
+        } else {
+            inputs.partition_pool_bytes / inputs.max_concurrency.max(1)
+        };
         if needed_bytes > fair_share {
             write_queue_size = 1;
             (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
@@ -241,10 +251,10 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
                 posting_batch_rows,
             );
             while needed_bytes > fair_share
-                && (posting_batch_bytes > (1 << 20) || posting_batch_rows > 4_096)
+                && (posting_batch_bytes > (2 << 20) || posting_batch_rows > 4_096)
             {
-                if posting_batch_bytes > (1 << 20) {
-                    posting_batch_bytes = (posting_batch_bytes / 2).max(1 << 20);
+                if posting_batch_bytes > (2 << 20) {
+                    posting_batch_bytes = (posting_batch_bytes / 2).max(2 << 20);
                 }
                 if posting_batch_rows > 4_096 {
                     posting_batch_rows = (posting_batch_rows / 2).max(4_096);
@@ -258,7 +268,9 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
                 );
             }
             while needed_bytes > fair_share && target_chunk_bytes > (4 << 20) {
-                target_chunk_bytes = (target_chunk_bytes / 2).max(4 << 20);
+                target_chunk_bytes = target_chunk_bytes
+                    .saturating_sub(target_chunk_bytes / 4)
+                    .max(4 << 20);
                 (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
                     target_chunk_bytes,
                     posting_batch_bytes,

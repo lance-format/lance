@@ -1652,9 +1652,25 @@ fn test_stream_remap_knob_plan_bounds_high_cardinality_tokens_and_shrinks_strict
         partition_pool_bytes: 1_216 << 20,
     };
     let normal_plan = plan_stream_remap_knobs(&normal_inputs);
+    let total_permits =
+        (normal_inputs.partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+    let permits_per_part = normal_plan
+        .needed_bytes
+        .div_ceil(1 << 20)
+        .clamp(1, total_permits);
     assert!(
-        normal_plan.needed_bytes.saturating_mul(30) <= normal_inputs.partition_pool_bytes,
-        "30 normal 4.2 MiB partitions should fit in 1 concurrent wave at 2.5 GiB: {:?}",
+        permits_per_part.saturating_mul(30) <= total_permits,
+        "30 normal 4.2 MiB partitions should fit in 1 concurrent wave of whole-MiB semaphore permits at 2.5 GiB (permits_per_part={permits_per_part}, total_permits={total_permits}): {:?}",
+        normal_plan
+    );
+    assert!(
+        normal_plan.posting_batch_bytes >= (2 << 20),
+        "fair-share shrinking must keep posting_batch_bytes >= 2 MiB (half_batch_bytes >= 1 MiB) so frequent terms do not serialize behind oversized_gate: {:?}",
+        normal_plan
+    );
+    assert!(
+        normal_plan.target_chunk_bytes >= (6 << 20),
+        "30 normal 4.2 MiB partitions at 2.5 GiB should preserve coalesced >= 6 MiB read chunks: {:?}",
         normal_plan
     );
 }
