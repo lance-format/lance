@@ -464,13 +464,6 @@ impl FinalMerge {
             .map(|file| (file.path.as_str(), file.size_bytes))
             .collect::<HashMap<_, _>>();
         let concurrency = self.open_concurrency();
-        if output.partitions.len() <= 1 || concurrency == 1 {
-            let mut runs = Vec::with_capacity(output.partitions.len());
-            for &id in &output.partitions {
-                runs.push(self.open_run(id, &sizes).await?);
-            }
-            return Ok(runs);
-        }
         let futures = output
             .partitions
             .iter()
@@ -484,10 +477,17 @@ impl FinalMerge {
         F: std::future::Future<Output = Result<T>>,
     {
         let mut results = Vec::with_capacity(futures.len());
-        let mut stream = stream::iter(futures).buffered(concurrency);
+        let mut stream = stream::iter(futures).buffered(concurrency.max(1));
         loop {
             check_running(&self.stop)?;
-            let Some(item) = stream.try_next().await? else {
+            let next = tokio::select! {
+                biased;
+                () = self.stop.cancelled() => {
+                    return Err(Error::execution("FTS final merge cancelled"));
+                }
+                next = stream.try_next() => next?,
+            };
+            let Some(item) = next else {
                 break;
             };
             results.push(item);
@@ -685,34 +685,40 @@ impl FinalMerge {
             return Ok(None);
         }
         let concurrency = self.open_concurrency();
-        let tokens = if runs.len() <= 1 || concurrency == 1 {
-            let mut tokens = Vec::with_capacity(runs.len());
-            for run in runs {
-                tokens.push(self.open_tokens(run).await?);
+        let mut tokens = Vec::with_capacity(runs.len());
+        let token_futures = runs
+            .iter()
+            .map(|run| self.read_token_batch(run))
+            .collect::<Vec<_>>();
+        let mut token_batches = stream::iter(token_futures).buffered(concurrency.max(1));
+        for run in runs {
+            check_running(&self.stop)?;
+            let batch = tokio::select! {
+                biased;
+                () = self.stop.cancelled() => {
+                    return Err(Error::execution("FTS final merge cancelled"));
+                }
+                next = token_batches.try_next() => next?,
             }
-            tokens
-        } else {
-            let futures = runs
-                .iter()
-                .map(|run| self.open_tokens(run))
-                .collect::<Vec<_>>();
-            self.collect_ordered(futures, concurrency).await?
-        };
+            .ok_or_else(|| Error::internal("FTS token batch stream ended early"))?;
+            // Decode one dictionary at a time so at most one Arrow FST builder
+            // is live and no blocking decode outlives `finish` on early exit.
+            let dictionary = TokenSet::decode_batch(batch, self.token_format).await?;
+            if dictionary.len() != run.terms {
+                return Err(Error::index(
+                    "FTS run dictionary and resource manifest lengths differ",
+                ));
+            }
+            tokens.push(dictionary);
+        }
+        drop(token_batches);
         let read_limit = self.budget / (8 * runs.len() as u64);
         let work_limit = self.budget / 4;
-        let mut manifests = if runs.len() <= 1 || concurrency == 1 {
-            let mut manifests = Vec::with_capacity(runs.len());
-            for run in runs {
-                manifests.push(self.open_manifest(run).await?);
-            }
-            manifests
-        } else {
-            let futures = runs
-                .iter()
-                .map(|run| self.open_manifest(run))
-                .collect::<Vec<_>>();
-            self.collect_ordered(futures, concurrency).await?
-        };
+        let manifest_futures = runs
+            .iter()
+            .map(|run| self.open_manifest(run))
+            .collect::<Vec<_>>();
+        let mut manifests = self.collect_ordered(manifest_futures, concurrency).await?;
         let mut terms = Terms::new(&tokens)?;
         let mut count = 0u64;
         let mut chunk_positions = true;
@@ -766,39 +772,23 @@ impl FinalMerge {
             InvertedListFormatVersion::V3,
             self.block_size,
         );
-        if runs.len() <= 1 || concurrency == 1 {
-            for (index, run) in runs.iter().enumerate() {
-                let (run_lengths, doc_reader, posting) = self
-                    .open_docs_and_postings(
-                        run,
-                        manifests[index].clone(),
-                        read_limit,
-                        expected_posting_schema.as_ref(),
-                    )
-                    .await?;
-                lengths.extend_from_slice(&run_lengths);
-                doc_readers.push(doc_reader);
-                postings.push(posting);
-            }
-        } else {
-            let futures = runs
-                .iter()
-                .enumerate()
-                .map(|(index, run)| {
-                    self.open_docs_and_postings(
-                        run,
-                        manifests[index].clone(),
-                        read_limit,
-                        expected_posting_schema.as_ref(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let opened = self.collect_ordered(futures, concurrency).await?;
-            for (run_lengths, doc_reader, posting) in opened {
-                lengths.extend_from_slice(&run_lengths);
-                doc_readers.push(doc_reader);
-                postings.push(posting);
-            }
+        let open_futures = runs
+            .iter()
+            .enumerate()
+            .map(|(index, run)| {
+                self.open_docs_and_postings(
+                    run,
+                    manifests[index].clone(),
+                    read_limit,
+                    expected_posting_schema.as_ref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let opened = self.collect_ordered(open_futures, concurrency).await?;
+        for (run_lengths, doc_reader, posting) in opened {
+            lengths.extend_from_slice(&run_lengths);
+            doc_readers.push(doc_reader);
+            postings.push(posting);
         }
         let docs = Arc::new(DocSet::from_num_tokens_only(&UInt32Array::from(lengths)));
         let id = self
@@ -926,16 +916,10 @@ impl FinalMerge {
         Ok(Some((id, files)))
     }
 
-    async fn open_tokens(&self, run: &Run) -> Result<TokenSet> {
+    async fn read_token_batch(&self, run: &Run) -> Result<RecordBatch> {
         check_running(&self.stop)?;
         let reader = self.store.open_index_file(&token_file_path(run.id)).await?;
-        let dictionary = TokenSet::load(reader, self.token_format).await?;
-        if dictionary.len() != run.terms {
-            return Err(Error::index(
-                "FTS run dictionary and resource manifest lengths differ",
-            ));
-        }
-        Ok(dictionary)
+        reader.read_range(0..reader.num_rows(), None).await
     }
 
     async fn open_manifest(&self, run: &Run) -> Result<ManifestCursor> {
