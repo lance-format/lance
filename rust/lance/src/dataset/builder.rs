@@ -44,7 +44,7 @@ pub struct DatasetBuilder {
     index_cache_size_bytes: usize,
     metadata_cache_size_bytes: usize,
     index_cache_backend: Option<Arc<dyn CacheBackend>>,
-    session: Option<Arc<Session>>,
+    pub(crate) session: Option<Arc<Session>>,
 }
 
 impl std::fmt::Debug for DatasetBuilder {

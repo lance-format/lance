@@ -46,8 +46,10 @@ pub struct SplitOptions {
 ///
 /// Set any cap to keep fragments covered by all the scan filter's chosen
 /// indices separate from the rest. Unknown coverage and overlaid fragments
-/// use the unindexed caps. This is a scheduling hint only. Workers still
-/// apply the original filter to every candidate split.
+/// use the unindexed caps. So do scans with a [row ID mask](Scanner::with_row_id_prefilter),
+/// since workers apply the filter to the masked rows without a scalar index
+/// search. This is a scheduling hint only. Workers still apply the original
+/// filter to every candidate split.
 ///
 /// [`SplitOptions`] applies to both classes. A class without any effective
 /// caps gets one split per nonempty fragment. The default policy preserves
@@ -156,28 +158,30 @@ impl Scanner {
     /// the manifest cannot vouch for.
     ///
     /// Each worker scans a split with [`Self::with_fragment_slices`] on a scanner
-    /// with the same dataset version, filter and columns, and a scope must hold
-    /// that version's fragment metadata. Searches, limits, offsets, ordering,
-    /// aggregates, row masks, physical row selections, filters or projections
-    /// calling functions such as `now()` that can change between planning and
-    /// the scans, legacy (v1) storage and candidate fragments that share an ID
-    /// are refused, as is a plan of more than 100,000 splits. For aggregates,
-    /// use [`Self::plan_aggregate_splits`] to combine partial states.
+    /// with the same dataset version, filter, columns and optional [row ID
+    /// mask](Self::with_row_id_prefilter). Splits carry only physical ranges.
+    /// The mask does not affect the row or byte estimates. A fragment scope
+    /// must hold that version's fragment metadata.
+    ///
+    /// Searches, limits, offsets, ordering, aggregates, physical row selections,
+    /// filters or projections calling functions such as `now()` that can change
+    /// between planning and the scans, legacy (v1) storage and candidate fragments
+    /// that share an ID are refused, as is a plan of more than 100,000 splits.
+    /// For aggregates, use [`Self::plan_aggregate_splits`] to combine partial states.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::scanner::SplitOptions;
-    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// # use lance::dataset::scanner::{RowAddrMask, SplitOptions};
+    /// # async fn example(dataset: &Dataset, mask: RowAddrMask) -> Result<()> {
     /// let mut planner = dataset.scan();
-    /// planner.project(&["id"])?.filter("id > 10")?;
+    /// planner.project(&["id"])?.filter("id > 10")?.with_row_id_prefilter(mask);
     /// let options = SplitOptions {
     ///     max_rows: Some(1 << 20),
     ///     max_bytes: Some(256 << 20),
     /// };
     /// for split in planner.plan_splits(&options).await? {
-    ///     // On a worker, opened at the same version:
-    ///     let mut scan = dataset.scan();
-    ///     scan.project(&["id"])?.filter("id > 10")?;
+    ///     // A local worker can reuse the planner's mask and scan options.
+    ///     let mut scan = planner.clone();
     ///     scan.with_fragment_slices(&split).await?;
     ///     let batch = scan.try_into_batch().await?;
     /// }
@@ -236,10 +240,6 @@ impl Scanner {
             ("order_by", self.ordering.is_some()),
             ("paginate", self.pagination.is_some()),
             (
-                "a row mask (row_id_prefilter)",
-                self.external_row_mask.is_some(),
-            ),
-            (
                 "a physical row selection (fragment_slices)",
                 self.physical_row_addr_prefilter.is_some(),
             ),
@@ -291,7 +291,12 @@ impl Scanner {
         indices: &[IndexMetadata],
         candidates: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
-        if !self.use_scalar_index || self.include_deleted_rows || self.has_missing_row_counts() {
+        // A row ID mask supplies the rows. The worker applies the predicate as a refine.
+        if !self.use_scalar_index
+            || self.use_external_mask()
+            || self.include_deleted_rows
+            || self.has_missing_row_counts()
+        {
             return Ok(RoaringBitmap::new());
         }
         let expr = Planner::new(self.filterable_schema()?).optimize_expr(filter.clone())?;
@@ -675,7 +680,9 @@ mod tests {
 
     use super::*;
     use crate::Dataset;
-    use crate::dataset::scanner::test_dataset::{TestVectorDataset, find_filtered_read};
+    use crate::dataset::scanner::test_dataset::{
+        TestVectorDataset, batch_row_ids, find_filtered_read,
+    };
     use crate::dataset::scanner::{
         AggregateExpr, AggregateSplitPlan, ColumnOrdering, PageRequest, QueryFilter, RowAddrMask,
         RowAddrTreeMap,
@@ -1447,6 +1454,104 @@ mod tests {
     }
 
     #[rstest]
+    #[case::allow(RowAddrMask::from_allowed, &[0, 5, 6, 10, 16])]
+    #[case::block(RowAddrMask::from_block, &[4, 7, 11, 12, 17])]
+    #[case::empty(|_| RowAddrMask::allow_nothing(), &[])]
+    #[tokio::test]
+    async fn row_id_mask_splits_use_unindexed_limits(
+        #[values(false, true)] stable: bool,
+        #[case] mask: fn(RowAddrTreeMap) -> RowAddrMask,
+        #[case] expected: &[i32],
+    ) -> Result<()> {
+        let data = record_batch!(
+            ("id", Int32, (0..18).collect::<Vec<_>>()),
+            (
+                "k",
+                Int32,
+                [Some(1), Some(1), None, Some(0), Some(1), Some(1)].repeat(3)
+            )
+        )?;
+        let schema = data.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: stable,
+                max_rows_per_file: 6,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        // Use the dataset's own _rowids, including two that will be deleted.
+        let selected = dataset
+            .scan()
+            .with_row_id()
+            .filter("id IN (0, 1, 2, 3, 5, 6, 9, 10, 13, 16)")?
+            .try_into_batch()
+            .await?;
+        let mask = mask(RowAddrTreeMap::from_iter(batch_row_ids(&selected)));
+        dataset
+            .create_index(
+                &["k"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await?;
+        dataset.delete("id IN (1, 13)").await?;
+
+        let options = SplitOptions::default();
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_rows(3);
+        let mut scan = dataset.scan();
+        scan.filter("k = 1")?.project(&["id"])?;
+        assert_eq!(scan.plan_splits_by_index(&options, &policy).await?.len(), 2);
+        scan.with_row_id_prefilter(mask);
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        assert_eq!(splits.len(), 6);
+        assert_eq!(splits, scan.plan_splits(&row_cap(Some(3))).await?);
+        let evaluations = track_index_evaluations(&mut scan);
+        for (i, split) in splits.iter().enumerate() {
+            let mut worker = scan.clone();
+            worker.with_fragment_slices(split).await?;
+            let rows = worker.try_into_batch().await?;
+            let in_split = expected
+                .iter()
+                .copied()
+                .filter(|id| *id as usize / 3 == i)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows["id"].as_primitive::<Int32Type>().values().as_ref(),
+                in_split.as_slice()
+            );
+        }
+        assert_eq!(*evaluations.lock().unwrap(), [0; 6]);
+
+        scan.aggregate(
+            AggregateExpr::builder()
+                .count_star()
+                .alias("n")
+                .sum("id")
+                .build(),
+        )?;
+        let plan = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        assert_eq!(plan.splits(), splits);
+        let evaluations = track_index_evaluations(&mut scan);
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(*evaluations.lock().unwrap(), [0; 6]);
+        assert_eq!(merged, scan.try_into_batch().await?);
+        assert_eq!(
+            merged["n"].as_primitive::<Int64Type>().value(0),
+            expected.len() as i64
+        );
+        Ok(())
+    }
+
+    #[rstest]
     #[case::prefix(IndexType::BTree, "id LIKE 'abc%'", true)]
     #[case::bitmap(IndexType::Bitmap, "id LIKE 'abc%'", false)]
     #[case::suffix(IndexType::BTree, "id LIKE '%bc0'", false)]
@@ -1659,10 +1764,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::global(false)]
-    #[case::grouped(true)]
+    #[case::global(false, None)]
+    #[case::grouped(true, None)]
+    #[case::masked_groups(true, Some(RowAddrMask::from_block(RowAddrTreeMap::from_iter([0]))))]
     #[tokio::test]
-    async fn aggregate_splits_match_unsplit_scan(#[case] grouped: bool) {
+    async fn aggregate_splits_match_unsplit_scan(
+        #[case] grouped: bool,
+        #[case] mask: Option<RowAddrMask>,
+    ) {
         // Unequal numbers of non-null values per split, a NULL group key and a
         // group (2) with only NULL values. Averaging worker averages is incorrect.
         let data = record_batch!(
@@ -1722,6 +1831,9 @@ mod tests {
             agg = agg.group_by("key");
         }
         let mut scan = dataset.scan();
+        if let Some(mask) = mask {
+            scan.with_row_id_prefilter(mask);
+        }
         scan.batch_size(2)
             .filter("id != 5")
             .unwrap()
@@ -1757,6 +1869,10 @@ mod tests {
             };
             assert_eq!(merged.num_rows(), 3);
             assert_eq!(sorted(&merged), sorted(&expected));
+            assert_eq!(
+                sorted(&merge_splits_via_ipc(&scan, 3).await),
+                sorted(&expected)
+            );
         } else {
             assert_eq!(merged, expected);
             assert_eq!(merged["rows"].as_primitive::<Int64Type>().value(0), 9);
@@ -3446,6 +3562,8 @@ mod tests {
     #[case::unordered_string(vec![], string_agg(lit("x"), lit(",")), "require ORDER BY")]
     #[case::varying_delimiter(vec![], string_agg(lit("x"), cast(col("id"), DataType::Utf8)).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "delimiter must be a string literal")]
     #[case::respect_null_strings(vec![], string_agg(lit("x"), lit(",")).order_by(vec![col("id").sort(true, false)]).null_treatment(NullTreatment::RespectNulls).build().unwrap(), "cannot respect nulls")]
+    #[case::distinct_variance(vec![], datafusion::functions_aggregate::variance::var_sample(col("id")).distinct().build().unwrap(), "do not support DISTINCT or ORDER BY")]
+    #[case::ordered_stddev(vec![], datafusion::functions_aggregate::stddev::stddev(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT or ORDER BY")]
     #[case::unordered_first(vec![], first_value(col("id"), vec![]), "require ORDER BY")]
     #[case::unordered_last(vec![], last_value(col("id"), vec![]), "require ORDER BY")]
     #[case::distinct_first(vec![], first_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
@@ -3863,9 +3981,10 @@ mod tests {
     #[case::paginate(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.paginate(PageRequest::new(NonZeroUsize::MIN));
     }, "paginate")]
-    #[case::row_mask(LanceFileVersion::Stable, |scanner: &mut Scanner| {
-        scanner.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::new()));
-    }, "a row mask")]
+    #[case::both_row_selections(LanceFileVersion::Stable, |scanner: &mut Scanner| {
+        scanner.with_row_id_prefilter(RowAddrMask::allow_nothing())
+            .with_physical_row_addr_prefilter(RowAddrTreeMap::new());
+    }, "a physical row selection")]
     #[case::physical_row_selection(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.with_physical_row_addr_prefilter(RowAddrTreeMap::new());
     }, "a physical row selection")]
