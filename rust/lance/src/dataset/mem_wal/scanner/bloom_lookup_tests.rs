@@ -78,10 +78,11 @@ struct FlushedFixture {
     _temp_dir: tempfile::TempDir,
 }
 
-async fn build_flushed_fixture(
+async fn build_flushed_fixture_with_bloom_override(
     pk_columns: Vec<(&str, DataType)>,
     base_batch: RecordBatch,
     gen1_batch: RecordBatch,
+    bloom_override: Option<Arc<Sbbf>>,
 ) -> FlushedFixture {
     let temp_dir = tempfile::tempdir().unwrap();
     let base_uri = format!("file://{}", temp_dir.path().display());
@@ -126,11 +127,16 @@ async fn build_flushed_fixture(
         .await
         .unwrap();
 
-    let bloom_path = shard_base_path(&base_path, "", &shard_id)
-        .join(flushed.sstable.path.as_str())
-        .join("bloom_filter.bin");
-    let bloom_bytes = store.read_one_all(&bloom_path).await.unwrap();
-    let bloom = Arc::new(Sbbf::new(&bloom_bytes).unwrap());
+    let bloom = match bloom_override {
+        Some(bf) => bf,
+        None => {
+            let bloom_path = shard_base_path(&base_path, "", &shard_id)
+                .join(flushed.sstable.path.as_str())
+                .join("bloom_filter.bin");
+            let bloom_bytes = store.read_one_all(&bloom_path).await.unwrap();
+            Arc::new(Sbbf::new(&bloom_bytes).unwrap())
+        }
+    };
 
     let snapshot = ShardSnapshot::new(shard_id)
         .with_current_generation(2)
@@ -148,6 +154,14 @@ async fn build_flushed_fixture(
         planner,
         _temp_dir: temp_dir,
     }
+}
+
+async fn build_flushed_fixture(
+    pk_columns: Vec<(&str, DataType)>,
+    base_batch: RecordBatch,
+    gen1_batch: RecordBatch,
+) -> FlushedFixture {
+    build_flushed_fixture_with_bloom_override(pk_columns, base_batch, gen1_batch, None).await
 }
 
 fn single_pk_batch(pk_type: DataType, pk_arr: ArrayRef, names: &[&str]) -> RecordBatch {
@@ -654,3 +668,5 @@ async fn test_point_lookup_bloom_filter_non_coercible_literals_fail_open() {
         "coercible Int64(2) must keep BloomFilterGuardExec: {coerced_plan_str}"
     );
 }
+
+mod legacy;

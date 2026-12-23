@@ -39,7 +39,7 @@ use crate::dataset::mem_wal::{TOMBSTONE, relax_non_pk_nullability};
 use super::collector::{InMemoryMemTableRef, LsmDataSourceCollector};
 use super::data_source::LsmDataSource;
 use super::exec::{
-    BloomFilterGuardExec, CoalesceFirstExec, SsTablePointLookupExec, compute_pk_hash_from_scalars,
+    BloomFilterGuardExec, CoalesceFirstExec, PkBloomHashes, SsTablePointLookupExec,
     is_supported_pk_type,
 };
 use super::generation_read::{GenerationRead, memtable_matches_table};
@@ -291,7 +291,7 @@ impl LsmPointLookupPlanner {
     /// `Int64(i64::MAX)` against an `Int32` PK, or `LargeBinary` against a
     /// `Binary` PK). Callers treat `None` as fail-open (skip the bloom filter
     /// guard) so DataFusion evaluates exact equality coercion semantics.
-    fn bloom_hash_for_pk(&self, pk_values: &[ScalarValue]) -> Option<u64> {
+    fn bloom_hash_for_pk(&self, pk_values: &[ScalarValue]) -> Option<PkBloomHashes> {
         if pk_values.len() != self.pk_columns.len() {
             return None;
         }
@@ -306,7 +306,7 @@ impl LsmPointLookupPlanner {
             }
         }
         if exact_match {
-            return Some(compute_pk_hash_from_scalars(pk_values));
+            return Some(PkBloomHashes::from_coerced(pk_values));
         }
 
         let mut coerced = Vec::with_capacity(pk_values.len());
@@ -319,7 +319,7 @@ impl LsmPointLookupPlanner {
             };
             coerced.push(scalar);
         }
-        Some(compute_pk_hash_from_scalars(&coerced))
+        Some(PkBloomHashes::from_coerced(&coerced))
     }
 
     /// Build the coalesced point-lookup plan: each source scanned newest-first,
@@ -342,7 +342,7 @@ impl LsmPointLookupPlanner {
             )));
         }
 
-        let pk_hash = self.bloom_hash_for_pk(pk_values);
+        let pk_hashes = self.bloom_hash_for_pk(pk_values);
         let filter_expr = self.build_pk_filter_expr(pk_values)?;
         let sources = self.collector.collect_uncompacted().await?;
 
@@ -375,17 +375,18 @@ impl LsmPointLookupPlanner {
             // Each source emits its newest visible match first.
             let limited: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
 
-            let guarded_plan: Arc<dyn ExecutionPlan> =
-                if let (Some(pk_hash), Some(bf)) = (pk_hash, self.bloom_filters.get(&generation)) {
-                    Arc::new(BloomFilterGuardExec::new(
-                        limited,
-                        bf.clone(),
-                        pk_hash,
-                        generation,
-                    ))
-                } else {
-                    limited
-                };
+            let guarded_plan: Arc<dyn ExecutionPlan> = if let (Some(pk_hashes), Some(bf)) =
+                (pk_hashes, self.bloom_filters.get(&generation))
+            {
+                Arc::new(BloomFilterGuardExec::new(
+                    limited,
+                    bf.clone(),
+                    pk_hashes.for_filter(bf),
+                    generation,
+                ))
+            } else {
+                limited
+            };
 
             source_plans.push(guarded_plan);
         }
@@ -762,7 +763,7 @@ impl LsmPointLookupPlanner {
                     .filter(|k| {
                         bloom.is_none_or(|bf| {
                             self.bloom_hash_for_pk(std::slice::from_ref(*k))
-                                .is_none_or(|h| bf.check_hash(h))
+                                .is_none_or(|h| h.might_contain(bf))
                         })
                     })
                     .cloned()
@@ -1429,6 +1430,7 @@ fn probe_memtable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::scanner::exec::compute_pk_hash_from_scalars;
     use arrow_array::cast::AsArray;
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray,
