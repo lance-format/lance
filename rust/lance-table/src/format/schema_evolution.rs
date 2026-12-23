@@ -4,7 +4,7 @@
 //! Pure metadata rules for schema evolution (`drop_columns` and metadata-only `alter_columns`).
 
 use arrow_schema::DataType;
-use lance_arrow::DataTypeExt;
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, DataTypeExt};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -50,12 +50,43 @@ impl ColumnAlteration {
     }
 }
 
+const EXTENSION_METADATA_KEYS: [&str; 2] = [ARROW_EXT_NAME_KEY, ARROW_EXT_META_KEY];
+
+/// Returns the outermost strict ancestor carrying Arrow extension metadata,
+/// along with the matching metadata key.
+///
+/// Extension types bind their logical meaning to the storage schema under them,
+/// so dropping or renaming a descendant would leave the surviving extension
+/// column with a mismatched storage layout.
+fn extension_ancestor(schema: &Schema, field_id: i32) -> Option<(&Field, &'static str)> {
+    let ancestry = schema.field_ancestry_by_id(field_id)?;
+    let (_, strict_ancestors) = ancestry.split_last()?;
+    strict_ancestors.iter().find_map(|&ancestor| {
+        EXTENSION_METADATA_KEYS
+            .into_iter()
+            .find(|&key| ancestor.metadata.contains_key(key))
+            .map(|key| (ancestor, key))
+    })
+}
+
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
     field_id: i32,
     alteration: &ColumnAlteration,
 ) -> Result<&'a mut Field> {
+    if let Some(rename) = &alteration.rename
+        && let Some(field) = new_schema.field_by_id(field_id)
+        && *rename != field.name
+        && let Some((ancestor, key)) = extension_ancestor(new_schema, field_id)
+    {
+        let ancestor_path = new_schema.field_path(ancestor.id)?;
+        return Err(Error::invalid_input(format!(
+            "Cannot rename column \"{}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
+             renaming a child field would break the extension type's storage layout",
+            alteration.path
+        )));
+    }
     let field_dest = new_schema.mut_field_by_id(field_id).ok_or_else(|| {
         Error::invalid_input(format!(
             "Column \"{}\" was already modified by an earlier type change. \
@@ -208,18 +239,37 @@ pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Resu
 
 /// Compute and validate the resulting schema for dropping `columns` from `manifest`.
 pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
-    let ids = columns
+    let targets = columns
         .iter()
-        .map(|col| {
+        .map(|&col| {
             manifest
                 .schema
                 .field(col)
-                .map(|field| field.id)
+                .map(|field| (col, field.id))
                 .ok_or_else(|| {
                     Error::invalid_input(format!("Column {} does not exist in the dataset", col))
                 })
         })
         .collect::<Result<Vec<_>>>()?;
+    let dropped_ids: HashSet<i32> = targets.iter().map(|&(_, id)| id).collect();
+    for &(col, id) in &targets {
+        if let Some((ancestor, key)) = extension_ancestor(&manifest.schema, id)
+            && !manifest
+                .schema
+                .field_ancestry_by_id(ancestor.id)
+                .is_some_and(|ancestry| {
+                    ancestry.iter().any(|field| dropped_ids.contains(&field.id))
+                })
+        {
+            let ancestor_path = manifest.schema.field_path(ancestor.id)?;
+            return Err(Error::invalid_input(format!(
+                "Cannot drop column \"{col}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
+                 dropping a child field would break the extension type's storage layout. \
+                 Drop the extension column instead"
+            )));
+        }
+    }
+    let ids: Vec<i32> = targets.into_iter().map(|(_, id)| id).collect();
 
     // Selected by field id, not with `Schema::project`, which reads a whole map
     // for any path through it: dropping `m.entries.value.x` drops only `x`.
@@ -285,9 +335,11 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
@@ -489,5 +541,213 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn extension_test_schema(ext_meta: &[(&str, &str)]) -> Schema {
+        let point_fields = || {
+            Fields::from(vec![
+                ArrowField::new("x", DataType::Float64, true),
+                ArrowField::new("y", DataType::Float64, true),
+            ])
+        };
+        let point_meta: HashMap<String, String> = ext_meta
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let meta_with_name = |name: &str| -> HashMap<String, String> {
+            ext_meta
+                .iter()
+                .map(|(k, v)| {
+                    let value = if *k == ARROW_EXT_NAME_KEY { name } else { *v };
+                    ((*k).to_string(), value.to_string())
+                })
+                .collect()
+        };
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("point", DataType::Struct(point_fields()), true)
+                .with_metadata(point_meta.clone()),
+            ArrowField::new(
+                "wrapper",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("point", DataType::Struct(point_fields()), true)
+                        .with_metadata(point_meta),
+                    ArrowField::new("note", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+            ArrowField::new(
+                "line",
+                DataType::List(Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(point_fields()),
+                    true,
+                ))),
+                true,
+            )
+            .with_metadata(meta_with_name("geoarrow.linestring")),
+            ArrowField::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(ArrowField::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Struct(point_fields()), true),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            )
+            .with_metadata(meta_with_name("example.map")),
+        ]);
+        Schema::try_from(&arrow).unwrap()
+    }
+
+    #[rstest]
+    #[case::struct_ext_name_and_meta(
+        &[(ARROW_EXT_META_KEY, "{}"), (ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["point.x"],
+        "lon",
+        "point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::struct_ext_meta_only(
+        &[(ARROW_EXT_META_KEY, "{}")],
+        &["point.x"],
+        "lon",
+        "point",
+        ARROW_EXT_META_KEY
+    )]
+    #[case::case_only_rename(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["point.x"],
+        "X",
+        "point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::all_children(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["point.x", "point.y"],
+        "lon",
+        "point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::nested_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["wrapper.point.x"],
+        "lon",
+        "wrapper.point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::list_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["line.item.x"],
+        "lon",
+        "line",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::map_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        &["attrs.entries.value.x"],
+        "lon",
+        "attrs",
+        ARROW_EXT_NAME_KEY
+    )]
+    fn test_extension_child_drop_and_rename_rejected(
+        #[case] ext_meta: &[(&str, &str)],
+        #[case] columns: &[&str],
+        #[case] new_name: &str,
+        #[case] ancestor_path: &str,
+        #[case] expected_key: &str,
+    ) {
+        let schema = extension_test_schema(ext_meta);
+        let manifest = Manifest::new(
+            schema.clone(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_2),
+            Default::default(),
+        );
+        let target_path = columns[0];
+        let expected_field =
+            format!("field \"{ancestor_path}\" has metadata key \"{expected_key}\"");
+
+        let drop_err = plan_drop_columns(&manifest, columns).unwrap_err();
+        assert!(matches!(drop_err, Error::InvalidInput { .. }), "{drop_err}");
+        let drop_msg = drop_err.to_string();
+        assert!(
+            drop_msg.contains(&format!("Cannot drop column \"{target_path}\"")),
+            "{drop_msg}"
+        );
+        assert!(drop_msg.contains(&expected_field), "{drop_msg}");
+
+        let rename_err = plan_metadata_alter_columns(
+            &schema,
+            &[ColumnAlteration::new(target_path.into()).rename(new_name.into())],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(rename_err, Error::InvalidInput { .. }),
+            "{rename_err}"
+        );
+        let rename_msg = rename_err.to_string();
+        assert!(
+            rename_msg.contains(&format!("Cannot rename column \"{target_path}\"")),
+            "{rename_msg}"
+        );
+        assert!(rename_msg.contains(&expected_field), "{rename_msg}");
+    }
+
+    #[test]
+    fn test_plan_drop_columns_allows_dropping_extension_column_itself() {
+        let schema = extension_test_schema(&[(ARROW_EXT_NAME_KEY, "geoarrow.point")]);
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_2),
+            Default::default(),
+        );
+        let dropped =
+            plan_drop_columns(&manifest, &["point", "wrapper.point", "line", "attrs"]).unwrap();
+        assert!(dropped.field("point").is_none());
+        assert!(dropped.field("wrapper.point").is_none());
+        assert!(dropped.field("wrapper.note").is_some());
+        assert!(dropped.field("line").is_none());
+        assert!(dropped.field("attrs").is_none());
+
+        // Dropping an extension column and its child in the same call drops the whole column.
+        let with_child = plan_drop_columns(&manifest, &["point", "point.x"]).unwrap();
+        assert!(with_child.field("point").is_none());
+
+        let with_enclosing = plan_drop_columns(&manifest, &["wrapper", "wrapper.point.x"]).unwrap();
+        assert!(with_enclosing.field("wrapper").is_none());
+    }
+
+    #[test]
+    fn test_plan_metadata_alter_columns_allows_renaming_extension_column_itself() {
+        let schema = extension_test_schema(&[(ARROW_EXT_NAME_KEY, "geoarrow.point")]);
+        let updated = plan_metadata_alter_columns(
+            &schema,
+            &[
+                ColumnAlteration::new("point".into()).rename("loc".into()),
+                ColumnAlteration::new("wrapper.point".into()).rename("loc".into()),
+                ColumnAlteration::new("wrapper".into()).rename("outer".into()),
+            ],
+        )
+        .unwrap();
+        assert!(updated.field("loc").is_some());
+        assert!(updated.field("outer.loc").is_some());
+
+        // Same-name rename and nullability changes keep the child layout intact.
+        let unchanged = plan_metadata_alter_columns(
+            &schema,
+            &[ColumnAlteration::new("point.x".into())
+                .rename("x".into())
+                .set_nullable(true)],
+        )
+        .unwrap();
+        assert!(unchanged.field("point.x").is_some());
     }
 }

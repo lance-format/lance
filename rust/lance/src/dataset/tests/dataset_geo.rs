@@ -10,8 +10,8 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::tests::dataset_transactions::execute_sql;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::{
-    MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
-    WriteParams,
+    ColumnAlteration, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
+    WhenNotMatchedBySource, WriteParams,
 };
 
 use crate::index::DatasetIndexExt;
@@ -32,7 +32,7 @@ use geoarrow_array::{
 };
 use geoarrow_schema::{Dimension, LineStringType, PointType, PolygonType};
 use itertools::Itertools;
-use lance_arrow::RecordBatchExt;
+use lance_arrow::{ARROW_EXT_NAME_KEY, RecordBatchExt};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
@@ -1553,4 +1553,117 @@ async fn assert_rtree_scan_rows(dataset: &Dataset, predicate: &str, expected: Ve
             "predicate: {predicate}, use_index: {use_index}"
         );
     }
+}
+
+/// Dropping or renaming a coordinate child of a `geoarrow.point` column would
+/// leave the column with an invalid storage schema under `ARROW:extension:name`
+/// while keeping its RTree index attached. Both operations must be rejected,
+/// while renaming or dropping the whole geometry column remains supported.
+#[tokio::test]
+async fn test_geo_drop_and_rename_extension_child_rejected() {
+    let point_type = PointType::new(Dimension::XY, Default::default());
+    let mut points = PointBuilder::new(point_type.clone());
+    for coord in [Some(1.0), None, Some(50.0)] {
+        points.push_point(coord.map(|v| geo_types::point!(x: v, y: v)).as_ref());
+    }
+    let batch = record_batch!(("id", Int32, [0, 1, 2]))
+        .unwrap()
+        .try_with_column(
+            point_type.to_field("point", true),
+            points.finish().to_array_ref(),
+        )
+        .unwrap();
+
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    dataset
+        .create_index(
+            &["point"],
+            IndexType::RTree,
+            Some("point_idx".to_string()),
+            &ScalarIndexParams::new("RTree".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let version_before = dataset.version().version;
+    let schema_before = dataset.schema().clone();
+
+    let plan_err = dataset.plan_drop_columns(&["point.x"]).unwrap_err();
+    assert!(
+        matches!(plan_err, crate::Error::InvalidInput { .. }),
+        "{plan_err}"
+    );
+    assert_contains!(plan_err.to_string(), "Cannot drop column \"point.x\"");
+    assert_contains!(plan_err.to_string(), ARROW_EXT_NAME_KEY);
+
+    let drop_err = dataset.drop_columns(&["point.x"]).await.unwrap_err();
+    assert!(
+        matches!(drop_err, crate::Error::InvalidInput { .. }),
+        "{drop_err}"
+    );
+    assert_eq!(drop_err.to_string(), plan_err.to_string());
+
+    let rename_err = dataset
+        .alter_columns(&[ColumnAlteration::new("point.x".into()).rename("lon".into())])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rename_err, crate::Error::InvalidInput { .. }),
+        "{rename_err}"
+    );
+    assert_contains!(rename_err.to_string(), "Cannot rename column \"point.x\"");
+    assert_contains!(rename_err.to_string(), ARROW_EXT_NAME_KEY);
+
+    assert_eq!(dataset.version().version, version_before);
+    assert_eq!(dataset.schema(), &schema_before);
+    assert_eq!(
+        dataset
+            .load_indices_by_name("point_idx")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_rtree_scan_rows(&dataset, "point IS NULL", vec![1]).await;
+    assert_rtree_scan_rows(
+        &dataset,
+        "ST_Intersects(point, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'))",
+        vec![0],
+    )
+    .await;
+
+    // Renaming or dropping the whole geometry column remains supported.
+    dataset
+        .alter_columns(&[ColumnAlteration::new("point".into()).rename("loc".into())])
+        .await
+        .unwrap();
+    assert_rtree_scan_rows(
+        &dataset,
+        "ST_Intersects(loc, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'))",
+        vec![0],
+    )
+    .await;
+
+    dataset.drop_columns(&["loc"]).await.unwrap();
+    assert!(dataset.schema().field("loc").is_none());
+    assert!(
+        dataset
+            .load_indices_by_name("point_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
