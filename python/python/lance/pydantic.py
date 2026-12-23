@@ -797,16 +797,31 @@ def _serialized_value(value, annotation=None, dtype=None):
             if isinstance(dtype, (pa.Schema, pa.StructType))
             else {}
         )
-        if isinstance(dtype, pa.Schema) and fields:
-            for name, field in annotation.model_fields.items():
-                if field.serialization_alias is not None and name in types:
-                    types.setdefault(field.serialization_alias, types[name])
-        return {
-            key: _serialized_value(
-                item, fields[key].annotation if key in fields else None, types.get(key)
+        # Prefer dump keys when they fit. A declared-name schema can require
+        # renaming a whole cycle of aliases, including keys already in the schema.
+        targets = {}
+        if types and fields and annotation.model_config.get("serialize_by_alias"):
+            declared = annotation.model_fields
+            use_names = (
+                declared.keys() <= types.keys() and not fields.keys() <= types.keys()
             )
-            for key, item in value.items()
-        }
+            targets = {
+                field.serialization_alias: name
+                for name, field in declared.items()
+                if field.serialization_alias is not None
+                and name in types
+                and (use_names or field.serialization_alias not in types)
+            }
+        result = {}
+        for key, item in value.items():
+            target = targets.get(key, key)
+            if target in result:
+                raise ValueError(f"Duplicate serialized Pydantic field {target!r}")
+            field = fields.get(key)
+            result[target] = _serialized_value(
+                item, field.annotation if field is not None else None, types.get(target)
+            )
+        return result
     if isinstance(value, list) and value and all(type(x) is float for x in value):
         # Keep the dump's precision for bulk validation of dense embeddings.
         return np.asarray(value)
@@ -1044,14 +1059,6 @@ def _serialized_table(model, data, schema):
     if not all(isinstance(row, dict) and row for row in rows):
         raise ValueError("Pydantic serialization must produce nonempty records")
     if schema is not None:
-        # A schema from pydantic_to_schema uses declared names even if the
-        # serializer emits aliases. Keep the default dump's values in that case.
-        for name, field in model.model_fields.items():
-            alias = field.serialization_alias
-            if alias and name in schema.names and alias not in schema.names:
-                for row in rows:
-                    if alias in row and name not in row:
-                        row[name] = row.pop(alias)
         names = set(schema.names)
         for i, row in enumerate(rows):
             if extra := row.keys() - names:

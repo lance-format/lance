@@ -931,10 +931,19 @@ def test_pydantic_serialized_positional_struct(tmp_path, write):
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
-@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    "by_alias,schema_mode",
+    [
+        (False, "infer"),
+        (False, "dump"),
+        (True, "infer"),
+        (True, "dump"),
+        (True, "declared"),
+    ],
+)
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("by_alias", [False, True])
-def test_pydantic_aliased_model_tuple(tmp_path, write, explicit, nested, by_alias):
+def test_pydantic_aliased_model_tuple(tmp_path, write, schema_mode, nested, by_alias):
+    from lance.pydantic import pydantic_to_schema
     from pydantic import ConfigDict, Field, model_serializer
 
     class Point(BaseModel):
@@ -964,7 +973,7 @@ def test_pydantic_aliased_model_tuple(tmp_path, write, explicit, nested, by_alia
     row = Row(point=Point(**paris), other=ReversedPoint(**nyc), origin=Point(**paris))
     expected = (
         {"other": paris, "point": nyc, "location": paris}
-        if by_alias
+        if by_alias and schema_mode != "declared"
         else {"point": paris, "other": nyc, "origin": paris}
     )
     dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
@@ -977,9 +986,13 @@ def test_pydantic_aliased_model_tuple(tmp_path, write, explicit, nested, by_alia
         row = Outer(rows=[row])
         expected = {"rows": [expected]}
         schema = pa.schema([("rows", pa.list_(pa.struct(schema)))])
+    if schema_mode == "declared":
+        schema = pydantic_to_schema(type(row))
+    elif schema_mode == "infer":
+        schema = None
     args = () if write is lance.write_dataset else (type(row),)
     for mode in ("create", "append"):
-        write(*args, [row], tmp_path, schema=schema if explicit else None, mode=mode)
+        write(*args, [row], tmp_path, schema=schema, mode=mode)
     assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
 
 
