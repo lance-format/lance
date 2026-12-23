@@ -2070,8 +2070,10 @@ async fn test_like_prefix_query() {
     ];
 
     let index = ZoneMapIndex {
-        soa: super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
-            .unwrap(),
+        soa: Arc::new(
+            super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
+                .unwrap(),
+        ),
         data_type: DataType::Utf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -2151,8 +2153,10 @@ async fn test_like_prefix_edge_cases() {
     ];
 
     let index = ZoneMapIndex {
-        soa: super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
-            .unwrap(),
+        soa: Arc::new(
+            super::soa::ZoneMapSoa::from_zones(&DataType::Utf8, &zones, ZoneMapIndexVersion::V1)
+                .unwrap(),
+        ),
         data_type: DataType::Utf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -2226,12 +2230,14 @@ async fn test_like_prefix_large_utf8() {
     ];
 
     let index = ZoneMapIndex {
-        soa: super::soa::ZoneMapSoa::from_zones(
-            &DataType::LargeUtf8,
-            &zones,
-            ZoneMapIndexVersion::V1,
-        )
-        .unwrap(),
+        soa: Arc::new(
+            super::soa::ZoneMapSoa::from_zones(
+                &DataType::LargeUtf8,
+                &zones,
+                ZoneMapIndexVersion::V1,
+            )
+            .unwrap(),
+        ),
         data_type: DataType::LargeUtf8,
         rows_per_zone: ROWS_PER_ZONE_DEFAULT,
         use_seeds: false,
@@ -7905,23 +7911,25 @@ async fn test_zonemap_calculate_included_frags_uses_bounded_batch_remapping() {
     });
 
     let index = ZoneMapIndex {
-        soa: super::soa::ZoneMapSoa::from_zones(
-            &DataType::Int32,
-            &[ZoneMapStatistics {
-                min: ScalarValue::Int32(Some(0)),
-                max: ScalarValue::Int32(Some(99_999)),
-                null_count: 0,
-                nan_count: 0,
-                negative_nan_count: Some(0),
-                bound: ZoneBound {
-                    fragment_id: 7,
-                    start: 0,
-                    length: 100_000,
-                },
-            }],
-            ZoneMapIndexVersion::V1,
-        )
-        .unwrap(),
+        soa: Arc::new(
+            super::soa::ZoneMapSoa::from_zones(
+                &DataType::Int32,
+                &[ZoneMapStatistics {
+                    min: ScalarValue::Int32(Some(0)),
+                    max: ScalarValue::Int32(Some(99_999)),
+                    null_count: 0,
+                    nan_count: 0,
+                    negative_nan_count: Some(0),
+                    bound: ZoneBound {
+                        fragment_id: 7,
+                        start: 0,
+                        length: 100_000,
+                    },
+                }],
+                ZoneMapIndexVersion::V1,
+            )
+            .unwrap(),
+        ),
         data_type: DataType::Int32,
         rows_per_zone: 100_000,
         store: store.clone(),
@@ -7951,23 +7959,25 @@ async fn test_zonemap_calculate_included_frags_uses_bounded_batch_remapping() {
         (RowAddress::TOMBSTONE_FRAG as u64, 0u64, 1usize, "reserved"),
     ] {
         let bad_index = ZoneMapIndex {
-            soa: super::soa::ZoneMapSoa::from_zones(
-                &DataType::Int32,
-                &[ZoneMapStatistics {
-                    min: ScalarValue::Int32(Some(0)),
-                    max: ScalarValue::Int32(Some(1)),
-                    null_count: 0,
-                    nan_count: 0,
-                    negative_nan_count: Some(0),
-                    bound: ZoneBound {
-                        fragment_id,
-                        start,
-                        length,
-                    },
-                }],
-                ZoneMapIndexVersion::V1,
-            )
-            .unwrap(),
+            soa: Arc::new(
+                super::soa::ZoneMapSoa::from_zones(
+                    &DataType::Int32,
+                    &[ZoneMapStatistics {
+                        min: ScalarValue::Int32(Some(0)),
+                        max: ScalarValue::Int32(Some(1)),
+                        null_count: 0,
+                        nan_count: 0,
+                        negative_nan_count: Some(0),
+                        bound: ZoneBound {
+                            fragment_id,
+                            start,
+                            length,
+                        },
+                    }],
+                    ZoneMapIndexVersion::V1,
+                )
+                .unwrap(),
+            ),
             data_type: DataType::Int32,
             rows_per_zone: 10,
             store: store.clone(),

@@ -150,15 +150,9 @@ impl std::fmt::Debug for StoreGuard {
 impl StoreGuard {
     fn matches(&self, current: &Self) -> bool {
         match (&self.0, &current.0) {
-            (Some(cached), Some(cur)) => {
-                let Some(a) = cached.upgrade() else {
-                    return false;
-                };
-                let Some(b) = cur.upgrade() else {
-                    return false;
-                };
-                Arc::ptr_eq(&a, &b)
-            }
+            // Both sides reserve their allocation, so equal pointers name the
+            // same store even after it was dropped.
+            (Some(cached), Some(cur)) => cached.ptr_eq(cur),
             (None, None) => true,
             _ => false,
         }
@@ -452,10 +446,12 @@ impl LazyBloomFilterData {
         self.num_zones
     }
 
+    /// Read through `store` from now on. The scope and guard stay those of the
+    /// store that loaded the index: they identify the cached filters, which
+    /// every request for this index shares.
     pub(super) fn rebind(&self, store: Arc<dyn IndexStore>, cache: Option<&LanceCache>) -> Self {
-        let (scope, store_guard) = BloomCacheScope::from_store(store.as_ref());
         let (weak_cache, admission) = match cache {
-            Some(c) if self.weak_cache.shares_backend_with(c) && scope == self.scope => {
+            Some(c) if self.weak_cache.shares_backend_with(c) => {
                 (WeakLanceCache::from(c), self.admission.clone())
             }
             Some(c) => (WeakLanceCache::from(c), Arc::new(AdmissionState::new(c))),
@@ -464,8 +460,8 @@ impl LazyBloomFilterData {
         Self {
             store,
             weak_cache,
-            scope,
-            store_guard,
+            scope: self.scope.clone(),
+            store_guard: self.store_guard.clone(),
             admission,
             null_bitmap_buf_idx: self.null_bitmap_buf_idx,
             num_zones: self.num_zones,
