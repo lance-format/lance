@@ -3852,7 +3852,7 @@ async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm
         .with_serialized_manifest(&saved)
         .unwrap();
     let selected = if warm {
-        let mut restored = reader.load().await.unwrap();
+        let mut restored = reader.clone().load().await.unwrap();
         assert!(restored.manifest_location().e_tag.is_some());
         let listing_scope = |ds: &Dataset| {
             ds.table_state
@@ -3862,6 +3862,12 @@ async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm
         };
         let private = listing_scope(&restored);
         assert_eq!(listing_scope(&restored.clone()), private);
+        let independent = reader
+            .with_session(restored.session())
+            .load()
+            .await
+            .unwrap();
+        assert_ne!(listing_scope(&independent), private);
         assert_ne!(private, restored.index_cache.namespace());
         let (rows, etag) = restored
             .table_state

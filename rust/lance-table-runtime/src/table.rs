@@ -31,6 +31,7 @@ use lance_table::transaction::Transaction;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
@@ -92,11 +93,11 @@ pub fn validate_commit_handler(
     Ok(())
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ManifestSource {
     Storage,
     // The resolved location need not describe the supplied bytes.
-    Supplied(Arc<str>),
+    Supplied,
     View,
 }
 
@@ -115,7 +116,8 @@ pub struct TableState {
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
-    row_visibility_fingerprint: Arc<OnceLock<String>>,
+    // Clones share the bound manifest's visibility fingerprint or private supplied scope.
+    cache_scope: Arc<OnceLock<String>>,
     pub(crate) manifest_source: ManifestSource,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,
@@ -173,7 +175,7 @@ impl TableState {
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
-            row_visibility_fingerprint: Default::default(),
+            cache_scope: Default::default(),
             manifest_source: ManifestSource::Storage,
             session,
             index_cache,
@@ -250,6 +252,14 @@ impl TableState {
             .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
     }
 
+    pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
+        (self.manifest_source == ManifestSource::Supplied).then(|| {
+            self.cache_scope
+                .get_or_init(|| format!("supplied:{}", Uuid::new_v4()))
+                .as_str()
+        })
+    }
+
     pub(crate) fn is_manifest_view(&self) -> bool {
         self.manifest_source == ManifestSource::View
     }
@@ -280,7 +290,7 @@ impl TableState {
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
         self.clear_loaded_index_metadata();
-        self.row_visibility_fingerprint = Default::default();
+        self.cache_scope = Default::default();
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
@@ -308,8 +318,8 @@ impl TableState {
         // Public handles can replace their manifest independently of the shared
         // state. The weak reference also makes Arc::make_mut detach from this
         // identity before editing a manifest with no other strong owners.
-        if let ManifestSource::Supplied(scope) = &self.manifest_source
-            && self.is_same_manifest(manifest)
+        if self.is_same_manifest(manifest)
+            && let Some(scope) = self.supplied_cache_scope()
         {
             return (Cow::Owned(cache.with_key_prefix(scope)), None);
         }
@@ -356,11 +366,7 @@ impl TableState {
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
         let fingerprint = if self.is_same_manifest(manifest) {
-            Cow::Borrowed(
-                self.row_visibility_fingerprint
-                    .get_or_init(compute_fingerprint)
-                    .as_str(),
-            )
+            Cow::Borrowed(self.cache_scope.get_or_init(compute_fingerprint).as_str())
         } else {
             Cow::Owned(compute_fingerprint())
         };

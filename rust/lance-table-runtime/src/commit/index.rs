@@ -23,7 +23,6 @@ use uuid::Uuid;
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::io::deletion::{read_table_deletion_file, revives_rows};
-use crate::table::ManifestSource;
 use crate::{Table, TableState, TableView};
 
 use super::CommitIndexHook;
@@ -80,7 +79,7 @@ impl TableState {
         manifest: &Arc<Manifest>,
         parent: &'a LanceCache,
     ) -> Option<Cow<'a, LanceCache>> {
-        if let ManifestSource::Supplied(scope) = &self.manifest_source {
+        if let Some(scope) = self.supplied_cache_scope() {
             return self
                 .is_same_manifest(manifest)
                 .then(|| Cow::Owned(parent.with_key_prefix(scope)));

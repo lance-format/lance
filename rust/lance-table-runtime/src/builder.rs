@@ -30,7 +30,6 @@ use lance_table::{
 use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
-use uuid::Uuid;
 
 /// Heap-pinned future paired with its pre-allocated budget lease.
 ///
@@ -1099,8 +1098,7 @@ impl TableBuilder {
             // Resolving a transferred version found the current object's ETag.
             // The sender may have read a previous generation at the same path.
             // Keep cache reuse local to this handle and its clones.
-            table.state.manifest_source =
-                ManifestSource::Supplied(format!("supplied:{}", Uuid::new_v4()).into());
+            table.state.manifest_source = ManifestSource::Supplied;
         }
         if let Some(indices) = prefetched_indices {
             table
@@ -1123,6 +1121,7 @@ mod tests {
     use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
     use lance_table::transaction::{Operation, Transaction};
     use prost_types::Any;
+    use uuid::Uuid;
 
     use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
     use crate::paths::DATA_DIR;
