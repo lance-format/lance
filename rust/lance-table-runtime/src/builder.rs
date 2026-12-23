@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use super::refs::{Branches, Ref, Refs, check_valid_branch, normalize_branch, standardize_branch};
 use crate::branch_location::BranchLocation;
 use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
+use crate::table::ManifestSource;
 use crate::{Table, TableSession};
 use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
@@ -32,6 +33,7 @@ use object_store::{DynObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
+use uuid::Uuid;
 
 /// Heap-pinned future paired with its pre-allocated budget lease.
 ///
@@ -1059,6 +1061,7 @@ impl TableBuilder {
         allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
+        let supplied = manifest.is_some();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
@@ -1132,7 +1135,7 @@ impl TableBuilder {
             (manifest, manifest_location, prefetched_indices)
         };
 
-        let table = Table::checkout_manifest(
+        let mut table = Table::checkout_manifest(
             object_store,
             base_path,
             table_uri,
@@ -1146,6 +1149,13 @@ impl TableBuilder {
             allow_external_blob_outside_bases,
         )
         .await?;
+        if supplied {
+            // Resolving a transferred version found the current object's ETag.
+            // The sender may have read a previous generation at the same path.
+            // Keep cache reuse local to this handle and its clones.
+            table.state.manifest_source =
+                ManifestSource::Supplied(format!("supplied:{}", Uuid::new_v4()).into());
+        }
         if let Some(indices) = prefetched_indices {
             table
                 .state
@@ -1167,7 +1177,6 @@ mod tests {
     use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
     use lance_table::transaction::{Operation, Transaction};
     use prost_types::Any;
-    use uuid::Uuid;
 
     use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
     use crate::paths::DATA_DIR;
