@@ -266,6 +266,41 @@ def _sample_scan(
         yield from result.to_batches(max_chunksize=batch_size)
 
 
+def _sample_saved_scan(
+    dataset: lance.LanceDataset,
+    n: int,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> pa.Table:
+    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Sample larger than population or is negative")
+    scanner = dataset.scanner(columns=columns)
+    if n == 0:
+        return scanner.projected_schema.empty_table()
+
+    def numbered():
+        # Number the rows so the sample can be put back in scan order.
+        start = 0
+        for batch in scanner.to_batches():
+            positions = pa.array(np.arange(start, start + len(batch), dtype=np.int64))
+            start += len(batch)
+            yield pa.RecordBatch.from_arrays(
+                [*batch.columns, positions],
+                schema=batch.schema.append(pa.field("", pa.int64())),
+            )
+
+    batches = list(_sample_scan(numbered(), n, n))
+    if sum(len(batch) for batch in batches) < n:
+        raise ValueError("Sample larger than population or is negative")
+    table = pa.Table.from_batches(batches)
+    last = table.num_columns - 1
+    # Shuffle with NumPy's state, which also picked the rows.
+    order = np.random.permutation(n) if shuffle else pc.sort_indices(table.column(last))
+    return table.take(order).remove_column(last)
+
+
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     """Whether the default scan options select a subset of the dataset's rows."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}

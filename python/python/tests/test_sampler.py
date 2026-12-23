@@ -1730,3 +1730,82 @@ def test_saved_nearest_shards(tmp_path):
             [b["id"].to_pylist() for b in sampler(view, columns=["id"], batch_size=2)]
         )
     assert ranks == [[[19, 18], [15]], [[17, 16]]]
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+def test_dataset_sample_reads_only_saved_scan(
+    tmp_path, randomize, preserve_random_state, preserve_numpy_state
+):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(80)}), uri, max_rows_per_file=7)
+    view = lance.dataset(
+        uri, default_scan_options={"filter": "id % 2 = 0", "offset": 4, "limit": 20}
+    )
+    eligible = view.to_table()["id"].to_pylist()
+
+    np.random.seed(7)
+    ids = view.sample(8, randomize_order=randomize)["id"].to_pylist()
+    assert len(ids) == 8 and len(set(ids)) == 8 and set(ids) <= set(eligible)
+    # A sample of the scan, not its first rows.
+    assert sorted(ids) != eligible[:8]
+    assert (ids == sorted(ids)) != randomize
+
+    # Asking for every row must return the scan, not 20 positions in the table.
+    full = view.sample(20, columns={"twice": "id * 2"}, randomize_order=randomize)
+    assert full.column_names == ["twice"]
+    assert sorted(full["twice"].to_pylist()) == [2 * i for i in eligible]
+    if randomize:
+        assert full["twice"].to_pylist() != [2 * i for i in eligible]
+    else:
+        assert view.sample(20, randomize_order=False).equals(view.to_table())
+
+
+def test_dataset_sample_saved_scan_arguments(tmp_path, preserve_numpy_state):
+    lance.write_dataset(pa.table({"id": range(80), "x": range(80)}), tmp_path)
+    view = lance.dataset(tmp_path, default_scan_options={"filter": "id < 20"})
+
+    listed = view.sample(3, columns=["id"])
+    assert (listed.num_rows, listed.column_names) == (3, ["id"])
+    counted = view.sample(3, columns=[], io_parallelism=1)
+    assert (counted.num_rows, counted.column_names) == (3, [])
+    nothing = view.sample(0)
+    assert nothing.num_rows == 0 and nothing.schema == view.schema
+    only_id = view.sample(0, columns=["id"])
+    assert only_id.num_rows == 0 and only_id.column_names == ["id"]
+
+    for too_many in (21, -1):
+        with pytest.raises(ValueError, match="Sample larger than population"):
+            view.sample(too_many)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'limit'"):
+        view.sample(1, limit=1)
+    with pytest.raises(ValueError, match="io_parallelism must be greater than 0"):
+        view.sample(1, io_parallelism=0)
+
+
+def test_dataset_sample_saved_search_and_deleted_rows(tmp_path, preserve_numpy_state):
+    data = pa.table(
+        {
+            "id": range(20),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    dataset = lance.write_dataset(data, tmp_path)
+    query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 5}
+    nearest = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+    by_distance = [19, 18, 17, 16, 15]
+    found = nearest.sample(5, columns=["id"], randomize_order=False)
+    assert found["id"].to_pylist() == by_distance
+    # Fewer rows than the search returns keep the search order.
+    np.random.seed(1)
+    some = nearest.sample(3, columns=["id"], randomize_order=False)["id"].to_pylist()
+    assert len(some) == 3 and some == [i for i in by_distance if i in some]
+
+    dataset.delete("id < 15")
+    deleted = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    # Five rows are live, but the saved scan returns all twenty.
+    everything = deleted.sample(20, columns=["id"])
+    assert sorted(everything["id"].to_pylist()) == list(range(20))
+    assert everything.column_names == ["id", "_rowid"]
