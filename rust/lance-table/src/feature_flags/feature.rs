@@ -3,11 +3,15 @@
 
 //! The table features this build knows, and the set of them a manifest records.
 
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
-use super::data_overlay_files_enabled;
 #[cfg(doc)]
-use super::{CoveringContract, ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV, INDEX_MINOR_VERSIONS_KEY};
+use super::{
+    CoveringContract, ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV, INDEX_MINOR_VERSIONS_KEY,
+    ensure_can_write_manifest,
+};
+use super::{data_overlay_files_enabled, ensure_supported_flags};
 
 /// Defines [`Feature`] and [`Feature::KNOWN`] from one list, so a variant cannot
 /// be missing from `KNOWN`.
@@ -337,6 +341,44 @@ impl Feature {
             _ => &[],
         }
     }
+
+    /// Whether a new manifest keeps the feature once any ancestor had it.
+    ///
+    /// Sticky features cannot be derived from what the manifest holds, because an
+    /// earlier version that cleanup still has to handle, or a file that outlives
+    /// the data that needed the feature, may depend on them.
+    const fn is_sticky(self) -> bool {
+        matches!(
+            self,
+            Self::MixedDataFileVersions
+                | Self::FragmentReuseIndex
+                | Self::ManagedBlobs
+                | Self::NonReusableFieldIds
+                | Self::ZoneWriteSeeds
+                | Self::DeletionFilePaths
+                | Self::Decimal32AndDecimal64
+                | Self::IndexMinorVersions
+                | Self::TableUuid
+        )
+    }
+
+    /// The bits, as `(reader, writer)`, that a manifest derived from another one
+    /// inherits when it keeps this feature.
+    const fn inherited_masks(self) -> (u64, u64) {
+        match (self, self.scope()) {
+            // Only cleanup needs the feature once no fragment sets a path, so the
+            // reader bit is derived afresh from the fragments.
+            (Self::DeletionFilePaths, _) | (_, FeatureScope::WritersOnly) => (0, self.mask()),
+            (_, FeatureScope::ReadersAndWriters) => (self.mask(), self.mask()),
+        }
+    }
+
+    /// The feature's bit, for tests that check or corrupt the stored flag words.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub const fn test_mask(self) -> u64 {
+        self.mask()
+    }
 }
 
 /// Features whose reader and writer bits must agree, with the name errors use.
@@ -356,10 +398,19 @@ const PAIRED_FEATURES: &[(Feature, &str)] = &[
 /// Holding one means the two flag words are consistent with each other. It does
 /// not mean this build supports every feature in them: bits this build does not
 /// know are kept, so that a client can still refuse the table because of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// ```
+/// # use lance_table::{feature_flags::Feature, format::Manifest};
+/// # fn check(manifest: &Manifest) {
+/// if manifest.feature_set().contains(Feature::StableRowIds) {
+///     // Row ids survive moves and updates.
+/// }
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, DeepSizeOf)]
 pub struct FeatureSet {
-    reader: u64,
-    writer: u64,
+    pub(super) reader: u64,
+    pub(super) writer: u64,
 }
 
 impl FeatureSet {
@@ -426,6 +477,118 @@ impl FeatureSet {
         };
         word & feature.mask() != 0
     }
+
+    /// Refuse to write a table that has a writer feature this build does not
+    /// support. Checks only the features: [`ensure_can_write_manifest`] also
+    /// checks that the manifest is consistent with them.
+    ///
+    /// ```
+    /// # use lance_table::format::Manifest;
+    /// # fn stage(manifest: &Manifest) -> lance_core::Result<()> {
+    /// manifest.feature_set().ensure_writable()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn ensure_writable(&self) -> Result<()> {
+        ensure_supported_flags(
+            self.writer,
+            "This dataset cannot be written by this version of Lance. Please upgrade \
+             Lance to write this dataset.",
+        )
+    }
+
+    /// Refuse to read a table that has a reader feature this build does not support.
+    pub(super) fn ensure_readable(&self) -> Result<()> {
+        ensure_supported_flags(
+            self.reader,
+            "This dataset cannot be read by this version of Lance. Please upgrade \
+             Lance to read this dataset.",
+        )
+    }
+
+    /// The stored `(reader, writer)` flag words.
+    pub(crate) const fn words(&self) -> (u64, u64) {
+        (self.reader, self.writer)
+    }
+
+    /// This set plus `features`. Fails if one of them requires a feature that is
+    /// in neither.
+    pub(crate) fn with(self, features: &[Feature]) -> Result<Self> {
+        let Self {
+            mut reader,
+            mut writer,
+        } = self;
+        for feature in features {
+            writer |= feature.mask();
+            if feature.scope() == FeatureScope::ReadersAndWriters {
+                reader |= feature.mask();
+            }
+        }
+        Self::parse(reader, writer)
+    }
+
+    /// This set minus `features`. Fails if a remaining feature requires one of them.
+    pub(crate) fn without(self, features: &[Feature]) -> Result<Self> {
+        let removed = features
+            .iter()
+            .fold(0, |bits, feature| bits | feature.mask());
+        Self::parse(self.reader & !removed, self.writer & !removed)
+    }
+
+    /// The features a manifest derived from this one starts with: the sticky ones,
+    /// plus `also` where this set has them. Everything else is dropped, including
+    /// bits this build does not know.
+    ///
+    /// Keeping a feature keeps what it requires, so the result is always valid.
+    pub(crate) fn carry_forward(self, also: &[Feature]) -> Self {
+        let (mut reader, mut writer) = (0, 0);
+        let kept = Feature::KNOWN
+            .iter()
+            .filter(|feature| feature.is_sticky() || also.contains(feature));
+        for feature in kept {
+            for feature in std::iter::once(feature).chain(feature.requires()) {
+                let (reader_mask, writer_mask) = feature.inherited_masks();
+                reader |= reader_mask;
+                writer |= writer_mask;
+            }
+        }
+        Self {
+            reader: self.reader & reader,
+            writer: self.writer & writer,
+        }
+    }
+
+    /// The features in either set. Valid because both are.
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            reader: self.reader | other.reader,
+            writer: self.writer | other.writer,
+        }
+    }
+}
+
+/// Render a stored flag word as its value and the features it names, for tools
+/// that inspect the manifest protobuf without decoding it.
+///
+/// ```
+/// use lance_table::feature_flags::describe_feature_flags;
+///
+/// assert_eq!(describe_feature_flags(0), "0 (none)");
+/// assert_eq!(describe_feature_flags(3), "3 (deletion_files, stable_row_ids)");
+/// assert_eq!(describe_feature_flags(1 << 63), "9223372036854775808 (unknown bit 63)");
+/// ```
+pub fn describe_feature_flags(flags: u64) -> String {
+    if flags == 0 {
+        return "0 (none)".to_string();
+    }
+    let names = (0..u64::BITS)
+        .filter(|bit| flags & (1 << bit) != 0)
+        .map(|bit| match Feature::KNOWN.get(bit as usize) {
+            Some(feature) => feature.name().to_string(),
+            None => format!("unknown bit {bit}"),
+        })
+        .collect::<Vec<_>>();
+    format!("{flags} ({})", names.join(", "))
 }
 
 #[cfg(test)]
@@ -512,6 +675,68 @@ mod tests {
         };
         assert_eq!(reader_only.contains(feature), in_reader_word);
         assert_eq!(writer_only.contains(feature), in_writer_word);
+    }
+
+    /// Which bits a derived manifest inherits decides what older clients refuse.
+    #[test]
+    fn test_carry_forward_keeps_sticky_and_requested_features() {
+        let all = FeatureSet {
+            reader: u64::MAX,
+            writer: u64::MAX,
+        };
+        let paired = [
+            Feature::MixedDataFileVersions,
+            Feature::FragmentReuseIndex,
+            Feature::ManagedBlobs,
+            Feature::ZoneWriteSeeds,
+            Feature::Decimal32AndDecimal64,
+        ];
+        let writers_only = [
+            Feature::NonReusableFieldIds,
+            Feature::DeletionFilePaths,
+            Feature::IndexMinorVersions,
+            Feature::TableUuid,
+        ];
+        let bits = |features: &[Feature]| features.iter().fold(0, |b, f| b | f.mask());
+        let sticky = all.carry_forward(&[]);
+        assert_eq!(sticky.reader, bits(&paired));
+        assert_eq!(sticky.writer, bits(&paired) | bits(&writers_only));
+
+        // What a kept feature requires comes with it.
+        let covering = bits(&[
+            Feature::CoveredIndexMetadata,
+            Feature::IndependentCoveringFields,
+        ]);
+        let kept = all.carry_forward(&[Feature::IndependentCoveringFields]);
+        assert_eq!(kept.reader, sticky.reader | covering);
+        assert_eq!(kept.writer, sticky.writer | covering);
+        FeatureSet::parse(kept.reader, kept.writer).unwrap();
+
+        // Asking to keep a feature does not add it.
+        let empty = FeatureSet::default();
+        assert_eq!(empty.carry_forward(Feature::KNOWN), empty);
+    }
+
+    #[test]
+    fn test_with_and_without_keep_the_set_valid() {
+        let empty = FeatureSet::default();
+        let missing = empty.with(&[Feature::IndependentCoveringFields]);
+        assert!(matches!(missing, Err(Error::CorruptFile { .. })));
+
+        let both = [
+            Feature::IndependentCoveringFields,
+            Feature::CoveredIndexMetadata,
+        ];
+        let covering = empty.with(&both).unwrap();
+        assert!(covering.without(&both[1..]).is_err());
+        assert_eq!(covering.without(&both).unwrap(), empty);
+
+        // Each feature lands in the words of its scope.
+        let mixed = empty
+            .with(&[Feature::StableRowIds, Feature::TableUuid])
+            .unwrap();
+        let paired = Feature::StableRowIds.mask();
+        assert_eq!(mixed.words(), (paired, paired | Feature::TableUuid.mask()));
     }
 
     #[test]

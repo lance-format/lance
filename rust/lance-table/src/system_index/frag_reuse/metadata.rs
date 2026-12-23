@@ -7,7 +7,7 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 
 use super::FRAG_REUSE_INDEX_NAME;
-use crate::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+use crate::feature_flags::Feature;
 use crate::format::{IndexMetadata, Manifest};
 use crate::io::commit::ManifestLocation;
 use crate::io::manifest::read_manifest_indexes;
@@ -21,7 +21,7 @@ pub fn is_tagged(index: &IndexMetadata) -> bool {
 /// format contract, which decides the record form every FRI write must
 /// take: append transitions, never a v0 snapshot replacement.
 ///
-/// The sticky [`FLAG_FRAGMENT_REUSE_INDEX`] is the final authority: the
+/// The sticky [`Feature::FragmentReuseIndex`] is the final authority: the
 /// first tagged commit sets it and nothing ever clears it -- a trim may
 /// delete a fully drained entry, but the flag survives -- so a
 /// flag-carrying manifest stays tagged even when no entry currently
@@ -30,16 +30,27 @@ pub fn is_tagged(index: &IndexMetadata) -> bool {
 /// mid-commit); a v0 entry under the flag does NOT make the table v0: the
 /// next tagged commit lifts it byte-verbatim instead.
 pub fn uses_tagged_fri(manifest: &Manifest, existing_fri_entry: Option<&IndexMetadata>) -> bool {
-    manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX != 0
+    manifest.feature_set.contains(Feature::FragmentReuseIndex)
         || existing_fri_entry.is_some_and(is_tagged)
+}
+
+/// Whether the table uses stable row ids and carries a fragment reuse index. An
+/// empty fragment reuse index counts.
+///
+/// ```
+/// # use lance_table::format::{IndexMetadata, Manifest};
+/// # use lance_table::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
+/// # fn check(manifest: &Manifest, indices: &[IndexMetadata]) -> bool {
+/// has_frag_reuse_with_stable_row_ids(manifest, indices)
+/// # }
+/// ```
+pub fn has_frag_reuse_with_stable_row_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> bool {
+    manifest.uses_stable_row_ids() && indices.iter().any(super::is_frag_reuse_index_entry)
 }
 
 /// Refuse publication of tagged history without both manifest capability bits.
 pub fn validate_flags(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<()> {
-    if indices.iter().any(is_tagged)
-        && (manifest.reader_feature_flags & manifest.writer_feature_flags)
-            & FLAG_FRAGMENT_REUSE_INDEX
-            == 0
+    if indices.iter().any(is_tagged) && !manifest.feature_set.contains(Feature::FragmentReuseIndex)
     {
         return Err(Error::corrupt_file_named(
             "manifest",
@@ -61,7 +72,7 @@ pub fn validate_flags(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<
 /// a path must keep rejecting tagged history, so this is not an unconditional
 /// success.
 ///
-/// A sticky [`FLAG_FRAGMENT_REUSE_INDEX`] alone need not mean that a mapping
+/// A sticky [`Feature::FragmentReuseIndex`] alone need not mean that a mapping
 /// still exists, so the index section is consulted before rejecting.
 #[deprecated(
     since = "13.0.0-beta.17",
@@ -72,7 +83,7 @@ pub async fn ensure_clone_supported(
     location: &ManifestLocation,
     manifest: &Manifest,
 ) -> Result<()> {
-    if manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX == 0 {
+    if !manifest.feature_set.contains(Feature::FragmentReuseIndex) {
         return Ok(());
     }
     let indices = read_manifest_indexes(store, location, manifest).await?;
@@ -124,7 +135,7 @@ mod tests {
     #[test]
     fn sticky_flag_or_tagged_entry_makes_the_table_tagged() {
         let mut flagged = crate::transaction::test_support::sample_manifest();
-        flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *flagged.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let unflagged = crate::transaction::test_support::sample_manifest();
         // The flag alone decides, entry present or not, v0 entry included.
         assert!(uses_tagged_fri(&flagged, None));
@@ -190,8 +201,8 @@ mod tests {
         // The sticky flag alone is not a rejection: a v0 entry and a user
         // index carry no mapping references to relocate.
         let mut flagged = sample_manifest();
-        flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        flagged.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *flagged.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *flagged.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let location = write_located(
             &store,
             &mut flagged,
@@ -208,8 +219,8 @@ mod tests {
     async fn ensure_clone_supported_rejects_tagged_history() {
         let store = ObjectStore::memory();
         let mut flagged = sample_manifest();
-        flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        flagged.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *flagged.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *flagged.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let location =
             write_located(&store, &mut flagged, vec![entry(FRAG_REUSE_INDEX_NAME, 1)]).await;
 

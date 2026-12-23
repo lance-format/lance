@@ -7,7 +7,7 @@ use lance_core::{Error, Result, datatypes::Field};
 use lance_file::version::ConcreteFileVersion;
 
 use super::{DataFile, DataStorageFormat, Manifest};
-use crate::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+use crate::feature_flags::Feature;
 
 /// Validate the file versions and column mappings of an opened manifest.
 pub fn check_manifest_storage_version(manifest: &mut Manifest) -> Result<()> {
@@ -36,8 +36,9 @@ fn check_manifest_storage_contract(
     mode: StorageContractMode,
 ) -> Result<()> {
     let default_version = manifest.data_storage_format.lance_file_format();
-    let mixed_enabled = manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0
-        && manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0;
+    let mixed_enabled = manifest
+        .feature_set
+        .contains(Feature::MixedDataFileVersions);
 
     if mixed_enabled && default_version == ConcreteFileVersion::V1 {
         return Err(Error::invalid_input(
@@ -148,8 +149,9 @@ fn check_manifest_storage_contract(
             }
             StorageContractMode::Commit => {}
             StorageContractMode::Finalize => {
-                manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-                manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+                manifest.feature_set = manifest
+                    .feature_set
+                    .with(&[Feature::MixedDataFileVersions])?;
             }
         }
     }

@@ -514,7 +514,7 @@ fn data_file_action(
 mod tests {
     use super::super::action::{RefreshRowVersionMetadata, SelectedRows};
     use super::*;
-    use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+    use crate::feature_flags::Feature;
     use crate::format::{
         DataStorageFormat, DeletionFile, DeletionFileType, RowDatasetVersionSequence, RowIdMeta,
     };
@@ -565,8 +565,8 @@ mod tests {
         manifest.version = 3;
         manifest.max_fragment_id = num_base_frags.checked_sub(1).map(|id| id as u32);
         if stable_row_ids {
-            manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-            manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+            *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+            *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
             manifest.next_row_id = next_row_id;
         }
         Arc::new(manifest)
@@ -1004,8 +1004,8 @@ mod tests {
         );
         base.version = 1;
         base.next_row_id = 2;
-        base.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-        base.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *base.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *base.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         let base = Arc::new(base);
 
         let mut changes =

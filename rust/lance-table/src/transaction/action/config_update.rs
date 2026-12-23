@@ -371,7 +371,7 @@ impl TryFrom<pb_actions::ConfigUpdate> for ConfigUpdate {
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+        Feature, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
         ZONE_WRITE_SEEDS_VERSION_KEY,
     };
     use crate::format::Manifest;
@@ -820,8 +820,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_ne!(v1.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(v1.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(v1.reader_feature_word() & Feature::ZoneWriteSeeds.mask(), 0);
+        assert_ne!(v1.writer_feature_word() & Feature::ZoneWriteSeeds.mask(), 0);
 
         let mut inherited_invalid = backed_manifest();
         inherited_invalid
@@ -847,8 +847,14 @@ mod tests {
             vec![set_config(&[(ZONE_WRITE_SEEDS_VERSION_KEY, Some("1"))])],
         )
         .unwrap();
-        assert_ne!(same_value.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(same_value.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(
+            same_value.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_ne!(
+            same_value.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
 
         // Explicitly rewriting an inherited invalid value is rejected.
         let error = apply(
@@ -883,8 +889,14 @@ mod tests {
             ])],
         )
         .unwrap();
-        assert_ne!(with_version.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(with_version.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(
+            with_version.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_ne!(
+            with_version.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
 
         let with_unknown_key = apply(
             &backed_manifest(),
