@@ -758,9 +758,28 @@ impl ComplexAllNullScheduler {
 
 impl StructuralPageScheduler for ComplexAllNullScheduler {
     fn init_layout(&self) -> Result<PageInitialization> {
-        // Fully load the rep & def buffers, as needed
-        let (rep_pos, rep_size) = self.buffer_offsets_and_sizes[0];
-        let (def_pos, def_size) = self.buffer_offsets_and_sizes[1];
+        // Fully load the rep & def buffers, as needed. These offsets come from
+        // the page metadata: a malformed page can list fewer than the two
+        // buffers this layout requires, so report that as corruption instead of
+        // indexing the slice.
+        let Some(&(rep_pos, rep_size)) = self.buffer_offsets_and_sizes.first() else {
+            return Err(Error::corrupt_file_named(
+                "complex all-null page",
+                format!(
+                    "missing repetition buffer (page has {} buffer(s))",
+                    self.buffer_offsets_and_sizes.len()
+                ),
+            ));
+        };
+        let Some(&(def_pos, def_size)) = self.buffer_offsets_and_sizes.get(1) else {
+            return Err(Error::corrupt_file_named(
+                "complex all-null page",
+                format!(
+                    "missing definition buffer (page has {} buffer(s))",
+                    self.buffer_offsets_and_sizes.len()
+                ),
+            ));
+        };
 
         Ok(PageInitialization::new([
             (rep_size > 0).then_some(rep_pos..rep_pos + rep_size),
@@ -1240,8 +1259,9 @@ mod tests {
     use crate::testing::{TestCases, check_round_trip_encoding_of_data};
 
     use super::{
-        ComplexAllNullPageDecoder, LazyLevels, LevelCodec, LevelCursor, LevelPlan, RunEndsBuilder,
-        RunPosition, RunStorage, dense_levels_from_block, validate_complex_all_null_levels,
+        ComplexAllNullPageDecoder, ComplexAllNullScheduler, LazyLevels, LevelCodec, LevelCursor,
+        LevelPlan, RunEndsBuilder, RunPosition, RunStorage, StructuralPageScheduler,
+        dense_levels_from_block, validate_complex_all_null_levels,
     };
 
     fn encoded_u16_runs(levels: &[u16], run_length_width: RunLengthWidth) -> RleRuns {
@@ -1792,5 +1812,34 @@ mod tests {
 
         let test_cases = TestCases::default().with_structural_encodings();
         check_round_trip_encoding_of_data(vec![list_array], &test_cases, HashMap::new()).await;
+    }
+
+    #[test]
+    fn complex_all_null_layout_requires_rep_and_def_buffers() {
+        let def_meaning: Arc<[DefinitionInterpretation]> = Arc::from([
+            DefinitionInterpretation::NullableItem,
+            DefinitionInterpretation::NullableAndEmptyableList,
+        ]);
+        for buffers in [Vec::new(), vec![(10, 4)]] {
+            let scheduler = ComplexAllNullScheduler::new(
+                buffers.into(),
+                def_meaning.clone(),
+                LevelCodec::Uncompressed,
+                LevelCodec::Uncompressed,
+                1,
+                1,
+            );
+            let Err(error) = scheduler.init_layout() else {
+                panic!("a page with fewer than two buffers must be rejected");
+            };
+            assert!(
+                matches!(error, lance_core::Error::CorruptFile { .. }),
+                "{error:?}"
+            );
+            assert!(
+                error.to_string().contains("complex all-null page"),
+                "{error}"
+            );
+        }
     }
 }

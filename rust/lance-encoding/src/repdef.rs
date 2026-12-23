@@ -2292,10 +2292,16 @@ impl RepDefUnraveler {
         if let Some(sparse) = self.sparse.as_mut() {
             return sparse.unravel_offsets(offsets, validity);
         }
-        let rep_levels = self
-            .rep_levels
-            .as_mut()
-            .expect("Expected repetition level but data didn't contain repetition");
+        // A page that declares a list layer can only be decoded with its
+        // repetition levels. A malformed page can omit that buffer while the
+        // layout still names the layer; report it as corruption.
+        let meaning = self.def_meaning[self.current_layer];
+        let rep_levels = self.rep_levels.as_mut().ok_or_else(|| {
+            Error::corrupt_file_named(
+                "repdef",
+                format!("page declares layer {meaning:?} but has no repetition levels"),
+            )
+        })?;
         let valid_level = self.current_def_cmp;
         let (null_level, empty_level) = match self.def_meaning[self.current_layer] {
             DefinitionInterpretation::NullableList => {
@@ -2477,6 +2483,15 @@ impl RepDefUnraveler {
         // each level yields one validity bit and we can build them in bulk.  Slicing up to the
         // max def level keeps the out-of-range panic of the per-level lookup below.
         let max_def = def_levels.iter().fold(0u16, |acc, &x| acc.max(x));
+        if usize::from(max_def) >= self.levels_to_rep.len() {
+            return Err(Error::corrupt_file_named(
+                "repdef",
+                format!(
+                    "definition level {max_def} exceeds the {} declared levels",
+                    self.levels_to_rep.len() - 1
+                ),
+            ));
+        }
         let current_rep_cmp = self.current_rep_cmp;
         if self.levels_to_rep[..=max_def as usize]
             .iter()
@@ -5341,5 +5356,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unravel_offsets_requires_repetition_levels_for_a_list_layer() {
+        let def_meaning: Arc<[DefinitionInterpretation]> =
+            Arc::from([DefinitionInterpretation::NullableList]);
+        let mut unraveler = RepDefUnraveler::new(None, Some(vec![0]), def_meaning, 1);
+        let mut offsets = Vec::<i32>::new();
+        let error = unraveler
+            .unravel_offsets(&mut offsets, None)
+            .expect_err("a list layer without repetition levels is corrupt");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("repetition levels"), "{error}");
+    }
+
+    #[test]
+    fn unravel_validity_rejects_out_of_range_definition_levels() {
+        let def_meaning: Arc<[DefinitionInterpretation]> =
+            Arc::from([DefinitionInterpretation::NullableItem]);
+        let mut unraveler = RepDefUnraveler::new(None, Some(vec![7]), def_meaning, 1);
+        let mut validity = BooleanBufferBuilder::new(1);
+        let error = unraveler
+            .unravel_validity(&mut validity)
+            .expect_err("a definition level above the declared levels is corrupt");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("definition level 7"), "{error}");
     }
 }
