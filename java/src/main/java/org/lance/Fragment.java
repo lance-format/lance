@@ -273,6 +273,8 @@ public class Fragment {
    * @param stream the new column values, one row per live row in row address order
    * @param batchSize read batch size for zipping, or empty for the default
    * @return the fragment metadata and new schema
+   * @throws IllegalArgumentException if a child added to a stored list of structs has lists of
+   *     other lengths than the stored column; the new data file is removed
    */
   public FragmentMergeResult addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
     return addColumnsFromStream(stream, null, batchSize);

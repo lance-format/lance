@@ -3436,6 +3436,10 @@ class LanceDataset(pa.dataset.Dataset):
         See the :func:`lance.add_columns_udf` decorator for more information on
         writing UDFs.
 
+        A reader or a UDF can also add a child to a stored ``list<struct>``
+        column. The new lists must have the same length as the stored lists in
+        every row.
+
         Parameters
         ----------
         transforms : dict or AddColumnsUDF or ReaderLike
@@ -3462,6 +3466,12 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the add_columns transaction. It is available in
             the transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        OSError
+            If a child added to a stored ``list<struct>`` column has lists of
+            other lengths than the stored column. Nothing is committed.
 
         Examples
         --------

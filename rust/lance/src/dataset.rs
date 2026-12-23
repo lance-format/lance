@@ -4213,6 +4213,10 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// A reader or a UDF can also add a child to a stored `list<struct>` column.
+    /// The new lists must have the same length as the stored lists in every row.
+    /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
