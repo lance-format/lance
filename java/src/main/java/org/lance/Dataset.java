@@ -3812,17 +3812,19 @@ public class Dataset implements Closeable {
   public Dataset mergeAppends(Dataset source, long after, String requestId) {
     Preconditions.checkNotNull(source, "source");
     Preconditions.checkNotNull(requestId, "requestId");
-    // Keep the two handles' lifecycle locks independent, even for opposing calls.
+    // Pin the reviewed manifest before taking main's lock. Checking out its version number
+    // could instead select a replacement branch with the same name and version.
     Dataset snapshot;
     try (LockManager.ReadLock readLock = source.acquireReadLock()) {
-      snapshot = source.checkoutVersion(source.version());
+      snapshot = source.nativeCloneHandle();
     }
     try (Dataset reviewed = snapshot;
-        LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
-      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        LockManager.ReadLock readLock = acquireReadLock()) {
       return initializeCheckoutDataset(nativeMergeAppends(reviewed, after, requestId));
     }
   }
+
+  private native Dataset nativeCloneHandle();
 
   private native Dataset nativeMergeAppends(Dataset source, long after, String requestId);
 

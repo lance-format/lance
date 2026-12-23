@@ -640,6 +640,15 @@ fn inner_list_branches<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeCloneHandle<'local>(
+    mut env: JNIEnv<'local>,
+    source: JObject,
+) -> JObject<'local> {
+    let snapshot = ok_or_throw!(env, clone_dataset(&mut env, &source));
+    ok_or_throw!(env, snapshot.into_java(&mut env))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMergeAppends<'local>(
     mut env: JNIEnv<'local>,
     main: JObject,

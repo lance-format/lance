@@ -3582,6 +3582,47 @@ public class DatasetTest {
   }
 
   @Test
+  void testMergeBranchAppendsRejectsReplacedSource(@TempDir Path tempDir) throws IOException {
+    String uri = tempDir.resolve("main").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset main = new TestUtils.SimpleTestDataset(allocator, uri).createEmptyDataset()) {
+      ByteBuffer manifest;
+      try (Dataset child = main.createBranch("checked", Ref.ofMain(1));
+          Dataset reviewed = new TestUtils.SimpleTestDataset(allocator, child.uri()).write(1, 3)) {
+        assertEquals(2, reviewed.version());
+        ManifestLocation location =
+            Dataset.listManifestLocations(reviewed.uri()).stream()
+                .filter(entry -> entry.getVersion() == reviewed.version())
+                .findFirst()
+                .orElseThrow();
+        manifest =
+            readManifest(
+                Path.of(reviewed.uri(), "_versions")
+                    .resolve(Path.of(location.getPath()).getFileName()));
+      }
+      main.branches().delete("checked");
+      ReadOptions options = new ReadOptions.Builder().setSerializedManifest(manifest).build();
+      try (Dataset child = main.createBranch("checked", Ref.ofMain(1));
+          Dataset replacement =
+              new TestUtils.SimpleTestDataset(allocator, child.uri()).write(1, 5);
+          Dataset supplied = Dataset.open(allocator, child.uri(), options)) {
+        assertEquals(2, supplied.version());
+        assertEquals(2, replacement.version());
+        assertEquals(3, supplied.countRows());
+        assertEquals(5, replacement.countRows());
+        RuntimeException conflict =
+            assertThrows(RuntimeException.class, () -> main.mergeAppends(supplied, 1, "release"));
+        assertTrue(conflict.getMessage().contains("publication target"), conflict.getMessage());
+        assertEquals(1, main.latestVersion());
+        try (Dataset published = main.mergeAppends(replacement, 1, "release")) {
+          assertEquals(2, published.version());
+          assertEquals(5, published.countRows());
+        }
+      }
+    }
+  }
+
+  @Test
   void testBranches(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testBranches").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
