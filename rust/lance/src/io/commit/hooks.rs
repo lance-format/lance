@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
@@ -32,7 +33,9 @@ use crate::index::provenance::{
 };
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
-use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
+use crate::index::vector::ivf::{
+    IVFIndex, PrevalidatedVectorContracts, validate_committed_vector_segments,
+};
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
 
@@ -209,11 +212,29 @@ impl CommitIndexHook for LanceCommitHook {
                 index.uuid, index.fields,
             ))
         })?;
+        // Legacy readers derive fragment IDs from physical addresses. The
+        // high bits of a stable row ID have no such meaning.
+        if table.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+            return Err(Error::not_supported(format!(
+                "Cannot recover fragment coverage for index {} from stable row IDs",
+                index.uuid
+            )));
+        }
         let dataset = self.dataset(table);
-        let index = dataset
-            .open_generic_index(&field.name, &index.uuid, &NoOpMetricsCollector)
+        let column = table.schema().field_path(field.id)?;
+        let reader = dataset
+            .open_generic_index(&column, &index.uuid, &NoOpMetricsCollector)
             .await?;
-        index.calculate_included_frags().await
+        // Only the legacy IVF-PQ reader implements bitmap migration. New
+        // vector formats and legacy HNSW partitions require a stored bitmap.
+        let kind = reader.index_type();
+        if kind.is_vector() && !(kind == IndexType::IvfPq && reader.as_any().is::<IVFIndex>()) {
+            return Err(Error::not_supported(format!(
+                "Cannot recover fragment coverage for {kind:?} index {} without its bitmap",
+                index.uuid
+            )));
+        }
+        reader.calculate_included_frags().await
     }
 
     async fn validate_new_segments(

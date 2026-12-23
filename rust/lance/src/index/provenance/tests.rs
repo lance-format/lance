@@ -1071,7 +1071,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     };
     let sources = segments.clone();
     let remap = remap_and_verify_coverage(
-        &latest,
+        &mut History::new(&latest).await.unwrap(),
         "val_idx",
         &frag_reuse_index,
         &mut segments,
@@ -2243,6 +2243,26 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         );
         assert_eq!(history.snapshots.len(), 1);
     }
+
+    // With a missing build and no registered sources, looking up each
+    // pre-rewrite listing must not keep a full manifest per attempt.
+    let mut history = History::new(&table).await.unwrap();
+    history.retained.retain(|&version| version != 1);
+    let sources = (0..initial_count as u32)
+        .map(|id| IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fragment_bitmap: Some(RoaringBitmap::from_iter([id])),
+            ..segment.clone()
+        })
+        .collect::<Vec<_>>();
+    let (retained, rescan) =
+        merge_fragment_claims(&mut history, &reuse, &sources, &sources, &outputs)
+            .await
+            .unwrap();
+    assert!(retained.iter().all(RoaringBitmap::is_empty));
+    assert!(rescan.is_empty());
+    assert!(history.peak_snapshots <= 3, "{}", history.peak_snapshots);
+    assert_eq!(history.snapshots.len(), 1);
 }
 
 #[rstest::rstest]
@@ -3610,6 +3630,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
         &record,
         snapshot.clone(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -3632,7 +3653,8 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .await
         .unwrap();
     let after_change =
-        receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
+        receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None, None)
+            .await;
     assert!(!matches!(after_change, Ok(Some(_))));
 }
 

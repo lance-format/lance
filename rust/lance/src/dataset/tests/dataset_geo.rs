@@ -1534,7 +1534,7 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
 
 /// Run `predicate` with and without the scalar index and compare both to the
 /// fixture rows, asserting the indexed plan really used the index.
-async fn assert_rtree_scan_rows(dataset: &Dataset, predicate: &str, expected: Vec<i32>) {
+pub(super) async fn assert_rtree_scan_rows(dataset: &Dataset, predicate: &str, expected: Vec<i32>) {
     for use_index in [true, false] {
         let mut scan = dataset.scan();
         scan.project(&["id"])
