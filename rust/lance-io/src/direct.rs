@@ -205,12 +205,15 @@ fn aligned_range(range: &Range<u64>, align: u64) -> Range<u64> {
 struct AlignedBuf {
     ptr: NonNull<u8>,
     layout: Layout,
+    /// Size of the allocation behind `ptr`: the layout's for a heap buffer, the size the
+    /// pool reports for a loan (which can be larger than `layout`).
+    capacity: usize,
     /// Bytes written so far; only this prefix is exposed through `AsRef`.
     filled: usize,
     /// Set when the memory came from the pool installed through
     /// [`crate::buffer_pool`]; called instead of freeing with `layout`.
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
-    /// Set by [`Self::record_extent`] for heap allocations of reads whose padding is
+    /// Set by [`Self::record_extent`] for reads whose padding is
     /// within [`MAX_READ_PADDING`]. Dropped before the memory is released, in [`Drop`].
     extent: Option<ExtentRegistration>,
 }
@@ -234,13 +237,19 @@ impl AlignedBuf {
         if buf_align <= DIRECT_IO_ALIGN
             && let Some(pooled) = crate::buffer_pool::try_alloc(len)
         {
-            return Ok(Self {
-                ptr: pooled.ptr,
-                layout,
-                filled: 0,
-                release: Some(pooled.release),
-                extent: None,
-            });
+            if pooled.capacity >= len {
+                return Ok(Self {
+                    ptr: pooled.ptr,
+                    layout,
+                    capacity: pooled.capacity,
+                    filled: 0,
+                    release: Some(pooled.release),
+                    extent: None,
+                });
+            }
+            // The loan reports less than was asked for, which breaks the allocator's
+            // contract. Give it back and read into the heap instead.
+            (pooled.release)();
         }
         // SAFETY: `layout` has a non-zero size.
         let ptr = unsafe { alloc(layout) };
@@ -253,6 +262,7 @@ impl AlignedBuf {
         Ok(Self {
             ptr,
             layout,
+            capacity: layout.size(),
             filled: 0,
             release: None,
             extent: None,
@@ -260,16 +270,10 @@ impl AlignedBuf {
     }
 
     /// Records the extent of this allocation until the buffer is dropped, so a
-    /// consumer that keeps a slice of it can see how much memory it retains.
-    ///
-    /// Only heap allocations are recorded: their size is the layout's. A pool loan may be
-    /// larger than the `len` it was asked for, and the pool does not say by how much, so
-    /// what a slice of it retains is unknown and the buffer stays unregistered.
+    /// consumer that keeps a slice of it can see how much memory it retains: the layout's
+    /// size for a heap buffer, the size the pool reported for a loan.
     fn record_extent(&mut self) {
-        if self.release.is_some() {
-            return;
-        }
-        self.extent = Some(register_extent(self.ptr.as_ptr(), self.layout.size()));
+        self.extent = Some(register_extent(self.ptr.as_ptr(), self.capacity));
     }
 
     /// Reads from `file` at `offset` into the not-yet-filled tail of the buffer
@@ -337,8 +341,7 @@ fn read_direct(file: &File, range: Range<u64>, align: DioAlign) -> std::io::Resu
     let mut buf = AlignedBuf::new(aligned_len, align.mem_align)?;
     // The padding of the widened read is under one alignment unit at each end. Register
     // the buffer only if that fits the limit consumers rely on; a device that needs
-    // coarser alignment keeps its buffers unregistered, and consumers copy them. Pool
-    // loans are never registered (see `record_extent`).
+    // coarser alignment keeps its buffers unregistered, and consumers copy them.
     if align.offset_align.saturating_mul(2) <= MAX_READ_PADDING {
         buf.record_extent();
     }
@@ -1112,22 +1115,22 @@ mod tests {
         }
     }
 
-    const OVERSIZED_LOAN: usize = 4 * 1024 * 1024;
-
-    /// Lends a 4 MiB buffer for every read, however small, as the pool contract allows
-    /// ("at least `len` bytes").
-    struct OversizedPoolAllocator {
+    /// Lends 4096-aligned blocks of a fixed size, or of the requested length rounded up to
+    /// 4096 when `block` is `None`, and reports the block size as the loan's capacity.
+    struct SizedPoolAllocator {
+        block: Option<usize>,
         releases: Arc<AtomicUsize>,
     }
 
-    // SAFETY: each loan is a fresh, exclusive, 4096-aligned allocation of `OVERSIZED_LOAN`
-    // bytes, which covers every `len` the test asks for, and stays valid until `release`.
-    unsafe impl crate::buffer_pool::DirectBufAllocator for OversizedPoolAllocator {
+    // SAFETY: each loan is a fresh, exclusive, 4096-aligned allocation of the reported
+    // capacity, which covers every `len` the test asks for, and stays valid until `release`.
+    unsafe impl crate::buffer_pool::DirectBufAllocator for SizedPoolAllocator {
         fn alloc(&self, len: usize) -> Option<crate::buffer_pool::PoolBuf> {
-            if len > OVERSIZED_LOAN {
+            let capacity = self.block.unwrap_or(len.next_multiple_of(4096));
+            if len > capacity {
                 return None;
             }
-            let layout = std::alloc::Layout::from_size_align(OVERSIZED_LOAN, 4096).unwrap();
+            let layout = std::alloc::Layout::from_size_align(capacity, 4096).unwrap();
             // SAFETY: the layout has a non-zero size.
             let ptr = std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) })?;
             let addr = ptr.as_ptr() as usize;
@@ -1137,6 +1140,7 @@ mod tests {
             Some(unsafe {
                 crate::buffer_pool::PoolBuf::new(
                     ptr,
+                    capacity,
                     Box::new(move || {
                         // SAFETY: allocated above with this layout, freed only here.
                         std::alloc::dealloc(addr as *mut u8, layout);
@@ -1147,23 +1151,23 @@ mod tests {
         }
     }
 
-    // A pool loan may be much larger than the read, and the pool does not say how much,
-    // so its extent is unknown: it must not be registered as the size that was asked for.
-    #[test]
-    fn test_read_direct_does_not_register_pool_loans() {
+    /// Reads just over 1 MiB (where the pool is consulted) through a pool that lends
+    /// `block`-byte blocks and returns the registered extent of the result, after checking
+    /// the loan is released only when the bytes are dropped.
+    fn pool_read_extent(
+        block: Option<usize>,
+    ) -> Option<lance_core::utils::allocation_extent::AllocationExtent> {
         use lance_core::utils::allocation_extent::extent_containing;
 
-        // Above the 1 MiB threshold where the buffer pool is consulted.
         let size = 1024 * 1024 + 123;
         let (_dir, path, data) = create_test_file(size);
-        let Some(file) = open_direct(&path) else {
-            return;
-        };
+        let file = open_direct(&path)?;
         let releases = Arc::new(AtomicUsize::new(0));
         let _serial = crate::buffer_pool::TEST_ALLOCATOR_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(OversizedPoolAllocator {
+        crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(SizedPoolAllocator {
+            block,
             releases: releases.clone(),
         })));
         let _uninstall = UninstallAllocator;
@@ -1172,9 +1176,24 @@ mod tests {
         assert_eq!(bytes.as_ref(), data.as_slice());
         // The buffer came from the pool: it is still on loan until the bytes are dropped.
         assert_eq!(releases.load(Ordering::SeqCst), 0);
-        assert_eq!(extent_containing(bytes.as_ptr()), None);
+        let extent = extent_containing(bytes.as_ptr());
         drop(bytes);
         assert_eq!(releases.load(Ordering::SeqCst), 1);
+        extent
+    }
+
+    // A pool loan is registered with the size the pool reports, so a consumer can tell a
+    // tight loan from an oversized one.
+    #[test]
+    fn test_read_direct_registers_pool_loan_capacity() {
+        let size: usize = 1024 * 1024 + 123;
+        let Some(tight) = pool_read_extent(None) else {
+            return;
+        };
+        assert_eq!(tight.len, size.next_multiple_of(4096));
+
+        let oversized = pool_read_extent(Some(4 * 1024 * 1024)).expect("registered");
+        assert_eq!(oversized.len, 4 * 1024 * 1024);
     }
 
     #[test]
