@@ -704,9 +704,16 @@ def _serialized_value(value, annotation=None):
             if len(fields) != len(value.type):
                 raise ValueError("Duplicate names in serialized Pydantic record")
             value = fields
-        elif isinstance(value, pa.DictionaryScalar) and value.is_valid:
-            return _serialized_value(value.value, annotation)
-        elif isinstance(value, pa.MapScalar):
+        elif (
+            pa.types.is_dictionary(value.type)
+            or pa.types.is_union(value.type)
+            or pa.types.is_run_end_encoded(value.type)
+        ):
+            # Follow the selected child without converting nested times to Python.
+            return (
+                _serialized_value(value.value, annotation) if value.is_valid else None
+            )
+        elif isinstance(value, (pa.ExtensionScalar, pa.MapScalar)):
             return value
         elif isinstance(value, pa.ListScalar) and value.is_valid:
             if pa.types.is_floating(value.type.value_type):
@@ -759,6 +766,8 @@ def _serialized_value(value, annotation=None):
 
 
 def _matches_dump(value, stored):
+    if isinstance(value, pa.ExtensionScalar) and value.type.storage_type == stored.type:
+        return value.value.equals(stored) if value.is_valid else not stored.is_valid
     if isinstance(value, pa.Scalar):
         return value.equals(stored)
     if isinstance(value, np.ndarray):

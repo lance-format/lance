@@ -420,6 +420,60 @@ def test_pydantic_arrow_nanoseconds(
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_wrapped_arrow_time(tmp_path, entry_point):
+    from pydantic import model_serializer
+
+    class ClockType(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.time64("ns"), "lance.test.nanoclock")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    clock = ClockType()
+    ticks = pa.array([1, None], pa.time64("ns"))
+    codes = pa.array([0, 0], pa.int8())
+    extension = pa.ExtensionArray.from_storage(clock, ticks)
+    wrapped = {
+        "extension": extension,
+        "storage": extension,
+        "dense": pa.UnionArray.from_dense(codes, pa.array([0, 1], pa.int32()), [ticks]),
+        "sparse": pa.UnionArray.from_sparse(codes, [ticks]),
+        "encoded": pa.RunEndEncodedArray.from_arrays([1, 2], ticks),
+    }
+
+    class Row(BaseModel):
+        index: int
+
+        @model_serializer
+        def serialize(self):
+            return {name: array[self.index] for name, array in wrapped.items()}
+
+    schema = pa.schema(
+        [(name, clock if name == "extension" else ticks.type) for name in wrapped]
+    )
+    rows = [Row(index=0), Row(index=1)]
+    pa.register_extension_type(clock)
+    try:
+        if entry_point == "write_dataset":
+            lance.write_dataset(rows, tmp_path, schema=schema)
+        else:
+            lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path, schema=schema)
+        table = lance.dataset(tmp_path).to_table()
+        for name in wrapped:
+            column = table[name].combine_chunks()
+            if name == "extension":
+                column = column.storage
+            assert column.cast(pa.int64()).to_pylist() == [1, None], name
+    finally:
+        pa.unregister_extension_type(clock.extension_name)
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 def test_pydantic_arrow_timezone(tmp_path, entry_point):
     from zoneinfo import ZoneInfo
 
