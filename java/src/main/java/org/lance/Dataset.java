@@ -2248,6 +2248,40 @@ public class Dataset implements Closeable {
   private native DataStatistics nativeGetDataStatistics();
 
   /**
+   * Read the I/O counters of this dataset without resetting them.
+   *
+   * <p>This includes the primary store and only base stores already opened through this handle.
+   * Stores shared with other handles include their activity too. For example, {@code
+   * dataset.ioStatsSnapshot().getReadBytes()} is the number of bytes read so far.
+   *
+   * @return the I/O counted so far
+   */
+  public IoStats ioStatsSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(false);
+    }
+  }
+
+  /**
+   * Read and reset the I/O counters that {@link #ioStatsSnapshot()} reads.
+   *
+   * <p>Use this to measure one operation: call it once to clear the counters, run the operation,
+   * and call it again. A reset affects every handle that shares a store with this dataset, and each
+   * store is reset separately.
+   *
+   * @return the I/O counted since the counters were last reset
+   */
+  public IoStats ioStatsIncremental() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(true);
+    }
+  }
+
+  private native IoStats nativeIoStats(boolean reset);
+
+  /**
    * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each
    * shared object's full length is included once per resolved storage client and path. Inline
    * values and external objects are excluded. This scans descriptors, may spill object keys to
