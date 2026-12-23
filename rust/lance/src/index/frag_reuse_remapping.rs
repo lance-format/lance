@@ -3,7 +3,7 @@
 
 //! Bridge common FRI address translation to scalar and vector index loading.
 use super::frag_reuse::ResolvedRemapping;
-use super::frag_reuse_reader::{FragmentReuseIndex, SegmentOwnership};
+use super::frag_reuse_reader::FragmentReuseIndex;
 use crate::Dataset;
 use arrow_array::{BooleanArray, RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_select::filter::filter_record_batch;
@@ -15,6 +15,7 @@ use lance_index::INDEX_FILE_NAME;
 use lance_index::scalar::RowIdRemapper;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::IndexMetadata;
+use lance_table::system_index::frag_reuse::read_plan::SegmentOwnership;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::sync::Arc;
 
@@ -254,7 +255,7 @@ impl lance_index::scalar::BatchRowIdRemapper for QueryRowIdRemapper {
         lance_index::scalar::check_batch_remapping_entry()?;
         Ok(self
             .mapping
-            .remap_row_ids_excluding(row_ids, &self.excluded_fragments, self.ownership.as_ref())
+            .translate(row_ids, &self.excluded_fragments, self.ownership.as_ref())
             .await?
             .into_iter()
             .map(|address| {
@@ -266,7 +267,7 @@ impl lance_index::scalar::BatchRowIdRemapper for QueryRowIdRemapper {
             .collect())
     }
 
-    // Mirrors `remap_row_ids_excluding` for a source without ownership:
+    // Mirrors `FragReuseLedger::translate` for a source without ownership:
     // every start is owned and nothing is excluded at the start, a live start
     // is returned as it is, and the coverage filter above keeps it.
     fn returns_fragment_unchanged(&self, fragment: u32) -> bool {

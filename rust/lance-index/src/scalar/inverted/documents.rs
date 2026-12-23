@@ -2124,7 +2124,7 @@ impl PartitionDocuments {
                 .saturating_add(containers.saturating_mul(64));
             // 3. Batch remapping chunk scratch (`C = min(N, BATCH_REMAP_CHUNK_SIZE)`):
             //    - `remap_row_ids_async`: outer `result: Vec<Option<u64>>` (`16C`).
-            //    - `QueryRowIdRemapper::remap_row_ids_excluding`: inner
+            //    - `FragReuseLedger::translate`: inner
             //      `result: Vec<Option<u64>>` (`16C`), `output: Vec<Option<u64>>` (`16C`),
             //      `owned: Vec<bool>` (`1C`), `pending`/`positions: Vec<usize>` with
             //      growth headroom (`2 * size_of::<usize>() * C`), per-hop input

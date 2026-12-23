@@ -141,7 +141,6 @@ use super::append::{
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
 };
-use super::frag_reuse_reader::FragmentReuseIndex;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
 use super::provenance::{
@@ -708,11 +707,11 @@ pub(crate) enum OptimizeExecution {
 async fn optimization_unavailable_reason(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
-    tagged_history: Option<&IndexMetadata>,
+    has_tagged_history: bool,
     requires_local_tokenizer: bool,
 ) -> Result<Option<String>> {
     for segment in segments {
-        if let Some(history) = tagged_history {
+        if has_tagged_history {
             let cannot_translate = match segment_coverage_reason(dataset, segment).await? {
                 Some(MissingCoverageReason::Unsupported) => true,
                 // Scalar maintenance requires the plugin's batch remapping entry
@@ -728,25 +727,6 @@ async fn optimization_unavailable_reason(
             if cannot_translate {
                 return Ok(Some(format!(
                     "segment {} cannot be translated by this build under the tagged fragment reuse history",
-                    segment.uuid
-                )));
-            }
-            // The tagged reader cannot distinguish freshly built destination
-            // addresses from pre-rewrite addresses (#10715). Preserve a directly
-            // readable scalar segment if its rebuild would become unreadable.
-            // Vector and inverted capabilities depend on their input file format;
-            // a rebuild may upgrade those files to a translatable format.
-            if !segment_has_vector_details(segment)
-                && !segment_has_inverted_details(segment)
-                && super::frag_reuse_reader::segment_supports_batch_remapping(dataset, segment)
-                    .await?
-                    == Some(false)
-                && FragmentReuseIndex::open(dataset, history)
-                    .await?
-                    .may_need_translation(Some(dataset.table_state.fragment_bitmap.as_ref()))
-            {
-                return Ok(Some(format!(
-                    "optimizing segment {} would create coverage that cannot be translated by this build under the tagged fragment reuse history",
                     segment.uuid
                 )));
             }
@@ -795,10 +775,9 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         );
         return Ok(None);
     }
-    let tagged_history = indices
+    let tagged = indices
         .iter()
-        .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index));
-    let tagged = tagged_history.is_some();
+        .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
     let named = options.index_names.is_some();
     let bounded = options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some();
     let mut plan = OptimizeIndicesPlan {
@@ -844,13 +823,9 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // can dispatch tasks. Tagged histories are refused before that open.
         let requires_local_tokenizer =
             matches!(execution, OptimizeExecution::Local) || (split && !tagged);
-        if let Some(reason) = optimization_unavailable_reason(
-            dataset,
-            &segments,
-            tagged_history,
-            requires_local_tokenizer,
-        )
-        .await?
+        if let Some(reason) =
+            optimization_unavailable_reason(dataset, &segments, tagged, requires_local_tokenizer)
+                .await?
         {
             if named {
                 return Err(Error::not_supported(format!(

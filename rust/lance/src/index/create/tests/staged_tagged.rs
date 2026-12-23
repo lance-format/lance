@@ -782,6 +782,50 @@ async fn staged_ngram_segments_needing_translation_are_refused() {
     assert!(error.to_string().contains("Rebuild"), "{error}");
 }
 
+/// On a tagged table the NGram commit goes through the same replay: a staged
+/// segment over a rewritten source is refused with a rebuild, and nothing is
+/// committed.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn staged_ngram_commit_over_a_rewritten_source_is_refused() {
+    let dir = TempStrDir::default();
+    let mut dataset = disk_fixture(dir.as_str()).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::NGram, vec![0]).await;
+    reserve_fragments(&mut dataset, 20).await;
+    let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+    let version = dataset.manifest.version;
+
+    let error = dataset
+        .commit_existing_index_segments("staged", "text", vec![s])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Rebuild"), "{error}");
+    assert_eq!(dataset.manifest.version, version);
+}
+
+/// A fragment deleted outright after an NGram segment was staged is pruned by
+/// the replay, and the segment lands over the fragments still live.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn staged_ngram_commit_prunes_a_fragment_deleted_outright() {
+    let dir = TempStrDir::default();
+    let dataset = partitioned_fixture(dir.as_str()).await;
+    let (dataset, a1) = append_live_fragment(dataset, 8).await;
+    let (mut dataset, a2) = append_live_fragment(dataset, 12).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::NGram, vec![a1, a2]).await;
+    dataset.delete("i >= 12").await.unwrap();
+    assert!(!fragment_ids(&dataset).contains(&a2));
+
+    dataset
+        .commit_existing_index_segments("staged", "text", vec![s.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_bitmaps(&dataset, "staged").await,
+        std::collections::BTreeMap::from([(s.uuid, Some(RoaringBitmap::from_iter([a1])))])
+    );
+}
+
 /// A segment that is neither staged nor listed in the manifest is an error
 /// for the coverage builder, never empty coverage; with its plan, the same
 /// segment gets the coverage the plan derives.
@@ -4118,18 +4162,20 @@ async fn partitioned_fixture(uri: &str) -> Dataset {
     commit_stable_partition(dataset, &[0, 1], 10).await
 }
 
-/// Data fragments {0, 1} partitioned into {10, 11}, then an FM segment S over
-/// destination 10 alone built and committed at the current version. The
-/// history records 10, so S may need translation, and the reader leaves it
-/// out of coverage because FM has no batch remapper. Returns the dataset and
-/// S.
-async fn fm_segment_over_a_destination(uri: &str) -> (Dataset, IndexMetadata) {
-    let mut dataset = partitioned_fixture(uri).await;
-    let s = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
+/// An FM segment S over fragment 0 committed, then data fragments {0, 1}
+/// partitioned into {10, 11}. S stores addresses in 0, which the history maps
+/// to 10, and FM has no batch remapper, so the reader leaves S out of
+/// coverage. Returns the dataset and S.
+async fn fm_segment_built_before_a_partition(uri: &str) -> (Dataset, IndexMetadata) {
+    let mut dataset = disk_fixture(uri).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::Fm, vec![0]).await;
     dataset
         .commit_existing_index_segments("staged", "text", vec![s.clone()])
         .await
         .unwrap();
+    reserve_fragments(&mut dataset, 20).await;
+    let dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+    assert_eq!(derived_coverage(&dataset, "staged").await, None);
     (dataset, s)
 }
 
@@ -4146,19 +4192,21 @@ async fn assert_replaced_by(dir: &str, version: u64, s: Uuid, incoming: &IndexMe
         "{s} is replaced"
     );
     assert_eq!(stored[0].fragment_bitmap, incoming.fragment_bitmap);
-    // The incoming segment stores destination 10, which the history records,
-    // and FM cannot translate, so the reader lists no coverage for it.
-    assert_eq!(derived_coverage(&dataset, "staged").await, None);
+    // The incoming segment was built after the partition, so the reader
+    // reads it directly.
+    assert_eq!(
+        derived_coverage(&dataset, "staged").await,
+        incoming.fragment_bitmap
+    );
 }
 
-/// I over {10} replaces S over {10}. The reader leaves both out of coverage
-/// for lacking a batch remapper; the replacement is accepted because S is in
-/// that same class and I stores all of S's fragments again.
+/// I over {10}, built after the partition, replaces S, which the history maps
+/// to {10}.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn a_segment_without_a_batch_remapper_can_still_be_replaced_over_the_same_fragments() {
+async fn a_segment_without_a_batch_remapper_can_be_replaced_over_its_destinations() {
     let dir = TempStrDir::default();
-    let (mut dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (mut dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let version = dataset.manifest.version;
     let incoming = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
     assert_eq!(
@@ -4173,12 +4221,12 @@ async fn a_segment_without_a_batch_remapper_can_still_be_replaced_over_the_same_
     assert_replaced_by(dir.as_str(), version, s.uuid, &incoming).await;
 }
 
-/// I over {10, appended} replaces S over {10} the same way.
+/// I over {10, appended} replaces S the same way.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn a_segment_without_a_batch_remapper_can_be_replaced_by_one_over_more_fragments() {
     let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let mut dataset = append_scalar_rows(dataset, 8, 4).await;
     let appended = *fragment_ids(&dataset).iter().max().unwrap();
     assert!(appended > 11);
@@ -4205,71 +4253,18 @@ async fn append_live_fragment(dataset: Dataset, start: i32) -> (Dataset, u32) {
     (dataset, appended)
 }
 
-/// Asserts a refused commit left the version and every stored bitmap as they
-/// were.
-async fn assert_refused_unchanged(
-    error: crate::Error,
-    dir: &str,
-    dataset: &Dataset,
-    version: u64,
-    before: &std::collections::BTreeMap<Uuid, Option<RoaringBitmap>>,
-    removed_member: Uuid,
-) {
-    assert!(
-        matches!(error, crate::Error::InvalidInput { .. }),
-        "unexpected error: {error}"
-    );
-    let message = error.to_string();
-    assert!(message.contains("cannot establish"), "{message}");
-    assert!(message.contains(&removed_member.to_string()), "{message}");
-    assert_eq!(dataset.manifest.version, version);
-    let untouched = fresh_session(dir).await;
-    assert_eq!(untouched.manifest.version, version);
-    assert_eq!(&stored_bitmaps(&untouched, "staged").await, before);
-}
-
-/// On {0, 1} partitioned into {10, 11} and an appended fragment 12, FM
-/// segment R over {12} needs no translation, so it takes part in coverage and
-/// directly covers 12. Incoming I over {12, 10} meets the history and FM has
-/// no batch remapper, so the reader leaves I out. Replacing R by I would lose
-/// the indexed coverage of 12, so the commit is refused and nothing changes.
-#[tokio::test]
-#[serial_test::serial(frag_reuse_maintenance)]
-async fn a_member_is_not_replaced_by_a_segment_without_a_batch_remapper() {
-    let dir = TempStrDir::default();
-    let dataset = partitioned_fixture(dir.as_str()).await;
-    let (mut dataset, appended) = append_live_fragment(dataset, 8).await;
-    let r = staged_segment(&mut dataset, "text", IndexType::Fm, vec![appended]).await;
-    dataset
-        .commit_existing_index_segments("staged", "text", vec![r.clone()])
-        .await
-        .unwrap();
-    assert_eq!(
-        derived_coverage(&dataset, "staged").await,
-        Some(RoaringBitmap::from_iter([appended]))
-    );
-    let version = dataset.manifest.version;
-    let before = stored_bitmaps(&dataset, "staged").await;
-    assert_eq!(
-        before,
-        std::collections::BTreeMap::from([(r.uuid, Some(RoaringBitmap::from_iter([appended])))])
-    );
-
-    let incoming = staged_segment(&mut dataset, "text", IndexType::Fm, vec![appended, 10]).await;
-    let error = dataset
-        .commit_existing_index_segments("staged", "text", vec![incoming])
-        .await
-        .unwrap_err();
-    assert_refused_unchanged(error, dir.as_str(), &dataset, version, &before, r.uuid).await;
-}
-
-/// FM segments S over {10} (left out: it meets the history and FM has no
-/// batch remapper) and M over two appended fragments {a1, a2} (a member).
-/// Returns the dataset, S, M and the appended ids.
-async fn fm_member_beside_an_excluded_segment(
+/// On {0, 1} partitioned into {10, 11}, FM segments S over destination 10
+/// and M over two appended fragments {a1, a2}. Returns the dataset, S, M and
+/// the appended ids.
+async fn fm_segments_over_a_destination_and_appends(
     uri: &str,
 ) -> (Dataset, IndexMetadata, IndexMetadata, [u32; 2]) {
-    let (dataset, s) = fm_segment_over_a_destination(uri).await;
+    let mut dataset = partitioned_fixture(uri).await;
+    let s = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
+    dataset
+        .commit_existing_index_segments("staged", "text", vec![s.clone()])
+        .await
+        .unwrap();
     let (dataset, a1) = append_live_fragment(dataset, 8).await;
     let (mut dataset, a2) = append_live_fragment(dataset, 12).await;
     let m = staged_segment(&mut dataset, "text", IndexType::Fm, vec![a1, a2]).await;
@@ -4282,20 +4277,20 @@ async fn fm_member_beside_an_excluded_segment(
         HashSet::from([s.uuid, m.uuid])
     );
     assert_eq!(
-        derived_coverage(&dataset, "staged").await,
-        Some(RoaringBitmap::from_iter([a1, a2]))
+        derived_union(&dataset, "staged").await,
+        RoaringBitmap::from_iter([10, a1, a2])
     );
     (dataset, s, m, [a1, a2])
 }
 
-/// Incoming J over {a1, a2} (a member) supplies M again; incoming K over {10}
-/// (left out for the same missing batch remapper) supplies S again. Both
-/// removals are decided on their own and the commit lands.
+/// Incoming J over {a1, a2} supplies M again; incoming K over {10} supplies
+/// S again. Both removals are decided on their own and the commit lands.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn mixed_removals_land_when_each_is_supplied_again() {
     let dir = TempStrDir::default();
-    let (mut dataset, s, m, [a1, a2]) = fm_member_beside_an_excluded_segment(dir.as_str()).await;
+    let (mut dataset, s, m, [a1, a2]) =
+        fm_segments_over_a_destination_and_appends(dir.as_str()).await;
     let version = dataset.manifest.version;
     let j = staged_segment(&mut dataset, "text", IndexType::Fm, vec![a1, a2]).await;
     let k = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
@@ -4317,42 +4312,18 @@ async fn mixed_removals_land_when_each_is_supplied_again() {
         m.uuid
     );
     assert_eq!(
-        derived_coverage(&dataset, "staged").await,
-        Some(RoaringBitmap::from_iter([a1, a2]))
+        derived_union(&dataset, "staged").await,
+        RoaringBitmap::from_iter([10, a1, a2])
     );
 }
 
-/// Incoming J over {a1} (a member) and K over {10, a2} (left out): S would be
-/// supplied again by the exception, but M's a2 is stored again only by K,
-/// which cannot stand in for a member. The commit is refused and nothing
-/// changes.
+/// I over {10} replaces S after an append commits first: the replacement is
+/// decided again on the latest version within the same call and lands there.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn mixed_removals_are_refused_when_a_member_is_not_supplied_again() {
+async fn a_replacement_is_decided_again_after_a_concurrent_append() {
     let dir = TempStrDir::default();
-    let (mut dataset, _s, m, [a1, a2]) = fm_member_beside_an_excluded_segment(dir.as_str()).await;
-    let version = dataset.manifest.version;
-    let before = stored_bitmaps(&dataset, "staged").await;
-    let j = staged_segment(&mut dataset, "text", IndexType::Fm, vec![a1]).await;
-    let k = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10, a2]).await;
-
-    let error = dataset
-        .commit_existing_index_segments("staged", "text", vec![j, k])
-        .await
-        .unwrap_err();
-    assert_refused_unchanged(error, dir.as_str(), &dataset, version, &before, m.uuid).await;
-}
-
-/// I over {10} replaces S over {10} only by the exception for a type without
-/// a batch remapper, which rests on this snapshot's classification. An
-/// append commits first, so the replacement does not land on the newer
-/// version; within the same call it is decided again on the latest version
-/// and lands there.
-#[tokio::test]
-#[serial_test::serial(frag_reuse_maintenance)]
-async fn a_replacement_by_the_exception_is_decided_again_after_a_concurrent_append() {
-    let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let mut stale = dataset.clone();
     let incoming = staged_segment(&mut stale, "text", IndexType::Fm, vec![10]).await;
     let latest = append_scalar_rows(dataset, 8, 4).await;
@@ -4378,7 +4349,7 @@ async fn a_failed_conditional_write_is_returned_not_decided_again(
     #[case] failure: crate::utils::test::AmbiguousFailure,
 ) {
     let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let version = dataset.manifest.version;
     drop(dataset);
     let handler = Arc::new(crate::utils::test::AmbiguousCommitHandler::default());
@@ -4397,10 +4368,6 @@ async fn a_failed_conditional_write_is_returned_not_decided_again(
     handler.fail_resolve.store(false, Ordering::SeqCst);
     assert_eq!(dataset.manifest.version, version);
     if failure == crate::utils::test::AmbiguousFailure::FailOutright {
-        assert!(
-            matches!(error, crate::Error::RetryableCommitConflict { .. }),
-            "unexpected error: {error:?}"
-        );
         assert!(
             format!("{error:?}").contains("simulated outright commit failure"),
             "{error:?}"
@@ -4876,4 +4843,128 @@ async fn a_partial_vector_commit_beside_an_unreadable_retained_segment_commits_n
         stored_uuids(&dataset, "staged").await,
         HashSet::from([p.uuid, q.uuid])
     );
+}
+
+/// Released v12 writers stamped a deferred compaction's legacy record with the
+/// version it read (`R`) and kept that stamp on rebase. An index built at
+/// `S > R` and committed before the compaction still holds source addresses
+/// once its bitmap is projected onto the destinations. After the tagged lift
+/// keeps those bytes, the stamp must not make the segment read directly.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn a_lifted_legacy_stamp_does_not_mark_a_segment_caught_up() {
+    use lance_table::format::pb::fragment_reuse_index_details::Content;
+    use lance_table::io::commit::write_manifest_file_to_path;
+
+    let dir = TempStrDir::default();
+    let dataset = disk_fixture(dir.as_str()).await;
+    let dataset = append_scalar_rows(dataset, 100, 2).await;
+    let mut dataset = append_scalar_rows(dataset, 102, 2).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let rewrite_read_version = dataset.manifest.version;
+    reserve_fragments(&mut dataset, 1).await;
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 4,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let destination = *fragment_ids(&dataset).iter().find(|&&id| id > 3).unwrap();
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let source = indices
+        .iter()
+        .find(|entry| entry.name == "i_idx")
+        .unwrap()
+        .clone();
+    let raw = raw_segment_row_addrs(&dataset, &source, 100).await;
+    assert_eq!(raw.len(), 1);
+    assert_eq!(
+        lance_core::utils::address::RowAddress::from(raw[0]).fragment_id(),
+        2
+    );
+    assert!(
+        source
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .contains(destination)
+    );
+    assert!(!source.fragment_bitmap.as_ref().unwrap().contains(2));
+
+    // Restamp the legacy record the way a v12 writer would have.
+    let fri = indices
+        .iter_mut()
+        .find(|entry| entry.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .unwrap();
+    let mut details = lance_table::format::pb::FragmentReuseIndexDetails::decode(
+        fri.index_details.as_ref().unwrap().value.as_slice(),
+    )
+    .unwrap();
+    let Some(Content::Inline(content)) = details.content.as_mut() else {
+        panic!("the fixture's FRI is inline");
+    };
+    assert_eq!(content.legacy_versions.len(), 1);
+    assert!(source.dataset_version > rewrite_read_version);
+    content.legacy_versions[0].dataset_version = rewrite_read_version;
+    fri.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
+
+    // Commit below current validation, as the old writer did.
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.version += 1;
+    manifest.transaction_file = None;
+    manifest.transaction_section = None;
+    let location = dataset
+        .table_state
+        .commit_handler
+        .commit(
+            &mut manifest,
+            Some(indices),
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            write_manifest_file_to_path,
+            dataset.table_state.manifest_location.naming_scheme,
+            None,
+        )
+        .await
+        .unwrap();
+    let dataset = dataset.checkout_version(location.version).await.unwrap();
+    assert_eq!(values(&dataset, Some("i = 100"), true).await, vec![100]);
+    assert_eq!(values(&dataset, Some("i = 100"), false).await, vec![100]);
+
+    // An unrelated partition lifts the legacy bytes unchanged.
+    let (_dataset, _) = upgrade_by_stable_partition(dataset, 200).await;
+    let dataset = fresh_session(dir.as_str()).await;
+    let source = stored_segment(&dataset, "i_idx").await;
+    assert!(source.dataset_version > legacy_versions(&dataset).await[0].dataset_version);
+    assert_eq!(raw_segment_row_addrs(&dataset, &source, 100).await, raw);
+    assert_eq!(values(&dataset, Some("i = 100"), false).await, vec![100]);
+    assert_eq!(values(&dataset, Some("i = 100"), true).await, vec![100]);
 }

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
-use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, SegmentPlanParts};
+use crate::index::frag_reuse_reader::CoverageMembership;
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
@@ -23,6 +23,7 @@ use lance_table::format::pb::FragmentReuseIndexDetails;
 use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri};
 #[cfg(test)]
 use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
+use lance_table::system_index::frag_reuse::read_plan::{SegmentOwnership, TranslationPlan};
 use lance_table_runtime::frag_reuse as table_fri;
 #[cfg(test)]
 use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since};
@@ -61,7 +62,7 @@ pub(crate) enum ResolvedRemapping {
     V1Translate {
         remapper: Arc<dyn BatchRowIdRemapper>,
         /// The segment's translation identity (see
-        /// [`super::frag_reuse_reader::FragmentReuseIndex::translation_fingerprint`]).
+        /// [`lance_table::system_index::frag_reuse::ledger::FragReuseLedger::translation_fingerprint`]).
         fingerprint: [u8; 32],
     },
 }
@@ -121,7 +122,7 @@ pub(crate) fn fri_cache_id(resolved: &Option<(Uuid, ResolvedRemapping)>) -> Opti
 ///   and the entry, in place.
 ///
 /// Soundness rests on the fingerprint covering every input of
-/// `remap_row_ids_excluding` (see `translation_fingerprint`); cached
+/// `FragReuseLedger::translate` (see `translation_fingerprint`); cached
 /// translated objects hold the `FragmentReuseIndex` they were filled with, so
 /// a stale one must never be served under a changed state.
 pub(crate) fn scoped_index_cache(
@@ -294,10 +295,9 @@ impl DeepSizeOf for FriQueryPlan {
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
-                        + ownership.as_ref().map_or(0, |ownership| {
-                            ownership.stored.serialized_size()
-                                + ownership.descendants.serialized_size()
-                        })
+                        + ownership
+                            .as_ref()
+                            .map_or(0, |ownership| ownership.serialized_size())
                         + fingerprint.len()
                 }
                 _ => 0,
@@ -433,7 +433,7 @@ async fn fri_query_plan(
                         .push(entry.uuid);
                 }
             }
-            let mut parts_by_uuid: HashMap<Uuid, SegmentPlanParts> = HashMap::new();
+            let mut translation_by_uuid: HashMap<Uuid, TranslationPlan> = HashMap::new();
             for members in groups.into_values() {
                 let provenance: Vec<RoaringBitmap> = members
                     .iter()
@@ -444,8 +444,11 @@ async fn fri_query_plan(
                             .unwrap_or_default()
                     })
                     .collect();
-                for (uuid, parts) in members.iter().zip(mapping.segment_plans(&provenance)) {
-                    parts_by_uuid.insert(*uuid, parts);
+                let plans = mapping
+                    .ledger()
+                    .translation_plans(&mapping.context(), &provenance);
+                for (uuid, translation) in members.iter().zip(plans) {
+                    translation_by_uuid.insert(*uuid, translation);
                 }
             }
             let mut segments = HashMap::with_capacity(stored.len());
@@ -458,7 +461,7 @@ async fn fri_query_plan(
                     // An empty bitmap needs no translation, but its pages
                     // may still hold the withdrawn rows: never identity.
                     SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Withdrawn)
-                } else if !mapping.may_need_translation(source.fragment_bitmap.as_ref()) {
+                } else if mapping.is_caught_up(source) {
                     SegmentRemappingPlan::Identity
                 } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
                     && let Some(bitmap) = &entry.fragment_bitmap
@@ -471,20 +474,20 @@ async fn fri_query_plan(
                     // Drop paths entering those fragments before later
                     // mappings can merge them with this segment's
                     // contribution.
-                    let parts = parts_by_uuid.remove(&source.uuid).unwrap_or_default();
+                    let translation = translation_by_uuid.remove(&source.uuid).unwrap_or_default();
                     let ownership = source
                         .fragment_bitmap
                         .as_ref()
-                        .map(|stored| mapping.segment_ownership(stored));
-                    let fingerprint = mapping.translation_fingerprint_with_ownership(
+                        .map(|stored| mapping.ledger().segment_ownership(stored));
+                    let fingerprint = mapping.ledger().translation_fingerprint(
                         &coverage,
-                        &parts.excluded,
+                        &translation.excluded,
                         ownership.as_ref(),
-                        &parts.path,
+                        &translation.path,
                     );
                     SegmentRemappingPlan::Translate {
                         coverage,
-                        excluded_fragments: parts.excluded,
+                        excluded_fragments: translation.excluded,
                         ownership,
                         fingerprint,
                         keeps_live_addresses: false,
@@ -779,7 +782,7 @@ async fn missing_coverage_reason(
     mapping: &super::frag_reuse_reader::FragmentReuseIndex,
     source: &IndexMetadata,
 ) -> lance_core::Result<MissingCoverageReason> {
-    if mapping.has_unsupported_transitions() {
+    if mapping.ledger().has_unsupported_transitions() {
         return Ok(MissingCoverageReason::Unsupported);
     }
     match &source.fragment_bitmap {
@@ -821,7 +824,7 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 /// the snapshot plan cannot know about (a staged build being merged).
 ///
 /// Every step is the one `fri_query_plan` runs per committed group
-/// (`may_need_translation`, `segment_plans`, `translation_fingerprint`), so a
+/// (`is_caught_up`, `translation_plans`, `translation_fingerprint`), so a
 /// staged segment translates as it would once committed, except for the
 /// ownership only a manifest bitmap establishes: its
 /// provenance is its stored bitmap, its siblings for direct coverage and
@@ -849,7 +852,9 @@ pub(crate) async fn plan_staged_segments(
             })
         })
         .collect::<lance_core::Result<_>>()?;
-    let parts = mapping.segment_plans(&provenance);
+    let translations = mapping
+        .ledger()
+        .translation_plans(&mapping.context(), &provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
     // Every listed uuid, with its manifest bitmap if one is listed; the last
     // listed bitmap wins and an entry without one never clears it.
@@ -861,8 +866,8 @@ pub(crate) async fn plan_staged_segments(
         }
     }
     let mut plans = HashMap::with_capacity(segments.len());
-    for (segment, parts) in segments.iter().zip(parts) {
-        let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
+    for (segment, translation) in segments.iter().zip(translations) {
+        let plan = if mapping.is_caught_up(segment) {
             SegmentRemappingPlan::Identity
         } else {
             // A committed source owns what its manifest bitmap says, whichever
@@ -872,25 +877,25 @@ pub(crate) async fn plan_staged_segments(
                 .get(&segment.uuid)
                 .copied()
                 .flatten()
-                .map(|stored| mapping.segment_ownership(stored));
-            let fingerprint = mapping.translation_fingerprint_with_ownership(
-                &parts.coverage,
-                &parts.excluded,
+                .map(|stored| mapping.ledger().segment_ownership(stored));
+            let fingerprint = mapping.ledger().translation_fingerprint(
+                &translation.coverage,
+                &translation.excluded,
                 ownership.as_ref(),
-                &parts.path,
+                &translation.path,
             );
             // The planner can derive a destination from declared sources; a
             // source that did not itself declare the live fragment is not
             // vouched for by its file.
             let keeps_live_addresses = !manifest_bitmaps.contains_key(&segment.uuid)
                 && segment.fragment_bitmap.as_ref().is_some_and(|declared| {
-                    parts
+                    translation
                         .coverage
                         .is_subset(&(declared & mapping.live_fragments()))
                 });
             SegmentRemappingPlan::Translate {
-                coverage: parts.coverage,
-                excluded_fragments: parts.excluded,
+                coverage: translation.coverage,
+                excluded_fragments: translation.excluded,
                 ownership,
                 fingerprint: plan_fingerprint(fingerprint, keeps_live_addresses),
                 keeps_live_addresses,
@@ -982,7 +987,8 @@ impl TaggedHistory {
 /// about to publish, before it is in any manifest.
 ///
 /// Uses the reader's own rules: the membership filter of the listing
-/// (`coverage_membership`) and the coverage backtrack (`segment_plans`), so a
+/// (`coverage_membership`) and the read planner
+/// (`FragReuseLedger::effective_coverage`), so a
 /// composition covers here exactly what it covers once committed.
 pub(crate) struct CompositionPlanner {
     mapping: Arc<super::frag_reuse_reader::FragmentReuseIndex>,
@@ -1060,9 +1066,11 @@ impl CompositionPlanner {
     }
 
     /// The fragments of `stored` the history can still relate to the live
-    /// fragments; see `FragmentReuseIndex::traceable_fragments`.
+    /// fragments; see `FragReuseLedger::traceable_fragments`.
     pub(crate) fn traceable_fragments(&self, stored: &RoaringBitmap) -> RoaringBitmap {
-        self.mapping.traceable_fragments(stored)
+        self.mapping
+            .ledger()
+            .traceable_fragments(&self.mapping.context(), stored)
     }
 
     /// The live fragments each of `segments` answers for when they are the
@@ -1075,21 +1083,22 @@ impl CompositionPlanner {
                 .all(|segment| self.classified.contains(&segment.uuid)),
             "coverage of a segment that was not classified"
         );
+        // Classification already excluded every segment the reader cannot
+        // serve, so the rest are passed as translatable and all take part.
         let members: Vec<usize> = (0..segments.len())
             .filter(|&position| !self.exclusions.contains_key(&segments[position].uuid))
             .collect();
-        let provenance: Vec<RoaringBitmap> = members
+        let group: Vec<_> = members
             .iter()
-            .map(|&position| {
-                segments[position]
-                    .fragment_bitmap
-                    .clone()
-                    .unwrap_or_default()
-            })
+            .map(|&position| super::frag_reuse_reader::summary(segments[position], true))
             .collect();
         let mut coverage = vec![RoaringBitmap::new(); segments.len()];
-        for (&position, parts) in members.iter().zip(self.mapping.segment_plans(&provenance)) {
-            coverage[position] = parts.coverage;
+        let member_coverage = self
+            .mapping
+            .ledger()
+            .effective_coverage(&self.mapping.context(), &group);
+        for (&position, member) in members.iter().zip(member_coverage) {
+            coverage[position] = member;
         }
         coverage
     }
@@ -1369,7 +1378,9 @@ async fn open_row_id_remapping_from_metadata_with_session(
             MissingCoverageReason::Withdrawn | MissingCoverageReason::NoDerivedCoverage,
         ) => {
             let empty = RoaringBitmap::new();
-            let fingerprint = mapping.translation_fingerprint(&empty, &empty, &[]);
+            let fingerprint = mapping
+                .ledger()
+                .translation_fingerprint(&empty, &empty, None, &[]);
             Ok(Some((
                 fri.uuid,
                 ResolvedRemapping::V1Translate {

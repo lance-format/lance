@@ -2806,7 +2806,7 @@ mod tests {
     #[tokio::test]
     async fn test_fts_pagination_cold_fragment_reuse_compaction_memory_admission() {
         // Gate 2 R4 Finding 4: real fragment-reuse compaction (`defer_index_remap: true`)
-        // invokes production `QueryRowIdRemapper::remap_row_ids_excluding`. Validate
+        // invokes production `FragReuseLedger::translate`. Validate
         // cold memory admission with independently derived budgets (not derived from
         // `address_projection_decode_bytes()`) and verify exact pagination parity.
         use crate::dataset::builder::DatasetBuilder;

@@ -381,12 +381,8 @@ async fn unverified_plain_fts_coverage(
             // Consider each segment's possible destinations independently of
             // format-marker reads, which may fail and be retried between calls.
             Some(tagged) => {
-                let ownership = tagged.segment_ownership(claimed);
-                rewrite_candidates(
-                    dataset,
-                    index,
-                    &(&ownership.stored | &ownership.descendants),
-                )
+                let ownership = tagged.ledger().segment_ownership(claimed);
+                rewrite_candidates(dataset, index, &ownership.admitted())
             }
             None => rewrite_candidates(dataset, index, claimed),
         };
@@ -458,7 +454,11 @@ async fn unverified_plain_fts_coverage(
         proven_coverage.push(proven);
     }
     if let Some(tagged) = &tagged {
-        let proven = tagged.segment_coverage(&proven_coverage);
+        let proven = tagged
+            .ledger()
+            .translation_plans(&tagged.context(), &proven_coverage)
+            .into_iter()
+            .map(|plan| plan.coverage);
         let mut incomplete = RoaringBitmap::new();
         for ((_, candidates), proven) in group.iter().zip(proven) {
             incomplete |= candidates - &proven;

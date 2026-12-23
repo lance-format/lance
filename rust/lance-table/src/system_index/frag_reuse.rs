@@ -27,6 +27,7 @@ mod impls;
 pub mod ledger;
 pub mod lineage;
 pub mod metadata;
+pub mod read_plan;
 pub mod retention;
 pub mod row_map;
 pub mod stable_partition;

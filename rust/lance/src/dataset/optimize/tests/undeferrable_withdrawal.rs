@@ -905,7 +905,35 @@ async fn an_undeferrable_index_rebased_over_a_committed_delete_keeps_its_coverag
         (&vector_landed & &live) == live,
         "every fragment the delete did not touch must still be covered"
     );
-    assert_query_exactness(&committed).await;
+    // Built after the partition, so read directly. PQ on random vectors is
+    // coarse, so refine before the recall check.
+    let query = query_vector(&committed, bounds[0] - 1).await;
+    let mut scan = committed.scan();
+    scan.nearest("vector", &query, 5).unwrap();
+    scan.refine(20);
+    scan.project(&["i"]).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    let rows: Vec<i32> = scan.try_into_batch().await.unwrap()["i"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .to_vec();
+    assert!(plan_has_node(&plan, "ANNSubIndex"), "{plan}");
+    assert_eq!(rows.len(), 5, "{plan}");
+    assert!(
+        rows.iter().all(|row| !bounds.contains(row)),
+        "a deleted row was returned: {rows:?}"
+    );
+    let truth: HashSet<i32> = brute_force_distances(&committed, &query)
+        .await
+        .into_iter()
+        .take(5)
+        .map(|(_, row)| row)
+        .collect();
+    let found = rows.iter().filter(|row| truth.contains(row)).count();
+    assert!(
+        found * 2 >= rows.len(),
+        "recall {found}/5 is below 0.5: {rows:?} vs {truth:?}\n{plan}"
+    );
 }
 
 /// A `CreateIndex` whose read version IS the manifest version was not
@@ -3285,15 +3313,79 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
 }
 
 /// The explicit remap classifies and commits one segment at a time, in
-/// manifest order. When the segment whose index file cannot be read is the
-/// NEWER directly covering delta, the older translating segment is visited
-/// first and, classified from a listing that lacks the delta's direct
-/// coverage, would be translated and published over destinations the delta
-/// already covers: after reads recover every match is answered twice. The
-/// remap must refuse the whole logical index before publishing anything,
-/// and answer exactly, on the same and on a fresh handle, once it can verify.
+/// manifest order. When a NEWER sibling built before the compaction needs
+/// translation and its index file cannot be read, its coverage cannot be
+/// verified: the older segment, visited first, must not be published either.
 #[tokio::test]
-async fn an_explicit_remap_refuses_a_readable_segment_beside_an_unreadable_sibling() {
+async fn an_explicit_remap_refuses_a_readable_segment_beside_an_unverifiable_sibling() {
+    let dir = TempStrDir::default();
+    let path = format!("{}/fts_remap_unverifiable_sibling", dir.as_str());
+    drop(tagged_with_fts_index(&path).await);
+
+    let mut writer = DatasetBuilder::from_uri(&path).load().await.unwrap();
+    let delta_uuid = commit_fts_delta_segment(&mut writer).await;
+    let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
+    run_deferred_compaction(&mut writer, &options, None).await;
+    drop(writer);
+
+    let suffix = format!(
+        "{delta_uuid}/{}",
+        lance_index::scalar::inverted::METADATA_FILE
+    );
+    let (mut dataset, failing) = open_with_failing_reads(&path, suffix).await;
+    let before = stored_segments(&dataset).await;
+    let registered: Vec<Uuid> = load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|index| index.name == FTS_INDEX)
+        .map(|index| index.uuid)
+        .collect();
+    assert_eq!(registered.len(), 2);
+    assert_ne!(
+        registered[0], delta_uuid,
+        "the fixture relies on the readable segment being visited first"
+    );
+
+    failing.store(true, Ordering::SeqCst);
+    let error = crate::dataset::optimize::remapping::remap_column_index(
+        &mut dataset,
+        &["doc"],
+        Some(FTS_INDEX.into()),
+    )
+    .await
+    .expect_err("a sibling whose coverage cannot be verified must refuse the remap");
+    let message = error.to_string();
+    assert!(
+        message.contains(FTS_INDEX) && message.contains("could not verify the coverage"),
+        "{message}"
+    );
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(
+        stored_segments(&dataset).await,
+        before,
+        "a refused remap must publish nothing"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    crate::dataset::optimize::remapping::remap_column_index(
+        &mut dataset,
+        &["doc"],
+        Some(FTS_INDEX.into()),
+    )
+    .await
+    .expect("the remap must succeed once reads recover");
+}
+
+/// The explicit remap classifies and commits one segment at a time, in
+/// manifest order, and the older translating segment is visited before the
+/// newer directly covering delta. The delta was built after the compaction,
+/// so its direct coverage is known from its metadata without reading its
+/// index file: while that file cannot be read, the older segment must still
+/// not be published over destinations the delta covers, or every match would
+/// be answered twice once reads recover.
+#[tokio::test]
+async fn an_explicit_remap_beside_an_unreadable_caught_up_delta_answers_once() {
     let dir = TempStrDir::default();
     let path = format!("{}/fts_remap_unreadable_sibling", dir.as_str());
     let seed = tagged_with_fts_index(&path).await;
@@ -3342,30 +3434,15 @@ async fn an_explicit_remap_refuses_a_readable_segment_beside_an_unreadable_sibli
     );
 
     failing.store(true, Ordering::SeqCst);
-    let remap_error = crate::dataset::optimize::remapping::remap_column_index(
+    crate::dataset::optimize::remapping::remap_column_index(
         &mut dataset,
         &["doc"],
         Some(FTS_INDEX.into()),
     )
     .await
-    .expect_err(
-        "an explicit remap must not publish a readable segment while its \
-         sibling's coverage cannot be verified",
-    );
-    let remap_message = remap_error.to_string();
-    assert!(
-        remap_message.contains(FTS_INDEX) && remap_message.contains("could not"),
-        "the error must name the index whose coverage could not be verified: {remap_message}"
-    );
-    dataset.checkout_latest().await.unwrap();
-    assert_eq!(
-        stored_segments(&dataset).await,
-        before,
-        "a refused remap must publish nothing: the older segment must not be \
-         replaced over destinations the delta covers directly"
-    );
+    .expect("the delta's coverage needs no read of its index file");
 
-    // The same handle, once reads recover: nothing of the fault is cached.
+    // Once reads recover, a repeated remap on the same handle still answers exactly.
     failing.store(false, Ordering::SeqCst);
     crate::dataset::optimize::remapping::remap_column_index(
         &mut dataset,
@@ -3373,7 +3450,7 @@ async fn an_explicit_remap_refuses_a_readable_segment_beside_an_unreadable_sibli
         Some(FTS_INDEX.into()),
     )
     .await
-    .expect("the remap must succeed once every sibling is readable");
+    .expect("a repeated remap must succeed");
     let destinations: RoaringBitmap = dataset
         .fragments()
         .iter()

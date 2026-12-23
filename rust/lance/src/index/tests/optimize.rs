@@ -1174,7 +1174,7 @@ async fn test_optimize_reports_segment_open_errors(
 }
 
 #[tokio::test]
-async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+async fn fm_optimize_under_tagged_history_covers_destinations_directly() {
     let mut dataset = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
@@ -1248,39 +1248,38 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         2
     );
 
-    // Repeated maintenance must keep the directly readable segment rather than
-    // replace it with one the reader excludes for covering destinations 4 and 5.
-    for _ in 0..2 {
-        dataset
-            .optimize_indices(&OptimizeOptions::default())
+    // The rebuilt segment is stamped after the partition, so the reader reads
+    // destinations 4 and 5 directly even though FM cannot translate.
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let rebuilt = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(
+        rebuilt[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3, 4, 5]))
+    );
+    assert_eq!(
+        segment_coverage_reason(&dataset, &rebuilt[0])
             .await
-            .unwrap();
-        assert_eq!(
-            dataset.load_indices_by_name("text_idx").await.unwrap(),
-            before
-        );
-        assert_eq!(
-            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
-            2
-        );
-        dataset.index_statistics("text_idx").await.unwrap();
-    }
+            .unwrap(),
+        None
+    );
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    dataset.index_statistics("text_idx").await.unwrap();
 
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
         .await
         .unwrap();
     assert!(plan.tasks.is_empty());
     assert!(plan.merges.is_empty());
-
-    let error = dataset
-        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("cannot be translated"),
-        "{error}"
-    );
 
     // Retaining history must not block a rebuild once its destinations are gone.
     dataset.delete("i < 4").await.unwrap();
