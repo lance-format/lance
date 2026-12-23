@@ -25,7 +25,10 @@ use tracing_subscriber::layer::SubscriberExt;
 use crate::Dataset;
 use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{UpdateBuilder, WriteParams};
+use crate::dataset::{
+    MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
+    WriteParams,
+};
 use crate::index::DatasetIndexExt;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::VectorIndexParams;
@@ -77,6 +80,16 @@ impl SegmentCommitPath {
             vec![OLD_KEY]
         }
     }
+}
+
+/// How a concurrent writer rewrites indexed values.
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    /// An update: the rows move to a new fragment.
+    Rows,
+    /// A merge-insert column rewrite: the fragment keeps its id but its
+    /// indexed column changes.
+    InPlace,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,9 +343,74 @@ async fn run_capturing(
     (result, warnings)
 }
 
-async fn matching_ids(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i32> {
+/// Moves each of `keys` to `key + REWRITE_OFFSET`.
+async fn rewrite(dataset: Dataset, keys: &[i32], rewrite: Rewrite) {
+    match rewrite {
+        Rewrite::Rows => {
+            let keys_list = keys
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            UpdateBuilder::new(Arc::new(dataset))
+                .update_where(&format!("i IN ({keys_list})"))
+                .unwrap()
+                .set("i", &format!("i + {REWRITE_OFFSET}"))
+                .unwrap()
+                .build()
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+        }
+        Rewrite::InPlace => {
+            let source = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("text", DataType::Utf8, false),
+                    Field::new("i", DataType::Int32, false),
+                ])),
+                vec![
+                    Arc::new(StringArray::from_iter_values(
+                        keys.iter().map(|key| format!("term{key} shared")),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        keys.iter().map(|key| key + REWRITE_OFFSET),
+                    )),
+                ],
+            )
+            .unwrap();
+            MergeInsertBuilder::try_new(Arc::new(dataset), vec!["text".into()])
+                .unwrap()
+                .when_matched(WhenMatched::UpdateAll)
+                .when_not_matched(WhenNotMatched::DoNothing)
+                .write_mode(MergeInsertWriteMode::RewriteColumns)
+                .try_build()
+                .unwrap()
+                .execute_batches(vec![source])
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn segment_ids(dataset: &Dataset, name: &str) -> Vec<uuid::Uuid> {
+    let mut ids = dataset
+        .load_indices_by_name(name)
+        .await
+        .unwrap()
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
+async fn matching_ids(dataset: &Dataset, filter: &str, use_scalar_index: bool) -> Vec<i32> {
     let mut scanner = dataset.scan();
-    scanner.filter(filter).unwrap().use_index(use_index);
+    scanner
+        .filter(filter)
+        .unwrap()
+        .use_scalar_index(use_scalar_index);
     let batch = scanner.try_into_batch().await.unwrap();
     let mut ids = batch["i"]
         .as_any()
@@ -387,8 +465,9 @@ async fn replayed_segment_commits_do_not_walk_table_history(
 }
 
 /// Proving coverage from the read snapshot must not hide a value rewritten
-/// after it: the commit either refuses with a commit conflict, or the
-/// committed index serves the same rows as a scan without it.
+/// after it: the commit either refuses with a commit conflict, or both the
+/// committed index and a scan without it find each rewritten row only under
+/// its new value.
 #[rstest]
 #[tokio::test]
 async fn replayed_segment_commits_serve_values_rewritten_concurrently(
@@ -401,49 +480,41 @@ async fn replayed_segment_commits_serve_values_rewritten_concurrently(
         SegmentCommitPath::Remap
     )]
     path: SegmentCommitPath,
+    #[values(Rewrite::Rows, Rewrite::InPlace)] concurrent: Rewrite,
 ) {
     let kind = IndexKind::BTree;
     let dataset = prepared(path, kind).await;
     let mut stale = dataset.clone();
     let keys = path.rewritten_keys();
-    let keys_list = keys
-        .iter()
-        .map(i32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    UpdateBuilder::new(Arc::new(dataset))
-        .update_where(&format!("i IN ({keys_list})"))
-        .unwrap()
-        .set("i", &format!("i + {REWRITE_OFFSET}"))
-        .unwrap()
-        .build()
-        .unwrap()
-        .execute()
-        .await
-        .unwrap();
+    rewrite(dataset, &keys, concurrent).await;
+    let before = segment_ids(&stale, &kind.index_name()).await;
 
     match run(path, kind, &mut stale).await {
         Ok(()) => {}
         Err(crate::Error::CommitConflict { .. } | crate::Error::RetryableCommitConflict { .. }) => {
             return;
         }
-        Err(error) => panic!("{path:?}: unexpected error {error}"),
+        Err(error) => panic!("{path:?} over {concurrent:?}: unexpected error {error}"),
     }
 
-    assert!(
-        !stale
-            .load_indices_by_name(&kind.index_name())
-            .await
-            .unwrap()
-            .is_empty(),
-        "{path:?}: the output segment is committed"
+    assert_ne!(
+        segment_ids(&stale, &kind.index_name()).await,
+        before,
+        "{path:?} over {concurrent:?}: the output segment is committed"
     );
-    for key in keys.iter().flat_map(|&key| [key, key + REWRITE_OFFSET]) {
-        let filter = format!("i = {key}");
-        assert_eq!(
-            matching_ids(&stale, &filter, true).await,
-            matching_ids(&stale, &filter, false).await,
-            "{path:?}: indexed and unindexed results differ for {filter}"
-        );
+    for key in keys {
+        let moved = key + REWRITE_OFFSET;
+        for (filter, expected) in [
+            (format!("i = {key}"), vec![]),
+            (format!("i = {moved}"), vec![moved]),
+        ] {
+            for use_scalar_index in [true, false] {
+                assert_eq!(
+                    matching_ids(&stale, &filter, use_scalar_index).await,
+                    expected,
+                    "{path:?} over {concurrent:?}: {filter} (scalar index used: {use_scalar_index})"
+                );
+            }
+        }
     }
 }

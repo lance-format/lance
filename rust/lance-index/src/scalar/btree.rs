@@ -88,9 +88,9 @@ use lance_datafusion_exec::{
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
 use lance_derive::async_trait;
+use lance_io::storage::Error as ObjectStoreError;
 use lance_select::NullableRowAddrSet;
 use log::{debug, warn};
-use object_store::Error as ObjectStoreError;
 use rangemap::RangeInclusiveMap;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -4289,8 +4289,8 @@ mod tests {
     use lance_datafusion_exec::{chunker::break_stream, datagen::DatafusionDatagenExt};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_select::{RowAddrTreeMap, RowSetOps};
-    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use tracing::subscriber::NoSubscriber;
     use tracing_mock::{expect, subscriber};

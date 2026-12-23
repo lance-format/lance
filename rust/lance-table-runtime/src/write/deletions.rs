@@ -500,8 +500,7 @@ mod tests {
         let files = table
             .state
             .object_store
-            .inner
-            .list(Some(&table.deletions_dir()))
+            .list(Some(table.deletions_dir()))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -518,11 +517,7 @@ mod tests {
         let table = test_commit_table(3, 1).await;
         let applied = apply_deletions(table.view(), &rows).await.unwrap();
         assert_eq!(applied, AppliedDeletions::default());
-        let mut files = table
-            .state
-            .object_store
-            .inner
-            .list(Some(&table.deletions_dir()));
+        let mut files = table.state.object_store.list(Some(table.deletions_dir()));
         assert!(files.try_next().await.unwrap().is_none());
     }
 
@@ -656,8 +651,7 @@ mod tests {
         let files = base_table
             .state
             .object_store
-            .inner
-            .list(Some(&base_table.deletions_dir()))
+            .list(Some(base_table.deletions_dir()))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();

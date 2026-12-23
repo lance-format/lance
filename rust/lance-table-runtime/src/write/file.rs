@@ -27,6 +27,8 @@ use lance_file::{
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::object_writer::{PendingSinglePutCollector, WriteResult};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Error as StorageError;
+use lance_io::storage::Path;
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
@@ -34,8 +36,6 @@ use lance_table::{
     format::DataFile,
     io::manifest::ManifestDescribing,
 };
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 
 use tokio::io::AsyncWrite;
@@ -191,16 +191,12 @@ impl FilePromotion {
             .await
         {
             Ok(()) => {}
-            Err(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            ) => {
+            Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
                 self.verify_existing_file(written).await?;
             }
             Err(error) => return Err(error.into()),
         }
         self.object_store
-            .inner
             .delete(&self.staging_path)
             .await
             .map_err(|error| Error::io(error.to_string()))?;
@@ -213,7 +209,7 @@ impl FilePromotion {
         let size = written.summary().size_bytes;
         let descriptor_start = size - written.metadata_size_bytes().get();
         let conflict = || {
-            Error::invalid_input_source(Box::new(object_store::Error::AlreadyExists {
+            Error::invalid_input_source(Box::new(StorageError::AlreadyExists {
                 path: self.final_path.to_string(),
                 source: format!(
                     "reserved data file {} differs from staged file {}",
@@ -284,7 +280,7 @@ impl FilePromotion {
     }
 
     async fn abort(&self) {
-        let _ = self.object_store.inner.delete(&self.staging_path).await;
+        let _ = self.object_store.delete(&self.staging_path).await;
     }
 }
 

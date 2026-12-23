@@ -1568,7 +1568,7 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
-    use lance_io::object_store::WrappingObjectStore;
+    use lance_io::storage::BackendWrapper;
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -1842,7 +1842,7 @@ mod tests {
             faults.fail_after_n("put", "_indices/", 1, "injected index write failure");
         }
         let mut dataset =
-            dataset.with_object_store_wrappers(vec![faults as Arc<dyn WrappingObjectStore>]);
+            dataset.with_object_store_wrappers(vec![faults as Arc<dyn BackendWrapper>]);
         let params = ScalarIndexParams::default();
         let mut builder = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
         if delete_error {

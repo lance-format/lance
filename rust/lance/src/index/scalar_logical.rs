@@ -1292,15 +1292,12 @@ mod tests {
             ..Default::default()
         };
         if !local_source {
-            #[allow(deprecated)]
-            let store = lance_io::object_store::ObjectStoreParams {
-                object_store: Some((
-                    Arc::new(object_store::memory::InMemory::new()),
-                    lance_io::object_store::uri_to_url(source_uri)?,
-                )),
-                ..Default::default()
-            };
-            params.store_params = Some(store);
+            let session = Arc::new(crate::session::Session::default());
+            session.store_registry().insert(
+                "memory",
+                Arc::new(lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider::default()),
+            );
+            params.session = Some(session);
             params.commit_handler = Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
             ));

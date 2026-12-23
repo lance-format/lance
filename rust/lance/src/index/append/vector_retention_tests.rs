@@ -25,6 +25,7 @@ use crate::session::{CacheSpec, Session};
 use crate::utils::test::copy_test_data_to_tmp;
 use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
+use futures::stream::BoxStream;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
@@ -32,7 +33,12 @@ use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::storage::{ResidentColumns, ResidentColumnsSetting};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StoreResult, StorageBackend,
+};
 use lance_linalg::distance::MetricType;
 
 #[derive(Debug, Default)]
@@ -45,7 +51,7 @@ impl ReadLog {
         self.entries.lock().unwrap().clear();
     }
 
-    fn record(&self, path: &object_store::path::Path, bytes: u64) {
+    fn record(&self, path: &Path, bytes: u64) {
         self.entries
             .lock()
             .unwrap()
@@ -94,25 +100,13 @@ impl ReadLog {
 #[derive(Debug)]
 struct ReadLogWrapper(Arc<ReadLog>);
 
-impl WrappingObjectStore for ReadLogWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+impl BackendWrapper for ReadLogWrapper {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ReadLogStore {
             inner,
             log: self.0.clone(),
             aux_delay: std::time::Duration::ZERO,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -122,31 +116,19 @@ struct DelayedAuxReadLogWrapper {
     aux_delay: std::time::Duration,
 }
 
-impl WrappingObjectStore for DelayedAuxReadLogWrapper {
-    fn wrap(
-        &self,
-        _prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+impl BackendWrapper for DelayedAuxReadLogWrapper {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ReadLogStore {
             inner,
             log: self.log.clone(),
             aux_delay: self.aux_delay,
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct ReadLogStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     log: Arc<ReadLog>,
     aux_delay: std::time::Duration,
 }
@@ -158,29 +140,25 @@ impl std::fmt::Display for ReadLogStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for ReadLogStore {
+impl StorageBackend for ReadLogStore {
     async fn put_opts(
         &self,
-        path: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> StoreResult<PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
     async fn put_multipart_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
-    async fn get_opts(
-        &self,
-        path: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
         if !self.aux_delay.is_zero() && path.as_ref().ends_with(INDEX_AUXILIARY_FILE_NAME) {
             tokio::time::sleep(self.aux_delay).await;
         }
@@ -197,9 +175,9 @@ impl object_store::ObjectStore for ReadLogStore {
 
     async fn get_ranges(
         &self,
-        path: &object_store::path::Path,
+        path: &Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> StoreResult<Vec<bytes::Bytes>> {
         if !self.aux_delay.is_zero() && path.as_ref().ends_with(INDEX_AUXILIARY_FILE_NAME) {
             tokio::time::sleep(self.aux_delay).await;
         }
@@ -211,31 +189,40 @@ impl object_store::ObjectStore for ReadLogStore {
 
     fn delete_stream(
         &self,
-        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        paths: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
         self.inner.delete_stream(paths)
     }
 
-    fn list(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
-    async fn list_with_delimiter(
+    fn list_with_offset(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StoreResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -243,7 +230,7 @@ impl object_store::ObjectStore for ReadLogStore {
 #[derive(Debug)]
 struct WritePhaseLivenessProgress {
     store: Arc<lance_io::object_store::ObjectStore>,
-    index_dir: object_store::path::Path,
+    index_dir: Path,
     tracked_uuids: Vec<Uuid>,
     observed: Mutex<Vec<(String, HashSet<Uuid>)>>,
 }
@@ -336,7 +323,7 @@ async fn open_tracked_dataset(
     let session = Session::new(index_cache_bytes, metadata_cache_bytes, Default::default())
         .with_index_resident_columns(ResidentColumnsSetting::On);
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(ReadLogWrapper(log))),
+        backend_wrappers: vec![Arc::new(ReadLogWrapper(log))],
         io_parallelism: Some(1),
         ..Default::default()
     };
@@ -2807,10 +2794,10 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     ));
     let log = Arc::new(ReadLog::default());
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(DelayedAuxReadLogWrapper {
+        backend_wrappers: vec![Arc::new(DelayedAuxReadLogWrapper {
             log: log.clone(),
             aux_delay: std::time::Duration::from_millis(40),
-        })),
+        })],
         ..Default::default()
     };
     let tiered_ds = Arc::new(
@@ -3151,7 +3138,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
                 session: Some(cold_session),
                 store_options: Some(ObjectStoreParams {
                     block_size: Some(16 * 1024 * 1024),
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3209,9 +3196,9 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
                 ))),
                 store_options: Some(ObjectStoreParams {
                     block_size: Some(16 * 1024 * 1024),
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(
                         warm_index_cold_meta_log.clone(),
-                    ))),
+                    ))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3291,7 +3278,7 @@ async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantize
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
                 store_options: Some(ObjectStoreParams {
                     block_size: Some(16 * 1024 * 1024),
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3401,7 +3388,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
                 store_options: Some(ObjectStoreParams {
                     block_size: Some(64 * 1024),
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(fixture_log.clone()))),
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(fixture_log.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3577,7 +3564,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
                 store_options: Some(ObjectStoreParams {
                     block_size: Some(64 * 1024),
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4051,7 +4038,7 @@ async fn test_h1_warm_legacy_v0_fri_reuses_scoped_cache_without_store_reads() {
                     Default::default(),
                 ))),
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()

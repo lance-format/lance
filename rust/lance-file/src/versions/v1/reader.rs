@@ -31,7 +31,7 @@ use lance_io::utils::{read_metadata_offset, read_struct, read_struct_from_buf};
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use std::borrow::Cow;
 
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tracing::instrument;
 
 use crate::versions::v1::encoding::{dictionary::DictionaryDecoder, read_fixed_stride_array};

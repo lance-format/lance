@@ -24,6 +24,7 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::FileWriterOptions;
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     object_store::ObjectStore,
@@ -32,7 +33,6 @@ use lance_io::{
     stream::{RecordBatchStream, RecordBatchStreamAdapter},
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 

@@ -47,6 +47,7 @@ use lance_index::{
         v3::subindex::{IvfSubIndex, SubIndexType},
     },
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
@@ -54,7 +55,6 @@ use lance_io::{
 };
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata as TableIndexMetadata;
-use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 

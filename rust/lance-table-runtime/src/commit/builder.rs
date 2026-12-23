@@ -9,6 +9,7 @@ use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
     ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
@@ -18,7 +19,6 @@ use lance_table::io::commit::{
     commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction};
-use object_store::path::Path;
 use tracing::info;
 use url::Url;
 
@@ -1586,22 +1586,10 @@ pub async fn resolve_commit_handler(
 pub fn validate_commit_handler_override(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    store_options: &Option<ObjectStoreParams>,
+    _store_options: &Option<ObjectStoreParams>,
 ) -> Result<Option<Arc<dyn CommitHandler>>> {
     match commit_handler {
-        None => {
-            #[allow(deprecated)]
-            if store_options
-                .as_ref()
-                .map(|opts| opts.object_store.is_some())
-                .unwrap_or_default()
-            {
-                return Err(Error::invalid_input(
-                    "when creating a dataset with a custom object store the commit_handler must also be specified",
-                ));
-            }
-            Ok(None)
-        }
+        None => Ok(None),
         Some(commit_handler) => {
             if uri.starts_with("s3+ddb") {
                 Err(Error::invalid_input(

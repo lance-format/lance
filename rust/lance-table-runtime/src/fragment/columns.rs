@@ -14,8 +14,8 @@ use lance_core::{
     datatypes::{NullabilityComparison, Schema, SchemaCompareOptions},
 };
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
+use lance_io::storage::Path;
 use lance_table::transaction::DataReplacementGroup;
-use object_store::path::Path;
 
 use crate::blob::{BlobWriteSources, logical_to_prepared_blob_schema};
 use crate::write::{SeedCollector, WriteSeedHook, open_update_writer_with_options, writes_blob_v2};

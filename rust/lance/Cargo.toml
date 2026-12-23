@@ -72,7 +72,6 @@ itertools.workspace = true
 moka.workspace = true
 metrics = { workspace = true, optional = true }
 num-traits.workspace = true
-object_store = { workspace = true }
 pin-project.workspace = true
 prost.workspace = true
 prost-types.workspace = true

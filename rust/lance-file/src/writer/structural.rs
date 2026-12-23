@@ -28,9 +28,9 @@ use lance_encoding::{
     format::pb23::value_plane::Codec,
     repdef::RepDefBuilder,
 };
+use lance_io::storage::Path;
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
 use log::{debug, warn};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -1380,7 +1380,7 @@ mod tests {
     #[tokio::test]
     async fn flushed_page_buffers_are_no_longer_pending() {
         let store = lance_io::object_store::ObjectStore::memory();
-        let path = object_store::path::Path::from("page-buffer-tail.lance");
+        let path = lance_io::storage::Path::from("page-buffer-tail.lance");
         let mut writer = store.create(&path).await.unwrap();
         let mut tail = PageBufferTail::new(1024);
         writer.write_all(&[1]).await.unwrap();
@@ -1405,7 +1405,7 @@ mod tests {
     async fn page_encoder_failure_drains_remaining_work() {
         let store = lance_io::object_store::ObjectStore::memory();
         let writer = store
-            .create(&object_store::path::Path::from("failure.lance"))
+            .create(&lance_io::storage::Path::from("failure.lance"))
             .await
             .unwrap();
         let mut sink = super::StructuralFileSink::new(writer);
@@ -1440,7 +1440,7 @@ mod tests {
     #[tokio::test]
     async fn sparse_columns_share_the_metadata_spill_budget() {
         let store = Arc::new(lance_io::object_store::ObjectStore::memory());
-        let path = object_store::path::Path::from("columns.spill");
+        let path = lance_io::storage::Path::from("columns.spill");
         let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
             .await
             .unwrap();
@@ -1937,8 +1937,8 @@ mod eager_tests {
         use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
+        use lance_io::storage::Path;
         use lance_io::traits::Writer as ObjectWriterTrait;
-        use object_store::path::Path;
 
         // 1) Dropping/cancelling `write_pages` while awaiting a pending encode task
         // must poison the sink so subsequent metadata writes / finish fail.
@@ -2032,7 +2032,7 @@ mod eager_tests {
     async fn test_metadata_spill_failure_poisons_sink_against_retry() {
         use lance_encoding::buffer::LanceBuffer;
         use lance_io::object_store::ObjectStore;
-        use object_store::path::Path;
+        use lance_io::storage::Path;
 
         let store = Arc::new(ObjectStore::memory());
         let file_path = Path::from("spill_fail.lance");
@@ -2082,8 +2082,8 @@ mod eager_tests {
         use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
+        use lance_io::storage::Path;
         use lance_io::traits::Writer as ObjectWriterTrait;
-        use object_store::path::Path;
 
         struct PendingFlushWriter {
             inner: Box<dyn ObjectWriterTrait>,

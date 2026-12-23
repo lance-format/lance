@@ -23,8 +23,8 @@ use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
+use lance_io::storage::Path;
 use log::error;
-use object_store::path::Path;
 use pyo3::exceptions::{
     PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
 };

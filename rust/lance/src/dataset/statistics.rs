@@ -1938,11 +1938,18 @@ mod tests {
         StringArray, UInt64Array, record_batch, types::Int8Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use futures::stream::BoxStream;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_encoding::decoder::DecoderPlugins;
     use lance_file::reader::{FileReader, FileReaderOptions};
     use lance_file::version::LanceFileVersion;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StoreResult, StorageBackend,
+    };
     use lance_table::format::DataFile;
 
     use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -2932,30 +2939,22 @@ mod tests {
         }
     }
 
-    impl lance_io::object_store::WrappingObjectStore for DelayedTxStoreWrapper {
+    impl BackendWrapper for DelayedTxStoreWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(DelayedTxStore {
                 target: original,
                 probe: self.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
-        }
     }
 
     #[derive(Debug)]
     struct DelayedTxStore {
-        target: Arc<dyn object_store::ObjectStore>,
+        target: Arc<dyn StorageBackend>,
         probe: DelayedTxStoreWrapper,
     }
 
@@ -2966,7 +2965,7 @@ mod tests {
     }
 
     impl DelayedTxStore {
-        fn tx_version(location: &object_store::path::Path) -> Option<u64> {
+        fn tx_version(location: &Path) -> Option<u64> {
             let mut parts = location.parts();
             while let Some(part) = parts.next() {
                 match part.as_ref() {
@@ -2990,10 +2989,7 @@ mod tests {
             None
         }
 
-        async fn on_tx_read(
-            &self,
-            location: &object_store::path::Path,
-        ) -> object_store::Result<()> {
+        async fn on_tx_read(&self, location: &Path) -> StoreResult<()> {
             if !self.probe.armed.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -3006,7 +3002,7 @@ mod tests {
             tokio::time::sleep(self.probe.delay).await;
             self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
             if self.probe.fail_versions.contains(&version) {
-                return Err(object_store::Error::Generic {
+                return Err(StorageError::Generic {
                     store: "DelayedTxStore",
                     source: format!("injected tx error for version {version}").into(),
                 });
@@ -3016,92 +3012,79 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for DelayedTxStore {
+    impl StorageBackend for DelayedTxStore {
         async fn put_opts(
             &self,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
             self.target.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            location: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
             self.target.put_multipart_opts(location, opts).await
         }
 
-        async fn get_opts(
-            &self,
-            location: &object_store::path::Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
             self.on_tx_read(location).await?;
             self.target.get_opts(location, options).await
         }
 
         async fn get_ranges(
             &self,
-            location: &object_store::path::Path,
+            location: &Path,
             ranges: &[std::ops::Range<u64>],
-        ) -> object_store::Result<Vec<bytes::Bytes>> {
+        ) -> StoreResult<Vec<bytes::Bytes>> {
             self.on_tx_read(location).await?;
             self.target.get_ranges(location, ranges).await
         }
 
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<
-                'static,
-                object_store::Result<object_store::path::Path>,
-            >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
-        {
+            locations: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
             self.target.delete_stream(locations)
         }
 
-        fn list(
-            &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
             self.target.list(prefix)
         }
 
         fn list_with_offset(
             &self,
-            prefix: Option<&object_store::path::Path>,
-            offset: &object_store::path::Path,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
             self.target.list_with_offset(prefix, offset)
         }
 
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
             self.target.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
+        async fn list_paginated(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
             self.target.copy_opts(from, to, opts).await
         }
 
         async fn rename_opts(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::RenameOptions,
-        ) -> object_store::Result<()> {
+            from: &Path,
+            to: &Path,
+            opts: RenameOptions,
+        ) -> StoreResult<()> {
             self.target.rename_opts(from, to, opts).await
         }
     }
@@ -3126,7 +3109,7 @@ mod tests {
 
         let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
         let params = lance_io::object_store::ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(probe.clone())),
+            backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
         let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
@@ -3202,7 +3185,7 @@ mod tests {
         let probe =
             DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
         let params = lance_io::object_store::ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(probe.clone())),
+            backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
         let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
@@ -3729,8 +3712,8 @@ mod tests {
 
     #[derive(Debug)]
     struct BitmapOutOfOrderReads {
-        first: object_store::path::Path,
-        second: object_store::path::Path,
+        first: Path,
+        second: Path,
         second_failed: tokio::sync::watch::Sender<bool>,
     }
 
@@ -3765,30 +3748,22 @@ mod tests {
     #[derive(Debug)]
     struct BitmapReadWrapper(Arc<BitmapReadProbe>);
 
-    impl lance_io::object_store::WrappingObjectStore for BitmapReadWrapper {
+    impl BackendWrapper for BitmapReadWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            store: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            store: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(ObservedBitmapStore {
                 store,
-                probe: Arc::clone(&self.0),
+                probe: self.0.clone(),
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            store: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(store)
         }
     }
 
     #[derive(Debug)]
     struct ObservedBitmapStore {
-        store: Arc<dyn object_store::ObjectStore>,
+        store: Arc<dyn StorageBackend>,
         probe: Arc<BitmapReadProbe>,
     }
 
@@ -3799,12 +3774,8 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for ObservedBitmapStore {
-        async fn get_opts(
-            &self,
-            path: &object_store::path::Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+    impl StorageBackend for ObservedBitmapStore {
+        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
             let is_lookup =
                 path.filename() == Some(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME);
             if !is_lookup {
@@ -3814,7 +3785,7 @@ mod tests {
             if let Some(reads) = &self.probe.out_of_order_reads {
                 if path == &reads.second {
                     reads.second_failed.send_replace(true);
-                    return Err(object_store::Error::NotFound {
+                    return Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "injected missing bitmap lookup".into(),
                     });
@@ -3862,56 +3833,73 @@ mod tests {
             result
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StoreResult<Vec<bytes::Bytes>> {
+            self.store.get_ranges(location, ranges).await
+        }
+
         async fn put_opts(
             &self,
-            path: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
             self.store.put_opts(path, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            path: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
             self.store.put_multipart_opts(path, opts).await
         }
 
         fn delete_stream(
             &self,
-            paths: futures::stream::BoxStream<
-                'static,
-                object_store::Result<object_store::path::Path>,
-            >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
-        {
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
             self.store.delete_stream(paths)
         }
 
-        fn list(
-            &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
             self.store.list(prefix)
         }
 
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
             self.store.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
+        async fn list_paginated(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.store.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
             self.store.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StoreResult<()> {
+            self.store.rename_opts(from, to, options).await
         }
     }
 
@@ -4006,7 +3994,7 @@ mod tests {
             .with_version(version)
             .with_store_params(lance_io::object_store::ObjectStoreParams {
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
             })
             .load()
@@ -4061,14 +4049,14 @@ mod tests {
             )))
             .with_store_params(lance_io::object_store::ObjectStoreParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
             })
             .with_base_store_params(
                 &base_uri,
                 lance_io::object_store::ObjectStoreParams {
                     io_parallelism: Some(1),
-                    object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&probe)))),
+                    backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                     ..Default::default()
                 },
             )
@@ -4136,7 +4124,7 @@ mod tests {
             .with_version(version)
             .with_store_params(lance_io::object_store::ObjectStoreParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(probe))),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(probe))],
                 ..Default::default()
             })
             .load()
@@ -4186,7 +4174,7 @@ mod tests {
             .with_version(version)
             .with_store_params(lance_io::object_store::ObjectStoreParams {
                 io_parallelism: Some(4),
-                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))],
                 ..Default::default()
             })
             .load()
@@ -4220,9 +4208,7 @@ mod tests {
             .with_version(version)
             .with_store_params(lance_io::object_store::ObjectStoreParams {
                 io_parallelism: Some(4),
-                object_store_wrapper: Some(Arc::new(BitmapReadWrapper(Arc::clone(
-                    &oversized_probe,
-                )))),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&oversized_probe)))],
                 ..Default::default()
             })
             .load()
@@ -4752,9 +4738,7 @@ mod tests {
 
         let calls = (0..CALLS).map(|_| {
             let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
-            let ds = ds.with_object_store_wrappers([
-                store as Arc<dyn lance_io::object_store::WrappingObjectStore>
-            ]);
+            let ds = ds.with_object_store_wrappers([store as Arc<dyn BackendWrapper>]);
             let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
             tokio::spawn(async move {
                 start.wait().await;

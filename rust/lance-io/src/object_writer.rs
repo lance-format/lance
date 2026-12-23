@@ -11,12 +11,11 @@ use std::time::Instant;
 
 use crate::object_store::ObjectStore as LanceObjectStore;
 use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
+use crate::storage::{Error as StorageError, MultipartUpload, Path, PutMode, StorageBackend};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_derive::async_trait;
-use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
-use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -308,11 +307,11 @@ impl UploadFailure {
     /// than a local copy of its mapping, and the error itself is kept as the
     /// source, so both callers matching on the kind and `Error::is_not_found`
     /// (which downcasts along the source chain) keep working.
-    fn new(context: String, source: object_store::Error) -> Self {
+    fn new(context: String, source: StorageError) -> Self {
         let mapped = io::Error::from(source);
         let kind = mapped.kind();
         let source: Box<dyn std::error::Error + Send + Sync> =
-            match mapped.downcast::<object_store::Error>() {
+            match mapped.downcast::<StorageError>() {
                 Ok(source) => Box::new(source),
                 Err(mapped) => Box::new(mapped),
             };
@@ -384,7 +383,7 @@ fn upload_settings() -> String {
 enum UploadState {
     /// The writer has been opened but no data has been written yet. Will be in
     /// this state until the buffer is full or the writer is shut down.
-    Started(Arc<dyn ObjectStore>),
+    Started(Arc<dyn StorageBackend>),
     /// The writer is in the process of creating a multipart upload.
     CreatingUpload(BoxFuture<'static, UploadResult<Box<dyn MultipartUpload>>>),
     /// The writer is in the process of uploading parts.
@@ -547,7 +546,7 @@ impl ObjectWriter {
             ))
         })?;
         Ok(Self {
-            state: UploadState::Started(object_store.inner.clone()),
+            state: UploadState::Started(object_store.backend()),
             diagnostics: CopyDiagnostics::default(),
             cursor: 0,
             upload_parallelism,
@@ -1428,12 +1427,11 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use futures::stream::BoxStream;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, ObjectStoreExt,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-        UploadPart,
+    use crate::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, UploadPart,
     };
+    use futures::stream::BoxStream;
     use rstest::rstest;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -1475,8 +1473,8 @@ mod tests {
         }
     }
 
-    fn rejected(stage: &'static str) -> object_store::Error {
-        object_store::Error::Generic {
+    fn rejected(stage: &'static str) -> StorageError {
+        StorageError::Generic {
             store: "FailingUploadStore",
             source: format!("{stage} rejected by test").into(),
         }
@@ -1519,7 +1517,7 @@ mod tests {
             })
         }
 
-        async fn complete(&mut self) -> OSResult<PutResult> {
+        async fn complete(&mut self) -> StorageResult<PutResult> {
             if self.fail_at == FailAt::Complete {
                 Err(rejected("complete"))
             } else {
@@ -1531,7 +1529,7 @@ mod tests {
             }
         }
 
-        async fn abort(&mut self) -> OSResult<()> {
+        async fn abort(&mut self) -> StorageResult<()> {
             Ok(())
         }
     }
@@ -1574,13 +1572,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl ObjectStore for FailingUploadStore {
+    impl StorageBackend for FailingUploadStore {
         async fn put_opts(
             &self,
             _location: &Path,
             _bytes: PutPayload,
             _opts: PutOptions,
-        ) -> OSResult<PutResult> {
+        ) -> StorageResult<PutResult> {
             if self.fail_at == FailAt::SinglePut {
                 Err(rejected("single put"))
             } else {
@@ -1596,7 +1594,7 @@ mod tests {
             &self,
             _location: &Path,
             _opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             if self.fail_at == FailAt::CreateMultipart {
                 Err(rejected("create multipart"))
             } else {
@@ -1609,18 +1607,30 @@ mod tests {
             }
         }
 
-        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> OSResult<GetResult> {
+        async fn get_opts(
+            &self,
+            _location: &Path,
+            _options: GetOptions,
+        ) -> StorageResult<GetResult> {
+            unimplemented!()
+        }
+
+        async fn get_ranges(
+            &self,
+            _location: &Path,
+            _ranges: &[std::ops::Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
             unimplemented!()
         }
 
         fn delete_stream(
             &self,
-            _locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
+            _locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             unimplemented!()
         }
 
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
@@ -1628,15 +1638,28 @@ mod tests {
             &self,
             _prefix: Option<&Path>,
             _offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> OSResult<ListResult> {
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
             unimplemented!()
         }
 
-        async fn copy_opts(&self, _from: &Path, _to: &Path, _opts: CopyOptions) -> OSResult<()> {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _options: crate::storage::PaginatedListOptions,
+        ) -> StorageResult<crate::storage::PaginatedListResult> {
+            unimplemented!()
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _opts: CopyOptions,
+        ) -> StorageResult<()> {
             unimplemented!()
         }
 
@@ -1645,7 +1668,7 @@ mod tests {
             _from: &Path,
             _to: &Path,
             _opts: RenameOptions,
-        ) -> OSResult<()> {
+        ) -> StorageResult<()> {
             unimplemented!()
         }
     }
@@ -1663,8 +1686,8 @@ mod tests {
     /// error. The failure can surface either from a write or from shutdown
     /// depending on when the rejected request is reaped, so both are checked.
     async fn failing_upload(fail_at: FailAt, num_bytes: usize) -> io::Error {
-        let mut store = LanceObjectStore::memory();
-        store.inner = Arc::new(FailingUploadStore::new(fail_at));
+        let store = LanceObjectStore::memory()
+            .with_test_backend(Arc::new(FailingUploadStore::new(fail_at)));
 
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1768,17 +1791,17 @@ mod tests {
         let source = std::error::Error::source(failure)
             .expect("upload failure should expose the object store error");
         assert!(
-            source.downcast_ref::<object_store::Error>().is_some(),
-            "source should still be the object store error, got: {source}"
+            source.downcast_ref::<StorageError>().is_some(),
+            "source should still be the storage error, got: {source}"
         );
     }
 
-    /// Adding context must not flatten the `io::ErrorKind` that `object_store`
-    /// maps an error to, since that kind is observable to callers.
+    /// Adding context must not flatten the `io::ErrorKind` that storage errors
+    /// map to, since that kind is observable to callers.
     #[test]
     fn test_upload_failure_preserves_error_kind() {
-        fn not_found() -> object_store::Error {
-            object_store::Error::NotFound {
+        fn not_found() -> StorageError {
+            StorageError::NotFound {
                 path: FAILING_UPLOAD_PATH.to_string(),
                 source: "not found".into(),
             }
@@ -1792,13 +1815,13 @@ mod tests {
         assert_eq!(wrapped.kind(), unwrapped.kind());
     }
 
-    /// `Writer::shutdown` is the public boundary most callers see. The object
-    /// store error has to remain reachable through it, not be flattened into a
+    /// `Writer::shutdown` is the public boundary most callers see. The storage
+    /// error has to remain reachable through it, not be flattened into a
     /// message.
     #[tokio::test]
     async fn test_writer_shutdown_preserves_object_store_source() {
-        let mut store = LanceObjectStore::memory();
-        store.inner = Arc::new(FailingUploadStore::new(FailAt::SinglePut));
+        let store = LanceObjectStore::memory()
+            .with_test_backend(Arc::new(FailingUploadStore::new(FailAt::SinglePut)));
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
             .unwrap();
@@ -1808,7 +1831,7 @@ mod tests {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
         let mut found_object_store = false;
         while let Some(source) = current {
-            if source.downcast_ref::<object_store::Error>().is_some() {
+            if source.downcast_ref::<StorageError>().is_some() {
                 found_object_store = true;
                 break;
             }
@@ -1908,8 +1931,7 @@ mod tests {
     async fn test_flush_does_not_wait_for_in_flight_parts() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from("gated.lance"))
             .await
@@ -1949,8 +1971,7 @@ mod tests {
     async fn test_part_failure_after_flush_surfaces_at_shutdown() {
         let (store, gate) = FailingUploadStore::gated(FailAt::PutPart);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -2021,7 +2042,7 @@ mod tests {
         .await
         .expect("valid concurrency must not stall writes or shutdown");
         assert_eq!(result.size, payload.len());
-        let persisted = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let persisted = store.read_one_all(&path).await.unwrap();
         assert_eq!(persisted.as_ref(), payload.as_slice());
     }
 
@@ -2052,7 +2073,7 @@ mod tests {
         let repeated = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(repeated.size, size);
         assert_eq!(repeated.e_tag, finalized.e_tag);
-        let persisted = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let persisted = store.read_one_all(&path).await.unwrap();
         assert_eq!(persisted.as_ref(), payload.as_slice());
     }
 
@@ -2060,8 +2081,7 @@ mod tests {
     async fn test_shutdown_waits_for_tail_at_concurrency_one() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
         let mut writer =
             ObjectWriter::with_upload_parallelism(&lance_store, &Path::from("gated-tail.lance"), 1)
                 .unwrap();
@@ -2130,12 +2150,11 @@ mod tests {
     async fn test_poll_write_progresses_after_uploads_drain() {
         let store = FailingUploadStore::new(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
         let path = Path::from("drained.lance");
         let mut writer = ObjectWriter::new(&lance_store, &path).await.unwrap();
         let upload = lance_store
-            .inner
+            .backend()
             .put_multipart_opts(&path, PutMultipartOptions::default())
             .await
             .unwrap();
@@ -2187,7 +2206,7 @@ mod tests {
         assert_eq!(writer.cursor, 0);
 
         let upload = store
-            .inner
+            .backend()
             .put_multipart_opts(&path, PutMultipartOptions::default())
             .await
             .unwrap();
@@ -2444,20 +2463,22 @@ mod tests {
         let computed = get_etag(&metadata);
 
         let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-        let path = Path::from("manifest.bin");
-        let meta = store.head(&path).await.unwrap();
-        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
-
-        let res = store
-            .get_opts(
-                &path,
-                object_store::GetOptions {
-                    if_match: Some(computed),
-                    ..Default::default()
-                },
-            )
+        let path = object_store::path::Path::from("manifest.bin");
+        let meta = object_store::ObjectStoreExt::head(&store, &path)
             .await
             .unwrap();
+        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
+
+        let res = object_store::ObjectStore::get_opts(
+            &store,
+            &path,
+            object_store::GetOptions {
+                if_match: Some(computed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello lance");
     }
 
@@ -2580,7 +2601,7 @@ mod tests {
         let result = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(result.size, payload.len());
 
-        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let stored = store.read_one_all(&path).await.unwrap();
         assert_eq!(stored.as_ref(), payload.as_slice());
     }
 
@@ -2611,7 +2632,7 @@ mod tests {
         let result = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(result.size, expected_len);
 
-        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let stored = store.read_one_all(&path).await.unwrap();
         assert_eq!(stored.len(), expected_len);
         assert!(stored[..written].iter().all(|&b| b == 0x3c));
         assert!(stored[written..].iter().all(|&b| b == 0x7e));
@@ -2660,8 +2681,7 @@ mod tests {
 
         for i in 0..32 {
             let meta = store
-                .inner
-                .head(&Path::from(format!("data/{i}.lance")))
+                .stat(&Path::from(format!("data/{i}.lance")))
                 .await
                 .unwrap();
             assert_eq!(meta.size, bytes.len() as u64);
@@ -2689,7 +2709,7 @@ mod tests {
         // Because the budget was exhausted, the write must have fallen back
         // to a synchronous awaited PUT instead of spawning a deferred task.
         assert!(pending.is_empty());
-        let meta = store.inner.head(&path).await.unwrap();
+        let meta = store.stat(&path).await.unwrap();
         assert_eq!(meta.size, payload.len() as u64);
 
         // Releasing the reservation restores deferred capacity for future writes.
@@ -2706,7 +2726,7 @@ mod tests {
 
         pending.wait_all().await.unwrap();
         assert_eq!(pending.reserved_bytes(), 0);
-        let meta = store.inner.head(&path2).await.unwrap();
+        let meta = store.stat(&path2).await.unwrap();
         assert_eq!(meta.size, payload.len() as u64);
     }
 

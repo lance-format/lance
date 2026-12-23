@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::{DataFile, Fragment};
-use object_store::path::Path;
 
 use crate::blob::BlobPayloadInventory;
 use crate::write::{TargetBaseInfo, cleanup_data_files, cleanup_data_fragments};

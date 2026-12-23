@@ -1229,8 +1229,8 @@ mod tests {
     use lance_io::ReadBatchParams;
     use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path;
 
     fn make_pq_batch(row_ids: &[u64], code_width: usize, seed_offset: u8) -> RecordBatch {
         let schema = Arc::new(ArrowSchema::new(vec![

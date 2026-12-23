@@ -30,10 +30,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
+use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use object_store::path::Path;
 
 use super::remove_prefix;
 use crate::Dataset;
@@ -439,7 +439,7 @@ mod tests {
         let dataset = DatasetBuilder::from_uri(uri)
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()

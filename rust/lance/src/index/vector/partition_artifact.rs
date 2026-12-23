@@ -30,9 +30,9 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::task::{JoinError, JoinSet};

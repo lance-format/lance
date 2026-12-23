@@ -11,7 +11,7 @@ use lance_file::{
         encoding::write_schema_dictionaries, writer::ManifestProvider as V1ManifestProvider,
     },
 };
-use object_store::path::Path;
+use lance_io::storage::Path;
 use prost::Message;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -46,7 +46,7 @@ use super::commit::ManifestLocation;
 /// use lance_io::object_store::ObjectStore;
 /// use lance_table::format::pb;
 /// use lance_table::io::manifest::read_manifest_proto;
-/// use object_store::path::Path;
+/// use lance_io::storage::Path;
 ///
 /// let object_store = ObjectStore::local();
 /// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
@@ -108,7 +108,7 @@ async fn read_manifest_tail(
                 }
                 object_store.stat(path).await?.size
             }
-            Err(error @ object_store::Error::Generic { .. })
+            Err(error @ lance_io::storage::Error::Generic { .. })
                 if can_refresh_size && tail_start > 0 =>
             {
                 // Some stores report a range starting past EOF as a generic error.
@@ -173,7 +173,7 @@ impl EncodedManifest {
 /// use lance_core::utils::tokio::spawn_cpu;
 /// use lance_io::object_store::ObjectStore;
 /// use lance_table::io::manifest::read_encoded_manifest;
-/// use object_store::path::Path;
+/// use lance_io::storage::Path;
 ///
 /// let store = ObjectStore::local();
 /// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
@@ -277,7 +277,7 @@ fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest
 /// use lance_io::object_store::ObjectStore;
 /// use lance_table::format::Manifest;
 /// use lance_table::io::manifest::read_manifest;
-/// use object_store::path::Path;
+/// use lance_io::storage::Path;
 ///
 /// let object_store = ObjectStore::local();
 /// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
@@ -308,7 +308,7 @@ pub async fn read_manifest(
 /// # async fn example() -> lance_core::Result<()> {
 /// use lance_io::object_store::ObjectStore;
 /// use lance_table::io::manifest::read_manifest_with_size;
-/// use object_store::path::Path;
+/// use lance_io::storage::Path;
 ///
 /// let store = ObjectStore::local();
 /// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
@@ -765,7 +765,6 @@ mod test {
     use crate::format::{ClusteringDefinition, DeletionFile, DeletionFileType};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::deepsize::DeepSizeOf;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
@@ -909,7 +908,7 @@ mod test {
         let file_size = store.stat(&path).await.unwrap().size;
         let manifest_path = path.clone();
         let fail_next_read = AtomicBool::new(true);
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         // The size hint makes the first request on this path the tail range read.
         policy.set_before_policy(
             "fail_manifest_tail",
@@ -923,10 +922,23 @@ mod test {
                 Ok(())
             }),
         );
-        store.inner = Arc::new(ProxyObjectStore::new(
-            store.inner.clone(),
-            Arc::new(Mutex::new(policy)),
-        ));
+        use lance_io::storage::{BackendWrapper, StorageBackend};
+        use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+
+        #[derive(Debug)]
+        struct ProxyWrapper(Arc<Mutex<ProxyBackendPolicy>>);
+
+        impl BackendWrapper for ProxyWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(ProxyBackend::new(original, self.0.clone()))
+            }
+        }
+
+        store.apply_wrapper(&ProxyWrapper(Arc::new(Mutex::new(policy))));
 
         let error = read_manifest_with_size(&store, &path, Some(file_size))
             .await

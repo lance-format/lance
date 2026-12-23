@@ -25,7 +25,7 @@ pub(crate) use marker::{MarkerFileError, put_marker_file_atomic};
 
 use lance::session::Session;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;

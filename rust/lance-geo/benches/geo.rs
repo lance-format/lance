@@ -21,9 +21,9 @@ use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::BasicTrainer;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
-use object_store::path::Path;
 use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;

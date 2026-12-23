@@ -48,14 +48,18 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use humantime::parse_duration;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 #[cfg(any(feature = "aws", feature = "azure"))]
 use lance_io::object_store::storage_options::StorageOptionsAccessor;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::utils::testing::{DelayConfig, DelayedBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
 use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::{
@@ -64,13 +68,6 @@ use lance_table::io::commit::{
 use lance_table::io::deletion::deletion_file_path;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector, some_batch};
 use mock_instant::thread_local::MockClock;
-use object_store::ObjectMeta;
-use object_store::ObjectStoreExt;
-use object_store::throttle::{ThrottleConfig, ThrottledStore};
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult,
-};
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -115,37 +112,28 @@ mod rooted_base_paths;
 #[derive(Debug)]
 struct MockObjectStore {
     delete_latency: Duration,
-    policy: Arc<Mutex<ProxyObjectStorePolicy>>,
+    policy: Arc<Mutex<ProxyBackendPolicy>>,
     last_modified_times: Arc<Mutex<HashMap<Path, DateTime<Utc>>>>,
 }
 
-impl WrappingObjectStore for MockObjectStore {
+impl BackendWrapper for MockObjectStore {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        let original: Arc<dyn object_store::ObjectStore> = if self.delete_latency.is_zero() {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        let original: Arc<dyn StorageBackend> = if self.delete_latency.is_zero() {
             original
         } else {
-            Arc::new(ThrottledStore::new(
+            Arc::new(DelayedBackend::new(
                 original,
-                ThrottleConfig {
+                DelayConfig {
                     wait_delete_per_call: self.delete_latency,
                     ..Default::default()
                 },
             ))
         };
-        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-    }
-
-    // Injects behaviour into every request, so a listing must not go around it.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
 }
 
@@ -153,7 +141,7 @@ impl MockObjectStore {
     pub(crate) fn new() -> Self {
         let instance = Self {
             delete_latency: Duration::ZERO,
-            policy: Arc::new(Mutex::new(ProxyObjectStorePolicy::new())),
+            policy: Arc::new(Mutex::new(ProxyBackendPolicy::new())),
             last_modified_times: Arc::new(Mutex::new(HashMap::new())),
         };
         instance.add_timestamp_policy();
@@ -200,7 +188,7 @@ struct BulkDeleteObservations {
     /// Reject whole requests with one pathless error, as a provider outage does.
     fail_whole_request: AtomicBool,
     gate: Mutex<Option<DeleteGate>>,
-    request_store: Option<Arc<dyn object_store::ObjectStore>>,
+    request_store: Option<Arc<dyn StorageBackend>>,
     /// Inject the per-path rejection and omission classes, so a retry can finish.
     inject_outcomes: AtomicBool,
 }
@@ -227,20 +215,20 @@ impl BulkDeleteObservations {
 /// though the request removed it.
 #[derive(Debug)]
 struct BulkDeleteStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     observations: Arc<BulkDeleteObservations>,
     /// Cost of one delete operation: one path, or one whole batch.
     latency: Duration,
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for BulkDeleteStore {
+impl StorageBackend for BulkDeleteStore {
     async fn put_opts(
         &self,
         location: &Path,
         bytes: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, bytes, opts).await
     }
 
@@ -248,25 +236,29 @@ impl object_store::ObjectStore for BulkDeleteStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
-    // `ObjectStoreExt::delete` routes a single delete through `delete_stream` with
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    // `StorageBackend::delete` routes a single delete through `delete_stream` with
     // one path, so this override covers both shapes: one operation per call.
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         let inner = Arc::clone(&self.inner);
         let observations = Arc::clone(&self.observations);
         let latency = self.latency;
@@ -296,7 +288,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
             tokio::time::sleep(latency).await;
             if observations.fail_whole_request.load(Ordering::SeqCst) {
                 return stream::once(async move {
-                    Err(object_store::Error::Generic {
+                    Err(StorageError::Generic {
                         store: "BulkDeleteStore",
                         source: "bulk delete request rejected".into(),
                     })
@@ -312,14 +304,14 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     continue;
                 }
                 if inject && path.as_ref().contains("-denied-") {
-                    outcomes.push(Err(object_store::Error::PermissionDenied {
+                    outcomes.push(Err(StorageError::PermissionDenied {
                         path: path.to_string(),
                         source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
                     }));
                     continue;
                 }
                 if inject && path.as_ref().contains(BULK_REJECTED) {
-                    outcomes.push(Err(object_store::Error::Generic {
+                    outcomes.push(Err(StorageError::Generic {
                         store: "BulkDeleteStore",
                         source: format!("bulk delete rejected {path}").into(),
                     }));
@@ -329,7 +321,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     // Another cleanup removed the key after the listing: the
                     // removal is real and the report is not-found.
                     let _ = inner.delete(&path).await;
-                    outcomes.push(Err(object_store::Error::NotFound {
+                    outcomes.push(Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "removed after the listing".into(),
                     }));
@@ -346,7 +338,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
         .boxed()
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -354,21 +346,28 @@ impl object_store::ObjectStore for BulkDeleteStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
         &self,
-        from: &Path,
-        to: &Path,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
         self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, opts).await
     }
 }
 
@@ -384,25 +383,17 @@ struct BulkDeleteStoreWrapper {
     latency: Duration,
 }
 
-impl WrappingObjectStore for BulkDeleteStoreWrapper {
+impl BackendWrapper for BulkDeleteStoreWrapper {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(BulkDeleteStore {
             inner: original,
             observations: Arc::clone(&self.observations),
             latency: self.latency,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -482,7 +473,7 @@ impl MockDatasetFixture {
 
     fn os_params(&self) -> ObjectStoreParams {
         ObjectStoreParams {
-            object_store_wrapper: Some(self.mock_store.clone()),
+            backend_wrappers: vec![self.mock_store.clone()],
             ..Default::default()
         }
     }

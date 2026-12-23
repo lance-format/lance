@@ -373,8 +373,12 @@ mod tests {
     use lance_file::reader::CachedFileMetadata;
     use lance_index_core::Index;
     use lance_io::object_store::ObjectStore;
-    use object_store::ObjectStoreExt;
-    use object_store::path::Path;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    };
+    use lance_io::utils::testing::{TestBackendWrapper, memory_backend};
 
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::noop_progress;
@@ -1250,13 +1254,14 @@ mod tests {
 
     #[derive(Debug)]
     struct ControlledDelayStore {
-        inner: Arc<dyn object_store::ObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         delay_lookup_head_until_page_get: bool,
         stall_page_gets: Arc<std::sync::atomic::AtomicBool>,
         page_get_started: Arc<tokio::sync::Notify>,
         page_get_started_count: Arc<AtomicUsize>,
         page_get_release: Arc<tokio::sync::Notify>,
         lookup_head_seen: Arc<AtomicUsize>,
+        permits: Arc<tokio::sync::Semaphore>,
     }
 
     impl std::fmt::Display for ControlledDelayStore {
@@ -1266,29 +1271,28 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for ControlledDelayStore {
+    impl StorageBackend for ControlledDelayStore {
         async fn put_opts(
             &self,
             location: &Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StorageResult<PutResult> {
+            let _permit = self.permits.acquire().await.unwrap();
             self.inner.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
             location: &Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            opts: PutMultipartOptions,
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            let _permit = self.permits.acquire().await.unwrap();
             self.inner.put_multipart_opts(location, opts).await
         }
 
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+            let _permit = self.permits.acquire().await.unwrap();
             let is_lookup = location.filename() == Some("page_lookup.lance");
             let is_page = location.filename() == Some(BTREE_PAGES_NAME);
             if is_lookup && options.head {
@@ -1298,7 +1302,7 @@ mod tests {
                     && self.page_get_started_count.load(Ordering::SeqCst) == 0
                 {
                     // Wait until the speculative `page_data.lance` GET has started and
-                    // grabbed its `LimitStore` permit before returning lookup HEAD.
+                    // grabbed its permit before returning lookup HEAD.
                     let notified = self.page_get_started.notified();
                     if self.page_get_started_count.load(Ordering::SeqCst) == 0 {
                         notified.await;
@@ -1318,18 +1322,26 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StorageResult<Vec<bytes::Bytes>> {
+            let _permit = self.permits.acquire().await.unwrap();
+            self.inner.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+        ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
 
@@ -1337,24 +1349,25 @@ mod tests {
             &self,
             prefix: Option<&Path>,
             offset: &Path,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list_with_offset(prefix, offset)
         }
 
-        async fn list_with_delimiter(
+        async fn list_paginated(
             &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
+            let _permit = self.permits.acquire().await.unwrap();
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+            let _permit = self.permits.acquire().await.unwrap();
             self.inner.copy_opts(from, to, opts).await
         }
 
@@ -1362,8 +1375,9 @@ mod tests {
             &self,
             from: &Path,
             to: &Path,
-            opts: object_store::RenameOptions,
-        ) -> object_store::Result<()> {
+            opts: RenameOptions,
+        ) -> StorageResult<()> {
+            let _permit = self.permits.acquire().await.unwrap();
             self.inner.rename_opts(from, to, opts).await
         }
     }
@@ -1379,13 +1393,13 @@ mod tests {
         max_permits: usize,
     }
 
-    impl lance_io::object_store::WrappingObjectStore for LimitControlledWrapper {
+    impl BackendWrapper for LimitControlledWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            let controlled = Arc::new(ControlledDelayStore {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(ControlledDelayStore {
                 inner: original,
                 delay_lookup_head_until_page_get: self.delay_lookup_head_until_page_get,
                 stall_page_gets: self.stall_page_gets.clone(),
@@ -1393,24 +1407,14 @@ mod tests {
                 page_get_started_count: self.page_get_started_count.clone(),
                 page_get_release: self.page_get_release.clone(),
                 lookup_head_seen: self.lookup_head_seen.clone(),
-            });
-            Arc::new(object_store::limit::LimitStore::new(
-                controlled,
-                self.max_permits,
-            ))
-        }
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
+                permits: Arc::new(tokio::sync::Semaphore::new(self.max_permits)),
+            })
         }
     }
 
     #[derive(Debug)]
     struct CountingObjectStore {
-        inner: Arc<dyn object_store::ObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         page_gets: Arc<AtomicUsize>,
     }
 
@@ -1421,47 +1425,50 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for CountingObjectStore {
+    impl StorageBackend for CountingObjectStore {
         async fn put_opts(
             &self,
             location: &Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
             location: &Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            opts: PutMultipartOptions,
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
 
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             if location.filename() == Some(BTREE_PAGES_NAME) && !options.head {
                 self.page_gets.fetch_add(1, Ordering::SeqCst);
             }
             self.inner.get_opts(location, options).await
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StorageResult<Vec<bytes::Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+        ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
 
@@ -1469,24 +1476,23 @@ mod tests {
             &self,
             prefix: Option<&Path>,
             offset: &Path,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list_with_offset(prefix, offset)
         }
 
-        async fn list_with_delimiter(
+        async fn list_paginated(
             &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
             self.inner.copy_opts(from, to, opts).await
         }
 
@@ -1494,8 +1500,8 @@ mod tests {
             &self,
             from: &Path,
             to: &Path,
-            opts: object_store::RenameOptions,
-        ) -> object_store::Result<()> {
+            opts: RenameOptions,
+        ) -> StorageResult<()> {
             self.inner.rename_opts(from, to, opts).await
         }
     }
@@ -1503,24 +1509,16 @@ mod tests {
     #[derive(Debug)]
     struct PageGetCountingWrapper(Arc<AtomicUsize>);
 
-    impl lance_io::object_store::WrappingObjectStore for PageGetCountingWrapper {
+    impl BackendWrapper for PageGetCountingWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(CountingObjectStore {
                 inner: original,
                 page_gets: self.0.clone(),
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
         }
     }
 
@@ -1532,9 +1530,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_btree_prefetch_limit_store_stalled_chunked_tail_and_v1() {
+        // Share the fixture bytes, but give each scenario its own one-shot I/O limit.
+        let backend = memory_backend();
+        let new_store = || {
+            let mut store = ObjectStore::memory();
+            store.apply_wrapper(&TestBackendWrapper::new(|_| backend.clone()));
+            store
+        };
+
         // Build a > 2 MiB `page_data.lance` so `block_size = 2 MiB` triggers parallel
         // chunked `read_tail` (two 1 MiB chunks) when `file_sizes` is empty.
-        let backing_os = Arc::new(ObjectStore::memory());
+        let backing_os = Arc::new(new_store());
         let valid_dir = Path::from("limit_store_valid");
         let build_store = LanceIndexStore::new(
             backing_os.clone(),
@@ -1614,11 +1620,7 @@ mod tests {
             .unwrap();
         bad_writer.finish().await.unwrap();
         let page_bytes = backing_os
-            .inner
-            .get(&valid_dir.clone().join(BTREE_PAGES_NAME))
-            .await
-            .unwrap()
-            .bytes()
+            .read_one_all(&valid_dir.clone().join(BTREE_PAGES_NAME))
             .await
             .unwrap();
         backing_os
@@ -1654,11 +1656,10 @@ mod tests {
                 lookup_head_seen,
                 max_permits: 2,
             };
-            let mut os = ObjectStore::memory()
+            let mut os = new_store()
                 .with_block_size(2 * 1024 * 1024)
                 .with_io_parallelism(io_parallelism)
                 .unwrap();
-            os.inner = backing_os.inner.clone();
             os.apply_wrapper(&wrapper);
             (
                 Arc::new(os),

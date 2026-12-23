@@ -1958,7 +1958,7 @@ mod tests {
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
     use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
 
     use super::*;
     use crate::metrics::NoOpMetricsCollector;

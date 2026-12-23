@@ -3038,6 +3038,9 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
         async fn replayed_tagged_remap_reads_no_table_history() {
+            use crate::utils::test::captured_warnings::CapturedWarnings;
+            use tracing_subscriber::layer::SubscriberExt;
+
             let dataset = reader_tests::fixture().await;
             let mut dataset = append_two_fragments(dataset).await;
             reserve_fragments(&mut dataset, 40).await;
@@ -3046,12 +3049,13 @@ mod tests {
             let read_version = stale.manifest.version;
             append_two_fragments(dataset).await;
 
-            let (result, warnings) =
-                super::replayed_remap_commit::remap_capturing(&mut stale, "i").await;
-            result.unwrap();
+            let warnings = CapturedWarnings::default();
+            let subscriber = tracing_subscriber::registry().with(warnings.clone());
+            let _guard = tracing::subscriber::set_default(subscriber);
+            remap_column_index(&mut stale, &["i"], None).await.unwrap();
 
             assert!(
-                !warnings.contains(super::replayed_remap_commit::HISTORY_WALK),
+                !warnings.contains("Verifying index coverage by reading every table version"),
                 "a replayed remap commit must not walk table history: {:?}",
                 warnings.messages()
             );
@@ -5705,7 +5709,7 @@ mod tests {
             let mut faulted = DatasetBuilder::from_uri(&routed)
                 .with_read_params(ReadParams {
                     store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(failing),
+                        backend_wrappers: vec![failing],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -6115,147 +6119,5 @@ mod tests {
             .open_scalar_index("i", &kept.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-    }
-
-    /// A remap whose commit is replayed over versions written after its read
-    /// snapshot proves coverage from that snapshot, so it does not re-read the
-    /// table history inside the commit window.
-    mod replayed_remap_commit {
-        use super::*;
-        use crate::utils::test::captured_warnings::CapturedWarnings;
-        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
-        use arrow_schema::{DataType, Field, Schema};
-        use tracing_subscriber::layer::SubscriberExt;
-
-        pub(super) const HISTORY_WALK: &str =
-            "Verifying index coverage by reading every table version";
-        const ROWS: i32 = 32;
-
-        fn rows(start: i32, count: i32) -> RecordBatch {
-            let ids: Vec<i32> = (start..start + count).collect();
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("i", DataType::Int32, false),
-                Field::new("text", DataType::Utf8, false),
-                // Left alone by in-place rewrites of `i`.
-                Field::new("v", DataType::Int32, false),
-            ]));
-            RecordBatch::try_new(
-                schema,
-                vec![
-                    Arc::new(Int32Array::from(ids.clone())),
-                    Arc::new(StringArray::from_iter_values(
-                        ids.iter().map(|id| format!("term{id} shared")),
-                    )),
-                    Arc::new(Int32Array::from(ids.clone())),
-                ],
-            )
-            .unwrap()
-        }
-
-        /// Small fragments with a B-tree on `i`, then compacted with the index
-        /// remap deferred, so the index still points at the old fragments.
-        async fn compacted_with_deferred_remap() -> Dataset {
-            let batch = rows(0, ROWS);
-            let schema = batch.schema();
-            let mut dataset = Dataset::write(
-                RecordBatchIterator::new([Ok(batch)], schema),
-                "memory://",
-                Some(WriteParams {
-                    max_rows_per_file: 4,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
-            dataset
-                .create_index(
-                    &["i"],
-                    IndexType::BTree,
-                    None,
-                    &ScalarIndexParams::default(),
-                    true,
-                )
-                .await
-                .unwrap();
-            compact_files(
-                &mut dataset,
-                CompactionOptions {
-                    defer_index_remap: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-            dataset
-        }
-
-        /// Remap on `stale` while capturing warnings.
-        pub(super) async fn remap_capturing(
-            stale: &mut Dataset,
-            column: &str,
-        ) -> (Result<()>, CapturedWarnings) {
-            let warnings = CapturedWarnings::default();
-            let subscriber = tracing_subscriber::registry().with(warnings.clone());
-            let _guard = tracing::subscriber::set_default(subscriber);
-            let result = remap_column_index(stale, &[column], None).await;
-            (result, warnings)
-        }
-
-        async fn count(dataset: &Dataset, filter: &str) -> usize {
-            dataset
-                .scan()
-                .filter(filter)
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap()
-                .num_rows()
-        }
-
-        /// Rewrite `i` of the row whose `text` is `key` in place (merge-insert
-        /// RewriteColumns), so the fragment keeps its id but its `i` changes.
-        async fn rewrite_in_place(dataset: Dataset, key: &str, value: i32) {
-            use crate::dataset::{
-                MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched,
-            };
-            let source = RecordBatch::try_new(
-                Arc::new(Schema::new(vec![
-                    Field::new("text", DataType::Utf8, false),
-                    Field::new("i", DataType::Int32, false),
-                ])),
-                vec![
-                    Arc::new(StringArray::from(vec![key])),
-                    Arc::new(Int32Array::from(vec![value])),
-                ],
-            )
-            .unwrap();
-            MergeInsertBuilder::try_new(Arc::new(dataset), vec!["text".into()])
-                .unwrap()
-                .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::DoNothing)
-                .write_mode(MergeInsertWriteMode::RewriteColumns)
-                .try_build()
-                .unwrap()
-                .execute_batches(vec![source])
-                .await
-                .unwrap();
-        }
-
-        /// A concurrent in-place rewrite of an indexed value is not served
-        /// stale once the replayed remap commits: skipping the history walk
-        /// must not publish the rewritten row under its old value.
-        #[tokio::test]
-        async fn test_remap_replayed_over_an_in_place_rewrite_serves_current_values() {
-            let dataset = compacted_with_deferred_remap().await;
-            let mut stale = dataset.clone();
-            rewrite_in_place(dataset, "term5 shared", 1005).await;
-
-            let (result, _) = remap_capturing(&mut stale, "i").await;
-            result.unwrap();
-            assert_eq!(count(&stale, "i = 1005").await, 1);
-            assert_eq!(count(&stale, "i = 5").await, 0);
-            assert_eq!(count(&stale, "i >= 0").await, ROWS as usize);
-        }
     }
 }

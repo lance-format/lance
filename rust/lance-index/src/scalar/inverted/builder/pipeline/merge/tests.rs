@@ -6,7 +6,7 @@ use crate::scalar::lance_format::LanceIndexStore;
 use arrow_array::Array;
 use lance_core::cache::LanceCache;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 fn store() -> Arc<dyn IndexStore> {
     Arc::new(LanceIndexStore::new(
