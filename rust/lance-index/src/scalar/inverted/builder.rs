@@ -1410,14 +1410,15 @@ impl InvertedIndexBuilder {
                 // `drain_writer(&tx)` frees ONLY queued RecordBatches (`output_pipeline_bytes`),
                 // never `writer_retained_bytes`, so they are tracked separately.
                 // When the source posting file size is known and smaller than the
-                // uncapped multi-column ceiling, bound the estimate conservatively at
-                // 4x stored posting size (floor 4 MiB) so small partitions don't starve peers.
+                // uncapped multi-column ceiling, bound the estimate at 2x stored
+                // posting size (floor 2 MiB) so normal multi-MiB partitions do not
+                // over-reserve semaphore permits and serialize inside ~2.5 GiB pods.
                 let writer_retained_bytes = match applied_write_buffer_bytes {
                     Some(capped) => capped,
                     None => {
                         let uncapped = physical_posting_cols.saturating_mul(8 << 20);
                         match known_posting_file_bytes {
-                            Some(sz) => uncapped.min(sz.saturating_mul(4).max(4 << 20)),
+                            Some(sz) => uncapped.min(sz.saturating_mul(2).max(2 << 20)),
                             None => uncapped,
                         }
                     }
@@ -1459,7 +1460,12 @@ impl InvertedIndexBuilder {
                     token_phase_bytes.saturating_add(doc_write_phase_bytes)
                 };
                 let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
-                let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
+                let base_scratch_overhead_bytes =
+                    (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
+                let scratch_overhead_bytes = known_posting_file_bytes
+                    .map_or(base_scratch_overhead_bytes, |sz| {
+                        base_scratch_overhead_bytes.min(sz.max(512 << 10))
+                    });
 
                 let base_chunk_bytes =
                     usize::try_from(constrained_posting_read_chunk_target_bytes(
@@ -1500,11 +1506,39 @@ impl InvertedIndexBuilder {
                                                    q_sz: usize,
                                                    batch_r: usize|
                  -> (usize, usize) {
-                    let read_window = chunk_b.saturating_mul(2);
+                    let read_window = {
+                        let raw = chunk_b.saturating_mul(2);
+                        match known_posting_file_bytes {
+                            Some(sz) => raw.min(
+                                sz.saturating_mul(3)
+                                    .max(posting_rows.saturating_mul(32))
+                                    .max(128 << 10),
+                            ),
+                            None => raw,
+                        }
+                    };
                     let max_batch_footprint = batch_b
                         .saturating_add(batch_r.saturating_mul(64))
                         .saturating_mul(2);
-                    let pipeline = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
+                    let pipeline = {
+                        let raw = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
+                        match known_posting_file_bytes {
+                            Some(sz) => {
+                                // Total compressed posting output across all batches
+                                // emitted for a partition of stored size `sz` is bounded
+                                // by ~2x `sz` (times 2x for Arrow 59.3.3 Vec retained
+                                // capacity), so single-batch partitions cannot hold
+                                // `q_sz + 2` full `posting_batch_bytes` buffers at once.
+                                let partition_output_cap = sz
+                                    .saturating_mul(2)
+                                    .saturating_add(posting_rows.min(batch_r).saturating_mul(64))
+                                    .saturating_mul(2)
+                                    .max(128 << 10);
+                                raw.min(partition_output_cap)
+                            }
+                            None => raw,
+                        }
+                    };
                     let needed = if can_stream {
                         let stream_phase = read_window
                             .saturating_add(pipeline)
