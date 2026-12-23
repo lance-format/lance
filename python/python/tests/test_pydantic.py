@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 from enum import Enum
+from types import MappingProxyType
 from typing import List, Optional
 
 import pyarrow as pa
@@ -283,6 +284,39 @@ def test_pydantic_fractional_serializer(tmp_path, entry_point, schema_type):
         with pytest.raises(ValueError, match=r"1.75.*row\[0\].amounts\[0\].*int64"):
             write()
         assert not uri.exists()
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize(
+    "list_type",
+    [None, pa.list_(pa.int64()), pa.large_list(pa.int64()), pa.list_(pa.int64(), 1)],
+)
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType], ids=["dict", "read_only"])
+def test_pydantic_list_serializer_rejects_mapping(
+    tmp_path, entry_point, list_type, wrap
+):
+    import lance
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return wrap({7: 1.75})
+
+    schema = pa.schema([("amounts", list_type)]) if list_type is not None else None
+    uri = tmp_path / "payments"
+    with pytest.raises(
+        ValueError, match=r"row\[0\].amounts.*expected a sequence, got a mapping"
+    ):
+        if entry_point == "write_dataset":
+            lance.write_dataset([Payment(amounts=[175])], uri, schema=schema)
+        else:
+            lance.LanceDataset.from_pydantic_model(
+                Payment, [Payment(amounts=[175])], uri, schema=schema
+            )
+    assert not uri.exists()
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])

@@ -601,6 +601,11 @@ def _checked_integer_values(value, dtype: pa.DataType, path: str):
             if field.name in row
         }
     if isinstance(dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        if isinstance(value, Mapping):
+            raise ValueError(
+                f"Serialized Pydantic value {value!r} at {path} cannot be stored "
+                f"as {dtype}: expected a sequence, got a mapping"
+            )
         return [
             _checked_integer_values(item, dtype.value_type, f"{path}[{i}]")
             for i, item in enumerate(value)
