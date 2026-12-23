@@ -128,7 +128,13 @@ All fallible `Storage` methods now return `lance_io::storage::Result<T>`.
 Listing and removal streams yield that result for each item. Match
 `storage::Error` before converting it to `lance_core::Error` if you need
 to distinguish invalid paths, permission failures, or write conflicts.
-Conversion preserves `NotFound` and maps other storage errors to `IO`.
+Conversion preserves `NotFound` and `InvalidInput`. Other storage errors,
+including `External` errors from readers and callbacks, become `IO`.
+
+Python and Java callers can keep their existing exception handlers for
+invalid configuration. For example, a `block_size` of `"64KiB"` still raises
+`ValueError` in Python's `LanceFileReader` and `IllegalArgumentException` in
+Java's `Dataset.open`. Specify the number of bytes as `"65536"`.
 
 Custom providers implement `StorageProvider::new_backend` and return a
 `BackendConfig` containing a `StorageBackend`. Wrap this backend with

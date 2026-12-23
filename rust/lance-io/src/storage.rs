@@ -487,7 +487,8 @@ enum MutationBackend {
 /// All fallible methods return [`lance_io::storage::Result`](Result), including
 /// each item in a listing or removal stream. Match [`Error`] here to distinguish
 /// missing objects, invalid input, and conditional write failures. Conversion
-/// to [`lance_core::Error`] preserves missing objects and maps other errors to I/O.
+/// to [`lance_core::Error`] preserves [`Error::NotFound`] and [`Error::InvalidInput`].
+/// Other storage errors become I/O errors.
 #[derive(Clone)]
 pub struct Storage {
     inner: Arc<dyn StorageBackend>,

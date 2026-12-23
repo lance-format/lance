@@ -23,6 +23,11 @@ def test_file_read_projection(tmp_path):
     assert reader.read_all().to_table() == table.select("a")
 
 
+def test_file_reader_rejects_invalid_block_size():
+    with pytest.raises(ValueError, match="block_size.*64KiB"):
+        LanceFileReader("memory:///file.lance", storage_options={"block_size": "64KiB"})
+
+
 def test_file_writer(tmp_path):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])

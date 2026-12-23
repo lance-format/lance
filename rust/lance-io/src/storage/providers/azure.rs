@@ -200,9 +200,9 @@ impl AzureBlobStoreProvider {
             transport,
         ));
 
-        Ok(Arc::new(builder.build().map_err(|error| {
-            Error::invalid_input_source(Box::new(error))
-        })?))
+        Ok(Arc::new(builder.build().map_err(
+            crate::storage::backend::object_store::from_error,
+        )?))
     }
 
     fn calculate_storage_prefix_with_env(
@@ -998,9 +998,11 @@ mod tests {
         let uri = "az://container@account/dataset.lance";
         let error = Storage::from_uri(uri).await.unwrap_err();
         assert!(
-            matches!(error, crate::storage::Error::InvalidInput { .. }),
+            matches!(error, crate::storage::Error::Generic { .. }),
             "{error}"
         );
+        let error = Error::from(error);
+        assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(
             error.to_string().contains(&format!(
                 "URL did not match any known pattern for scheme: {uri}"

@@ -968,6 +968,9 @@ impl From<crate::storage::Error> for Error {
     fn from(error: crate::storage::Error) -> Self {
         match error {
             crate::storage::Error::NotFound { path, .. } => Self::not_found(path),
+            crate::storage::Error::InvalidInput { source } => Self::invalid_input_source(source),
+            // External can carry a shared reader failure. Keep it as I/O so a missing
+            // backing file is not mistaken for a missing dataset.
             other => Self::io_source(Box::new(other)),
         }
     }
