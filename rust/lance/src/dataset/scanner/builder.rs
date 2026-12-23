@@ -1942,8 +1942,10 @@ mod tests {
         TestVectorDataset, batch_knn_two_queries, limit_offset_equivalency_test,
         make_binary_vector_dataset,
     };
+    use crate::dataset::transaction::{Operation, Transaction};
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
+    use crate::index::vector::details::vector_index_details;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
@@ -2597,14 +2599,32 @@ mod tests {
     async fn test_binary_vectors_default_to_hamming(#[case] has_untrained_index: bool) {
         let (_tmp_dir, mut dataset) = make_binary_vector_dataset().await.unwrap();
         if has_untrained_index {
-            // An untrained index records its metric unchecked, and L2 cannot rank uint8.
-            dataset
+            // Recreate an older definition: new builds reject L2 for UInt8,
+            // but scans must still ignore its incompatible metric.
+            let mut index = dataset
                 .create_index_builder(
                     &["bin"],
                     IndexType::Vector,
-                    &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                    &VectorIndexParams::ivf_flat(1, DistanceType::Hamming),
                 )
                 .train(false)
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            index.index_details = Some(Arc::new(vector_index_details(
+                &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                None,
+            )));
+            let transaction = Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices: vec![],
+                },
+                None,
+            );
+            dataset
+                .apply_commit(transaction, &Default::default(), &Default::default())
                 .await
                 .unwrap();
             let indices = dataset.load_indices().await.unwrap();

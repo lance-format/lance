@@ -1549,7 +1549,7 @@ mod tests {
     }
 
     /// The optimized local reads and writes talk to the filesystem directly, so
-    /// they never reach [`MeteredObjectStore`] and publish these metrics
+    /// they never reach [`MeteredBackend`] and publish these metrics
     /// themselves. They must land under the same `base` label as the store's
     /// metered operations, which for a local store is its scheme.
     #[test]

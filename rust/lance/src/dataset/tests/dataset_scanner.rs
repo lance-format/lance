@@ -3399,3 +3399,133 @@ async fn test_stable_flat_fts_scoped_scalar_prefilter() {
     scanner.full_text_search(query).unwrap();
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 3);
 }
+
+#[rstest]
+#[case::decimal_to_integer("CAST(price AS INT) = 5", vec![1, 2])]
+#[case::arrow_cast("arrow_cast(price, 'Int32') = 5", vec![1, 2])]
+#[case::cast_input_needs_simplifying("CAST(coalesce(price, 0) AS INT) != 5", vec![3])]
+#[case::try_cast_overflow("TRY_CAST(big AS INT) != 5", vec![3])]
+#[tokio::test]
+async fn test_filter_and_delete_with_value_changing_cast(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(
+        (LanceFileVersion::Legacy, false),
+        (LanceFileVersion::V2_1, false),
+        (LanceFileVersion::V2_1, true)
+    )]
+    version_and_indexed: (LanceFileVersion, bool),
+) {
+    let (version, indexed) = version_and_indexed;
+    // 5.30, 5.00 and 6.75; the second value of `big` does not fit an INT.
+    let price = Decimal128Array::from(vec![530, 500, 675])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("price", Arc::new(price) as ArrayRef),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![5, 3_000_000_000, 7])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        for column in ["price", "big"] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=3)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
+#[rstest]
+#[case::not_equal("CAST(big AS INT) != 5")]
+#[case::equal("CAST(big AS INT) = 3000000000")]
+#[case::fewer_digits("CAST(price AS DECIMAL(5, 2)) != 5")]
+#[tokio::test]
+async fn test_filter_and_delete_with_overflowing_cast_fail(
+    #[case] filter: &str,
+    #[values(false, true)] indexed: bool,
+) {
+    // `big` and `price` each hold one value that does not fit the cast type.
+    let price = Decimal128Array::from(vec![530, 500, 1_234_567])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("price", Arc::new(price) as ArrayRef),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![5, 3_000_000_000, 7])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    // Without simplification the cast reports the overflow.
+    let planner = lance_datafusion::planner::Planner::new(batch.schema());
+    let unsimplified = planner
+        .create_physical_expr(&planner.parse_filter(filter).unwrap())
+        .unwrap();
+    assert!(unsimplified.evaluate(&batch).is_err());
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        for column in ["price", "big"] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await;
+    assert!(result.is_err(), "{result:?}");
+
+    assert!(dataset.delete(filter).await.is_err());
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+}

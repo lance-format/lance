@@ -987,15 +987,15 @@ mod tests {
             ..Default::default()
         };
         if !local_source {
-            let registry = Arc::new(lance_io::storage::StorageRegistry::default());
-            registry.insert(
+            let session = Arc::new(crate::session::Session::default());
+            session.store_registry().insert(
                 "memory",
                 Arc::new(
                     lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider::default(
                     ),
                 ),
             );
-            params.session = Some(Arc::new(crate::session::Session::new(0, 0, registry)));
+            params.session = Some(session);
             params.commit_handler = Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
             ));

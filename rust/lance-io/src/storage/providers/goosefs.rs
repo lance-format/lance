@@ -526,8 +526,9 @@ impl StorageProvider for GooseFsStoreProvider {
     /// `goosefs-site.properties`), the prefix stays `goosefs$` — that file
     /// is process-wide, so one cached Operator is correct. Because the
     /// OpenDAL root is cluster-wide (not per-URL), all datasets under the
-    /// same master intentionally share the same cached [`Storage`]; the
-    /// URL path is disambiguated by [`Self::extract_path`] on each request.
+    /// same master intentionally share the same cached
+    /// [`Storage`](crate::storage::Storage). The URL path is
+    /// disambiguated by [`Self::extract_path`] on each request.
     /// This is analogous to how two `s3://bucket/a` and `s3://bucket/b`
     /// URLs share one store.
     fn calculate_storage_prefix(

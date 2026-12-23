@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -20,7 +19,8 @@ use lance_namespace::models::{
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
 use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags, VersionTimestamps,
+    ManifestLocation, ManifestNamingScheme, RegisteredManifest, RegisteredManifestPages,
+    VersionTagResolver, VersionTags, VersionTimestamps,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_with_size};
 use url::{Position, Url};
@@ -272,13 +272,13 @@ impl LanceNamespaceExternalManifestStore {
         Ok(())
     }
 
-    async fn registered_timestamp(
+    async fn registered_manifest(
         &self,
         base: &Path,
         branch: Option<&str>,
         store: &Storage,
         record: TableVersion,
-    ) -> Result<DateTime<Utc>> {
+    ) -> Result<(ManifestLocation, lance_table::format::Manifest)> {
         let version = record.version as u64;
         let mut location = Self::manifest_location(version, record)?;
         // Outside the table root the path alone cannot tie this object to the
@@ -300,7 +300,7 @@ impl LanceNamespaceExternalManifestStore {
                 location.path
             )));
         }
-        // As-of is read-only. Never run the staged-manifest finalizer. Only a
+        // History is read-only. Never run the staged-manifest finalizer. Only a
         // canonical key can move to its counterpart during a naming migration.
         let (manifest, size) =
             match read_manifest_with_size(store, &location.path, location.size).await {
@@ -326,7 +326,8 @@ impl LanceNamespaceExternalManifestStore {
                 location.size, location.path, manifest.version, manifest.branch
             )));
         }
-        Ok(manifest.timestamp())
+        location.size = Some(size);
+        Ok((location, manifest))
     }
 
     async fn tagged_manifest(
@@ -496,14 +497,14 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         self.namespace_client.versions_derived_from_storage()
     }
 
-    fn registered_timestamps<'a>(
+    fn registered_pages<'a>(
         &'a self,
         base: &'a Path,
         uri: &'a str,
         store: &'a Storage,
         registry: Arc<StorageRegistry>,
         params: Option<&'a StorageParams>,
-    ) -> Option<VersionTimestamps<'a>> {
+    ) -> Option<RegisteredManifestPages<'a>> {
         if self.versions_derived_from_storage() {
             return None;
         }
@@ -569,22 +570,47 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     skipped.clear();
                 }
                 let continuation = next.map(|token| (Some(token), previous, skipped));
-                let reads = stream::iter(page.versions)
-                    .map(move |record| {
-                        let branch = branch.clone();
-                        async move {
-                            let version = record.version as u64;
-                            let timestamp = self
-                                .registered_timestamp(base, branch.as_deref(), store, record)
-                                .await;
-                            Ok::<_, Error>((version, timestamp))
-                        }
-                    })
-                    .buffered(store.io_parallelism().min(PAGE_SIZE));
-                Ok(Some((reads, continuation)))
+                let reads = stream::iter(page.versions).map(move |record| {
+                    let branch = branch.clone();
+                    let version = record.version as u64;
+                    let read: RegisteredManifest<'a> = Box::pin(async move {
+                        self.registered_manifest(base, branch.as_deref(), store, record)
+                            .await
+                    });
+                    Ok::<_, Error>((version, read))
+                });
+                Ok(Some((reads.boxed(), continuation)))
             }
         });
-        Some(pages.try_flatten().boxed())
+        Some(pages.boxed())
+    }
+
+    fn registered_timestamps<'a>(
+        &'a self,
+        base: &'a Path,
+        uri: &'a str,
+        store: &'a Storage,
+        registry: Arc<StorageRegistry>,
+        params: Option<&'a StorageParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        let pages = self.registered_pages(base, uri, store, registry, params)?;
+        // Prefetch timestamps within one catalog page. A match must not
+        // request the continuation or surface an error from a later page.
+        Some(
+            pages
+                .map_ok(move |page| {
+                    page.map(|entry| async move {
+                        let (version, read) = entry?;
+                        Ok((
+                            version,
+                            read.await.map(|(_, manifest)| manifest.timestamp()),
+                        ))
+                    })
+                    .buffered(store.io_parallelism().min(16))
+                })
+                .try_flatten()
+                .boxed(),
+        )
     }
 
     async fn resolve_version_tags(

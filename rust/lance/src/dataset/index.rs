@@ -249,11 +249,16 @@ impl DatasetIndexRemapper {
             .storage
             .io_parallelism()
             .clamp(1, COMPACTION_REMAP_MAX_CONCURRENCY);
-        let remap_concurrency = compaction_remap_concurrency_for_limit(
-            cleanup_concurrency,
-            lance_core::memory::cgroup_memory_limit_bytes(),
-        );
+        let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
+        let remap_concurrency =
+            compaction_remap_concurrency_for_limit(cleanup_concurrency, memory_limit);
         let budget = Arc::new(Semaphore::new(COMPACTION_REMAP_BUDGET_KIB));
+        let shared_decoded_budget = Arc::new(
+            crate::index::vector::bounded_partition_stream::SharedDecodedBudget::for_memory_limit(
+                memory_limit,
+                remap_concurrency,
+            ),
+        );
         let dataset = self.dataset.clone();
         let remap_inputs: Vec<_> = segments
             .iter()
@@ -270,6 +275,7 @@ impl DatasetIndexRemapper {
         let mut indexed_results = futures::stream::iter(remap_inputs)
             .map(|(orig_idx, uuid, permits, owned_fragments)| {
                 let budget = Arc::clone(&budget);
+                let shared_decoded_budget = Arc::clone(&shared_decoded_budget);
                 let dataset = Arc::clone(&dataset);
                 async move {
                     let _permit = budget
@@ -277,11 +283,12 @@ impl DatasetIndexRemapper {
                         .await
                         .map_err(|_| Error::internal("remap memory budget semaphore closed"))?;
                     // See the call-site note in `remap_indices` about boxing this future.
-                    let result = Box::pin(crate::index::remap::remap_index(
+                    let result = Box::pin(crate::index::remap::remap_index_with_budget(
                         &dataset,
                         &uuid,
                         mapping,
                         owned_fragments.as_ref(),
+                        Some(shared_decoded_budget),
                     ))
                     .await?;
                     Ok::<_, Error>((orig_idx, result))

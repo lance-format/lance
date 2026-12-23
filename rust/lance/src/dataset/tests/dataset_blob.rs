@@ -1843,7 +1843,7 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
             .unwrap();
     let external = b"external payload";
     base_store
-        .put(&base_root.join("payload.bin"), external)
+        .put(&base_root.clone().join("payload.bin"), external)
         .await
         .unwrap();
     let managed = b"managed payload";
@@ -1876,6 +1876,35 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
     assert!(source.manifest.has_managed_blobs());
     assert_eq!(source.manifest.fragments[0].files[0].base_id, Some(base_id));
     let version = source.version_id();
+    let preview = source
+        .explain_deep_clone(&target_uri, version, None)
+        .await
+        .unwrap();
+    // The fixture contains one data file and one managed payload. The
+    // external payload must not contribute to the transfer estimate.
+    let data_file = &source.manifest.fragments[0].files[0];
+    let file_size = base_store
+        .size(&data_file.path_in(base_root.clone(), &base_store))
+        .await
+        .unwrap();
+    assert_eq!(preview.copy_operations, 2);
+    assert_eq!(preview.source_bytes, file_size + managed.len() as u64);
+    assert!(preview.may_retain_external_blobs);
+    let (preview_target, preview_root) = Storage::from_uri_and_params(
+        source.session().store_registry(),
+        &target_uri,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        preview_target
+            .read_dir_all(&preview_root, None)
+            .next()
+            .await
+            .is_none()
+    );
+
     source.deep_clone(&target_uri, version, None).await.unwrap();
 
     let reopened = DatasetBuilder::from_uri(&target_uri)

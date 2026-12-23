@@ -45,7 +45,7 @@ use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::remap_record_batch_async;
 use lance_index_core::scalar::OrderedScalarIndex;
-use tracing::info;
+use tracing::debug;
 
 use crate::metrics::reserve_index_load;
 
@@ -364,7 +364,7 @@ impl BTreeIndex {
             .await?;
         metrics.record_single_page_read();
         metrics.record_part_load();
-        info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=visit.page);
+        debug!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=visit.page);
         let page = match (&self.batch_remapper, &self.frag_reuse_index) {
             (Some(remapper), _) => remap_record_batch_async(remapper.as_ref(), page, 1).await?,
             (None, Some(frag_reuse_index)) => {

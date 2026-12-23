@@ -378,6 +378,7 @@ mod tests {
         ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
         PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
     };
+    use lance_io::utils::testing::{TestBackendWrapper, memory_backend};
 
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::noop_progress;
@@ -1529,9 +1530,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_btree_prefetch_limit_store_stalled_chunked_tail_and_v1() {
+        // Share the fixture bytes, but give each scenario its own one-shot I/O limit.
+        let backend = memory_backend();
+        let new_store = || {
+            let mut store = Storage::memory();
+            store.apply_wrapper(&TestBackendWrapper::new(|_| backend.clone()));
+            store
+        };
+
         // Build a > 2 MiB `page_data.lance` so `block_size = 2 MiB` triggers parallel
         // chunked `read_tail` (two 1 MiB chunks) when `file_sizes` is empty.
-        let backing_os = Arc::new(Storage::memory());
+        let backing_os = Arc::new(new_store());
         let valid_dir = Path::from("limit_store_valid");
         let build_store = LanceIndexStore::new(
             backing_os.clone(),
@@ -1647,8 +1656,7 @@ mod tests {
                 lookup_head_seen,
                 max_permits: 2,
             };
-            let mut os = (*backing_os)
-                .clone()
+            let mut os = new_store()
                 .with_block_size(2 * 1024 * 1024)
                 .with_io_parallelism(io_parallelism)
                 .unwrap();

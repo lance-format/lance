@@ -54,6 +54,38 @@ pub fn path_to_filesystem(path: &Path) -> Result<std::path::PathBuf> {
         .map_err(|e| Error::from(crate::storage::backend::object_store::from_error(e)))
 }
 
+/// `path` in the form to pass to `tempfile` on Windows.
+///
+/// `tempfile` calls the Win32 file APIs with paths as given, so a path of
+/// MAX_PATH (260) characters or more only works there in the `\\?\` form,
+/// which `std::fs` adds on its own (Stebalien/tempfile#444).
+#[cfg(windows)]
+pub(crate) fn tempfile_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let path = std::path::absolute(path)?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(path);
+    };
+    let mut verbatim = OsString::from(r"\\?\");
+    match prefix.kind() {
+        Prefix::Disk(_) => verbatim.push(prefix.as_os_str()),
+        Prefix::UNC(server, share) => {
+            verbatim.push(r"UNC\");
+            verbatim.push(server);
+            verbatim.push(r"\");
+            verbatim.push(share);
+        }
+        // Already verbatim, or a device path.
+        _ => return Ok(path),
+    }
+    let mut verbatim = std::path::PathBuf::from(verbatim);
+    verbatim.push(components.as_path());
+    Ok(verbatim)
+}
+
 /// Create a local writer's parent directory and persist any newly created path components.
 pub(crate) fn create_dir_all_durable(parent: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -81,7 +113,7 @@ pub(crate) fn create_dir_all_durable(parent: &std::path::Path) -> std::io::Resul
     Ok(())
 }
 
-/// Recursively remove a directory, specified by [`object_store::path::Path`].
+/// Recursively remove the directory at the given storage [`Path`].
 pub fn remove_dir_all(path: &Path) -> Result<()> {
     std::fs::remove_dir_all(to_local_path(path)).map_err(|err| match err.kind() {
         ErrorKind::NotFound => Error::not_found(path.to_string()),

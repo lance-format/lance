@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -26,13 +26,13 @@ use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_io::storage::BackendConfig;
-use lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider;
+use lance_io::storage::{BackendConfig, StorageBackend};
 use lance_io::storage::{
     CommitHandlerType, StorageOptionsAccessor, StorageParams, StorageProvider, StorageRegistry,
 };
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
+use lance_io::utils::testing::memory_backend;
 use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
@@ -1236,7 +1236,7 @@ const TENANT_BASE: &str = "tenant://bucket/cold/base1";
 /// Keeps a separate store per `tenant` option, the way credentials or endpoints
 /// select an account. A file written with the wrong options cannot be read back.
 #[derive(Debug, Default)]
-struct TenantProvider(SharedMemoryStoreProvider);
+struct TenantProvider(Mutex<HashMap<String, Arc<dyn StorageBackend>>>);
 
 impl TenantProvider {
     fn tenant(options: Option<&HashMap<String, String>>) -> String {
@@ -1245,18 +1245,18 @@ impl TenantProvider {
             .unwrap_or_else(|| "ambient".to_string())
     }
 
-    fn tenant_url(tenant: &str, path: &str) -> Url {
-        Url::parse(&format!("shared-memory://{tenant}{path}")).unwrap()
+    fn backend(&self, tenant: &str) -> Arc<dyn StorageBackend> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_insert_with(memory_backend)
+            .clone()
     }
 
     async fn base_files(&self, tenant: &str) -> usize {
-        let config = self
-            .0
-            .new_backend(Self::tenant_url(tenant, "/"), &StorageParams::default())
-            .await
-            .unwrap();
         let prefix = "cold/base1".into();
-        let files = config.backend.list(Some(&prefix));
+        let files = self.backend(tenant).list(Some(&prefix));
         files.try_collect::<Vec<_>>().await.unwrap().len()
     }
 }
@@ -1265,12 +1265,8 @@ impl TenantProvider {
 impl StorageProvider for TenantProvider {
     async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
         let tenant = Self::tenant(params.storage_options());
-        let mut config = self
-            .0
-            .new_backend(Self::tenant_url(&tenant, url.path()), params)
-            .await?;
-        config.scheme = url.scheme().to_string();
-        config.is_remote = true;
+        let mut config = BackendConfig::new(self.backend(&tenant), url.scheme());
+        config.list_is_lexically_ordered = true;
         config.io_parallelism = 4;
         Ok(config)
     }

@@ -1904,6 +1904,14 @@ CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"),
     .await?;
 
     log::info!("Test case: Full text search with prefilter");
+    // Only a dataset with stable row ids scans its prefilter for `_rowaddr`:
+    // elsewhere the two columns agree, and `_rowid` is the one executors that
+    // predate address-domain prefilters can load.
+    let prefilter_identity = if stable_row_id {
+        "row_id=false, row_addr=true"
+    } else {
+        "row_id=true, row_addr=false"
+    };
     let expected = if data_storage_version == LanceFileVersion::Legacy {
         r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
   AddRowIdExec
@@ -1915,15 +1923,17 @@ CoalesceBatchesExec: target_batch_size=8192
         MaterializeIndex: query=[i > 10]@i_idx(BTree)
         ProjectionExec: expr=[_rowid@1 as _rowid]
           FilterExec: i@0 > 10
-            LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
+            LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#.to_owned()
     } else {
-        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+        format!(
+            r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
   AddRowIdExec
   LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]
   PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
     ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
-    LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+    LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, {prefilter_identity}, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+        )
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1934,7 +1944,7 @@ MatchQuery: column=s, query=[hello]
                 .prefilter(true)
                 .full_text_search(FullTextSearchQuery::new("hello".to_owned()))
         },
-        expected,
+        &expected,
     )
     .await?;
 
@@ -2032,9 +2042,10 @@ CoalesceBatchesExec: target_batch_size=8192
                 MaterializeIndex: query=[i > 10]@i_idx(BTree)
                 ProjectionExec: expr=[_rowid@1 as _rowid]
                   FilterExec: i@0 > 10
-                    LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
+                    LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#.to_owned()
     } else {
-        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+        format!(
+            r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
   AddRowIdExec
   LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchCorpus
@@ -2044,10 +2055,11 @@ MatchCorpus
         MatchQuery: column=s, query=[hello]
           PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
             ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
-            LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)
+            LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, {prefilter_identity}, full_filter=i > Int32(10), refine_filter=i > Int32(10)
         FlatMatchQuery: column=s, query=hello
           LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--
-          LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+          LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, {prefilter_identity}, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+        )
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -2058,7 +2070,7 @@ MatchCorpus
                 .prefilter(true)
                 .full_text_search(FullTextSearchQuery::new("hello".to_owned()))
         },
-        expected,
+        &expected,
     )
     .await?;
 

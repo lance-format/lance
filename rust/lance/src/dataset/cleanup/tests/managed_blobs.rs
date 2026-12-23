@@ -446,7 +446,7 @@ async fn fast_summary_cleanup(#[values(false, true)] corrupt: bool) -> Result<()
         .fast_path(true);
     let task = CleanupTask::new(&operation, CleanupAction::Execute)?;
     let state = task
-        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .process_manifests(&legacy_expiry(&task), None, CleanupInspection::default())
         .await?;
     assert_eq!(
         (state.summary_hits, state.summary_fallbacks),

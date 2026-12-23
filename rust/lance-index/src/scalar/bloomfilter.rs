@@ -10,8 +10,8 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexCacheKey, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
-    TrainingRequest,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
+    TrainingOrdering, TrainingRequest, single_flight_store_bound_open_with_snapshot,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use datafusion_execution::SendableRecordBatchStream;
+use futures::{StreamExt, TryStreamExt, stream};
 use std::sync::Arc;
 
 use crate::scalar::{
@@ -1248,6 +1249,47 @@ async fn merge_bloomfilter_segments(
     })
 }
 
+/// Upper bound on concurrent metadata / null-bitmap loads during ordered merge.
+/// Caps buffered in-flight payloads when object stores advertise high
+/// `io_parallelism` (for example 64+ on S3) behind a slow or failing source.
+const MAX_MERGE_META_CONCURRENCY: usize = 16;
+
+fn merge_meta_concurrency(
+    sources: &[(&LazyBloomFilterData, &RoaringBitmap)],
+    dest_store: &dyn IndexStore,
+) -> usize {
+    sources
+        .iter()
+        .map(|(lazy, _)| lazy.io_parallelism())
+        .chain(std::iter::once(dest_store.io_parallelism()))
+        .min()
+        .unwrap_or(1)
+        .clamp(1, MAX_MERGE_META_CONCURRENCY)
+        .min(sources.len())
+}
+
+type ZoneKey = (u64, u64);
+
+fn ordered_zone_range(
+    bounds: &[ZoneBound],
+    fragments: &RoaringBitmap,
+) -> Option<(Option<ZoneKey>, Option<ZoneKey>)> {
+    let mut kept = bounds.iter().filter_map(|bound| {
+        u32::try_from(bound.fragment_id)
+            .is_ok_and(|f| fragments.contains(f))
+            .then_some((bound.fragment_id, bound.start))
+    });
+    let first = kept.next();
+    let mut last = first;
+    for key in kept {
+        if last.is_some_and(|prev| prev > key) {
+            return None;
+        }
+        last = Some(key);
+    }
+    Some((first, last))
+}
+
 /// Stream ordered, disjoint ranges without retaining all filter payloads.
 async fn try_stream_ordered_merge(
     source_indices: &[(&BloomFilterIndex, &RoaringBitmap)],
@@ -1255,7 +1297,7 @@ async fn try_stream_ordered_merge(
     dest_store: &dyn IndexStore,
 ) -> Result<Option<Vec<IndexFile>>> {
     const TARGET_BATCH_BYTES: usize = 8 * 1024 * 1024;
-    let mut sources = Vec::with_capacity(source_indices.len());
+    let mut candidates = Vec::with_capacity(source_indices.len());
     for (source, fragments) in source_indices {
         if source.batch_remapper.is_some() {
             return Ok(None);
@@ -1272,24 +1314,37 @@ async fn try_stream_ordered_merge(
         {
             return Ok(None);
         }
-        let meta = lazy.load_zone_meta().await?;
-        let mut kept = meta.bounds.iter().filter_map(|bound| {
-            u32::try_from(bound.fragment_id)
-                .is_ok_and(|f| fragments.contains(f))
-                .then_some((bound.fragment_id, bound.start))
-        });
-        let first = kept.next();
-        let mut last = first;
-        for key in kept {
-            if last.is_some_and(|prev| prev > key) {
-                return Ok(None);
-            }
-            last = Some(key);
-        }
-        sources.push((first, last, lazy, *fragments));
+        candidates.push((lazy, *fragments));
     }
-    if sources.is_empty() {
+    if candidates.is_empty() {
         return Ok(None);
+    }
+
+    let concurrency = merge_meta_concurrency(&candidates, dest_store);
+    let mut sources = Vec::with_capacity(candidates.len());
+    if candidates.len() <= 1 || concurrency == 1 {
+        for (lazy, fragments) in candidates {
+            let meta = lazy.load_zone_meta().await?;
+            let Some((first, last)) = ordered_zone_range(&meta.bounds, fragments) else {
+                return Ok(None);
+            };
+            sources.push((first, last, lazy, fragments));
+        }
+    } else {
+        let meta_futs: Vec<_> = candidates
+            .into_iter()
+            .map(|(lazy, fragments)| async move {
+                let meta = lazy.load_zone_meta().await?;
+                Ok::<_, Error>((meta, lazy, fragments))
+            })
+            .collect();
+        let mut meta_stream = stream::iter(meta_futs).buffered(concurrency);
+        while let Some((meta, lazy, fragments)) = meta_stream.try_next().await? {
+            let Some((first, last)) = ordered_zone_range(&meta.bounds, fragments) else {
+                return Ok(None);
+            };
+            sources.push((first, last, lazy, fragments));
+        }
     }
     // Preserve the previous stable sort, including within-source ties. Equal
     // ranges across sources (including edge ties) use the old full merge.
@@ -1301,6 +1356,41 @@ async fn try_stream_ordered_merge(
             .is_some_and(|(end, start)| end >= start)
     }) {
         return Ok(None);
+    }
+
+    let mut null_rows = RowAddrTreeMap::new();
+    let mut has_missing_null_bitmap = false;
+    if sources.len() <= 1 || concurrency == 1 {
+        for (_, _, lazy, fragments) in &sources {
+            match lazy.load_null_rows(None).await? {
+                Some(rows) => {
+                    let mut filtered = rows.as_ref().clone();
+                    filtered.retain_fragments(fragments.iter());
+                    null_rows |= &filtered;
+                }
+                None => has_missing_null_bitmap = true,
+            }
+        }
+    } else {
+        let null_futs: Vec<_> = sources
+            .iter()
+            .map(|(_, _, lazy, fragments)| async move {
+                let rows = lazy.load_null_rows(None).await?;
+                Ok::<_, Error>((rows, *fragments))
+            })
+            .collect();
+        let mut null_stream = stream::iter(null_futs).buffered(concurrency);
+        while let Some((rows, fragments)) = null_stream.try_next().await? {
+            match rows {
+                Some(rows) => {
+                    let mut filtered = rows.as_ref().clone();
+                    filtered.retain_fragments(fragments.iter());
+                    null_rows |= &filtered;
+                    drop(rows);
+                }
+                None => has_missing_null_bitmap = true,
+            }
+        }
     }
 
     let mut schema = BLOOMFILTER_SCHEMA.as_ref().clone();
@@ -1316,17 +1406,7 @@ async fn try_stream_ordered_merge(
         .new_index_file(BLOOMFILTER_FILENAME, Arc::new(schema))
         .await?;
     let mut writer = BloomFilterBatchWriter::new(file, MAX_BLOOMFILTER_ARRAY_LENGTH);
-    let mut null_rows = RowAddrTreeMap::new();
-    let mut has_missing_null_bitmap = false;
     for (_, _, lazy, fragments) in sources {
-        match lazy.load_null_rows(None).await? {
-            Some(rows) => {
-                let mut filtered = rows.as_ref().clone();
-                filtered.retain_fragments(fragments.iter());
-                null_rows |= &filtered;
-            }
-            None => has_missing_null_bitmap = true,
-        }
         lazy.emit_merge_zones(fragments, &mut writer, TARGET_BATCH_BYTES)
             .await?;
     }
@@ -2192,9 +2272,7 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };
-        let Some(cached) = entry.index_for_store(&index_store) else {
-            return Ok(None);
-        };
+        let cached = entry.index();
         let bf = cached
             .as_any()
             .downcast_ref::<BloomFilterIndex>()
@@ -2203,6 +2281,45 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             Arc::new(bf.rebind_for_request(index_store, frag_reuse_index, None, Some(cache)))
                 as Arc<dyn ScalarIndex>,
         ))
+    }
+
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        // Rebinds even for the same storage binding, because every request's
+        // store has its own scheduler.
+        if let Some(index) = self
+            .get_from_cache(index_store.clone(), frag_reuse_index.clone(), cache)
+            .await?
+        {
+            return Ok(index);
+        }
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open_with_snapshot(
+            index_store,
+            cache,
+            load,
+            |index| async move {
+                let bf = index
+                    .as_any()
+                    .downcast_ref::<BloomFilterIndex>()
+                    .ok_or_else(|| {
+                        Error::internal("cached BloomFilter index has an unexpected type")
+                    })?;
+                Ok(Some(Arc::new(bf.rebind_for_request(
+                    rebind_store,
+                    frag_reuse_index,
+                    None,
+                    Some(cache),
+                )) as Arc<dyn ScalarIndex>))
+            },
+            |index| self.cache_snapshot(index),
+        )
+        .await
     }
 
     fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
@@ -4595,5 +4712,436 @@ mod tests {
                 + index.zones.capacity() * std::mem::size_of::<BloomFilterStatistics>()
                 + 2 * zone_payload
         );
+    }
+
+    #[derive(Debug)]
+    struct ConcurrencyTracker {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ConcurrencyTracker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn enter(&self) -> InFlightGuard<'_> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cur = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+            InFlightGuard { tracker: self }
+        }
+
+        fn in_flight(&self) -> usize {
+            self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    struct InFlightGuard<'a> {
+        tracker: &'a ConcurrencyTracker,
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.tracker
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct DelayedMergeConfig {
+        io_parallelism: usize,
+        delay: std::time::Duration,
+        fail_meta: Option<String>,
+        fail_null: Option<String>,
+        meta_tracker: Arc<ConcurrencyTracker>,
+        null_tracker: Arc<ConcurrencyTracker>,
+    }
+
+    struct DelayedMergeReader {
+        inner: Arc<dyn crate::scalar::IndexReader>,
+        config: DelayedMergeConfig,
+    }
+
+    #[lance_derive::async_trait]
+    impl crate::scalar::IndexReader for DelayedMergeReader {
+        async fn read_record_batch(
+            &self,
+            n: u64,
+            batch_size: u64,
+        ) -> lance_core::Result<RecordBatch> {
+            self.inner.read_record_batch(n, batch_size).await
+        }
+
+        async fn read_range(
+            &self,
+            range: std::ops::Range<usize>,
+            projection: Option<&[&str]>,
+        ) -> lance_core::Result<RecordBatch> {
+            let is_meta_only = projection.is_some_and(|cols| !cols.contains(&"bloom_filter_data"));
+            let _guard = is_meta_only.then(|| self.config.meta_tracker.enter());
+            if is_meta_only {
+                tokio::time::sleep(self.config.delay).await;
+                if let Some(msg) = &self.config.fail_meta {
+                    return Err(lance_core::Error::io(msg.clone()));
+                }
+            }
+            self.inner.read_range(range, projection).await
+        }
+
+        async fn read_range_stream(
+            &self,
+            range: std::ops::Range<usize>,
+            projection: Option<&[&str]>,
+            batch_size: u64,
+            batch_readahead: u32,
+        ) -> lance_core::Result<lance_io::stream::SendableRecordBatchStream> {
+            self.inner
+                .read_range_stream(range, projection, batch_size, batch_readahead)
+                .await
+        }
+
+        async fn num_batches(&self, batch_size: u64) -> u32 {
+            self.inner.num_batches(batch_size).await
+        }
+
+        fn num_rows(&self) -> usize {
+            self.inner.num_rows()
+        }
+
+        fn schema(&self) -> &lance_core::datatypes::Schema {
+            self.inner.schema()
+        }
+
+        async fn read_global_buffer(&self, index: u32) -> lance_core::Result<bytes::Bytes> {
+            let _guard = self.config.null_tracker.enter();
+            tokio::time::sleep(self.config.delay).await;
+            if let Some(msg) = &self.config.fail_null {
+                return Err(lance_core::Error::io(msg.clone()));
+            }
+            self.inner.read_global_buffer(index).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedMergeStore {
+        inner: Arc<dyn IndexStore>,
+        config: DelayedMergeConfig,
+    }
+
+    impl DeepSizeOf for DelayedMergeStore {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexStore for DelayedMergeStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.clone_arc(),
+                config: self.config.clone(),
+            })
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.config.io_parallelism
+        }
+
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<Schema>,
+        ) -> lance_core::Result<Box<dyn crate::scalar::IndexWriter>> {
+            self.inner.new_index_file(name, schema).await
+        }
+
+        async fn open_index_file(
+            &self,
+            name: &str,
+        ) -> lance_core::Result<Arc<dyn crate::scalar::IndexReader>> {
+            let inner = self.inner.open_index_file(name).await?;
+            Ok(Arc::new(DelayedMergeReader {
+                inner,
+                config: self.config.clone(),
+            }))
+        }
+
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                config: self.config.clone(),
+            })
+        }
+
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                config: self.config.clone(),
+            })
+        }
+
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> lance_core::Result<crate::scalar::IndexFile> {
+            self.inner.copy_index_file(name, dest_store).await
+        }
+
+        async fn rename_index_file(
+            &self,
+            name: &str,
+            new_name: &str,
+        ) -> lance_core::Result<crate::scalar::IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+
+        async fn delete_index_file(&self, name: &str) -> lance_core::Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+
+        async fn list_files_with_sizes(&self) -> lance_core::Result<Vec<crate::scalar::IndexFile>> {
+            self.inner.list_files_with_sizes().await
+        }
+    }
+
+    async fn wrapped_segment(
+        params: &BloomFilterIndexBuilderParams,
+        frag_id: u64,
+        config: DelayedMergeConfig,
+    ) -> (TempObjDir, Arc<BloomFilterIndex>) {
+        let (dir, raw_store, _idx) =
+            train_segment(params, &[(frag_id, vec![Some(10), None, Some(30)])]).await;
+        let wrapped: Arc<dyn IndexStore> = Arc::new(DelayedMergeStore {
+            inner: raw_store,
+            config,
+        });
+        let idx = BloomFilterIndex::load(wrapped, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        (dir, idx)
+    }
+
+    #[tokio::test]
+    async fn test_ordered_merge_loads_meta_and_nulls_concurrently_with_tightest_cap() {
+        let params = BloomFilterIndexBuilderParams::new(1000, 0.01);
+        let meta_tracker = ConcurrencyTracker::new();
+        let null_tracker = ConcurrencyTracker::new();
+
+        // Tightest store parallelism across all participating sources and dest is 2.
+        let parallelisms = [64, 2, 32, 16];
+        let mut dirs = Vec::new();
+        let mut indices = Vec::new();
+        let mut filters = Vec::new();
+        for (frag_id, io_parallelism) in parallelisms.into_iter().enumerate() {
+            let (dir, idx) = wrapped_segment(
+                &params,
+                frag_id as u64,
+                DelayedMergeConfig {
+                    io_parallelism,
+                    delay: std::time::Duration::from_millis(40),
+                    fail_meta: None,
+                    fail_null: None,
+                    meta_tracker: meta_tracker.clone(),
+                    null_tracker: null_tracker.clone(),
+                },
+            )
+            .await;
+            dirs.push(dir);
+            indices.push(idx);
+            filters.push(RoaringBitmap::from_iter([frag_id as u32]));
+        }
+
+        let source_refs: Vec<_> = indices
+            .iter()
+            .zip(filters.iter())
+            .map(|(idx, f)| (idx.as_ref(), f))
+            .collect();
+        let (_dest_dir, raw_dest) = index_store();
+        let dest = DelayedMergeStore {
+            inner: raw_dest.clone(),
+            config: DelayedMergeConfig {
+                io_parallelism: 64,
+                delay: std::time::Duration::ZERO,
+                fail_meta: None,
+                fail_null: None,
+                meta_tracker: ConcurrencyTracker::new(),
+                null_tracker: ConcurrencyTracker::new(),
+            },
+        };
+
+        let merged_files = super::try_stream_ordered_merge(&source_refs, &params, &dest)
+            .await
+            .unwrap();
+        assert!(merged_files.is_some());
+
+        assert_eq!(meta_tracker.calls(), 4);
+        assert!(
+            (2..=2).contains(&meta_tracker.peak()),
+            "expected meta peak in 2..=2, got {}",
+            meta_tracker.peak()
+        );
+        assert_eq!(meta_tracker.in_flight(), 0);
+
+        assert_eq!(null_tracker.calls(), 4);
+        assert!(
+            (2..=2).contains(&null_tracker.peak()),
+            "expected null peak in 2..=2, got {}",
+            null_tracker.peak()
+        );
+        assert_eq!(null_tracker.in_flight(), 0);
+
+        let merged = load_index(raw_dest).await;
+        assert_eq!(zone_fragments(&merged).await, vec![0, 1, 2, 3]);
+        assert_eq!(
+            null_search(&merged).await,
+            exact_nulls(
+                NewData::Absent,
+                &[1, (1 << 32) + 1, (2 << 32) + 1, (3 << 32) + 1]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ordered_merge_preserves_first_error_precedence() {
+        let params = BloomFilterIndexBuilderParams::new(1000, 0.01);
+
+        // Phase 1: zone meta error precedence (source 0 fails slower than source 1).
+        let meta_tracker = ConcurrencyTracker::new();
+        let null_tracker = ConcurrencyTracker::new();
+        let (_d0, s0) = wrapped_segment(
+            &params,
+            0,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(60),
+                fail_meta: Some("first meta boom".to_string()),
+                fail_null: None,
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let (_d1, s1) = wrapped_segment(
+            &params,
+            1,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(5),
+                fail_meta: Some("second meta boom".to_string()),
+                fail_null: None,
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let (_d2, s2) = wrapped_segment(
+            &params,
+            2,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(5),
+                fail_meta: None,
+                fail_null: None,
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let f0 = RoaringBitmap::from_iter([0]);
+        let f1 = RoaringBitmap::from_iter([1]);
+        let f2 = RoaringBitmap::from_iter([2]);
+        let (_dest_dir, dest) = index_store();
+        let err = super::try_stream_ordered_merge(
+            &[(s0.as_ref(), &f0), (s1.as_ref(), &f1), (s2.as_ref(), &f2)],
+            &params,
+            dest.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("first meta boom"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(meta_tracker.in_flight(), 0);
+
+        // Phase 2: null bitmap error precedence (source 0 fails slower than source 1).
+        let meta_tracker = ConcurrencyTracker::new();
+        let null_tracker = ConcurrencyTracker::new();
+        let (_d0, s0) = wrapped_segment(
+            &params,
+            0,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(60),
+                fail_meta: None,
+                fail_null: Some("first null boom".to_string()),
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let (_d1, s1) = wrapped_segment(
+            &params,
+            1,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(5),
+                fail_meta: None,
+                fail_null: Some("second null boom".to_string()),
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let (_d2, s2) = wrapped_segment(
+            &params,
+            2,
+            DelayedMergeConfig {
+                io_parallelism: 4,
+                delay: std::time::Duration::from_millis(5),
+                fail_meta: None,
+                fail_null: None,
+                meta_tracker: meta_tracker.clone(),
+                null_tracker: null_tracker.clone(),
+            },
+        )
+        .await;
+        let err = super::try_stream_ordered_merge(
+            &[(s0.as_ref(), &f0), (s1.as_ref(), &f1), (s2.as_ref(), &f2)],
+            &params,
+            dest.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("first null boom"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(null_tracker.in_flight(), 0);
     }
 }

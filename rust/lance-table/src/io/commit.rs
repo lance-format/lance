@@ -875,7 +875,13 @@ fn latest_first(
         input_stream: impl futures::Stream<Item = Result<ManifestLocation>> + Unpin,
     ) -> Result<impl Stream<Item = Result<ManifestLocation>> + Unpin> {
         let mut locations = input_stream.try_collect::<Vec<_>>().await?;
-        locations.sort_by_key(|m| std::cmp::Reverse(m.version));
+        // During a naming migration, numbered checkout prefers V2 at equal versions.
+        locations.sort_by_key(|m| {
+            (
+                std::cmp::Reverse(m.version),
+                m.naming_scheme == ManifestNamingScheme::V1,
+            )
+        });
         Ok(futures::stream::iter(locations.into_iter().map(Ok)))
     }
 
@@ -973,6 +979,14 @@ pub enum InitialManifestPublication {
 #[doc(hidden)]
 pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
 
+/// A registered read is polled only after its version enters a page.
+#[doc(hidden)]
+pub type RegisteredManifest<'a> = BoxFuture<'a, Result<(ManifestLocation, Manifest)>>;
+
+#[doc(hidden)]
+pub type RegisteredManifestPages<'a> =
+    BoxStream<'a, Result<BoxStream<'a, Result<(u64, RegisteredManifest<'a>)>>>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -990,6 +1004,20 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Descending registrations for read-only history, separate from physical
+    /// inventory. Defer manifest I/O so skipped records require no reads.
+    #[doc(hidden)]
+    fn registered_pages<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a Storage,
+        _registry: Arc<StorageRegistry>,
+        _params: Option<&'a StorageParams>,
+    ) -> Option<RegisteredManifestPages<'a>> {
+        None
     }
 
     /// Stream independently registered snapshots in descending version order
@@ -1017,6 +1045,20 @@ pub trait VersionTagResolver: Send + Sync {
         store_params: Option<&StorageParams>,
         tags: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
+// Storage-backed handlers expose only numbered checkout paths to readers.
+// Their maintenance inventories must still include noncanonical objects.
+macro_rules! storage_history {
+    () => {
+        fn list_history_locations<'a>(
+            &'a self,
+            base: &'a Path,
+            store: &'a Storage,
+        ) -> BoxStream<'a, Result<ManifestLocation>> {
+            list_canonical_manifests(base, store, None)
+        }
+    };
 }
 
 /// Handle commits that prevent conflicting writes.
@@ -1198,6 +1240,17 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// Descending history for readers. Preserve custom handlers' authoritative
+    /// locations unless the handler can distinguish physical backup objects.
+    #[doc(hidden)]
+    fn list_history_locations<'a>(
+        &'a self,
+        base: &'a Path,
+        store: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        self.list_manifest_locations(base, store, true)
     }
 
     /// If `sorted_descending` is `true`, the stream will yield manifests in descending
@@ -1896,6 +1949,8 @@ pub struct UnsafeCommitHandler;
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 impl CommitHandler for UnsafeCommitHandler {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -2031,6 +2086,8 @@ impl<T: CommitLock + Send + Sync> CommitHandler for T
 where
     T::Lease: 'static,
 {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -2085,6 +2142,8 @@ impl<T: CommitLock + Send + Sync> CommitHandler for Arc<T>
 where
     T::Lease: 'static,
 {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.as_ref().is_version_not_found_definitive()
     }
@@ -2227,6 +2286,8 @@ impl RenameCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    storage_history!();
+
     fn uses_native_initial_publication(&self) -> bool {
         true
     }
@@ -2329,6 +2390,8 @@ pub struct ConditionalPutCommitHandler;
 
 #[lance_derive::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    storage_history!();
+
     fn uses_native_initial_publication(&self) -> bool {
         true
     }
@@ -2434,6 +2497,8 @@ impl TencentCosCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    storage_history!();
+
     fn check_can_commit(&self) -> Result<()> {
         Err(Self::write_error())
     }

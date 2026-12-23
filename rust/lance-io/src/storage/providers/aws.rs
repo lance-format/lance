@@ -964,7 +964,24 @@ impl StorageOptions {
     /// Explicitly-set options (including aliases, case variants, and empty-string
     /// sentinels) always take precedence over env vars.
     pub fn with_env_s3(&mut self) {
-        self.merge_env_options(std::env::vars_os(), |key| {
+        self.merge_env_s3_options(std::env::vars_os());
+    }
+
+    fn merge_env_s3_options(
+        &mut self,
+        env_options: impl IntoIterator<
+            Item = (impl AsRef<std::ffi::OsStr>, impl AsRef<std::ffi::OsStr>),
+        >,
+    ) {
+        // `as_s3_options` reads a configured `aws_security_token` as the session
+        // token, so it must also keep an ambient `AWS_SESSION_TOKEN` out. The
+        // environment's own `AWS_SECURITY_TOKEN` stays ignored, as before.
+        let security_token_configured = find_option(&self.0, &["aws_security_token"]).is_some();
+        self.merge_env_options(env_options, |key| {
+            if key == "aws_security_token" {
+                return security_token_configured
+                    .then(|| AmazonS3ConfigKey::Token.as_ref().to_string());
+            }
             AmazonS3ConfigKey::from_str(key)
                 .ok()
                 .map(|key| key.as_ref().to_string())
@@ -1035,6 +1052,41 @@ mod tests {
 
     use super::*;
     use crate::storage::test_utils::RecordingConnector;
+
+    /// A configured `aws_security_token`, in any letter case, is the session
+    /// token, so an ambient `AWS_SESSION_TOKEN` must not replace it. Without
+    /// one, the ambient token still applies, and an ambient
+    /// `AWS_SECURITY_TOKEN` stays ignored.
+    #[rstest::rstest]
+    #[case::security_token(Some("aws_security_token"), Some("configured-token"))]
+    #[case::uppercase_security_token(Some("AWS_SECURITY_TOKEN"), Some("configured-token"))]
+    #[case::session_token(Some("aws_session_token"), Some("configured-token"))]
+    #[case::not_configured(None, Some("ambient-session-token"))]
+    fn test_configured_security_token_blocks_ambient_session_token(
+        #[case] configured_key: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut options = StorageOptions(HashMap::from([(
+            "aws_access_key_id".to_string(),
+            "ASIA_SYNTHETIC".to_string(),
+        )]));
+        if let Some(key) = configured_key {
+            options
+                .0
+                .insert(key.to_string(), "configured-token".to_string());
+        }
+        options.merge_env_s3_options([
+            ("AWS_SESSION_TOKEN", "ambient-session-token"),
+            ("AWS_SECURITY_TOKEN", "ambient-security-token"),
+        ]);
+        assert_eq!(
+            options
+                .as_s3_options()
+                .get(&AmazonS3ConfigKey::Token)
+                .map(String::as_str),
+            expected
+        );
+    }
 
     /// A base-scoped `aws_security_token` replaces the shared
     /// `aws_session_token`, so the static S3 store must send it as the

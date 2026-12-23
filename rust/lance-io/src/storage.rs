@@ -2362,7 +2362,11 @@ impl Storage {
                         .tempfile_in(parent)
                 }
                 #[cfg(not(unix))]
-                tempfile::NamedTempFile::new_in(parent)
+                {
+                    #[cfg(windows)]
+                    let parent = super::local::tempfile_path(&parent)?;
+                    tempfile::NamedTempFile::new_in(parent)
+                }
             })
             .await
             .map_err(local_error)?
@@ -4396,6 +4400,18 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_put_long_local_path() {
+        // Longer than MAX_PATH (260) on Windows, with each component under 255.
+        let temp_dir = TempStrDir::default();
+        let path = Path::from(temp_dir.as_str())
+            .join("x".repeat(200).as_str())
+            .join("y".repeat(100).as_str());
+        let store = Storage::local();
+        store.put(&path, b"long").await.unwrap();
+        assert_eq!(store.read_one_all(&path).await.unwrap(), b"long".as_slice());
+    }
+
     #[rstest]
     #[case::default(None, SchedulerErrorMode::BestEffort)]
     #[case::best_effort(Some("best_effort"), SchedulerErrorMode::BestEffort)]
@@ -4694,16 +4710,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_cloud_paths() {
-        let uri = "s3://bucket/foo.lance";
-        let (store, path) = Storage::from_uri(uri).await.unwrap();
-        assert_eq!(store.scheme, "s3");
-        assert_eq!(path.to_string(), "foo.lance");
-
-        let (store, path) = Storage::from_uri("s3+ddb://bucket/foo.lance")
-            .await
-            .unwrap();
-        assert_eq!(store.scheme, "s3");
-        assert_eq!(path.to_string(), "foo.lance");
+        // Without a region, opening an S3 URL asks AWS for the bucket's region
+        // over the network (see `resolve_s3_region`). This test only parses paths.
+        let s3_params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(String::from("region"), String::from("us-east-1"))]),
+            ))),
+            ..StorageParams::default()
+        };
+        for uri in ["s3://bucket/foo.lance", "s3+ddb://bucket/foo.lance"] {
+            let (store, path) = Storage::from_uri_and_params(Default::default(), uri, &s3_params)
+                .await
+                .unwrap();
+            assert_eq!(store.scheme, "s3");
+            assert_eq!(path.to_string(), "foo.lance");
+        }
 
         let (store, path) = Storage::from_uri("gs://bucket/foo.lance").await.unwrap();
         assert_eq!(store.scheme, "gs");
@@ -4795,7 +4816,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case("s3://bucket/foo.lance", None)]
+    // A region keeps S3 from looking up the bucket's region over the network.
+    #[case("s3://bucket/foo.lance",
+      Some(HashMap::from([(String::from("region"), String::from("us-east-1"))])))]
     #[case("gs://bucket/foo.lance", None)]
     #[case("az://account/bucket/foo.lance",
       Some(HashMap::from([

@@ -19,6 +19,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
+};
+use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
@@ -165,6 +171,99 @@ pub fn on_disk_pk_key(values: &[ScalarValue]) -> Result<ScalarValue> {
         [single] => Ok(single.clone()),
         _ => Ok(ScalarValue::Binary(Some(encode_pk_tuple(values)?))),
     }
+}
+
+/// Build the probe key for every row of `batch`, using the primary-key column
+/// positions in `pk_indices`, in the index key space of [`on_disk_pk_key`].
+///
+/// A single-column PK is extracted column-wise by its concrete Arrow type
+/// (covering the scalar/string/binary types accepted by `validate_pk_types`),
+/// skipping the per-row `ScalarValue::try_from_array` dispatch and the
+/// single-element `Vec` + redundant key clone. Unsupported types fall back to
+/// `ScalarValue::try_from_array`. A composite PK encodes each row's tuple into
+/// one `Binary` key via a single reused scratch buffer.
+pub fn on_disk_pk_keys(batch: &RecordBatch, pk_indices: &[usize]) -> Result<Vec<ScalarValue>> {
+    if let [col] = pk_indices {
+        return pk_column_values(batch.column(*col).as_ref());
+    }
+    let columns = pk_indices
+        .iter()
+        .map(|&col| pk_column_values(batch.column(col).as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut column_iters = columns.into_iter().map(Vec::into_iter).collect::<Vec<_>>();
+    let mut keys = Vec::with_capacity(batch.num_rows());
+    let mut scratch = Vec::with_capacity(pk_indices.len());
+    for _ in 0..batch.num_rows() {
+        scratch.clear();
+        for iter in &mut column_iters {
+            if let Some(value) = iter.next() {
+                scratch.push(value);
+            }
+        }
+        keys.push(ScalarValue::Binary(Some(encode_pk_tuple(&scratch)?)));
+    }
+    Ok(keys)
+}
+
+/// Extract one column's values as `ScalarValue`s, downcasting once per batch
+/// and dispatching on the concrete Arrow type for the hot PK types.
+fn pk_column_values(array: &dyn Array) -> Result<Vec<ScalarValue>> {
+    macro_rules! primitive {
+        ($ty:ty, $variant:ident) => {
+            if let Some(arr) = array.as_any().downcast_ref::<$ty>() {
+                return Ok(arr.iter().map(ScalarValue::$variant).collect());
+            }
+        };
+    }
+    match array.data_type() {
+        DataType::Int8 => primitive!(Int8Array, Int8),
+        DataType::Int16 => primitive!(Int16Array, Int16),
+        DataType::Int32 => primitive!(Int32Array, Int32),
+        DataType::Int64 => primitive!(Int64Array, Int64),
+        DataType::UInt8 => primitive!(UInt8Array, UInt8),
+        DataType::UInt16 => primitive!(UInt16Array, UInt16),
+        DataType::UInt32 => primitive!(UInt32Array, UInt32),
+        DataType::UInt64 => primitive!(UInt64Array, UInt64),
+        DataType::Boolean => primitive!(BooleanArray, Boolean),
+        DataType::Utf8 => {
+            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::Utf8(value.map(|s| s.to_owned())))
+                    .collect());
+            }
+        }
+        DataType::LargeUtf8 => {
+            if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::LargeUtf8(value.map(|s| s.to_owned())))
+                    .collect());
+            }
+        }
+        DataType::Binary => {
+            if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::Binary(value.map(|b| b.to_vec())))
+                    .collect());
+            }
+        }
+        DataType::LargeBinary => {
+            if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::LargeBinary(value.map(|b| b.to_vec())))
+                    .collect());
+            }
+        }
+        _ => {}
+    }
+    (0..array.len())
+        .map(|row| {
+            ScalarValue::try_from_array(array, row).map_err(|e| Error::invalid_input(e.to_string()))
+        })
+        .collect()
 }
 
 /// Per-source blocked memberships, keyed by `(shard_id, generation)`. Each value

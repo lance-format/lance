@@ -183,6 +183,7 @@ impl Sink {
 }
 
 /// Process CPU time (user + sys) so far.
+#[cfg(unix)]
 fn process_cpu_time() -> Duration {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` fully initializes the struct on success.
@@ -192,6 +193,12 @@ fn process_cpu_time() -> Duration {
     };
     let to_duration = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1_000);
     to_duration(usage.ru_utime) + to_duration(usage.ru_stime)
+}
+
+/// `getrusage` is Unix-only, so CPU time is not measured elsewhere.
+#[cfg(not(unix))]
+fn process_cpu_time() -> Duration {
+    Duration::ZERO
 }
 
 async fn write_all(

@@ -274,12 +274,13 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
             appended.manifest_location().clone(),
             &inspection,
             &expiry,
+            None,
             false,
         )
         .await
         .unwrap();
         let error = task
-            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .process_manifests(&expiry, None, inspection.into_inner().unwrap())
             .await
             .err()
             .unwrap();
@@ -408,12 +409,13 @@ async fn managed_cleanup_with_split_blob_files(
             single.manifest_location().clone(),
             &inspection,
             &expiry,
+            None,
             false,
         )
         .await
         .unwrap();
         let error = task
-            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .process_manifests(&expiry, None, inspection.into_inner().unwrap())
             .await
             .err()
             .unwrap();

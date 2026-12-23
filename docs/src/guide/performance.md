@@ -71,6 +71,10 @@ those related to indices. These events are NOT emitted when the index is loaded 
 the in-memory cache. Correct cache utilization is important for performance and these
 events are intended to help you debug cache usage.
 
+BTree indices emit a `load_scalar_part` event for every page they load, so those events are at
+the `debug` level. To see them in `pylance`, set `LANCE_TRACING=debug` and
+`LANCE_LOG="warn,lance::events::io_events=debug"`.
+
 | Event              | Parameter | Description                                                                                          |
 | ------------------ | --------- | ---------------------------------------------------------------------------------------------------- |
 | `lance::io_events` | `type`    | The type of I/O operation (open_scalar_index, open_vector_index, load_vector_part, load_scalar_part) |

@@ -962,6 +962,26 @@ impl CommitHandler for ExternalManifestCommitHandler {
             .map(|identity| PredecessorIdentity { version, identity }))
     }
 
+    fn list_history_locations<'a>(
+        &'a self,
+        base: &'a Path,
+        store: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        futures::stream::once(async move {
+            let Some(mut locations) = self
+                .external_manifest_store
+                .list_versions(base.as_ref(), None)
+                .await?
+            else {
+                return Ok::<_, Error>(super::list_canonical_manifests(base, store, None));
+            };
+            locations.sort_by_key(|l| std::cmp::Reverse(l.version));
+            Ok(futures::stream::iter(locations.into_iter().map(Ok)).boxed())
+        })
+        .try_flatten()
+        .boxed()
+    }
+
     fn list_manifest_locations<'a>(
         &self,
         base_path: &Path,

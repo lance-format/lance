@@ -112,6 +112,12 @@ const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATE_LOOKUP_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
+/// Cap concurrent `BitmapIndex::prewarm` chunk reads to bound peak transient
+/// `RecordBatch` and bitmap remap memory on high-parallelism object stores.
+const MAX_PREWARM_CONCURRENCY: usize = 4;
+/// Permit granularity for byte-budgeted `BitmapIndex::prewarm` admission
+/// against `MAX_BUFFERED_BYTES`.
+const PREWARM_PERMIT_UNIT_BYTES: usize = 1024 * 1024;
 
 /// Bound the rows submitted together, independently of the size of their payload.
 const RANGE_READ_ROWS: usize = 512;
@@ -1611,53 +1617,58 @@ impl Index for BitmapIndex {
             return Ok(());
         }
 
-        for start_row in (0..total_rows).step_by(MAX_ROWS_PER_CHUNK) {
-            let end_row = (start_row + MAX_ROWS_PER_CHUNK).min(total_rows);
-            let chunk = page_lookup_file
-                .read_range(start_row..end_row, None)
-                .await?;
-
-            if chunk.num_rows() == 0 {
-                continue;
-            }
-
-            let dict_keys = chunk.column(0);
-            let binary_bitmaps = chunk.column(1);
-            let bitmap_binary_array = binary_bitmaps
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .unwrap();
-
-            for idx in 0..chunk.num_rows() {
-                let key = OrderableScalarValue(ScalarValue::try_from_array(dict_keys, idx)?);
-
-                if key.0.is_null() {
-                    continue;
-                }
-
-                let bitmap_bytes = bitmap_binary_array.value(idx);
-                let mut bitmap = RowAddrTreeMap::deserialize_from(bitmap_bytes).unwrap();
-
-                if let Some(frag_reuse_index_ref) = self.frag_reuse_index.as_ref() {
-                    // Legacy synchronous remapping path.
-                    bitmap = frag_reuse_index_ref.remap_row_addrs_tree_map(&bitmap);
-                } else if let Some(remapper) = self.batch_remapper.as_ref() {
-                    // Tagged asynchronous path.
-                    bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
-                }
-
-                let row_offset = start_row.checked_add(idx).ok_or_else(|| {
-                    Error::internal(format!(
-                        "bitmap row offset overflow: start_row={start_row}, idx={idx}"
-                    ))
-                })?;
-                let cache_key = BitmapKey::try_new(row_offset)?;
-                self.index_cache
-                    .with_load_origin(CacheLoadOrigin::Warm)
-                    .insert_with_key(&cache_key, Arc::new(bitmap))
-                    .await;
-            }
+        if total_rows <= MAX_ROWS_PER_CHUNK {
+            return self
+                .prewarm_chunk(page_lookup_file.as_ref(), 0, total_rows)
+                .await;
         }
+
+        let concurrency = self
+            .store
+            .io_parallelism()
+            .clamp(1, MAX_PREWARM_CONCURRENCY);
+        if concurrency == 1 {
+            for start_row in (0..total_rows).step_by(MAX_ROWS_PER_CHUNK) {
+                let end_row = (start_row + MAX_ROWS_PER_CHUNK).min(total_rows);
+                self.prewarm_chunk(page_lookup_file.as_ref(), start_row, end_row)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let max_permits = (MAX_BUFFERED_BYTES / PREWARM_PERMIT_UNIT_BYTES).max(1);
+        let byte_budget = Arc::new(tokio::sync::Semaphore::new(max_permits));
+
+        // Decode, remap, and insert inside each chunk future so completed
+        // chunks waiting behind a slower earlier chunk drop their RecordBatch
+        // and bitmap allocations before resolving to `()`.
+        // Acquire a byte-budget permit from `estimate_read` before materializing
+        // each chunk so large bitmaps serialize instead of exhausting memory.
+        // `buffered` preserves chunk order so the first failing chunk wins.
+        let mut tasks = stream::iter((0..total_rows).step_by(MAX_ROWS_PER_CHUNK))
+            .map(|start_row| {
+                let end_row = (start_row + MAX_ROWS_PER_CHUNK).min(total_rows);
+                let page_lookup_file = page_lookup_file.as_ref();
+                let byte_budget = byte_budget.clone();
+                async move {
+                    let est_bytes = page_lookup_file
+                        .estimate_read(&[start_row..end_row], None)
+                        .await?;
+                    let permits = usize::try_from(est_bytes)
+                        .unwrap_or(usize::MAX)
+                        .div_ceil(PREWARM_PERMIT_UNIT_BYTES)
+                        .clamp(1, max_permits) as u32;
+                    let _permit = byte_budget
+                        .acquire_many(permits)
+                        .await
+                        .expect("prewarm byte budget semaphore is never closed");
+                    self.prewarm_chunk(page_lookup_file, start_row, end_row)
+                        .await
+                }
+            })
+            .buffered(concurrency);
+
+        while let Some(()) = tasks.try_next().await? {}
 
         Ok(())
     }
@@ -1693,6 +1704,60 @@ impl Index for BitmapIndex {
 }
 
 impl BitmapIndex {
+    async fn prewarm_chunk(
+        &self,
+        page_lookup_file: &dyn IndexReader,
+        start_row: usize,
+        end_row: usize,
+    ) -> Result<()> {
+        let chunk = page_lookup_file
+            .read_range(start_row..end_row, None)
+            .await?;
+
+        if chunk.num_rows() == 0 {
+            return Ok(());
+        }
+
+        let dict_keys = chunk.column(0);
+        let binary_bitmaps = chunk.column(1);
+        let bitmap_binary_array = binary_bitmaps
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+
+        for idx in 0..chunk.num_rows() {
+            let key = OrderableScalarValue(ScalarValue::try_from_array(dict_keys, idx)?);
+
+            if key.0.is_null() {
+                continue;
+            }
+
+            let bitmap_bytes = bitmap_binary_array.value(idx);
+            let mut bitmap = RowAddrTreeMap::deserialize_from(bitmap_bytes).unwrap();
+
+            if let Some(frag_reuse_index_ref) = self.frag_reuse_index.as_ref() {
+                // Legacy synchronous remapping path.
+                bitmap = frag_reuse_index_ref.remap_row_addrs_tree_map(&bitmap);
+            } else if let Some(remapper) = self.batch_remapper.as_ref() {
+                // Tagged asynchronous path.
+                bitmap = remap_row_addrs_tree_map_async(remapper.as_ref(), &bitmap).await?;
+            }
+
+            let row_offset = start_row.checked_add(idx).ok_or_else(|| {
+                Error::internal(format!(
+                    "bitmap row offset overflow: start_row={start_row}, idx={idx}"
+                ))
+            })?;
+            let cache_key = BitmapKey::try_new(row_offset)?;
+            self.index_cache
+                .with_load_origin(CacheLoadOrigin::Warm)
+                .insert_with_key(&cache_key, Arc::new(bitmap))
+                .await;
+        }
+
+        Ok(())
+    }
+
     /// The one remap implementation: the legacy `remap` (an in-memory
     /// mapping, borrowed as a synchronous translator) and `remap_streaming`
     /// both come here, so neither copies a map nor delegates to the other.
@@ -5332,6 +5397,252 @@ mod tests {
             .unwrap();
         let red_rows_2: Vec<u64> = cached_red_2.row_addrs().unwrap().map(u64::from).collect();
         assert_eq!(red_rows_2, vec![0, 3, 6, 10, 11]);
+    }
+
+    #[derive(Clone)]
+    struct PrewarmTestReader {
+        total_rows: usize,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        delay_ms: u64,
+        estimated_chunk_bytes: u64,
+        fail_chunks: Vec<(usize, u64, &'static str)>,
+    }
+
+    #[async_trait]
+    impl IndexReader for PrewarmTestReader {
+        async fn read_range_stream(
+            &self,
+            _: std::ops::Range<usize>,
+            _: Option<&[&str]>,
+            _: u64,
+            _: u32,
+        ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+            unreachable!()
+        }
+
+        async fn read_record_batch(&self, _: u64, _: u64) -> Result<RecordBatch> {
+            unreachable!()
+        }
+
+        async fn read_range(
+            &self,
+            range: std::ops::Range<usize>,
+            _: Option<&[&str]>,
+        ) -> Result<RecordBatch> {
+            let cur = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+            struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _guard = InFlightGuard(self.in_flight.clone());
+
+            if let Some((_, delay, msg)) = self
+                .fail_chunks
+                .iter()
+                .find(|(start, _, _)| *start == range.start)
+            {
+                if *delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+                }
+                return Err(Error::internal((*msg).to_string()));
+            }
+
+            if self.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            }
+
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("keys", DataType::Utf8, true),
+                Field::new("bitmaps", DataType::Binary, false),
+            ]));
+            let mut keys = StringBuilder::new();
+            let mut bitmaps = BinaryBuilder::new();
+            for offset in range.clone() {
+                if offset % MAX_ROWS_PER_CHUNK == 1 {
+                    keys.append_null();
+                } else {
+                    keys.append_value(format!("k{offset}"));
+                }
+                let mut buf = Vec::new();
+                RowAddrTreeMap::from_iter([offset as u64]).serialize_into(&mut buf)?;
+                bitmaps.append_value(buf);
+            }
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(keys.finish()), Arc::new(bitmaps.finish())],
+            )?)
+        }
+
+        async fn estimate_read(
+            &self,
+            _: &[std::ops::Range<usize>],
+            _: Option<&[&str]>,
+        ) -> Result<u64> {
+            Ok(self.estimated_chunk_bytes)
+        }
+
+        async fn num_batches(&self, _: u64) -> u32 {
+            unreachable!()
+        }
+
+        fn schema(&self) -> &lance_core::datatypes::Schema {
+            unreachable!()
+        }
+
+        fn num_rows(&self) -> usize {
+            self.total_rows
+        }
+    }
+
+    fn make_prewarm_test_index(
+        reader: PrewarmTestReader,
+        io_parallelism: usize,
+        cache: &LanceCache,
+    ) -> BitmapIndex {
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(
+                Storage::memory()
+                    .with_io_parallelism(io_parallelism)
+                    .unwrap(),
+            ),
+            Path::from("prewarm-test"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let lazy_reader = LazyIndexReader {
+            index_reader: Arc::new(tokio::sync::Mutex::new(Some(OpenedIndexFile::Other(
+                Arc::new(reader),
+            )))),
+            store: store.clone(),
+        };
+        BitmapIndex {
+            index_map: Arc::new(BTreeMap::new()),
+            null_map: Arc::new(RowAddrTreeMap::default()),
+            value_type: DataType::Utf8,
+            store,
+            index_cache: WeakLanceCache::from(cache),
+            frag_reuse_index: None,
+            batch_remapper: None,
+            lazy_reader,
+            results_are_row_addresses: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_prewarm_concurrent_chunks_respects_cap() {
+        let num_chunks = 6;
+        let total_rows = MAX_ROWS_PER_CHUNK * num_chunks;
+
+        for (io_parallelism, expected_cap) in [(2, 2), (16, MAX_PREWARM_CONCURRENCY)] {
+            let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reader = PrewarmTestReader {
+                total_rows,
+                in_flight: in_flight.clone(),
+                peak_in_flight: peak_in_flight.clone(),
+                delay_ms: 25,
+                estimated_chunk_bytes: 0,
+                fail_chunks: Vec::new(),
+            };
+            let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+            let index = make_prewarm_test_index(reader, io_parallelism, &cache);
+
+            index.prewarm().await.unwrap();
+
+            let peak = peak_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                (2..=expected_cap).contains(&peak),
+                "io_parallelism={io_parallelism}: expected peak in 2..={expected_cap}, got {peak}"
+            );
+            assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            for chunk in 0..num_chunks {
+                let first = chunk * MAX_ROWS_PER_CHUNK;
+                let cached = cache
+                    .get_with_key::<BitmapKey>(&BitmapKey::try_new(first).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cached
+                        .row_addrs()
+                        .unwrap()
+                        .map(u64::from)
+                        .collect::<Vec<_>>(),
+                    vec![first as u64]
+                );
+                assert!(
+                    cache
+                        .get_with_key::<BitmapKey>(&BitmapKey::try_new(first + 1).unwrap())
+                        .await
+                        .is_none(),
+                    "null key at offset {} must not be cached",
+                    first + 1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_prewarm_preserves_first_error_order() {
+        let reader = PrewarmTestReader {
+            total_rows: MAX_ROWS_PER_CHUNK * 3,
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            peak_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delay_ms: 0,
+            estimated_chunk_bytes: 0,
+            fail_chunks: vec![
+                (0, 40, "chunk 0 failed"),
+                (MAX_ROWS_PER_CHUNK, 0, "chunk 1 failed"),
+            ],
+        };
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = make_prewarm_test_index(reader, 2, &cache);
+
+        let err = index.prewarm().await.unwrap_err();
+        assert!(
+            err.to_string().contains("chunk 0 failed"),
+            "expected first chunk error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_prewarm_serializes_large_estimated_chunks() {
+        let num_chunks = 3;
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = PrewarmTestReader {
+            total_rows: MAX_ROWS_PER_CHUNK * num_chunks,
+            in_flight: in_flight.clone(),
+            peak_in_flight: peak_in_flight.clone(),
+            delay_ms: 20,
+            // Larger than MAX_BUFFERED_BYTES (32 MiB) so each chunk must
+            // acquire all permits and run serially without deadlocking.
+            estimated_chunk_bytes: 128 * 1024 * 1024,
+            fail_chunks: Vec::new(),
+        };
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let index = make_prewarm_test_index(reader, 16, &cache);
+
+        index.prewarm().await.unwrap();
+
+        assert_eq!(peak_in_flight.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+        for chunk in 0..num_chunks {
+            let first = chunk * MAX_ROWS_PER_CHUNK;
+            assert!(
+                cache
+                    .get_with_key::<BitmapKey>(&BitmapKey::try_new(first).unwrap())
+                    .await
+                    .is_some()
+            );
+        }
     }
 
     // frags 1 and 2 (3 rows each) are compacted into frag 3: the 6 rows are

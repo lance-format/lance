@@ -181,7 +181,7 @@ pub struct MinHashLshIndex {
     signatures: Arc<dyn IndexReader>,
     page_rows: usize,
     /// Largest band key of each logical page of `bands.lance`.
-    page_max_keys: Vec<u64>,
+    page_max_keys: Arc<Vec<u64>>,
     num_docs: usize,
     /// Documents per resident signature chunk; see [`RESIDENT_CHUNK_BYTES`].
     signature_chunk_docs: usize,
@@ -417,7 +417,7 @@ impl MinHashLshIndex {
             bands,
             signatures,
             page_rows,
-            page_max_keys,
+            page_max_keys: Arc::new(page_max_keys),
             num_docs,
             signature_chunk_docs,
             candidate_batch,
@@ -426,6 +426,35 @@ impl MinHashLshIndex {
             frag_reuse_index,
             results_are_row_addresses,
         }))
+    }
+
+    /// Share this index's page table with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) async fn rebind_for_request(
+        &self,
+        store: &dyn IndexStore,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Self> {
+        let (bands, signatures) = futures::try_join!(
+            store.open_index_file(BANDS_FILENAME),
+            store.open_index_file(SIGNATURES_FILENAME)
+        )?;
+        Ok(Self {
+            params: self.params.clone(),
+            generator: self.generator.clone(),
+            bands,
+            signatures,
+            page_rows: self.page_rows,
+            page_max_keys: self.page_max_keys.clone(),
+            num_docs: self.num_docs,
+            signature_chunk_docs: self.signature_chunk_docs,
+            candidate_batch: self.candidate_batch,
+            window_pages: self.window_pages,
+            cache: WeakLanceCache::from(cache),
+            frag_reuse_index,
+            results_are_row_addresses: self.results_are_row_addresses,
+        })
     }
 
     pub fn params(&self) -> &MinHashLshIndexParams {

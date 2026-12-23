@@ -15,14 +15,16 @@ use arrow_array::{
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation, PeakRecordingPool,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
-use lance_core::cache::{CacheActivity, CacheSnapshotMode, LanceCache};
+use lance_core::cache::{CacheActivity, CacheCodecImpl, CacheSnapshotMode, LanceCache};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
@@ -39,9 +41,11 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
+use lance_index::vector::sq::ScalarQuantizer;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::vector::storage::{DistCalculator, VectorStore};
 use lance_index::vector::{ApproxMode, DIST_COL, Query, VectorIndex};
@@ -66,7 +70,7 @@ use crate::dataset::{Dataset, UpdateBuilder, WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::ivf::v2::IvfHnswSqIndex;
+use crate::index::vector::ivf::v2::{IvfHnswSqIndex, PartitionEntry};
 use crate::index::vector::{StageParams, VectorIndexParams};
 use crate::io::exec::PreFilterSource;
 use crate::session::index_caches::{
@@ -75,6 +79,7 @@ use crate::session::index_caches::{
 // Imported through the public `io::exec` re-export rather than the crate-private
 // `knn` module, so the tests below cover that surface too.
 use crate::io::exec::{ANNIvfBatchExec, QUERY_INDEX_COL};
+use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
 #[rstest]
@@ -1640,7 +1645,9 @@ async fn mixed_ivf_dataset(
     ds.create_index(&["vec"], IndexType::Vector, None, &params, false)
         .await
         .unwrap();
-    ds.append(reader(appended), None).await.unwrap();
+    if !appended.is_empty() {
+        ds.append(reader(appended), None).await.unwrap();
+    }
     ds
 }
 
@@ -1699,29 +1706,60 @@ async fn test_batch_knn_mixed_large_k_with_few_rows(#[case] nprobes: usize) {
     );
 }
 
+async fn execute_with_partition_pool(
+    root: &dyn ExecutionPlan,
+    pool: Arc<dyn MemoryPool>,
+) -> (RecordBatch, usize) {
+    let pool = Arc::new(PeakRecordingPool::new(pool));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let config = SessionConfig::new().with_target_partitions(4);
+    let context = SessionContext::new_with_config_rt(config, runtime).task_ctx();
+    let batches = root
+        .execute(0, context)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(pool.reserved(), 0);
+    (
+        concat_batches(&root.schema(), &batches).unwrap(),
+        pool.peak_reserved(),
+    )
+}
+
 #[rstest]
-#[case::pq(IndexType::IvfPq)]
-#[case::sq(IndexType::IvfSq)]
+#[case::pq(IndexType::IvfPq, false)]
+#[case::sq(IndexType::IvfSq, false)]
+#[case::sq_quantized_refinement(IndexType::IvfSq, true)]
 #[tokio::test]
 // The colocation override in the builder tests can change the load estimates.
 #[serial_test::serial]
-async fn test_batch_knn_mixed_partition_memory(#[case] index: IndexType) {
+async fn test_batch_knn_partition_memory(
+    #[case] index: IndexType,
+    #[case] is_quantized_refinement: bool,
+) {
     let centroids = [0., 100., 200.];
     let ds = mixed_ivf_dataset(
         &[0.5, 1.5, 100.5, 101.5, 200.5, 201.5],
         index_with_centroids(index, &centroids),
-        &[300.],
+        // An unindexed tail sends quantized refinement down the per-query path.
+        if is_quantized_refinement {
+            &[]
+        } else {
+            &[300.]
+        },
     )
     .await;
     let keys = one_dimensional_vectors(&[0.5, 100.5, 200.5, 0.5]);
-    let plan = ds
-        .scan()
-        .nearest("vec", &keys, 1)
-        .unwrap()
-        .nprobes(1)
-        .create_plan()
-        .await
-        .unwrap();
+    let mut scan = ds.scan();
+    scan.nearest("vec", &keys, 1).unwrap().nprobes(1);
+    if is_quantized_refinement {
+        scan.quantized_refine(4);
+    }
+    let plan = scan.create_plan().await.unwrap();
     let ann = find_ann_ivf_batch_exec(plan.as_ref()).expect("shared IVF probe");
     let segment = ds
         .open_vector_index("vec", &ann.indices()[0].uuid, &NoOpMetricsCollector)
@@ -1736,30 +1774,147 @@ async fn test_batch_knn_mixed_partition_memory(#[case] index: IndexType) {
 
     // Isolate the ANN node from the merge and refine allocations. An exhausted
     // pool admits one cold partition for progress, even if several keys need it.
-    let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(0))));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(pool.clone())
-        .build_arc()
-        .unwrap();
-    let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
-    let batches = ann
-        .execute(0, context)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let batch = concat_batches(&ann.schema(), &batches).unwrap();
+    let (batch, peak) = execute_with_partition_pool(ann, Arc::new(GreedyMemoryPool::new(0))).await;
     assert_eq!(batch_row_ids(&batch), [0, 2, 4, 0]);
+    let metrics = ann.metrics().unwrap();
+    let count = |name| metrics.sum_by_name(name).map(|value| value.as_usize());
+    assert_eq!(count("partitions_searched"), Some(3));
     assert_eq!(
-        ann.metrics()
-            .unwrap()
-            .sum_by_name("partitions_searched")
-            .unwrap()
-            .as_usize(),
-        3
+        count("quantized_shared_chunks"),
+        is_quantized_refinement.then_some(1)
     );
-    assert_eq!(pool.peak_reserved(), largest);
-    assert_eq!(pool.reserved(), 0);
+    assert_eq!(peak, largest);
+}
+
+#[rstest]
+#[case::shared(false)]
+#[case::with_exact_refinement(true)]
+#[tokio::test]
+async fn test_batch_knn_cold_and_cached_partition_admission(
+    #[case] with_refiner: bool,
+    #[values(false, true)] reports_residency: bool,
+) {
+    let centroids = [0., 100., 200., 250.];
+    let mut ds = mixed_ivf_dataset(
+        &[0.5, 1.5, 100.5, 101.5, 200.5, 201.5, 250.5, 251.5],
+        index_with_centroids(IndexType::IvfSq, &centroids),
+        &[],
+    )
+    .await;
+    let mut cache = SerializingCacheBackend::new();
+    if !reports_residency {
+        cache = cache.without_residency();
+    }
+    let cache = Arc::new(cache);
+    ds.index_cache = Arc::new(DSIndexCache(LanceCache::with_backend(cache.clone())));
+
+    let keys = one_dimensional_vectors(&[0.5, 100.5, 200.5, 250.5]);
+    let mut scan = ds.scan();
+    scan.nearest("vec", &keys, 1)
+        .unwrap()
+        .nprobes(1)
+        .quantized_refine(4)
+        .with_row_id();
+    if with_refiner {
+        // Projecting the vector makes SQ eligible for independent refinement.
+        scan.refine(1).project(&["vec"]).unwrap();
+    }
+    let mut results = Vec::with_capacity(2);
+    for is_warm in [false, true] {
+        if is_warm {
+            // Leave only the refinement results warm. Resident partitions
+            // could hide a reservation made before the result lookup.
+            let sq = PartitionEntry::<FlatIndex, ScalarQuantizer>::TYPE_ID;
+            assert_eq!(cache.serialized_insert_count(sq).await, centroids.len());
+            cache.clear_serialized_entries().await;
+        }
+        let plan = scan.create_plan().await.unwrap();
+        let ann = find_ann_ivf_batch_exec(plan.as_ref()).expect("shared IVF probe");
+        let pool = Arc::new(SearchedAtAdmission {
+            inner: GreedyMemoryPool::new(0),
+            plan: plan.clone(),
+            searched: Mutex::default(),
+        });
+        let (batch, peak) = execute_with_partition_pool(plan.as_ref(), pool.clone()).await;
+        results.push(batch);
+        let count = |name| ann.metrics().unwrap().sum_by_name(name).unwrap().as_usize();
+        assert_eq!(
+            count("quantized_independent_chunks") > 0,
+            with_refiner && get_num_compute_intensive_cpus() > 1
+        );
+        assert_eq!(count("partitions_searched"), centroids.len());
+        if is_warm {
+            assert_eq!(count("quantized_vector_partitions_loaded"), 0);
+            assert_eq!(peak, 0);
+        } else {
+            assert_eq!(count("quantized_vector_partitions_loaded"), centroids.len());
+            // Only earlier admissions should count as searched at each grant.
+            assert_eq!(*pool.searched.lock().unwrap(), [0, 1, 2, 3]);
+        }
+    }
+    let activity = refinement_cache_activity(&ds).await;
+    assert_eq!(activity.hits, 4);
+    assert_eq!(activity.misses, 4);
+    assert_eq!(batch_row_ids(&results[0]), [0, 2, 4, 6]);
+    assert_eq!(results[0], results[1]);
+}
+
+/// Force each cold IVF partition to use the progress exception so `grow`
+/// observes the search counter at every admission.
+#[derive(Debug)]
+struct SearchedAtAdmission {
+    inner: GreedyMemoryPool,
+    plan: Arc<dyn ExecutionPlan>,
+    searched: Mutex<Vec<usize>>,
+}
+
+impl std::fmt::Display for SearchedAtAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl MemoryPool for SearchedAtAdmission {
+    fn name(&self) -> &str {
+        "searched at admission"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        if reservation.consumer().name() == "IVF partition search" {
+            let ann = find_ann_ivf_batch_exec(self.plan.as_ref()).unwrap();
+            let searched = ann.metrics().unwrap().sum_by_name("partitions_searched");
+            self.searched
+                .lock()
+                .unwrap()
+                .push(searched.map_or(0, |count| count.as_usize()));
+        }
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        if reservation.consumer().name() == "IVF partition search" {
+            self.inner.try_grow(reservation, additional)
+        } else {
+            self.inner.grow(reservation, additional);
+            Ok(())
+        }
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
 }
 
 #[rstest]

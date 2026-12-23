@@ -191,6 +191,7 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
             old_manifest,
             &Mutex::new(CleanupInspection::default()),
             &legacy_expiry(&cleanup),
+            None,
             false,
         )
         .await
@@ -259,7 +260,7 @@ async fn large_manifests_record_every_reference() {
     )
     .unwrap();
     let inspection = task
-        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .process_manifests(&legacy_expiry(&task), None, CleanupInspection::default())
         .await
         .unwrap();
     let referenced: HashSet<Path> = inspection
@@ -393,8 +394,9 @@ async fn delete_unverified_never_opens_an_expired_manifest() {
 
 #[tokio::test]
 async fn the_verifying_path_does_open_every_expired_manifest() {
-    // The counterpart to the test above: without the flag, every expired manifest is
-    // opened, which is the cost being avoided. Asserting this keeps the test above
+    // The counterpart to the test above: without the flag, every expired manifest
+    // younger than the verification threshold is opened, which is the cost being
+    // avoided. Asserting this keeps the test above
     // honest - otherwise it could pass because nothing was expired at all.
     let fixture = fixture_with_versions(6).await;
     let latest = fixture.open().await.unwrap().manifest.version;
@@ -445,18 +447,24 @@ async fn delete_unverified_removes_the_same_versions_as_the_verifying_path() {
     );
 }
 
+#[rstest]
+#[case::delete_unverified(true)]
+#[case::written_before_threshold(false)]
 #[tokio::test]
-async fn delete_unverified_still_reads_a_tagged_manifest() {
-    // The fast path must never skip a manifest it cannot prove expired. A tagged
-    // version is retained regardless of age and its files are live, so it has to be
-    // read even with the flag set.
+async fn a_tagged_manifest_is_always_read(#[case] delete_unverified: bool) {
+    // A skip must never cover a manifest it cannot prove expired. A tagged version
+    // is retained regardless of age and its files are live, so it has to be read
+    // whichever rule would otherwise let cleanup skip it.
     let fixture = fixture_with_versions(4).await;
     let dataset = *(fixture.open().await.unwrap());
     dataset.tags().create("keepme", 2).await.unwrap();
+    if !delete_unverified {
+        age_past_verification_threshold(&fixture);
+    }
 
     let read = record_manifest_reads(&fixture);
     fixture
-        .run_cleanup_with_policy(expire_below(4, true))
+        .run_cleanup_with_policy(expire_below(4, delete_unverified))
         .await
         .unwrap();
 
@@ -464,6 +472,265 @@ async fn delete_unverified_still_reads_a_tagged_manifest() {
         read.lock().unwrap().contains(&2),
         "a tagged version must still be read, since its files are live"
     );
+}
+
+/// Freezes the write times the fixture recorded and moves the clock past the
+/// default verification threshold, so everything written so far lists as old.
+fn age_past_verification_threshold(fixture: &MockDatasetFixture) {
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("record_file_time");
+    MockClock::advance_system_time(Duration::from_secs(
+        (UNVERIFIED_THRESHOLD_DAYS as u64 + 1) * 86_400,
+    ));
+}
+
+fn opened_below(read: &Mutex<HashSet<u64>>, cutoff: u64) -> Vec<u64> {
+    let mut opened: Vec<u64> = read
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|v| *v < cutoff)
+        .collect();
+    opened.sort_unstable();
+    opened
+}
+
+#[tokio::test]
+async fn old_expired_manifests_are_not_read_and_remove_the_same_files() {
+    // A manifest written before the verification threshold references only files
+    // written before it, which the delete phase removes by age once nothing retained
+    // references them. Reading it adds proof that changes no verdict. The control run
+    // raises the threshold past every write, so each expired manifest is read and
+    // every deletion rests on that proof instead.
+    let skipping = fixture_with_versions(6).await;
+    let cutoff = skipping.open().await.unwrap().manifest.version - 2;
+    age_past_verification_threshold(&skipping);
+    let read = record_manifest_reads(&skipping);
+    let skipped = skipping
+        .run_cleanup_with_policy(expire_below(cutoff, false))
+        .await
+        .unwrap();
+    assert_eq!(opened_below(&read, cutoff), Vec::<u64>::new());
+
+    let reading = fixture_with_versions(6).await;
+    age_past_verification_threshold(&reading);
+    let read = record_manifest_reads(&reading);
+    let read_all = reading
+        .open()
+        .await
+        .unwrap()
+        .cleanup(expire_below(cutoff, false))
+        .with_unverified_min_age(Duration::from_secs(30 * 86_400))
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(opened_below(&read, cutoff), (1..cutoff).collect::<Vec<_>>());
+
+    assert_gt!(
+        read_all.old_versions,
+        0,
+        "the comparison must not be vacuous"
+    );
+    assert_gt!(read_all.data_files_removed, 0);
+    assert_eq!(skipped.old_versions, read_all.old_versions);
+    assert_eq!(skipped.data_files_removed, read_all.data_files_removed);
+    assert_eq!(
+        skipped.transaction_files_removed,
+        read_all.transaction_files_removed
+    );
+}
+
+#[tokio::test]
+async fn old_manifests_are_read_when_write_time_cannot_prove_expiry() {
+    // Write time stands in for evidence only once a version policy has already
+    // decided the version expires. A timestamp policy compares the commit time
+    // inside the manifest, which a copied object's write time does not bound.
+    let fixture = fixture_with_versions(4).await;
+    age_past_verification_threshold(&fixture);
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .run_cleanup_with_policy(
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now())
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.old_versions, 3);
+    assert_eq!(opened_below(&read, 4), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn the_fast_path_reads_old_expired_manifests() {
+    // The fast path deletes data files only on proof from expired manifests, so a
+    // skip there would leave every one of them behind.
+    let fixture = fixture_with_versions(4).await;
+    age_past_verification_threshold(&fixture);
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .open()
+        .await
+        .unwrap()
+        .cleanup(expire_below(4, false))
+        .fast_path(true)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(opened_below(&read, 4), vec![1, 2, 3]);
+    assert_gt!(removed.data_files_removed, 0);
+}
+
+#[tokio::test]
+async fn a_young_file_of_a_skipped_manifest_waits_for_the_age_rule() {
+    // A copy or migration can leave a manifest object older than a file it names.
+    // Skipping that manifest drops the proof the file needed to go now, so the file
+    // is kept until it is old enough to delete unverified. The skip can delay a
+    // deletion but never make one early.
+    let fixture = fixture_with_versions(2).await;
+    let dataset = fixture.open().await.unwrap();
+    let first = dataset.checkout_version(1).await.unwrap();
+    let first_manifest = first.manifest_location().path.clone();
+    let first_data_file = first.get_fragments()[0].metadata().files[0].path.clone();
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("record_file_time");
+    fixture
+        .mock_store
+        .last_modified_times
+        .lock()
+        .unwrap()
+        .insert(
+            first_manifest,
+            utc_now() - TimeDelta::days(UNVERIFIED_THRESHOLD_DAYS + 1),
+        );
+
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .run_cleanup_with_policy(expire_below(2, false))
+        .await
+        .unwrap();
+    assert_eq!(opened_below(&read, 2), Vec::<u64>::new());
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(removed.data_files_removed, 0);
+    assert!(
+        dataset
+            .table_state
+            .storage
+            .exists(&dataset.data_dir().join(first_data_file.as_str()))
+            .await
+            .unwrap()
+    );
+
+    age_past_verification_threshold(&fixture);
+    let removed = fixture
+        .run_cleanup_with_policy(expire_below(2, false))
+        .await
+        .unwrap();
+    assert_eq!(removed.data_files_removed, 1);
+}
+
+#[rstest]
+#[case::unknown_write_time(None, true)]
+#[case::written_at_threshold(Some(0), true)]
+#[case::written_before_threshold(Some(-1), false)]
+#[tokio::test]
+async fn only_a_write_time_before_the_threshold_replaces_the_read(
+    #[case] written_days_from_threshold: Option<i64>,
+    #[case] read_expected: bool,
+) {
+    // A location resolved without a listing carries no write time, so nothing
+    // shows its files are old and the manifest must be read for proof.
+    let fixture = fixture_with_versions(2).await;
+    let dataset = fixture.open().await.unwrap();
+    let threshold = utc_now();
+    let mut location = dataset
+        .checkout_version(1)
+        .await
+        .unwrap()
+        .manifest_location()
+        .clone();
+    location.last_modified =
+        written_days_from_threshold.map(|days| threshold + TimeDelta::days(days));
+    let task = CleanupTask::new(
+        &dataset.cleanup(expire_below(2, false)),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = Mutex::new(CleanupInspection::default());
+
+    let read = record_manifest_reads(&fixture);
+    task.process_manifest_file(
+        location,
+        &inspection,
+        &legacy_expiry(&task),
+        Some(threshold),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(read.lock().unwrap().contains(&1), read_expected);
+    let inspection = inspection.into_inner().unwrap();
+    assert_eq!(inspection.old_manifests.len(), 1);
+    assert_eq!(
+        inspection.verified_files.data_paths.is_empty(),
+        !read_expected
+    );
+}
+
+#[tokio::test]
+async fn thinning_reads_old_manifests_alongside_a_version_rule() {
+    // A thinning bucket picks its survivor by the commit time inside each
+    // manifest, so a version rule alongside it no longer proves expiry alone.
+    // Thinning only reaches commits two days older than the latest one.
+    let fixture = fixture_with_versions(3).await;
+    MockClock::advance_system_time(MIN_THINNING_AGE + Duration::from_secs(86_400));
+    fixture.overwrite_some_data().await.unwrap();
+    age_past_verification_threshold(&fixture);
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .open()
+        .await
+        .unwrap()
+        .cleanup(expire_below(4, false))
+        .with_keep_one(Duration::from_secs(86_400), MIN_THINNING_AGE)
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    // The day's bucket keeps its newest eligible version, 3.
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(opened_below(&read, 4), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn managed_blob_tables_read_old_expired_manifests() -> Result<()> {
+    // Managed payloads are protected through what each manifest names, which the
+    // listing cannot supply, so a table with managed blobs reads every manifest.
+    let fixture = MockDatasetFixture::try_new()?;
+    let batch = managed_blob_batch();
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    fixture.create_with_data(reader()).await?;
+    fixture.overwrite_data(reader()).await?;
+    fixture.overwrite_data(reader()).await?;
+    assert!(fixture.open().await?.manifest.has_managed_blobs());
+    age_past_verification_threshold(&fixture);
+
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .run_cleanup_with_policy(expire_below(3, false))
+        .await?;
+    assert_eq!(removed.old_versions, 2);
+    assert_eq!(opened_below(&read, 3), vec![1, 2]);
+    Ok(())
 }
 
 /// Cleanup retires the store record of every manifest it removes, one

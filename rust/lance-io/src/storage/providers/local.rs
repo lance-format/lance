@@ -116,6 +116,7 @@ pub fn rooted_local_backend_for_test(
         "file",
     );
     config.store_prefix = Some(store_prefix);
+    config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
     config.local_dir_operations = Some(Arc::new(FileSystemDirOperations { local_file_system }));
     config.local_io = LocalIo::Backend;
     config.is_local = true;
@@ -225,8 +226,9 @@ impl StorageProvider for FileStoreProvider {
         #[cfg(windows)]
         let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
             Some(unc_path) => {
-                let inner =
-                    LocalFileSystem::new_with_prefix(unc_path.root)?.with_fsync(local_fsync);
+                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
+                    .map_err(crate::storage::backend::object_store::from_error)?
+                    .with_fsync(local_fsync);
                 let operations = FileSystemDirOperations {
                     local_file_system: inner.clone(),
                 };
@@ -623,6 +625,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file.local_io, LocalIo::Direct);
+        assert_eq!(file.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
         assert!(file.is_local);
         assert!(!file.is_remote);
         assert!(!file.prefers_lite_scheduler);
@@ -652,5 +655,10 @@ mod tests {
         assert_eq!(storage_scheme.local_io, LocalIo::Backend);
         assert!(!storage_scheme.is_local);
         assert!(storage_scheme.is_remote);
+        assert_eq!(storage_scheme.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
+
+        let root = tempdir().unwrap();
+        let rooted = rooted_local_backend_for_test(root.path(), "file$rooted-test".into()).unwrap();
+        assert_eq!(rooted.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
     }
 }
