@@ -34,6 +34,7 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
+import org.lance.index.PrewarmOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
@@ -2002,6 +2003,41 @@ public class Dataset implements Closeable {
   }
 
   private native void nativeDropIndex(String name);
+
+  /**
+   * Prewarm an index by name.
+   *
+   * <p>This loads the whole index into memory and caches it, which avoids cold start latency on
+   * index queries. If the index does not fit in the index cache, the extra I/O is wasted.
+   *
+   * @param name the name of the index to prewarm
+   */
+  public void prewarmIndex(String name) {
+    prewarmIndex(name, PrewarmOptions.builder().build());
+  }
+
+  /**
+   * Prewarm an index by name with additional options.
+   *
+   * <pre>{@code
+   * dataset.prewarmIndex(
+   *     "text_idx", PrewarmOptions.builder().withPosition(true).build());
+   * }</pre>
+   *
+   * @param name the name of the index to prewarm
+   * @param options which segments to prewarm and what to load
+   */
+  public void prewarmIndex(String name, PrewarmOptions options) {
+    Preconditions.checkArgument(name != null && !name.isEmpty(), "name cannot be null or empty");
+    Preconditions.checkArgument(options != null, "options cannot be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativePrewarmIndex(name, options.isWithPosition(), options.getIndexSegments().orElse(null));
+    }
+  }
+
+  private native void nativePrewarmIndex(
+      String name, boolean withPosition, List<UUID> indexSegments);
 
   /**
    * @deprecated Call {@link #createIndex(IndexOptions)} with {@link
