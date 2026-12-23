@@ -432,6 +432,14 @@ def test_pydantic_numpy_temporal(tmp_path, entry_point):
                 "tick": np.datetime64(self.tick, "ns"),
                 "record": np.array((self.tick,), dtype=[("ts", "datetime64[ns]")]),
                 "nested": {"elapsed": np.array([self.tick], dtype="timedelta64[ns]")},
+                "masked_tick": np.ma.array(
+                    self.tick, dtype="datetime64[ns]", mask=False
+                ),
+                "masked_elapsed": np.ma.array(
+                    [[self.tick, 2, None]],
+                    dtype="timedelta64[ns]",
+                    mask=[[False, True, False]],
+                ),
             }
 
     rows = [Clock(tick=1), Clock(tick=None)]
@@ -445,6 +453,11 @@ def test_pydantic_numpy_temporal(tmp_path, entry_point):
     ticks = table["tick"].combine_chunks()
     assert ticks.equals(pa.array([1, None], pa.timestamp("ns")))
     assert table["record"].combine_chunks().values.equals(ticks)
+    assert table["masked_tick"].combine_chunks().equals(ticks)
+    masked_elapsed = table["masked_elapsed"].combine_chunks().values
+    assert masked_elapsed.equals(
+        pa.array([[1, None, None], [None, None, None]], pa.list_(pa.duration("ns")))
+    )
     elapsed = table["nested"].combine_chunks().field("elapsed")
     assert elapsed.equals(pa.array([[1], [None]], pa.list_(pa.duration("ns"))))
 

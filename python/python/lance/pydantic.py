@@ -731,6 +731,9 @@ def _serialized_value(value, annotation=None):
             unit, step = np.datetime_data(value.dtype)
             if step != 1 or unit not in ("s", "ms", "us", "ns"):
                 raise ValueError(f"Unsupported NumPy temporal dtype {value.dtype}")
+            if isinstance(value, np.ma.MaskedArray):
+                # Arrow uses the explicit mask instead of detecting NaT as well.
+                value = value.filled(value.dtype.type("NaT", unit))
             if value.ndim == 0:
                 return pa.array(value.reshape(1))[0]
             if value.ndim == 1:
