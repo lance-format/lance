@@ -1901,6 +1901,14 @@ def test_remap_row_addrs(tmp_path: Path):
         ds.remap_row_addrs([1.5])
     with pytest.raises(TypeError):
         ds.remap_row_addrs(pa.array([1.0]))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array(addresses))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array([1.0]))
+
+    no_fri_ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "no_fri")
+    with pytest.raises(ValueError, match="uint64"):
+        no_fri_ds._ds.remap_row_addrs(pa.array([0]))
 
 
 @pytest.mark.parametrize("min_bytes", [None, 1024 * 1024, 0, -1, 1024 * 1024 + 1])
