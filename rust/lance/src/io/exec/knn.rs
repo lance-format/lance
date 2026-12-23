@@ -13,11 +13,8 @@ use std::time::Instant;
 use arrow::array::{Float32Builder, Int32Builder};
 use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, UInt32Array, UInt64Array};
-use arrow_array::{
-    ArrayRef, BooleanArray, RecordBatch, StringArray,
-    builder::{ListBuilder, UInt32Builder},
-    cast::AsArray,
-};
+use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, StringArray, cast::AsArray};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
@@ -252,36 +249,17 @@ pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataF
     Ok(query)
 }
 
-fn partition_batch(
-    uuid: Uuid,
-    partitions: &UInt32Array,
-    dist_q_c: &Float32Array,
-) -> DataFusionResult<RecordBatch> {
-    let mut part_list_builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
-        "item",
-        DataType::UInt32,
-        false,
-    ));
-    part_list_builder.append_value(partitions.iter());
-    let partition_col = part_list_builder.finish();
-
-    let mut dist_q_c_list_builder = ListBuilder::new(Float32Builder::new()).with_field(Field::new(
-        "item",
-        DataType::Float32,
-        false,
-    ));
-    dist_q_c_list_builder.append_value(dist_q_c.iter());
-    let dist_q_c_col = dist_q_c_list_builder.finish();
-
-    let uuid_col = StringArray::from(vec![uuid.to_string()]);
-    Ok(RecordBatch::try_new(
-        KNN_PARTITION_SCHEMA.clone(),
-        vec![
-            Arc::new(partition_col),
-            Arc::new(dist_q_c_col),
-            Arc::new(uuid_col),
-        ],
-    )?)
+// Wrap the ranked values as a single list without copying their buffers.
+fn partition_list(values: ArrayRef) -> DataFusionResult<ArrayRef> {
+    let len = i32::try_from(values.len()).map_err(|_| {
+        DataFusionError::Execution(format!("Too many ranked IVF partitions: {}", values.len()))
+    })?;
+    Ok(Arc::new(ListArray::try_new(
+        Arc::new(Field::new("item", values.data_type().clone(), false)),
+        OffsetBuffer::new(vec![0, len].into()),
+        values,
+        None,
+    )?))
 }
 
 /// Scale candidate distances while forwarding the other columns unchanged.
@@ -1646,15 +1624,28 @@ impl ExecutionPlan for ANNIvfPartitionExec {
                             async {
                                 let query = normalize_query_for_index(index.as_ref(), query)?;
                                 metrics.partitions_ranked.add(index.total_partitions());
-                                let _timer = metrics.find_partitions_elapsed.timer();
-                                find_partitions_on_cpu(index, query).await
+                                let (ids, distances) = {
+                                    let _timer = metrics.find_partitions_elapsed.timer();
+                                    find_partitions_on_cpu(index, query).await?
+                                };
+                                Ok::<_, DataFusionError>((
+                                    partition_list(Arc::new(ids))?,
+                                    partition_list(Arc::new(distances))?,
+                                ))
                             }
                             .map_err(Arc::new)
                         })
                         .await
                         .as_ref()
                         .map_err(|error| DataFusionError::Shared(error.clone()))?;
-                    let batch = partition_batch(uuid, partitions, dist_q_c)?;
+                    let batch = RecordBatch::try_new(
+                        KNN_PARTITION_SCHEMA.clone(),
+                        vec![
+                            partitions.clone(),
+                            dist_q_c.clone(),
+                            Arc::new(StringArray::from(vec![uuid.to_string()])),
+                        ],
+                    )?;
                     Ok::<_, DataFusionError>((batch, uuid, contract))
                 }
             })

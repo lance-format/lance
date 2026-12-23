@@ -9,6 +9,7 @@
 
 use crate::format::{Fragment, Manifest, validate_packed_struct_drop};
 use crate::io::deletion::relative_deletion_file_path;
+use crate::system_index::frag_reuse::is_frag_reuse_index_entry;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
 use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY};
@@ -409,6 +410,14 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             // Fragments must contain all fields in the schema
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
+        // Detached rewrites skip rebase and publish this entry verbatim.
+        Operation::Rewrite {
+            frag_reuse_index: Some(entry),
+            ..
+        } if !is_frag_reuse_index_entry(entry) => Err(Error::invalid_input(format!(
+            "Rewrite.frag_reuse_index requires a fragment reuse index, got '{}' ({})",
+            entry.name, entry.uuid
+        ))),
         Operation::Rewrite { groups, .. } => groups.iter().try_for_each(|group| {
             schema_fragments_valid(Some(manifest), &manifest.schema, &group.new_fragments)
         }),

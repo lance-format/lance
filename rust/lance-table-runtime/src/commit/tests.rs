@@ -1721,6 +1721,32 @@ async fn standalone_refuses_vector_validation_without_index_hook(
 
 mod initial_history;
 #[tokio::test]
+async fn detached_rewrite_rejects_user_index_in_frag_reuse_slot() {
+    let table = test_commit_table(2, 1).await;
+    let version = table.version_id();
+    let mut segment = opaque_segment("vector_index", Some(RoaringBitmap::from_iter([0])));
+    segment.metadata.insert(
+        lance_table::feature_flags::IVF_FINGERPRINT_KEY.into(),
+        "ab".repeat(32),
+    );
+    let op = Operation::Rewrite {
+        groups: vec![],
+        rewritten_indices: vec![],
+        frag_reuse_index: Some(segment),
+    };
+    let err = CommitBuilder::new(Arc::new(table))
+        .with_detached(true)
+        .execute(Transaction::new(version, op, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Rewrite.frag_reuse_index"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn standalone_rewrite_cannot_publish_unverified_routing() {
     let table = test_commit_table(2, 1).await;
     let key = lance_table::feature_flags::IVF_FINGERPRINT_KEY;

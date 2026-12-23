@@ -285,9 +285,14 @@ partitions. Enable fingerprint generation **before** building the segments:
 dataset.update_config({"lance.vector_index.coarse_quantizer_fingerprint": "true"})
 ```
 
-This setting defaults to `"false"`. It affects new builds only. Readers group
-matching fingerprints within a single execution, even after you turn the setting
-off. Segments with missing or unrecognized fingerprints route independently.
+This setting defaults to `"false"`. For staged or distributed builds, keep it
+enabled through commit. Lance rejects new fingerprints if the setting is off
+when the segments are published.
+
+Single-query ANN plans using `ANNIvfPartitionExec` reuse matching fingerprints
+within one execution, even after you turn the setting off. Native batch ANN
+plans still rank centroids per segment. Segments with missing or unrecognized
+fingerprints route independently.
 Existing indices are not backfilled. Remapping row IDs preserves the fingerprint
 even when the setting is off. When compaction merges segments, the new segment
 retains a fingerprint only if the setting is on and all inputs have the same

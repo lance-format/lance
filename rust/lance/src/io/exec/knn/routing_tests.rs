@@ -26,6 +26,10 @@ use super::*;
 use crate::dataset::WriteParams;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
+#[cfg(feature = "substrait")]
+use crate::io::exec::ann_proto::{
+    ann_ivf_partition_exec_from_proto, ann_ivf_partition_exec_to_proto,
+};
 use lance_table::feature_flags::IVF_FINGERPRINT_KEY;
 
 #[derive(Debug)]
@@ -524,6 +528,13 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
         .await
         .unwrap();
     assert_eq!(batches.len(), 3);
+    for column in [PART_ID_COLUMN, DIST_Q_C_COLUMN] {
+        assert!(Arc::ptr_eq(&batches[0][column], &batches[2][column]));
+        assert_eq!(
+            Arc::ptr_eq(&batches[0][column], &batches[1][column]),
+            models[0] == models[1]
+        );
+    }
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2 * ranked);
     assert_recall(&fixture.dataset, 3, ranked).await;
 }
@@ -675,6 +686,32 @@ async fn dropping_the_stream_cancels_routing_while_cold_reads_drain() {
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
     assert_recall(&fixture.dataset, 3, 2).await;
+}
+
+#[cfg(feature = "substrait")]
+#[tokio::test]
+async fn partition_plan_roundtrip_restores_interleaved_routing_groups() {
+    let fixture = Fixture::new([0, 1, 0]).await;
+    let plan = fixture.exec();
+    let proto = ann_ivf_partition_exec_to_proto(&plan).await.unwrap();
+    for i in 0..fixture.indices.len() {
+        fixture.release(i);
+    }
+    let decoded = ann_ivf_partition_exec_from_proto(proto, Some(fixture.dataset.clone()))
+        .await
+        .unwrap();
+    let batches = decoded
+        .execute(0, context(2))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(batch_uuid).collect::<Vec<_>>(),
+        plan.index_uuids
+    );
+    assert_eq!(metric(&decoded, PARTITIONS_RANKED_METRIC), 4);
+    assert_recall(&fixture.dataset, 3, 4).await;
 }
 
 #[tokio::test]
