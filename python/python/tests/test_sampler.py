@@ -1781,6 +1781,26 @@ def test_dataset_sample_saved_scan_arguments(tmp_path, preserve_numpy_state):
     with pytest.raises(ValueError, match="io_parallelism must be greater than 0"):
         view.sample(1, io_parallelism=0)
 
+    # Explicit columns replace saved ones, whichever form each takes.
+    twice = {"twice": "id * 2"}
+    narrow = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id < 20", "columns": ["x"]}
+    )
+    computed = narrow.sample(20, columns=twice, randomize_order=False)
+    assert computed.to_pydict() == {"twice": [2 * i for i in range(20)]}
+    empty = narrow.sample(0, columns=twice)
+    assert empty.num_rows == 0 and empty.schema == computed.schema
+    # The saved options still apply to the caller's dataset.
+    assert narrow.to_table().to_pydict() == {"x": list(range(20))}
+    saved_dict = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id < 20", "columns": twice}
+    )
+    ids = saved_dict.sample(20, columns=("id",), randomize_order=False)
+    assert ids.to_pydict() == {"id": list(range(20))}
+    # A replaced scanner is still the one that is sampled.
+    narrow.scanner = lance.dataset(tmp_path).scanner
+    assert narrow.sample(80, columns=["id"]).num_rows == 80
+
 
 def test_dataset_sample_saved_search_and_deleted_rows(tmp_path, preserve_numpy_state):
     data = pa.table(
