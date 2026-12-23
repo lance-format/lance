@@ -427,10 +427,10 @@ impl WindowedBinaryReader {
     /// Stream `range` verbatim into `out` in `<= window_bytes` slices without
     /// finalizing the `LargeBinaryBuilder` value (caller emits the single
     /// logical block offset once before calling this method).
-    pub(super) async fn copy_range_to(
+    pub(super) async fn copy_range_to<W: std::io::Write>(
         &mut self,
         range: Range<u64>,
-        out: &mut arrow::array::LargeBinaryBuilder,
+        out: &mut W,
     ) -> Result<()> {
         let mut cursor = range.start;
         while cursor < range.end {
@@ -1191,8 +1191,7 @@ async fn remap_oversized_token_singleton(
     let mut pending_freqs = Vec::with_capacity(block_size);
     let mut pending_pos_builder = target_pos_codec.map(PositionBlockBuilder::new);
 
-    let mut pos_bytes_builder = with_positions
-        .then(|| arrow::array::LargeBinaryBuilder::with_capacity(1, pre_size_pos_bytes));
+    let mut pos_bytes = with_positions.then(|| Vec::<u8>::with_capacity(pre_size_pos_bytes));
     let mut pos_offsets_builder = with_positions.then(|| {
         arrow::array::ListBuilder::with_capacity(
             arrow::array::UInt32Builder::with_capacity(num_src_blocks),
@@ -1223,13 +1222,13 @@ async fn remap_oversized_token_singleton(
     let mut aligned_reused = 0usize;
 
     let emit_offset_once =
-        |bytes_builder: &arrow::array::LargeBinaryBuilder,
+        |pos_buf: &Vec<u8>,
          offsets_builder: &mut arrow::array::ListBuilder<arrow::array::UInt32Builder>|
          -> Result<()> {
-            let pos_start = u32::try_from(bytes_builder.values_slice().len()).map_err(|_| {
+            let pos_start = u32::try_from(pos_buf.len()).map_err(|_| {
                 Error::index(format!(
                     "position block offset {} exceeds u32 format limit",
-                    bytes_builder.values_slice().len()
+                    pos_buf.len()
                 ))
             })?;
             offsets_builder.values().append_value(pos_start);
@@ -1261,14 +1260,14 @@ async fn remap_oversized_token_singleton(
 
         if pending_doc_ids.is_empty() && block_has_no_deletes {
             aligned_reused += 1;
-            if let (Some(bytes_builder), Some(offsets_builder), Some(src_codec), Some(dst_codec)) = (
-                pos_bytes_builder.as_mut(),
+            if let (Some(pos_buf), Some(offsets_builder), Some(src_codec), Some(dst_codec)) = (
+                pos_bytes.as_mut(),
                 pos_offsets_builder.as_mut(),
                 source_pos_codec,
                 target_pos_codec,
             ) {
                 let offsets = pos_offsets.unwrap();
-                emit_offset_once(bytes_builder, offsets_builder)?;
+                emit_offset_once(pos_buf, offsets_builder)?;
                 match (&mut windowed_reader, &pos_source) {
                     (Some(window), _) => {
                         let start = u64::from(offsets[block_idx]);
@@ -1276,7 +1275,7 @@ async fn remap_oversized_token_singleton(
                             .get(block_idx + 1)
                             .map_or(window.total_len, |&next| u64::from(next));
                         if src_codec == dst_codec {
-                            window.copy_range_to(start..end, bytes_builder).await?;
+                            window.copy_range_to(start..end, pos_buf).await?;
                         } else {
                             let total_pos = sum_block_positions(&block_freqs)?;
                             let mut pc = WindowedPositionDeltaCursor::new(
@@ -1289,7 +1288,7 @@ async fn remap_oversized_token_singleton(
                             pc.copy_to(total_pos, &mut conv).await?;
                             pc.finish()?;
                             let encoded = conv.finish();
-                            bytes_builder.write_all(&encoded)?;
+                            pos_buf.write_all(&encoded)?;
                         }
                     }
                     (None, OversizedPosSource::InMemory(bytes)) => {
@@ -1299,7 +1298,7 @@ async fn remap_oversized_token_singleton(
                             .map_or(bytes.len(), |&next| next as usize);
                         let slice = &bytes[start..end];
                         if src_codec == dst_codec {
-                            bytes_builder.write_all(slice)?;
+                            pos_buf.write_all(slice)?;
                         } else {
                             let total_pos = sum_block_positions(&block_freqs)?;
                             let mut pc =
@@ -1308,7 +1307,7 @@ async fn remap_oversized_token_singleton(
                             pc.copy_to(total_pos, &mut conv)?;
                             pc.finish()?;
                             let encoded = conv.finish();
-                            bytes_builder.write_all(&encoded)?;
+                            pos_buf.write_all(&encoded)?;
                         }
                     }
                     _ => unreachable!("positional oversized remap requires position source"),
@@ -1411,16 +1410,16 @@ async fn remap_oversized_token_singleton(
 
                 if pending_doc_ids.len() == block_size {
                     encoded_blocks.push_full_block(&pending_doc_ids, &pending_freqs)?;
-                    if let (Some(bytes_builder), Some(offsets_builder), Some(dst_codec), Some(pb)) = (
-                        pos_bytes_builder.as_mut(),
+                    if let (Some(pos_buf), Some(offsets_builder), Some(dst_codec), Some(pb)) = (
+                        pos_bytes.as_mut(),
                         pos_offsets_builder.as_mut(),
                         target_pos_codec,
                         pending_pos_builder.as_mut(),
                     ) {
-                        emit_offset_once(bytes_builder, offsets_builder)?;
+                        emit_offset_once(pos_buf, offsets_builder)?;
                         let encoded =
                             std::mem::replace(pb, PositionBlockBuilder::new(dst_codec)).finish();
-                        bytes_builder.write_all(&encoded)?;
+                        pos_buf.write_all(&encoded)?;
                     }
                     let raw_score = compute_raw_block_score_and_impacts(
                         docs,
@@ -1452,14 +1451,14 @@ async fn remap_oversized_token_singleton(
             tail_codec,
             block_size,
         )?;
-        if let (Some(bytes_builder), Some(offsets_builder), Some(pb)) = (
-            pos_bytes_builder.as_mut(),
+        if let (Some(pos_buf), Some(offsets_builder), Some(pb)) = (
+            pos_bytes.as_mut(),
             pos_offsets_builder.as_mut(),
             pending_pos_builder.take(),
         ) {
-            emit_offset_once(bytes_builder, offsets_builder)?;
+            emit_offset_once(pos_buf, offsets_builder)?;
             let encoded = pb.finish();
-            bytes_builder.write_all(&encoded)?;
+            pos_buf.write_all(&encoded)?;
         }
         let raw_score = compute_raw_block_score_and_impacts(
             docs,
@@ -1489,15 +1488,22 @@ async fn remap_oversized_token_singleton(
     }
 
     let impacts = impact_builder.map(|b| b.finish()).transpose()?;
-    let positions = if let (Some(mut bytes_builder), Some(mut offsets_builder)) =
-        (pos_bytes_builder, pos_offsets_builder)
-    {
-        bytes_builder.append_value([]);
-        offsets_builder.append(true);
-        Some((bytes_builder.finish(), offsets_builder.finish()))
-    } else {
-        None
-    };
+    let positions =
+        if let (Some(mut pos_buf), Some(mut offsets_builder)) = (pos_bytes, pos_offsets_builder) {
+            // Compact geometric Vec growth slack (e.g., 5 MiB -> 8 MiB when
+            // `pre_size_pos_bytes == 0` under partial deletes) before transferring
+            // ownership zero-copy into the Arrow `LargeBinaryArray`.
+            if pos_buf.capacity() > pos_buf.len().saturating_add(pos_buf.len() / 4) {
+                pos_buf.shrink_to_fit();
+            }
+            let offsets = arrow::buffer::OffsetBuffer::<i64>::from_lengths([pos_buf.len()]);
+            let values = arrow::buffer::Buffer::from_vec(pos_buf);
+            let pos_arr = LargeBinaryArray::try_new(offsets, values, None)?;
+            offsets_builder.append(true);
+            Some((pos_arr, offsets_builder.finish()))
+        } else {
+            None
+        };
 
     let batch = assemble_singleton_batch(
         schema,
@@ -4047,5 +4053,131 @@ mod tests {
                 (((row_id - 1000) as usize) % 9 + 1) as u32
             );
         }
+    }
+
+    #[test]
+    fn test_doc_set_retain_in_place_bounds_capacity_and_matches_remap() {
+        let n = 10_000usize;
+        let mut docs_in_place = DocSet::with_coordinate_rank(1);
+        let mut docs_ref = DocSet::with_coordinate_rank(1);
+        let mut mapping = std::collections::HashMap::new();
+        for i in 0..n {
+            let row_id = (i as u64) * 3;
+            let nt = (i % 13 + 1) as u32;
+            let coord = (i % 7) as u32;
+            docs_in_place
+                .append_with_doc_index(row_id, nt, &[coord])
+                .unwrap();
+            docs_ref
+                .append_with_doc_index(row_id, nt, &[coord])
+                .unwrap();
+            if i % 4 == 0 {
+                mapping.insert(row_id, None);
+            }
+        }
+        let removed_in_place = docs_in_place.retain_in_place(|row_id| (row_id / 3) % 4 != 0);
+        let removed_ref = docs_ref.remap(&lance_core::utils::row_addr_remap::RowAddrRemap::direct(
+            mapping,
+        ));
+
+        assert_eq!(removed_in_place, removed_ref);
+        assert!(
+            removed_in_place.capacity() <= n,
+            "removed vec capacity {} exceeded original doc count {n}",
+            removed_in_place.capacity()
+        );
+        assert_eq!(docs_in_place.len(), docs_ref.len());
+        assert_eq!(
+            docs_in_place.total_tokens_num(),
+            docs_ref.total_tokens_num()
+        );
+        assert_eq!(docs_in_place.row_ids(), docs_ref.row_ids());
+        for doc_id in 0..docs_in_place.len() as u32 {
+            assert_eq!(
+                docs_in_place.num_tokens(doc_id),
+                docs_ref.num_tokens(doc_id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remap_oversized_token_singleton_compacts_position_buffer_capacity() {
+        let block_size = BLOCK_SIZE;
+        let num_docs = block_size * 5 + 17;
+        let mut docs = DocSet::default();
+        for i in 0..num_docs {
+            docs.append(i as u64, 500).unwrap();
+        }
+        let mut builder = PostingListBuilder::new(true);
+        for doc_id in 0..num_docs as u32 {
+            // ~120 positions/doc yields a large non-power-of-two compressed
+            // position payload across 6 blocks where geometric Vec growth
+            // without `shrink_to_fit()` retains >25% slack.
+            let positions: Vec<u32> = (0..120u32).map(|p| p * 3).collect();
+            builder.add(doc_id, positions.into());
+        }
+        let format_version = InvertedIndexVersion::V2;
+        let schema =
+            inverted_list_schema_for_version_with_block_size(true, format_version, block_size);
+        let mut batch_builder =
+            PostingBatchBuilder::new(schema.clone(), true, format_version, block_size);
+        builder
+            .append_to_batch_with_docs(&docs, &mut batch_builder, format_version)
+            .unwrap();
+        let src_batch = batch_builder.finish().unwrap();
+
+        let posting_col = src_batch[POSTING_COL].as_list::<i32>();
+        let posting_blocks = posting_col.value(0);
+        let posting_blocks = posting_blocks.as_binary::<i64>();
+        let pos_bytes_arr = src_batch[COMPRESSED_POSITION_COL].as_binary::<i64>();
+        let pos_offsets_col = src_batch[POSITION_BLOCK_OFFSETS_COL].as_list::<i32>();
+        let pos_offsets_arr = pos_offsets_col.value(0);
+        let pos_offsets = pos_offsets_arr
+            .as_primitive::<datatypes::UInt32Type>()
+            .values();
+        let src_pos_bytes = bytes::Bytes::copy_from_slice(pos_bytes_arr.value(0));
+
+        // Delete doc 0 so `pre_size_pos_bytes == 0` exercises dynamic Vec growth
+        // and verify post-compaction Arrow buffer slack is <= 25%.
+        let removed = vec![0u32];
+        let mut surviving_docs = docs.clone();
+        let remapped_removed = surviving_docs.retain_in_place(|row_id| row_id != 0);
+        assert_eq!(remapped_removed, removed);
+
+        let (batch_opt, _aligned_reused, _num_blocks) = remap_oversized_token_singleton(
+            schema,
+            posting_blocks,
+            num_docs,
+            OversizedPosSource::InMemory(src_pos_bytes),
+            Some(pos_offsets),
+            Some(format_version.position_stream_codec()),
+            Some(format_version.position_stream_codec()),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs,
+            num_docs as u32,
+            &removed,
+            0, // pre_size_pos_bytes = 0 (partial delete)
+        )
+        .await
+        .unwrap();
+
+        let out_batch = batch_opt.expect("surviving postings must emit a batch");
+        let out_len = out_batch[LENGTH_COL]
+            .as_primitive::<datatypes::UInt32Type>()
+            .value(0);
+        assert_eq!(out_len as usize, num_docs - 1);
+
+        let out_pos = out_batch[COMPRESSED_POSITION_COL].as_binary::<i64>();
+        let payload_len = out_pos.value(0).len();
+        let buffer_cap = out_pos.values().capacity();
+        assert!(
+            payload_len > 64 * 1024,
+            "expected >64 KiB position payload, got {payload_len}"
+        );
+        assert!(
+            buffer_cap <= payload_len.saturating_add(payload_len / 4),
+            "singleton position buffer retained excessive slack: len={payload_len}, cap={buffer_cap}"
+        );
     }
 }

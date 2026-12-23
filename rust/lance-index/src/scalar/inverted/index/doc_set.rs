@@ -1029,6 +1029,106 @@ impl DocSet {
         Ok((removed, row_ids_changed))
     }
 
+    /// Filter surviving documents in place without allocating an auxiliary
+    /// deletion `HashMap` or reverse lookup (`inv`), returning sorted removed
+    /// original `doc_id`s with capacity strictly bounded to `<= orig_len`.
+    pub(crate) fn retain_in_place(&mut self, mut keep: impl FnMut(u64) -> bool) -> Vec<u32> {
+        let len = self.row_ids.len();
+        let mut removed = Vec::new();
+        let mut write_idx = 0usize;
+        let mut total_tokens = 0u64;
+
+        let push_removed = |vec: &mut Vec<u32>, doc_id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = len.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(doc_id);
+        };
+
+        self.invalidate_norms();
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+
+        let num_tokens = self.num_tokens.as_mut_vec();
+        for read_idx in 0..len {
+            let row_id = self.row_ids[read_idx];
+            if !keep(row_id) {
+                push_removed(&mut removed, read_idx as u32);
+                continue;
+            }
+            let nt = num_tokens[read_idx];
+            if write_idx != read_idx {
+                self.row_ids[write_idx] = row_id;
+                num_tokens[write_idx] = nt;
+                for coords in &mut self.doc_indices {
+                    coords[write_idx] = coords[read_idx];
+                }
+            }
+            total_tokens += nt as u64;
+            write_idx += 1;
+        }
+
+        self.row_ids.truncate(write_idx);
+        num_tokens.truncate(write_idx);
+        for coords in &mut self.doc_indices {
+            coords.truncate(write_idx);
+        }
+        self.total_tokens = total_tokens;
+        removed
+    }
+
+    /// Translate `row_ids` in place via a synchronous remapper while keeping
+    /// `doc_id` positions aligned (tombstoning deleted entries as
+    /// `RowAddress::TOMBSTONE_ROW` and leaving `inv` empty).
+    pub(crate) fn remap_row_ids_in_place_tombstoning(&mut self, remapper: &dyn RowIdRemapper) {
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+        for row_id in &mut self.row_ids {
+            *row_id = remapper
+                .remap_row_id(*row_id)
+                .unwrap_or(RowAddress::TOMBSTONE_ROW);
+        }
+    }
+
+    /// Translate `row_ids` in place in bounded 65,536-row chunks via an
+    /// asynchronous batch remapper while keeping `doc_id` positions aligned
+    /// (tombstoning deleted entries as `RowAddress::TOMBSTONE_ROW` and leaving
+    /// `inv` empty).
+    pub(crate) async fn remap_row_ids_batch_in_place_tombstoning(
+        &mut self,
+        remapper: &dyn BatchRowIdRemapper,
+    ) -> Result<()> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+        let len = self.row_ids.len();
+        for chunk_start in (0..len).step_by(DOC_LOAD_WINDOW_ROWS) {
+            let chunk_end = (chunk_start + DOC_LOAD_WINDOW_ROWS).min(len);
+            let remapped = remapper
+                .remap_row_ids(&self.row_ids[chunk_start..chunk_end])
+                .await?;
+            if remapped.len() != chunk_end - chunk_start {
+                return Err(Error::internal(format!(
+                    "batch row-ID remapper returned {} results for {} inputs",
+                    remapped.len(),
+                    chunk_end - chunk_start
+                )));
+            }
+            for (slot, target) in self.row_ids[chunk_start..chunk_end]
+                .iter_mut()
+                .zip(remapped)
+            {
+                *slot = target.unwrap_or(RowAddress::TOMBSTONE_ROW);
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn num_tokens(&self, doc_id: u32) -> u32 {
         self.num_tokens[doc_id as usize]

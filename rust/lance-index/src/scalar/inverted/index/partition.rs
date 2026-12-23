@@ -2006,39 +2006,103 @@ impl InvertedPartition {
             )));
         }
 
-        let mut docs = self.docs.load_build_docset().await?;
-        docs.clear_reverse_lookup();
-        let removed = if let Some(filter) = old_data_filter {
-            let mut mapping = HashMap::new();
-            for (row_id, _) in docs.iter() {
-                let keep = match filter {
-                    crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
-                        to_keep.contains((*row_id >> 32) as u32)
-                    }
-                    crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
-                        valid_row_ids.contains(*row_id)
-                    }
-                    crate::scalar::OldIndexDataFilter::RowAddresses {
-                        to_keep,
-                        deleted_rows,
-                        ..
-                    } => {
-                        to_keep.contains(
-                            lance_core::utils::address::RowAddress::from(*row_id).fragment_id(),
-                        ) && !deleted_rows.contains(*row_id)
-                    }
-                };
-                if !keep {
-                    mapping.insert(*row_id, None);
-                }
-            }
-            if mapping.is_empty() {
-                Vec::new()
+        let with_position = self.inverted_list.has_positions();
+        let can_stream = matches!(
+            self.inverted_list.positions_layout,
+            PositionsLayout::None | PositionsLayout::SharedStream(_)
+        ) && (!with_position || format_version.uses_shared_position_stream())
+            && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
+            && self.inverted_list.block_size() == block_size;
+        let tokens_resident_bytes = self.tokens.deep_size_of();
+        let removed_tokens_bytes = self.tokens.len().saturating_mul(4);
+        let target_schema = inverted_list_schema_for_version_with_block_size(
+            with_position,
+            format_version,
+            block_size,
+        );
+        let physical_posting_cols = 4usize
+            + usize::from(target_schema.field_with_name(IMPACT_COL).is_ok()) * 2
+            + usize::from(with_position) * 3;
+        let writer_retained_bytes = write_buffer_bytes
+            .and_then(|b| usize::try_from(b).ok())
+            .unwrap_or_else(|| physical_posting_cols.saturating_mul(8 << 20));
+        let raw_budget = explicit_budget_bytes
+            .and_then(|b| usize::try_from(b).ok())
+            .or_else(|| {
+                lance_core::memory::cgroup_memory_limit_bytes().map(|limit| (limit / 2) as usize)
+            })
+            .unwrap_or(usize::MAX);
+        let write_queue_size = 1usize;
+        let compute_stream_pipeline = |chunk_b: usize, b_bytes: usize, b_rows: usize| -> usize {
+            let read_window = chunk_b.saturating_mul(2);
+            let max_batch_footprint = b_bytes
+                .saturating_add(b_rows.saturating_mul(64))
+                .saturating_mul(2);
+            let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
+            read_window.saturating_add(pipeline)
+        };
+
+        // Pre-load strict memory admission: reject irreducible partitions
+        // BEFORE reading `docs.lance` so even huge document sets cannot spike
+        // RSS past the caller's strict memory limit.
+        if strict_memory_limit {
+            let (est_num_docs, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+            let est_docs_resident = est_num_docs.saturating_mul(doc_row_bytes);
+            let est_docs_chunk = est_num_docs.min(65_536).saturating_mul(doc_row_bytes);
+            let est_removed_docs = if old_data_filter.is_some() {
+                est_num_docs.saturating_mul(4)
             } else {
-                docs.remap(&lance_core::utils::row_addr_remap::RowAddrRemap::direct(
-                    mapping,
-                ))
+                0
+            };
+            let min_pipeline = if can_stream {
+                compute_stream_pipeline(16 << 10, 32 << 10, 64)
+            } else {
+                0
+            };
+            let pre_load_required = est_docs_resident
+                .saturating_add(est_docs_chunk)
+                .saturating_add(est_removed_docs)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(min_pipeline);
+            if pre_load_required > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} estimated pre-load footprint {} bytes \
+                     (docs={}, chunk={}, removed_docs={}, tokens={}, writer_retained={}, min_pipeline={}) \
+                     exceeds strict budget {} bytes",
+                    self.id,
+                    pre_load_required,
+                    est_docs_resident,
+                    est_docs_chunk,
+                    est_removed_docs,
+                    tokens_resident_bytes + removed_tokens_bytes,
+                    writer_retained_bytes,
+                    min_pipeline,
+                    raw_budget
+                )));
             }
+        }
+
+        let mut docs = self.docs.load_build_docset_for_filter().await?;
+        let removed = if let Some(filter) = old_data_filter {
+            docs.retain_in_place(|row_id| match filter {
+                crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
+                    to_keep.contains((row_id >> 32) as u32)
+                }
+                crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
+                    valid_row_ids.contains(row_id)
+                }
+                crate::scalar::OldIndexDataFilter::RowAddresses {
+                    to_keep,
+                    deleted_rows,
+                    ..
+                } => {
+                    to_keep.contains(
+                        lance_core::utils::address::RowAddress::from(row_id).fragment_id(),
+                    ) && !deleted_rows.contains(row_id)
+                }
+            })
         } else {
             Vec::new()
         };
@@ -2046,40 +2110,12 @@ impl InvertedPartition {
             return Ok(None);
         }
 
-        let with_position = self.inverted_list.has_positions();
         let orig_num_docs = u32::try_from(docs.len() + removed.len()).map_err(|_| {
             Error::index("FTS partition document count exceeds u32 range".to_owned())
         })?;
-        let (posting_file, removed_token_ids) = if matches!(
-            self.inverted_list.positions_layout,
-            PositionsLayout::None | PositionsLayout::SharedStream(_)
-        ) && (!with_position
-            || format_version.uses_shared_position_stream())
-            && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
-            && self.inverted_list.block_size() == block_size
-        {
+        let (posting_file, removed_token_ids) = if can_stream {
             let docs_resident_bytes = docs.deep_size_of();
             let removed_docs_bytes = removed.capacity().saturating_mul(4);
-            let tokens_resident_bytes = self.tokens.deep_size_of();
-            let removed_tokens_bytes = self.tokens.len().saturating_mul(4);
-            let target_schema = inverted_list_schema_for_version_with_block_size(
-                with_position,
-                format_version,
-                block_size,
-            );
-            let physical_posting_cols = 4usize
-                + usize::from(target_schema.field_with_name(IMPACT_COL).is_ok()) * 2
-                + usize::from(with_position) * 3;
-            let writer_retained_bytes = write_buffer_bytes
-                .and_then(|b| usize::try_from(b).ok())
-                .unwrap_or_else(|| physical_posting_cols.saturating_mul(8 << 20));
-            let raw_budget = explicit_budget_bytes
-                .and_then(|b| usize::try_from(b).ok())
-                .or_else(|| {
-                    lance_core::memory::cgroup_memory_limit_bytes()
-                        .map(|limit| (limit / 2) as usize)
-                })
-                .unwrap_or(usize::MAX);
             let fixed_resident_bytes = docs_resident_bytes
                 .saturating_add(removed_docs_bytes)
                 .saturating_add(tokens_resident_bytes)
@@ -2093,17 +2129,6 @@ impl InvertedPartition {
             let mut batch_bytes = posting_batch_bytes.max(1);
             let mut batch_rows = posting_batch_rows.max(1);
             let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
-            let write_queue_size = 1usize;
-
-            let compute_stream_pipeline =
-                |chunk_b: usize, b_bytes: usize, b_rows: usize| -> usize {
-                    let read_window = chunk_b.saturating_mul(2);
-                    let max_batch_footprint = b_bytes
-                        .saturating_add(b_rows.saturating_mul(64))
-                        .saturating_mul(2);
-                    let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
-                    read_window.saturating_add(pipeline)
-                };
 
             let mut pipeline_bytes =
                 compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
