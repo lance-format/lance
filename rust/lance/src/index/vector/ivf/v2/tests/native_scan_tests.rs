@@ -14,6 +14,7 @@ use crate::index::vector::ivf::v2::rabit_scan::{RabitCacheLayout, RabitScanScope
 use crate::session::Session;
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::{FutureExt, StreamExt};
 use lance_core::Error;
@@ -25,6 +26,7 @@ use lance_index::vector::storage::{
     ExIndex, GatherPlan, GatheredRabitEx, IndexFileKey, OriginLatencyClass, PlaneSource,
 };
 use lance_index::vector::{PartitionSearchControl, VECTOR_RESULT_SCHEMA};
+use lance_io::read_budget::ReadMemoryBudget;
 use lance_table::transaction::{Operation, RewriteGroup, Transaction};
 
 mod native_fast_tests;
@@ -1460,6 +1462,279 @@ async fn governed_rabit_search_preserves_scoring_mode_and_plane_cache(#[case] mo
         .unwrap();
     assert_eq!(strategy.searches.load(Ordering::Relaxed), 1);
     assert_eq!(result_bits(&governed), result_bits(&unchanged_mode));
+}
+
+/// Spawns the preparation of each partition admission grants and scores them
+/// in chunks of up to [`ADMITTED_CHUNK`], ending a chunk early when admission
+/// stalls, as a prefetching strategy does.
+#[derive(Debug, Clone)]
+struct AdmittedScanFactory {
+    pool: Arc<dyn MemoryPool>,
+    budget: Arc<ReadMemoryBudget>,
+    /// When `false`, tries each preparation method outside an admission and
+    /// in the admission of another partition.
+    scopes_preparation: bool,
+    searches: Arc<AtomicUsize>,
+    max_held: Arc<AtomicUsize>,
+    max_reserved: Arc<AtomicUsize>,
+}
+
+const ADMITTED_CHUNK: usize = 8;
+
+impl super::super::rabit_scan::RabitScanFactory for AdmittedScanFactory {
+    fn create(
+        &self,
+        _: &IndexFileKey,
+        _: OriginLatencyClass,
+    ) -> Result<Arc<dyn super::super::rabit_scan::RabitScan>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl super::super::rabit_scan::RabitScan for AdmittedScanFactory {
+    fn cache_layout(&self) -> RabitCacheLayout {
+        RabitCacheLayout::Planes
+    }
+
+    fn prepares_admitted_probes(&self) -> bool {
+        true
+    }
+
+    async fn search(
+        &self,
+        context: Arc<super::super::rabit_scan::RabitScanContext>,
+    ) -> Result<Option<RecordBatch>> {
+        self.searches.fetch_add(1, Ordering::Relaxed);
+        context.pre_filter.wait_for_ready().await?;
+        let mut admissions = context.admit_probes();
+        if !self.scopes_preparation {
+            let admission = admissions.next().await.flatten().unwrap();
+            let other = context.partitions.value(admission.rank + 1) as usize;
+            let attempt = |partition: usize| {
+                let context = context.clone();
+                async move {
+                    [
+                        context.prepare_partition(partition, 0.0).await.err(),
+                        context
+                            .prepare_sign_partition_with_scope(
+                                partition,
+                                0.0,
+                                RabitScanScope::Query,
+                            )
+                            .await
+                            .err(),
+                        context.search_partition(partition, 0.0).await.err(),
+                    ]
+                }
+            };
+            let mut errors = Vec::from(attempt(admission.partition_id).await);
+            errors.extend(admission.scope(attempt(other)).await);
+            let errors = errors.iter().flatten().map(ToString::to_string);
+            return Err(Error::internal(errors.collect::<Vec<_>>().join("; ")));
+        }
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut chunk = Vec::new();
+        let mut admissions = admissions.chain(futures::stream::iter([None]));
+        while let Some(admission) = admissions.next().await {
+            if let Some(admission) = admission {
+                self.max_reserved
+                    .fetch_max(self.pool.reserved(), Ordering::Relaxed);
+                let context = context.clone();
+                let (partition, distance) = (admission.partition_id, admission.centroid_distance);
+                let prepare = async move { context.prepare_partition(partition, distance).await };
+                // The spawned preparation outlives the admission.
+                chunk.push(tokio::spawn(admission.scope(prepare)));
+                self.max_held.fetch_max(chunk.len(), Ordering::Relaxed);
+                if chunk.len() < ADMITTED_CHUNK {
+                    continue;
+                }
+            }
+            for prepared in chunk.drain(..) {
+                context.score_partition(prepared.await.unwrap()?, &mut heap)?;
+            }
+        }
+        Ok(Some(context.finish(heap)?))
+    }
+
+    fn search_partition_stream(
+        &self,
+        context: Arc<super::super::rabit_scan::RabitScanContext>,
+    ) -> Result<Option<SendableRecordBatchStream>> {
+        self.searches.fetch_add(1, Ordering::Relaxed);
+        let (pool, max_reserved) = (self.pool.clone(), self.max_reserved.clone());
+        // Discarding the stall signal is safe here because each partition is
+        // searched to completion before the next admission is polled.
+        let stream = context
+            .admit_probes()
+            .filter_map(std::future::ready)
+            .then(move |admission| {
+                let context = context.clone();
+                let (pool, max_reserved) = (pool.clone(), max_reserved.clone());
+                async move {
+                    let search = context
+                        .search_partition(admission.partition_id, admission.centroid_distance);
+                    let batch = admission
+                        .scope(async {
+                            let batch = search.await;
+                            max_reserved.fetch_max(pool.reserved(), Ordering::Relaxed);
+                            batch
+                        })
+                        .await?;
+                    Ok(batch)
+                }
+            });
+        Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
+            VECTOR_RESULT_SCHEMA.clone(),
+            stream,
+        ))))
+    }
+}
+
+/// Opens the native fixture with an [`AdmittedScanFactory`] whose task pool
+/// fits the `pooled_partitions` largest partitions, and the same index
+/// without the strategy.
+async fn open_admitted_scan(
+    uri: &str,
+    scopes_preparation: bool,
+    pooled_partitions: usize,
+) -> (
+    RecordBatch,
+    Arc<dyn VectorIndex>,
+    Arc<dyn VectorIndex>,
+    Arc<AdmittedScanFactory>,
+) {
+    let (dataset, batch) = native_fixture(uri).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let ordinary = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut bytes = ordinary.ivf_partition_payload_bytes().unwrap().unwrap();
+    bytes.sort_unstable_by(|a, b| b.cmp(a));
+    let capacity = bytes.iter().take(pooled_partitions).sum::<u64>() as usize;
+    let strategy = Arc::new(AdmittedScanFactory {
+        pool: Arc::new(GreedyMemoryPool::new(capacity)),
+        budget: Arc::new(ReadMemoryBudget::new(64 << 20)),
+        scopes_preparation,
+        searches: Arc::default(),
+        max_held: Arc::default(),
+        max_reserved: Arc::default(),
+    });
+    let session = Session::default()
+        .with_rabit_scan_factory(strategy.clone())
+        .with_read_memory_budget(strategy.budget.clone());
+    let index = open_with_session(uri, session)
+        .await
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    (batch, index, ordinary, strategy)
+}
+
+/// An admitting strategy runs under a finite task pool, prepares one
+/// partition at a time when the pool has no room and a bounded chunk when it
+/// fits two, matches native results, and releases every charge.
+#[rstest]
+#[tokio::test]
+async fn governed_rabit_search_runs_admitted_strategy(
+    #[values(false, true)] governed: bool,
+    #[values(false, true)] controlled: bool,
+    #[values(0, 2)] pooled_partitions: usize,
+) {
+    let dir = TempStrDir::default();
+    let (batch, index, ordinary, strategy) =
+        open_admitted_scan(dir.as_str(), true, pooled_partitions).await;
+    let pool = strategy.pool.clone();
+    let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 4, 4);
+    query.query_parallelism = 1;
+    query.refine_factor = Some(3);
+    let search = |index: Arc<dyn VectorIndex>, memory: Option<SegmentSearchMemory>| {
+        let query = query.clone();
+        async move {
+            let (partitions, distances) = index.find_partitions(&query).unwrap();
+            let control = controlled.then(|| {
+                Arc::new(RowBudget {
+                    limit: usize::MAX,
+                    ..Default::default()
+                }) as Arc<dyn PartitionSearchControl>
+            });
+            with_search_memory(
+                memory,
+                index.search_partitions(
+                    query.clone(),
+                    Arc::new(partitions),
+                    Arc::new(distances),
+                    0,
+                    4,
+                    Arc::new(NoFilter),
+                    control,
+                    Arc::new(NoOpMetricsCollector),
+                ),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(result_bits)
+            .collect::<Vec<_>>()
+        }
+    };
+    let memory = governed
+        .then(|| SegmentSearchMemory::new(PartitionSearchMemory::for_pool(&pool).unwrap(), &index));
+    let selected = search(index.clone(), memory).await;
+    assert_eq!(strategy.searches.load(Ordering::Relaxed), 1);
+    assert_eq!(selected, search(ordinary, None).await);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(strategy.budget.reserved_bytes(), 0);
+    let max_reserved = strategy.max_reserved.load(Ordering::Relaxed);
+    if governed {
+        // A partition is charged to the pool until it is scored. Only the
+        // progress exception of an empty pool exceeds the capacity.
+        assert_ne!(max_reserved, 0);
+        let MemoryLimit::Finite(capacity) = pool.memory_limit() else {
+            unreachable!("a greedy pool is finite")
+        };
+        if pooled_partitions > 0 {
+            assert!(max_reserved <= capacity, "{max_reserved} > {capacity}");
+        }
+    }
+    if !controlled {
+        let max_held = strategy.max_held.load(Ordering::Relaxed);
+        match (governed, pooled_partitions) {
+            (false, _) => assert_eq!(max_held, 4),
+            (true, 0) => assert_eq!(max_held, 1),
+            (true, _) => assert!((2..4).contains(&max_held), "{max_held}"),
+        }
+    }
+}
+
+/// An admitting strategy cannot prepare or search a partition outside an
+/// admission of it.
+#[tokio::test]
+async fn governed_rabit_search_rejects_unadmitted_preparation() {
+    let dir = TempStrDir::default();
+    let (batch, index, _, strategy) = open_admitted_scan(dir.as_str(), false, 0).await;
+    let pool = strategy.pool.clone();
+    let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 4, 4);
+    let memory = SegmentSearchMemory::new(PartitionSearchMemory::for_pool(&pool).unwrap(), &index);
+    let error = with_search_memory(
+        Some(memory),
+        search_global(&index, &query, Arc::new(NoFilter)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error
+            .to_string()
+            .matches("outside a probe admission of it")
+            .count(),
+        6,
+        "{error}"
+    );
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[rstest]

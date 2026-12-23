@@ -394,10 +394,13 @@ impl Session {
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
     ///
-    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit uses the
-    /// built-in scorer so preparations can be reserved per partition. Index
-    /// opening still creates the strategy and resolves its cache layout. Its
-    /// search methods are skipped, which can lose sparse reads and promotion.
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit reserves
+    /// memory per partition. It calls a strategy's search methods only when
+    /// [`RabitScan::prepares_admitted_probes`] returns `true`; otherwise it
+    /// uses the built-in scorer, which can lose sparse reads and promotion.
+    /// Index opening still creates the strategy and resolves its cache layout.
+    ///
+    /// [`RabitScan::prepares_admitted_probes`]: crate::index::vector::ivf::v2::rabit_scan::RabitScan::prepares_admitted_probes
     ///
     /// ```
     /// use std::sync::Arc;
