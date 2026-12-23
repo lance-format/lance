@@ -883,9 +883,14 @@ impl<'a> InsertBuilder<'a> {
                     .resolve_commit_handler(params.commit_handler.as_ref())?,
             ),
             CommitDestination::Uri(uri) => {
+                // Open the store from the registry of the session the new table
+                // is committed with. Its registered bases resolve through that
+                // registry, and a `memory://` store holds its contents only in the
+                // instance the registry caches.
                 let registry = params
                     .session
                     .as_ref()
+                    .or(self.default_session.as_ref())
                     .map(|s| s.store_registry())
                     .unwrap_or_else(|| Arc::new(Default::default()));
                 let (object_store, base_path) = ObjectStore::from_uri_and_params(
