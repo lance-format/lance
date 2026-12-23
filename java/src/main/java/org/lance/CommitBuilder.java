@@ -80,6 +80,7 @@ public class CommitBuilder {
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
   private long commitTimeoutNanos = Duration.ofMinutes(30).toNanos();
   private Optional<String> appendIdempotencyProperty = Optional.empty();
+  private Optional<ReadSnapshot> readSnapshot = Optional.empty();
 
   /**
    * Create a commit builder for committing against an existing dataset.
@@ -331,6 +332,49 @@ public class CommitBuilder {
   }
 
   /**
+   * Commit only to the table and branch that {@code snapshot} was read from.
+   *
+   * <p>A transaction names the version it read by number. If the table or branch was deleted and
+   * recreated since, that number can name a version the writer never saw. With a snapshot, the
+   * commit then fails. Versions committed since the snapshot are handled as in any other commit.
+   *
+   * <pre>{@code
+   * ReadSnapshot snapshot = dataset.readSnapshot();
+   * try (Transaction txn = new Transaction.Builder()
+   *     .readVersion(snapshot.getVersion())
+   *     .operation(Append.builder().fragments(fragments).build())
+   *     .build();
+   *     Dataset committed = new CommitBuilder(dataset).readSnapshot(snapshot).execute(txn)) {
+   *     // use committed dataset
+   * }
+   * }</pre>
+   *
+   * <p>With a snapshot, {@link #execute(Transaction)} throws:
+   *
+   * <ul>
+   *   <li>{@link DatasetNotFoundException} if the table was deleted, or recreated with another
+   *       table UUID.
+   *   <li>{@link IllegalArgumentException} if the transaction read another version, or the
+   *       destination is another branch.
+   *   <li>{@link UnsupportedOperationException} if the commit is {@link #detached(boolean)}.
+   *   <li>{@link RuntimeException} if the table or branch was otherwise recreated, the branch was
+   *       deleted, or the version that was read was removed.
+   * </ul>
+   *
+   * <p>Storage cannot check the history and write the manifest in one step. If the branch is
+   * recreated between the two, the version can be written although the commit fails. If the table
+   * is recreated between the two, a commit to the main branch can succeed.
+   *
+   * @param snapshot the result of {@link Dataset#readSnapshot()} on the dataset that was read
+   * @return this builder instance
+   */
+  public CommitBuilder readSnapshot(ReadSnapshot snapshot) {
+    Preconditions.checkNotNull(snapshot, "Read snapshot must not be null");
+    this.readSnapshot = Optional.of(snapshot);
+    return this;
+  }
+
+  /**
    * Execute the commit with the given transaction.
    *
    * <p>The caller is responsible for closing the transaction (via try-with-resources or {@link
@@ -375,7 +419,8 @@ public class CommitBuilder {
                 namespaceClientManagedVersioning,
                 commitTimeoutNanos,
                 clusteringDefinitions,
-                appendIdempotencyProperty);
+                appendIdempotencyProperty,
+                readSnapshot.map(ReadSnapshot::toJson));
         if (useDerivedAllocator) {
           result.initializeDerivedAllocator(dataset);
         } else {
@@ -402,7 +447,8 @@ public class CommitBuilder {
               namespaceClientManagedVersioning,
               commitTimeoutNanos,
               clusteringDefinitions,
-              appendIdempotencyProperty);
+              appendIdempotencyProperty,
+              readSnapshot.map(ReadSnapshot::toJson));
       result.setAllocator(allocator);
       return result;
     }
@@ -424,7 +470,8 @@ public class CommitBuilder {
       boolean namespaceClientManagedVersioning,
       long commitTimeoutNanos,
       List<ClusteringDefinition> clusteringDefinitions,
-      Optional<String> appendIdempotencyProperty);
+      Optional<String> appendIdempotencyProperty,
+      Optional<String> readSnapshotJson);
 
   private static native Dataset nativeCommitToUri(
       String uri,
@@ -442,5 +489,6 @@ public class CommitBuilder {
       boolean namespaceClientManagedVersioning,
       long commitTimeoutNanos,
       List<ClusteringDefinition> clusteringDefinitions,
-      Optional<String> appendIdempotencyProperty);
+      Optional<String> appendIdempotencyProperty,
+      Optional<String> readSnapshotJson);
 }
