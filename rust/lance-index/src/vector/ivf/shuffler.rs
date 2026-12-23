@@ -857,53 +857,61 @@ impl IvfShuffler {
         basedir: &Path,
         files: Vec<String>,
     ) -> Result<Vec<impl Stream<Item = Result<RecordBatch>> + use<>>> {
-        // impl RecordBatchStream
-        let mut streams = vec![];
-
-        for file in files {
-            let object_store = Arc::new(ObjectStore::local());
-            let path = basedir.clone().join(file);
-            let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-            let scan_scheduler = ScanScheduler::new(object_store, scheduler_config);
-            let file_scheduler = scan_scheduler
-                .open_file(&path, &CachedFileSize::unknown())
-                .await?;
-            let reader = lance_file::reader::FileReader::try_open(
-                file_scheduler,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                &LanceCache::no_cache(),
-                FileReaderOptions::default(),
-            )
-            .await?;
-            let stream = reader
-                .read_stream(
-                    ReadBatchParams::RangeFull,
-                    /*batch_size=*/ 1,
-                    /*batch_readahead=*/ 32,
-                    FilterExpression::no_filter(),
-                )
-                .await?
-                .and_then(|batch| {
-                    let list_array = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<ListArray>()
-                        .expect("ListArray expected");
-                    let struct_array = list_array
-                        .values()
-                        .as_any()
-                        .downcast_ref::<StructArray>()
-                        .expect("StructArray expected")
-                        .clone();
-                    let batch: RecordBatch = struct_array.into();
-                    std::future::ready(Ok(batch))
-                });
-
-            streams.push(stream);
+        if files.is_empty() {
+            return Ok(Vec::new());
         }
 
-        Ok(streams)
+        let object_store = Arc::new(ObjectStore::local());
+        let concurrency = object_store.io_parallelism().clamp(1, files.len());
+        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
+        let scan_scheduler = ScanScheduler::new(object_store, scheduler_config);
+
+        stream::iter(files)
+            .map(|file| {
+                let path = basedir.clone().join(file);
+                let scan_scheduler = scan_scheduler.clone();
+                async move {
+                    let file_scheduler = scan_scheduler
+                        .open_file(&path, &CachedFileSize::unknown())
+                        .await?;
+                    let reader = lance_file::reader::FileReader::try_open(
+                        file_scheduler,
+                        None,
+                        Arc::<DecoderPlugins>::default(),
+                        &LanceCache::no_cache(),
+                        FileReaderOptions::default(),
+                    )
+                    .await?;
+                    let stream = reader
+                        .read_stream(
+                            ReadBatchParams::RangeFull,
+                            /*batch_size=*/ 1,
+                            /*batch_readahead=*/ 32,
+                            FilterExpression::no_filter(),
+                        )
+                        .await?
+                        .and_then(|batch| {
+                            let list_array = batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<ListArray>()
+                                .expect("ListArray expected");
+                            let struct_array = list_array
+                                .values()
+                                .as_any()
+                                .downcast_ref::<StructArray>()
+                                .expect("StructArray expected")
+                                .clone();
+                            let batch: RecordBatch = struct_array.into();
+                            std::future::ready(Ok(batch))
+                        });
+
+                    Ok(stream)
+                }
+            })
+            .buffered(concurrency)
+            .try_collect()
+            .await
     }
 }
 
@@ -1427,5 +1435,149 @@ mod test {
             shuffled_rows, num_rows,
             "shuffle dropped rows from the trailing batch"
         );
+    }
+
+    fn assert_send<T: Send>(v: T) -> T {
+        v
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_partitioned_shuffles_empty() {
+        let (dir_path, _temp_dir) = get_temp_dir().unwrap();
+        let streams = assert_send(IvfShuffler::load_partitioned_shuffles(&dir_path, vec![]))
+            .await
+            .unwrap();
+        assert!(streams.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_partitioned_shuffles_order_and_concurrent_poll() {
+        const NUM_PARTITIONS: u32 = 4;
+        const PQ_DIM: u32 = 16;
+        const NUM_FILES: usize = 12; // > DEFAULT_LOCAL_IO_PARALLELISM (8)
+        const UNSORTED: &str = "unsorted_order.lance";
+
+        let (dir_path, _temp_dir) = get_temp_dir().unwrap();
+        write_v2_unsorted_buffer(
+            &dir_path,
+            UNSORTED,
+            SHUFFLE_BATCH_SIZE * NUM_FILES,
+            NUM_PARTITIONS,
+            PQ_DIM,
+        )
+        .await;
+
+        let mut shuffler =
+            IvfShuffler::try_new(NUM_PARTITIONS, Some(dir_path.clone()), false, None).unwrap();
+        shuffler.set_unsorted_buffers(&[UNSORTED]);
+
+        let partition_files = shuffler.write_partitioned_shuffles(1, 2).await.unwrap();
+        assert_eq!(partition_files.len(), NUM_FILES);
+
+        // Single-file check.
+        let single_file = vec![partition_files[0].clone()];
+        let mut single_streams = assert_send(IvfShuffler::load_partitioned_shuffles(
+            &shuffler.output_dir,
+            single_file,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(single_streams.len(), 1);
+        let mut single_row_ids = Vec::new();
+        while let Some(batch) = single_streams[0].next().await {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column_by_name(ROW_ID)
+                .unwrap()
+                .as_primitive::<UInt64Type>();
+            single_row_ids.extend_from_slice(ids.values());
+        }
+        assert!(!single_row_ids.is_empty());
+
+        // Reverse input order so order mismatches cannot hide behind sorted names.
+        let mut reversed_files = partition_files.clone();
+        reversed_files.reverse();
+
+        // Collect expected row ids per file sequentially.
+        let mut expected_row_ids = Vec::with_capacity(NUM_FILES);
+        for file in &reversed_files {
+            let mut streams =
+                IvfShuffler::load_partitioned_shuffles(&shuffler.output_dir, vec![file.clone()])
+                    .await
+                    .unwrap();
+            let mut ids = Vec::new();
+            while let Some(batch) = streams[0].next().await {
+                let batch = batch.unwrap();
+                let col = batch
+                    .column_by_name(ROW_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                ids.extend_from_slice(col.values());
+            }
+            expected_row_ids.push(ids);
+        }
+
+        // Open all files concurrently through the shared ScanScheduler and poll interleaved.
+        let mut streams = assert_send(IvfShuffler::load_partitioned_shuffles(
+            &shuffler.output_dir,
+            reversed_files,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(streams.len(), NUM_FILES);
+
+        let mut actual_row_ids = vec![Vec::new(); NUM_FILES];
+        let mut active = NUM_FILES;
+        let mut done = [false; NUM_FILES];
+        while active > 0 {
+            for (i, stream) in streams.iter_mut().enumerate() {
+                if done[i] {
+                    continue;
+                }
+                match stream.next().await {
+                    Some(Ok(batch)) => {
+                        let col = batch
+                            .column_by_name(ROW_ID)
+                            .unwrap()
+                            .as_primitive::<UInt64Type>();
+                        actual_row_ids[i].extend_from_slice(col.values());
+                    }
+                    Some(Err(e)) => panic!("unexpected error reading stream {i}: {e}"),
+                    None => {
+                        done[i] = true;
+                        active -= 1;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(actual_row_ids, expected_row_ids);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_load_partitioned_shuffles_missing_file_error() {
+        const NUM_PARTITIONS: u32 = 2;
+        const PQ_DIM: u32 = 8;
+        const UNSORTED: &str = "unsorted_err.lance";
+
+        let (dir_path, _temp_dir) = get_temp_dir().unwrap();
+        write_v2_unsorted_buffer(
+            &dir_path,
+            UNSORTED,
+            SHUFFLE_BATCH_SIZE * 2,
+            NUM_PARTITIONS,
+            PQ_DIM,
+        )
+        .await;
+
+        let mut shuffler =
+            IvfShuffler::try_new(NUM_PARTITIONS, Some(dir_path.clone()), false, None).unwrap();
+        shuffler.set_unsorted_buffers(&[UNSORTED]);
+
+        let mut files = shuffler.write_partitioned_shuffles(1, 1).await.unwrap();
+        files.push("does_not_exist.lance".to_string());
+
+        let result = IvfShuffler::load_partitioned_shuffles(&shuffler.output_dir, files).await;
+        assert!(result.is_err());
     }
 }
