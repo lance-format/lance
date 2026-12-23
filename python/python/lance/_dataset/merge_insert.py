@@ -175,6 +175,13 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this merge. If ``retryable``
+            is true, call :meth:`LanceDataset.checkout_latest` on the target
+            dataset and rebuild the merge before trying again.
+
         Notes
         -----
         Repeatable sources provide fresh readers for conflict retries.
