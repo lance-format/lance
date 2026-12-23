@@ -22,13 +22,13 @@
 use std::sync::Arc;
 
 use lance_io::object_store::ObjectStore;
+#[cfg(test)]
+use lance_io::storage::Path;
 use lance_table::format::{Manifest, ManifestBuildConfig};
 #[cfg(test)]
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::Transaction;
-#[cfg(test)]
-use object_store::path::Path;
 
 #[cfg(test)]
 use crate::session::Session;

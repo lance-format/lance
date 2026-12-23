@@ -14,13 +14,13 @@ use lance_datafusion::utils::{StreamingWriteSource, from_datafusion_stream};
 use lance_derive::async_trait;
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource as RuntimeWriteSource};
 use lance_table::format::{BasePath, DataFile, Fragment};
 use lance_table_runtime::WriteSeedHook;
 use lance_table_runtime::blob::ExternalBaseResolver;
 use lance_table_runtime::commit::CommitDestination;
 use lance_table_runtime::write::FragmentWriteOptions;
-use object_store::path::Path;
 use tracing::instrument;
 
 use crate::Dataset;
@@ -600,8 +600,8 @@ mod tests {
         let cause: &(dyn std::error::Error + 'static) = error;
         assert!(
             std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
-                error.downcast_ref::<object_store::Error>(),
-                Some(object_store::Error::AlreadyExists { .. })
+                error.downcast_ref::<lance_io::storage::Error>(),
+                Some(lance_io::storage::Error::AlreadyExists { .. })
             )),
             "{error:?}"
         );
@@ -3099,12 +3099,15 @@ mod tests {
 
         use futures::stream::BoxStream;
         use lance_derive::async_trait;
-        use object_store::{
-            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        use lance_io::storage::{
+            BackendConfig, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+            MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+            Result as StorageResult, StorageBackend,
         };
+        use lance_io::utils::testing::TestObjectStoreProvider;
 
-        // Create a custom ObjectStore that simulates disk full error
+        // Create a custom StorageBackend that simulates disk full error
         #[derive(Debug)]
         struct DiskFullObjectStore;
 
@@ -3115,14 +3118,14 @@ mod tests {
         }
 
         #[async_trait]
-        impl object_store::ObjectStore for DiskFullObjectStore {
+        impl StorageBackend for DiskFullObjectStore {
             async fn put_opts(
                 &self,
-                _location: &object_store::path::Path,
+                _location: &lance_io::storage::Path,
                 _bytes: PutPayload,
                 _opts: PutOptions,
-            ) -> object_store::Result<PutResult> {
-                Err(object_store::Error::Generic {
+            ) -> StorageResult<PutResult> {
+                Err(StorageError::Generic {
                     store: "DiskFullStore",
                     source: Box::new(io::Error::new(
                         ErrorKind::StorageFull,
@@ -3133,20 +3136,31 @@ mod tests {
 
             async fn put_multipart_opts(
                 &self,
-                _location: &object_store::path::Path,
+                _location: &lance_io::storage::Path,
                 _opts: PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn MultipartUpload>> {
-                Err(object_store::Error::NotSupported {
+            ) -> StorageResult<Box<dyn MultipartUpload>> {
+                Err(StorageError::NotSupported {
                     source: "Multipart upload not supported".into(),
                 })
             }
 
             async fn get_opts(
                 &self,
-                _location: &object_store::path::Path,
+                _location: &lance_io::storage::Path,
                 _options: GetOptions,
-            ) -> object_store::Result<GetResult> {
-                Err(object_store::Error::NotFound {
+            ) -> StorageResult<GetResult> {
+                Err(StorageError::NotFound {
+                    path: "".into(),
+                    source: "".into(),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                _location: &lance_io::storage::Path,
+                _ranges: &[std::ops::Range<u64>],
+            ) -> StorageResult<Vec<bytes::Bytes>> {
+                Err(StorageError::NotFound {
                     path: "".into(),
                     source: "".into(),
                 })
@@ -3154,22 +3168,30 @@ mod tests {
 
             fn delete_stream(
                 &self,
-                locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
-            ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+                locations: BoxStream<'static, StorageResult<lance_io::storage::Path>>,
+            ) -> BoxStream<'static, StorageResult<lance_io::storage::Path>> {
                 locations
             }
 
             fn list(
                 &self,
-                _prefix: Option<&object_store::path::Path>,
-            ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+                _prefix: Option<&lance_io::storage::Path>,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                Box::pin(futures::stream::empty())
+            }
+
+            fn list_with_offset(
+                &self,
+                _prefix: Option<&lance_io::storage::Path>,
+                _offset: &lance_io::storage::Path,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
                 Box::pin(futures::stream::empty())
             }
 
             async fn list_with_delimiter(
                 &self,
-                _prefix: Option<&object_store::path::Path>,
-            ) -> object_store::Result<ListResult> {
+                _prefix: Option<&lance_io::storage::Path>,
+            ) -> StorageResult<ListResult> {
                 Ok(ListResult {
                     common_prefixes: vec![],
                     objects: vec![],
@@ -3177,28 +3199,43 @@ mod tests {
                 })
             }
 
+            async fn list_paginated(
+                &self,
+                _prefix: Option<&str>,
+                _options: PaginatedListOptions,
+            ) -> StorageResult<PaginatedListResult> {
+                Err(StorageError::NotSupported {
+                    source: "list_paginated not supported".into(),
+                })
+            }
+
             async fn copy_opts(
                 &self,
-                _from: &object_store::path::Path,
-                _to: &object_store::path::Path,
+                _from: &lance_io::storage::Path,
+                _to: &lance_io::storage::Path,
                 _options: CopyOptions,
-            ) -> object_store::Result<()> {
+            ) -> StorageResult<()> {
+                Ok(())
+            }
+
+            async fn rename_opts(
+                &self,
+                _from: &lance_io::storage::Path,
+                _to: &lance_io::storage::Path,
+                _options: RenameOptions,
+            ) -> StorageResult<()> {
                 Ok(())
             }
         }
 
-        let object_store = Arc::new(lance_io::object_store::ObjectStore::new(
-            Arc::new(DiskFullObjectStore) as Arc<dyn object_store::ObjectStore>,
-            // Use a non-"file" scheme so writes go through ObjectWriter (which
-            // uses the DiskFullObjectStore) instead of the optimized LocalWriter.
+        // Use a non-"file" scheme so writes go through ObjectWriter (which
+        // uses the DiskFullObjectStore) instead of the optimized LocalWriter.
+        let mut config = BackendConfig::new(Arc::new(DiskFullObjectStore), "mock");
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+        let object_store = Arc::new(TestObjectStoreProvider(config).build(
             url::Url::parse("mock:///test").unwrap(),
-            None,
-            None,
-            false,
-            true,
-            lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM,
-            lance_io::object_store::DEFAULT_DOWNLOAD_RETRY_COUNT,
-            None,
+            &lance_io::object_store::ObjectStoreParams::default(),
         ));
 
         // Create test data

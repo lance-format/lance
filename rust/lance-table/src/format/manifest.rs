@@ -10,8 +10,8 @@ use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{
     encoding::populate_schema_dictionaries, reader::FileReader as V1FileReader,
 };
+use lance_io::storage::Path;
 use lance_io::traits::{ProtoStruct, Reader};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Timestamp;
 use std::collections::{BTreeMap, HashMap, HashSet};

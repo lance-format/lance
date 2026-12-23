@@ -203,18 +203,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use futures::TryStreamExt;
-    use object_store::ObjectStore as _;
-    use object_store::list::PaginatedListStore;
-    use object_store::path::Path;
     use rstest::rstest;
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 
     use super::*;
     use crate::object_store::{
-        ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-        StorageOptionsAccessor, WrappingObjectStore,
+        ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
     };
-    use crate::utils::tracking_store::{IoStats, IoTrackingStore};
+    use crate::storage::{BackendWrapper, Path, StorageBackend};
+    use crate::utils::tracking_store::{IoStats, IoTrackingBackend};
 
     #[derive(Clone, Default)]
     struct MarkerBucket {
@@ -312,55 +309,23 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct PrefixWrapper;
-
-    impl WrappingObjectStore for PrefixWrapper {
-        fn wrap(
-            &self,
-            _: &str,
-            store: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(object_store::prefix::PrefixStore::new(store, "tenant"))
-        }
-
-        fn wrap_paginated(
-            &self,
-            _: &str,
-            _: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            None
-        }
-    }
-
+    use crate::object_store::test_utils::prefix::PrefixWrapper;
     #[derive(Debug, Default)]
     struct DirectoryRemovalTracker {
         stats: Arc<Mutex<IoStats>>,
     }
 
-    impl WrappingObjectStore for DirectoryRemovalTracker {
-        fn wrap(
-            &self,
-            _: &str,
-            store: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            store
+    impl BackendWrapper for DirectoryRemovalTracker {
+        fn wrap(&self, _: &str, backend: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            backend
         }
 
         fn wrap_directory_removal(
             &self,
             _: &str,
-            store: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(IoTrackingStore::new(store, self.stats.clone()))
-        }
-
-        fn wrap_paginated(
-            &self,
-            _: &str,
-            lister: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            Some(lister)
+            backend: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(IoTrackingBackend::new(backend, self.stats.clone()))
         }
     }
 
@@ -422,12 +387,11 @@ mod tests {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
-            object_store_wrapper: wrapped.then(|| {
-                Arc::new(ChainedWrappingObjectStore::new(vec![
-                    Arc::new(PrefixWrapper),
-                    directory_tracker.clone(),
-                ])) as Arc<dyn WrappingObjectStore>
-            }),
+            backend_wrappers: if wrapped {
+                vec![Arc::new(PrefixWrapper), directory_tracker.clone()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         };
         let (store, _) = ObjectStore::from_uri_and_params(

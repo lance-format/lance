@@ -11,8 +11,8 @@ use url::Url;
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
-    CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM,
-    DEFAULT_MAX_IOP_SIZE, ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams,
+    ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
@@ -141,7 +141,11 @@ impl ObjectStoreProvider for TencentStoreProvider {
         Ok(format!("{scheme}${}", url.authority()))
     }
 
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
@@ -171,35 +175,24 @@ impl ObjectStoreProvider for TencentStoreProvider {
             url.set_path(&format!("{}/", url.path()));
         }
 
-        Ok(ObjectStore {
-            scheme: "cos".to_string(),
-            native_s3_lister_backend: None,
-            commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
-            opendal_path_encoding: Some(Arc::downgrade(&inner)),
-            directory_store: Some((directory_store, Arc::downgrade(&inner))),
-            builtin_physical_store: Some((
-                super::BuiltinPhysicalStoreKind::Tencent,
-                Arc::downgrade(&inner),
-            )),
-            inner,
-            external_blob_inner: None,
-            mutation_backend: None,
-            _external_blob_origin: None,
-            local_dir_operations: None,
-            local_fsync: false,
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
-            download_retry_count: storage_options.download_retry_count(),
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            paginated_lister: None,
-        })
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(inner),
+            "cos",
+        );
+        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
+            directory_store,
+        ));
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&url, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        config.commit_handler_type = Some(CommitHandlerType::TencentCos);
+        config.opendal_path_encoding = true;
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tencent);
+        Ok(config)
     }
 }
 

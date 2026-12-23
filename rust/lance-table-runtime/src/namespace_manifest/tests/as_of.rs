@@ -219,11 +219,7 @@ async fn managed_as_of(
     let target = root.find_branch(branch).unwrap();
     let mut state = table.state;
     let store = &state.object_store;
-    store
-        .inner
-        .delete(&state.manifest_location.path)
-        .await
-        .unwrap();
+    store.delete(&state.manifest_location.path).await.unwrap();
     state.uri = target.uri;
     state.base = target.path;
     let mut records = Vec::new();
@@ -392,6 +388,21 @@ async fn managed_as_of(
             .await
             .unwrap();
     }
+    // Reuse the catalog fixture for a bounded read before the timestamp lookup.
+    let page_expected = match case {
+        HistoryCase::Unboarded => Some((5, 3, 3)),
+        HistoryCase::Migrated => Some((3, 2, 2)),
+        HistoryCase::Archive => Some((3, 1, 1)),
+        HistoryCase::Shadowed | HistoryCase::Duplicate => Some((3, 2, 4)),
+        _ => None,
+    };
+    if page_expected.is_some() {
+        let replay: Vec<_> = pages
+            .iter()
+            .map(|(token, page)| (*token, Ok(page.as_ref().unwrap().clone())))
+            .collect();
+        pages.extend(replay);
+    }
     let before = store.read_one_all(&preserved).await.unwrap();
     let catalog = Arc::new(AsOfHistory {
         uri: if matches!(case, HistoryCase::Relocated) {
@@ -433,6 +444,15 @@ async fn managed_as_of(
         2
     };
     assert_eq!(state.count_versions().await.unwrap(), physical);
+    if let Some((upper, version, nanos)) = page_expected {
+        let view = crate::TableView::new(&state, &table.manifest, &table.refs);
+        let page = futures::FutureExt::boxed(view.versions_before(upper, Some(1)))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].version, version);
+        assert_eq!(page[0].timestamp.timestamp_subsec_nanos(), nanos);
+    }
     if matches!(case, HistoryCase::Predicate) {
         let actual = state
             .version_as_of_matching(|_| Err("predicate"))

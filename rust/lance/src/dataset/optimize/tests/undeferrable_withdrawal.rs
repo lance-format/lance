@@ -1475,46 +1475,37 @@ struct FailingReadWrapper {
     failing: Arc<AtomicBool>,
 }
 
-impl lance_io::object_store::WrappingObjectStore for FailingReadWrapper {
+impl lance_io::storage::BackendWrapper for FailingReadWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(FailingReadStore {
             inner: original,
             suffix: self.suffix.clone(),
             failing: self.failing.clone(),
         })
     }
-
-    // The wrapper fails paths, so a pushed-down listing must not walk past it.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct FailingReadStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     suffix: String,
     failing: Arc<AtomicBool>,
 }
 
 impl FailingReadStore {
-    fn fails(&self, location: &object_store::path::Path) -> bool {
+    fn fails(&self, location: &lance_io::storage::Path) -> bool {
         self.failing.load(Ordering::SeqCst) && location.as_ref().ends_with(&self.suffix)
     }
 
     /// A generic error, deliberately NOT `NotFound`: the point is that a fault
     /// that says nothing about the object's existence must not be read as a
     /// format verdict.
-    fn injected_error() -> object_store::Error {
-        object_store::Error::Generic {
+    fn injected_error() -> lance_io::storage::Error {
+        lance_io::storage::Error::Generic {
             store: "failing-read-test-store",
             source: "injected transient read failure".to_string().into(),
         }
@@ -1528,29 +1519,29 @@ impl std::fmt::Display for FailingReadStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for FailingReadStore {
+impl lance_io::storage::StorageBackend for FailingReadStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if self.fails(location) {
             return Err(Self::injected_error());
         }
@@ -1559,9 +1550,9 @@ impl object_store::ObjectStore for FailingReadStore {
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         if self.fails(location) {
             return Err(Self::injected_error());
         }
@@ -1572,49 +1563,60 @@ impl object_store::ObjectStore for FailingReadStore {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
     }
 
     fn list_with_offset(
         &self,
-        prefix: Option<&object_store::path::Path>,
-        offset: &object_store::path::Path,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.rename_opts(from, to, opts).await
     }
 }
@@ -1661,10 +1663,10 @@ pub async fn open_with_failing_reads(path: &str, suffix: String) -> (Dataset, Ar
     let failing = Arc::new(AtomicBool::new(false));
     let dataset = DatasetBuilder::from_uri(path)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(FailingReadWrapper {
+            backend_wrappers: vec![Arc::new(FailingReadWrapper {
                 suffix,
                 failing: failing.clone(),
-            })),
+            })],
             ..Default::default()
         })
         .load()
@@ -2184,10 +2186,10 @@ pub async fn open_with_budgeted_failing_reads(
     let remaining = Arc::new(AtomicUsize::new(budget));
     let dataset = DatasetBuilder::from_uri(path)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(BudgetedFailingReadWrapper {
+            backend_wrappers: vec![Arc::new(BudgetedFailingReadWrapper {
                 suffix,
                 remaining: remaining.clone(),
-            })),
+            })],
             ..Default::default()
         })
         .load()
@@ -2202,38 +2204,30 @@ struct BudgetedFailingReadWrapper {
     remaining: Arc<AtomicUsize>,
 }
 
-impl lance_io::object_store::WrappingObjectStore for BudgetedFailingReadWrapper {
+impl lance_io::storage::BackendWrapper for BudgetedFailingReadWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(BudgetedFailingReadStore {
             inner: original,
             suffix: self.suffix.clone(),
             remaining: self.remaining.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct BudgetedFailingReadStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     suffix: String,
     remaining: Arc<AtomicUsize>,
 }
 
 impl BudgetedFailingReadStore {
     /// Consumes one unit of the budget when `location` matches.
-    fn fails(&self, location: &object_store::path::Path) -> bool {
+    fn fails(&self, location: &lance_io::storage::Path) -> bool {
         if !location.as_ref().ends_with(&self.suffix) {
             return false;
         }
@@ -2252,29 +2246,29 @@ impl std::fmt::Display for BudgetedFailingReadStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for BudgetedFailingReadStore {
+impl lance_io::storage::StorageBackend for BudgetedFailingReadStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if self.fails(location) {
             return Err(FailingReadStore::injected_error());
         }
@@ -2283,9 +2277,9 @@ impl object_store::ObjectStore for BudgetedFailingReadStore {
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         if self.fails(location) {
             return Err(FailingReadStore::injected_error());
         }
@@ -2296,49 +2290,60 @@ impl object_store::ObjectStore for BudgetedFailingReadStore {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
     }
 
     fn list_with_offset(
         &self,
-        prefix: Option<&object_store::path::Path>,
-        offset: &object_store::path::Path,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.rename_opts(from, to, opts).await
     }
 }
@@ -3595,12 +3600,12 @@ struct PhasedFailingReadWrapper {
     start: usize,
 }
 
-impl lance_io::object_store::WrappingObjectStore for PhasedFailingReadWrapper {
+impl lance_io::storage::BackendWrapper for PhasedFailingReadWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(PhasedFailingReadStore {
             inner: original,
             suffix: self.suffix.clone(),
@@ -3608,19 +3613,11 @@ impl lance_io::object_store::WrappingObjectStore for PhasedFailingReadWrapper {
             start: self.start,
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct PhasedFailingReadStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     suffix: String,
     attempts: Arc<AtomicUsize>,
     start: usize,
@@ -3629,7 +3626,7 @@ struct PhasedFailingReadStore {
 impl PhasedFailingReadStore {
     /// Counts one attempt when `location` matches, and fails it when that
     /// attempt falls inside the window.
-    fn fails(&self, location: &object_store::path::Path) -> bool {
+    fn fails(&self, location: &lance_io::storage::Path) -> bool {
         if !location.as_ref().ends_with(&self.suffix) {
             return false;
         }
@@ -3645,29 +3642,29 @@ impl std::fmt::Display for PhasedFailingReadStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for PhasedFailingReadStore {
+impl lance_io::storage::StorageBackend for PhasedFailingReadStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if self.fails(location) {
             return Err(FailingReadStore::injected_error());
         }
@@ -3676,9 +3673,9 @@ impl object_store::ObjectStore for PhasedFailingReadStore {
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         if self.fails(location) {
             return Err(FailingReadStore::injected_error());
         }
@@ -3689,49 +3686,60 @@ impl object_store::ObjectStore for PhasedFailingReadStore {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
     }
 
     fn list_with_offset(
         &self,
-        prefix: Option<&object_store::path::Path>,
-        offset: &object_store::path::Path,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.rename_opts(from, to, opts).await
     }
 }
@@ -3936,11 +3944,11 @@ async fn assert_partial_coverage_remap_is_exact(start: usize, no_cache: bool) {
     );
     let attempts = Arc::new(AtomicUsize::new(0));
     let mut builder = DatasetBuilder::from_uri(&path).with_store_params(ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(PhasedFailingReadWrapper {
+        backend_wrappers: vec![Arc::new(PhasedFailingReadWrapper {
             suffix,
             attempts: attempts.clone(),
             start,
-        })),
+        })],
         ..Default::default()
     });
     if no_cache {

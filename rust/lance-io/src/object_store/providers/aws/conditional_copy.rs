@@ -334,17 +334,21 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::object_store::providers::aws::AwsStoreProvider;
     use crate::object_store::{
-        ObjectStore as LanceObjectStore, ObjectStoreParams, ObjectStoreProvider,
+        ObjectStore as LanceObjectStore, ObjectStoreParams, ObjectStoreRegistry,
         StorageOptionsAccessor,
+    };
+    use crate::storage::{
+        Error as StorageError, Path as StoragePath, PutMode as StoragePutMode,
+        PutOptions as StoragePutOptions, PutPayload as StoragePutPayload,
+        UpdateVersion as StorageUpdateVersion,
     };
 
     async fn provider_store(
         server: &MockServer,
         mode: Option<&str>,
         opendal: bool,
-    ) -> LanceObjectStore {
+    ) -> Arc<LanceObjectStore> {
         let mut options = HashMap::from([
             ("endpoint".into(), server.uri()),
             ("region".into(), "us-east-1".into()),
@@ -358,7 +362,7 @@ mod tests {
         if let Some(mode) = mode {
             options.insert("aws_copy_if_not_exists".into(), mode.into());
         }
-        AwsStoreProvider
+        ObjectStoreRegistry::default()
             .new_store(
                 "s3://bucket".parse().unwrap(),
                 &ObjectStoreParams {
@@ -400,9 +404,9 @@ mod tests {
             "<CompleteMultipartUploadResult><ETag>\"destination\"</ETag></CompleteMultipartUploadResult>")
     }
 
-    fn multipart_fixture_options() -> PutOptions {
+    fn multipart_fixture_options() -> StoragePutOptions {
         let etag = "\"original\"";
-        let mut options: PutOptions = PutMode::Update(object_store::UpdateVersion {
+        let mut options: StoragePutOptions = StoragePutMode::Update(StorageUpdateVersion {
             e_tag: Some(etag.into()),
             version: None,
         })
@@ -484,10 +488,11 @@ mod tests {
         )
         .await;
         let first = bytes::Bytes::from(vec![b'a'; 5 * 1024 * 1024]);
-        let payload = PutPayload::from_iter([first.clone(), bytes::Bytes::from_static(b"b")]);
+        let payload =
+            StoragePutPayload::from_iter([first.clone(), bytes::Bytes::from_static(b"b")]);
         let result = store
             .put_payload_opts(
-                &Path::from("destination"),
+                &StoragePath::from("destination"),
                 payload,
                 multipart_fixture_options(),
             )
@@ -497,15 +502,12 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             assert_eq!(
-                matches!(error, object_store::Error::Precondition { .. })
+                matches!(error, StorageError::Precondition { .. })
                     || super::super::is_conditional_put_conflict(&error),
                 conflict,
                 "{error}"
             );
-            assert!(
-                !matches!(error, object_store::Error::NotFound { .. }),
-                "{error}"
-            );
+            assert!(!matches!(error, StorageError::NotFound { .. }), "{error}");
         }
         let requests = server.received_requests().await.unwrap();
         for request in requests {
@@ -580,7 +582,7 @@ mod tests {
         let store = provider_store(&server, None, true).await;
         let result = store
             .put_payload_opts(
-                &Path::from("destination"),
+                &StoragePath::from("destination"),
                 vec![0; 5 * 1024 * 1024 + 1].into(),
                 multipart_fixture_options(),
             )
@@ -590,7 +592,7 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             assert!(error.to_string().contains(code), "{error}");
-            assert!(!matches!(error, object_store::Error::Precondition { .. }));
+            assert!(!matches!(error, StorageError::Precondition { .. }));
         }
     }
 
@@ -622,7 +624,7 @@ mod tests {
         let write = tokio::spawn(async move {
             store
                 .put_payload_opts(
-                    &Path::from("destination"),
+                    &StoragePath::from("destination"),
                     vec![0; 5 * 1024 * 1024 + 1].into(),
                     multipart_fixture_options(),
                 )
@@ -652,12 +654,12 @@ mod tests {
             .mount(&server)
             .await;
         let store = provider_store(&server, None, opendal).await;
-        let path = Path::from("destination");
-        let mode = PutMode::Update(object_store::UpdateVersion {
+        let path = StoragePath::from("destination");
+        let mode = StoragePutMode::Update(StorageUpdateVersion {
             e_tag: Some("\"original\"".into()),
             version: None,
         });
-        let payload = PutPayload::from(vec![0; 5 * 1024 * 1024 + 1]);
+        let payload = StoragePutPayload::from(vec![0; 5 * 1024 * 1024 + 1]);
         store
             .put_payload_opts(&path, payload.clone(), mode.clone().into())
             .await
@@ -704,7 +706,10 @@ mod tests {
             .await;
         let store = provider_store(&server, mode, false).await;
         let result = store
-            .copy_if_not_exists_or_same_size(&Path::from("source"), &Path::from("destination"))
+            .copy_if_not_exists_or_same_size(
+                &StoragePath::from("source"),
+                &StoragePath::from("destination"),
+            )
             .await
             .unwrap();
         assert_eq!(result.size, 3);
@@ -729,7 +734,10 @@ mod tests {
             false,
         )
         .await
-        .copy_if_not_exists_or_same_size(&Path::from("source"), &Path::from("destination"))
+        .copy_if_not_exists_or_same_size(
+            &StoragePath::from("source"),
+            &StoragePath::from("destination"),
+        )
         .await
         .unwrap();
     }
@@ -747,7 +755,10 @@ mod tests {
             .await;
         let result = provider_store(&server, None, false)
             .await
-            .copy_if_not_exists_or_same_size(&Path::from("source"), &Path::from("destination"))
+            .copy_if_not_exists_or_same_size(
+                &StoragePath::from("source"),
+                &StoragePath::from("destination"),
+            )
             .await
             .unwrap();
         assert_eq!(result.size, 0);
@@ -778,7 +789,10 @@ mod tests {
             .await;
         let error = provider_store(&server, mode, false)
             .await
-            .copy_if_not_exists_or_same_size(&Path::from("source"), &Path::from("destination"))
+            .copy_if_not_exists_or_same_size(
+                &StoragePath::from("source"),
+                &StoragePath::from("destination"),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, lance_core::Error::IO { .. }));
@@ -804,7 +818,7 @@ mod tests {
             .await;
         provider_store(&server, None, false)
             .await
-            .put(&Path::from("destination"), b"overwrite")
+            .put(&StoragePath::from("destination"), b"overwrite")
             .await
             .unwrap();
         let requests = server.received_requests().await.unwrap();

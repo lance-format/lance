@@ -357,8 +357,7 @@ async fn test_describe_table_snapshot_selectors_in_tree_named_directory() {
         .await
         .unwrap();
     store
-        .inner
-        .put(
+        .put_payload(
             &table.manifest_location().path,
             Bytes::from_static(b"truncated").into(),
         )
@@ -611,16 +610,16 @@ async fn test_create_table_version_on_branch() {
 
 #[cfg(feature = "dir-aws")]
 #[derive(Debug)]
-struct OpendalMemoryProvider(lance_io::object_store::ObjectStore);
+struct OpendalMemoryProvider(lance_io::storage::BackendConfig);
 
 #[cfg(feature = "dir-aws")]
 #[lance_derive::async_trait]
 impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
-    async fn new_store(
+    async fn new_backend(
         &self,
         _base_path: url::Url,
         _params: &ObjectStoreParams,
-    ) -> lance_core::Result<lance_io::object_store::ObjectStore> {
+    ) -> lance_core::Result<lance_io::storage::BackendConfig> {
         Ok(self.0.clone())
     }
 }
@@ -631,7 +630,7 @@ async fn opendal_memory_namespace() -> DirectoryNamespace {
     registry.insert(
         "memory",
         Arc::new(OpendalMemoryProvider(
-            lance_io::object_store::ObjectStore::opendal_memory_for_test(),
+            lance_io::object_store::ObjectStore::opendal_memory_backend_for_test(),
         )),
     );
     DirectoryNamespaceBuilder::new("memory:///catalog")
@@ -706,7 +705,7 @@ async fn opendal_version_lookup_preserves_reopenable_path() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].manifest_path, record.manifest_path);
     assert_eq!(record.manifest_path, path.as_ref());
-    let reopened = object_store::path::Path::parse(&record.manifest_path).unwrap();
+    let reopened = lance_io::storage::Path::parse(&record.manifest_path).unwrap();
     let bytes = namespace
         .object_store
         .read_one_all(&reopened)
@@ -869,8 +868,7 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
     let versions_dir = branch_ds.versions_dir();
     let obj = branch_ds.object_store(None).await.unwrap();
     let existing = obj
-        .inner
-        .list(Some(&versions_dir))
+        .list(Some(versions_dir.clone()))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -882,17 +880,10 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
                 .unwrap_or(false)
         })
         .expect("a branch manifest");
-    let bytes = obj
-        .inner
-        .get(&existing.location)
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    let bytes = obj.read_one_all(&existing.location).await.unwrap();
     let size = bytes.len() as u64;
     let staging = versions_dir.clone().join("staging_manifest");
-    obj.inner.put(&staging, bytes.into()).await.unwrap();
+    obj.put_payload(&staging, bytes.into()).await.unwrap();
 
     let committed = store
         .put(
@@ -901,7 +892,7 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
             &staging,
             size,
             None,
-            obj.inner.as_ref(),
+            &obj,
             ManifestNamingScheme::V2,
         )
         .await

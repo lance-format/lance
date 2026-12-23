@@ -7,7 +7,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_file::concat::{DataFilePart as OpenedDataFilePart, EncodedFileInput};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use object_store::path::PathPart;
+use lance_io::storage::PathPart;
 use serde::{Deserialize, Serialize};
 
 use super::DataFileTarget;

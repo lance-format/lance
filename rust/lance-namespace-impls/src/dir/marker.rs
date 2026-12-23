@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
-use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use lance_io::storage::{Error as ObjectStoreError, Path, PutMode, PutOptions};
 
 /// Error from [`put_marker_file_atomic`].
 #[derive(Debug)]
@@ -88,12 +87,10 @@ pub async fn put_marker_file_atomic(
                 staging_consumed = true;
                 Ok(())
             }
-            Err(ObjectStoreError::NotImplemented { .. })
-            | Err(ObjectStoreError::NotSupported { .. }) => {
+            Err(ObjectStoreError::NotSupported { .. }) => {
                 match object_store.copy_if_not_exists(&staging_path, path).await {
                     Ok(()) => Ok(()),
-                    Err(ObjectStoreError::NotImplemented { .. })
-                    | Err(ObjectStoreError::NotSupported { .. }) => object_store
+                    Err(ObjectStoreError::NotSupported { .. }) => object_store
                         .put_payload_opts(
                             path,
                             bytes::Bytes::from_static(b"reserved").into(),
@@ -135,11 +132,11 @@ async fn delete_staging_marker_best_effort(object_store: &ObjectStore, staging_p
     const MAX_ATTEMPTS: u32 = 3;
     const BACKOFF_MS: [u64; 2] = [20, 50];
 
-    let mut last_err: Option<ObjectStoreError> = None;
+    let mut last_err: Option<lance_core::Error> = None;
     for attempt in 0..MAX_ATTEMPTS {
-        match object_store.inner.delete(staging_path).await {
+        match object_store.delete(staging_path).await {
             Ok(()) => return,
-            Err(ObjectStoreError::NotFound { .. }) => return,
+            Err(lance_core::Error::NotFound { .. }) => return,
             Err(e) => {
                 last_err = Some(e);
                 if let Some(&delay_ms) = BACKOFF_MS.get(attempt as usize) {
@@ -161,17 +158,20 @@ async fn delete_staging_marker_best_effort(object_store: &ObjectStore, staging_p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use object_store::ObjectStore as OSObjectStore;
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{TryStreamExt, stream::BoxStream};
     use lance_derive::async_trait;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutPayload, PutResult, Result as OSResult, memory::InMemory,
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
+    use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
+    use lance_io::storage::{
+        BackendConfig, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
+        RenameOptions, Result as OSResult, StorageBackend,
     };
+    use lance_io::utils::testing::TestObjectStoreProvider;
     use rstest::rstest;
     use url::Url;
 
@@ -183,9 +183,26 @@ mod tests {
 
     #[derive(Debug)]
     struct MarkerStore {
-        inner: InMemory,
+        inner: Arc<dyn StorageBackend>,
         behavior: StoreBehavior,
         copy_calls: AtomicUsize,
+    }
+
+    impl MarkerStore {
+        async fn new(behavior: StoreBehavior) -> Self {
+            let config = MemoryStoreProvider
+                .new_backend(
+                    Url::parse("memory://").unwrap(),
+                    &ObjectStoreParams::default(),
+                )
+                .await
+                .unwrap();
+            Self {
+                inner: config.backend,
+                behavior,
+                copy_calls: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl std::fmt::Display for MarkerStore {
@@ -195,7 +212,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSObjectStore for MarkerStore {
+    impl StorageBackend for MarkerStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -229,6 +246,14 @@ mod tests {
             self.inner.get_opts(location, opts).await
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> OSResult<Vec<bytes::Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
             locations: BoxStream<'static, OSResult<Path>>,
@@ -238,6 +263,22 @@ mod tests {
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
             self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
@@ -253,6 +294,21 @@ mod tests {
             };
             self.inner.copy_opts(from, to, opts).await
         }
+
+        async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> OSResult<()> {
+            // Exercise the conditional-copy fallback on stores without atomic rename.
+            Err(ObjectStoreError::NotSupported {
+                source: "atomic rename is unavailable".into(),
+            })
+        }
+    }
+
+    fn marker_object_store(inner: Arc<MarkerStore>, uri: &str) -> ObjectStore {
+        let parsed = Url::parse(uri).unwrap();
+        let mut config = BackendConfig::new(inner, parsed.scheme().to_string());
+        config.is_remote = true;
+        config.io_parallelism = 1;
+        TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default())
     }
 
     #[rstest]
@@ -265,36 +321,19 @@ mod tests {
         #[case] behavior: StoreBehavior,
         #[values(".lance-reserved", ".lance-deregistered")] marker_name: &str,
     ) {
-        let inner = Arc::new(MarkerStore {
-            inner: InMemory::new(),
-            behavior,
-            copy_calls: AtomicUsize::new(0),
-        });
-        let store = ObjectStore::new(
-            inner.clone(),
-            Url::parse(uri).unwrap(),
-            None,
-            None,
-            false,
-            true,
-            1,
-            0,
-            None,
-        );
+        let inner = Arc::new(MarkerStore::new(behavior).await);
+        let store = marker_object_store(inner.clone(), uri);
         let path = Path::from("namespace/表.lance").join(marker_name);
-        inner.put(&path, "existing marker".into()).await.unwrap();
+        store.put(&path, b"existing marker").await.unwrap();
 
         let err = put_marker_file_atomic(&store, &path, "table marker")
             .await
             .unwrap_err();
         assert!(matches!(err, MarkerFileError::AlreadyExists { .. }));
         assert_eq!(err.to_string(), "table marker already exists");
-        assert_eq!(
-            inner.get(&path).await.unwrap().bytes().await.unwrap(),
-            "existing marker"
-        );
+        assert_eq!(store.read_one_all(&path).await.unwrap(), "existing marker");
 
-        inner.delete(&path).await.unwrap();
+        store.delete(&path).await.unwrap();
         let (first, second) = tokio::join!(
             put_marker_file_atomic(&store, &path, "table marker"),
             put_marker_file_atomic(&store, &path, "table marker"),
@@ -305,10 +344,7 @@ mod tests {
         };
         assert!(matches!(err, MarkerFileError::AlreadyExists { .. }));
         assert_eq!(err.to_string(), "table marker already exists");
-        assert_eq!(
-            inner.get(&path).await.unwrap().bytes().await.unwrap(),
-            "reserved"
-        );
+        assert_eq!(store.read_one_all(&path).await.unwrap(), "reserved");
         let objects: Vec<_> = inner.list(None).try_collect().await.unwrap();
         assert_eq!(objects.len(), 1, "staging objects must be cleaned up");
         assert_eq!(objects[0].location, path);
@@ -324,22 +360,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_s3_marker_create_error_does_not_fall_back_to_copy() {
-        let inner = Arc::new(MarkerStore {
-            inner: InMemory::new(),
-            behavior: StoreBehavior::RequiresStaging,
-            copy_calls: AtomicUsize::new(0),
-        });
-        let store = ObjectStore::new(
-            inner.clone(),
-            Url::parse("s3://bucket/").unwrap(),
-            None,
-            None,
-            false,
-            true,
-            1,
-            0,
-            None,
-        );
+        let inner = Arc::new(MarkerStore::new(StoreBehavior::RequiresStaging).await);
+        let store = marker_object_store(inner.clone(), "s3://bucket/");
         let err = put_marker_file_atomic(&store, &Path::from(".lance-reserved"), "table marker")
             .await
             .unwrap_err();

@@ -29,9 +29,9 @@ use lance_index::{
 };
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata as TableIndexMetadata;
-use object_store::path::Path;
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;

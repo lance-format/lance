@@ -815,6 +815,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def versions_before(
+        self, before_version: int, limit: Optional[int] = None
+    ) -> List[Version]: ...
     def _version_as_of(
         self, matches_timestamp: Callable[[int], bool]
     ) -> int | None: ...
@@ -922,6 +925,9 @@ class _Dataset:
     def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(
         self, *, commit_message: Optional[str] = None
+    ) -> None: ...
+    def validate_vector_index(
+        self, column: str, index_type: str, metric: str
     ) -> None: ...
     def create_index(
         self,

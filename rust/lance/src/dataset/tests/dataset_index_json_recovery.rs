@@ -740,7 +740,6 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -764,7 +763,6 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1308,7 +1306,6 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -1364,7 +1361,6 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&postings_path)
         .await
         .unwrap();
@@ -1486,7 +1482,6 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let batch = json_id_batch(vec![r#"{"v": 1}"#, r#"{"v": 2}"#]);
@@ -1531,7 +1526,6 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1581,7 +1575,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 ) {
     use lance_io::assert_io_eq;
     use lance_io::utils::tracking_store::IoStats;
-    use object_store::ObjectStoreExt;
 
     const ROWS: i64 = 2000;
 
@@ -1658,11 +1651,9 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     let lookup_size = dataset
         .table_state
         .object_store
-        .inner
-        .head(&lookup_path)
+        .size(&lookup_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         lookup_size > 8 * 1024,
         "the fixture needs a lookup file whose rows are distinguishable from its metadata, \
@@ -1837,8 +1828,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     #[case] data_storage_version: LanceFileVersion,
 ) {
-    use object_store::ObjectStoreExt;
-
     const ROWS: i64 = 2048;
 
     let test_uri = TempStrDir::default();
@@ -1908,11 +1897,9 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     let zonemap_size = dataset
         .table_state
         .object_store
-        .inner
-        .head(&zonemap_path)
+        .size(&zonemap_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         zonemap_size > 8 * 1024,
         "the fixture needs a zonemap file larger than one read block, got \

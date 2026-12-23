@@ -22,8 +22,8 @@ use lance_core::datatypes::{
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::traits::{WriteExt, Writer};
-use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use crate::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};

@@ -6787,6 +6787,7 @@ def test_bitmap_in_coalesces_adjacent_postings():
 
     keys_in_reverse = ", ".join(str(key) for key in reversed(range(64, 320)))
     expected, range_io = read("key >= 64 AND key < 320")
+    assert range_io.read_iops < 20
     actual, in_io = read(f"key IN ({keys_in_reverse})")
     assert actual.equals(expected)
     assert in_io.read_iops <= range_io.read_iops + 2

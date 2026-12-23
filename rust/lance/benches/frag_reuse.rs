@@ -26,8 +26,8 @@ use lance_index::frag_reuse::{
     CompactFragReuseIndex, FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_io::object_store::ObjectStore as LanceObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringTreemap;
 use serde_json::json;

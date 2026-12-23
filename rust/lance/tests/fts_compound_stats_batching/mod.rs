@@ -17,7 +17,7 @@ use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker
 async fn open_cold(uri: &str) -> (Dataset, Arc<IOTracker>) {
     let io = Arc::new(IOTracker::default());
     let params = ObjectStoreParams {
-        object_store_wrapper: Some(io.clone()),
+        backend_wrappers: vec![io.clone()],
         ..Default::default()
     };
     let ds = DatasetBuilder::from_uri(uri)

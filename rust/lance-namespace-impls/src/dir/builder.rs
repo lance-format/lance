@@ -8,8 +8,8 @@ use lance::session::Session;
 use lance_core::Result;
 use lance_core::utils::parse::str_to_bool;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
+use lance_io::storage::Path;
 use lance_namespace::error::NamespaceError;
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 
 use super::{DirectoryNamespace, OpsMetrics, TableDiscoveryMode, manifest, manifest_feature_flags};

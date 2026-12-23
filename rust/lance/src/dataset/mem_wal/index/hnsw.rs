@@ -36,8 +36,8 @@ use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY,
     IndexMetadata as IndexMetaSchema, IndexType, pb,
 };
+use lance_io::storage::Path;
 use lance_linalg::distance::DistanceType;
-use object_store::path::Path;
 use prost::Message;
 
 use super::super::hnsw::{

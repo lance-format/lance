@@ -603,6 +603,18 @@ public class DatasetTest {
             () -> dataset.listVersions(-1, Optional.empty(), false));
         assertThrows(
             IllegalArgumentException.class, () -> dataset.listVersions(0, Optional.of(-1L), false));
+
+        testDataset.write(5, 5).close();
+        assertEquals(
+            Arrays.asList(all.get(3), all.get(2)), dataset.listVersions(2, Optional.of(2L), true));
+        assertEquals(secondPage, dataset.listVersionsBefore(4, Optional.of(2L)));
+        assertEquals(
+            Collections.singletonList(all.get(0)), dataset.listVersionsBefore(2, Optional.empty()));
+        assertTrue(dataset.listVersionsBefore(4, Optional.of(0L)).isEmpty());
+        assertThrows(
+            IllegalArgumentException.class, () -> dataset.listVersionsBefore(-1, Optional.empty()));
+        assertThrows(
+            IllegalArgumentException.class, () -> dataset.listVersionsBefore(4, Optional.of(-1L)));
       }
     }
   }

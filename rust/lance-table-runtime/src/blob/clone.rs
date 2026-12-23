@@ -17,10 +17,10 @@ use futures::{StreamExt, TryStreamExt, future, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{Fragment, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::BlobV2BatchRewritePlan;

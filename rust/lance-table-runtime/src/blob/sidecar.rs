@@ -12,7 +12,7 @@ use arrow_schema::Field;
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;

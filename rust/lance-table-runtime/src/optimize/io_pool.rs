@@ -16,8 +16,8 @@ use lance_core::{Error, Result};
 use lance_file::reader::{CachedFileMetadata, FileReader as LFReader};
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_table::format::DataFile;
-use object_store::path::Path;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use super::budget::ConstrainedCompactionPolicy;

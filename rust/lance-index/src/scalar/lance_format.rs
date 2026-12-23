@@ -16,7 +16,8 @@ use lance_core::{Error, Result, cache::LanceCache};
 use lance_derive::async_trait;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
 use lance_encoding::format::metadata::{
-    RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details, page_layout::Layout,
+    CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details,
+    page_layout::Layout,
 };
 use lance_encoding::format::pb::{
     Flat, array_encoding::ArrayEncoding, buffer::BufferType, nullable::Nullability,
@@ -31,13 +32,13 @@ use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{FileScheduler, PayloadReadBudget, ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStream;
 use lance_io::traits::Reader;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::format::list_index_files_with_sizes;
-use object_store::path::Path;
 use std::any::Any;
 use std::cmp::min;
 use std::collections::HashMap;
@@ -142,7 +143,7 @@ pub struct LanceIndexStore {
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
     /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request per shared physical `object_store::ObjectStore` (`ObjectStore::inner`)
+    /// request per shared backend (identified by [`ObjectStore::backend_identity`])
     /// so independent cold opens (including `open_index_store(..., None)`) cannot
     /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
     prefetch_permits: Arc<Semaphore>,
@@ -198,11 +199,12 @@ pub(crate) fn admitted_index_path_len(store: &dyn IndexStore) -> usize {
         .map_or(0, |store| store.index_dir.as_ref().len())
 }
 
-type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
+type PrefetchPermitEntry = (lance_io::object_store::BackendIdentity, Weak<Semaphore>);
 
-fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
+fn prefetch_permits_for(store: &ObjectStore) -> Arc<Semaphore> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
-    let addr = Arc::as_ptr(inner) as *const () as usize;
+    let identity = store.backend_identity();
+    let addr = identity.addr();
     let mut map = REGISTRY
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -210,7 +212,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
 
     if map.len() > 64 {
         map.retain(|_, entries| {
-            entries.retain(|(os, sem)| os.strong_count() > 0 && sem.strong_count() > 0);
+            entries.retain(|(os, sem)| os.is_alive() && sem.strong_count() > 0);
             !entries.is_empty()
         });
     }
@@ -218,13 +220,13 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     let entries = map.entry(addr).or_default();
     let mut found = None;
     entries.retain(|(weak_os, weak_sem)| {
-        let Some(live_os) = weak_os.upgrade() else {
+        if !weak_os.is_alive() {
             return false;
-        };
+        }
         let Some(live_sem) = weak_sem.upgrade() else {
             return false;
         };
-        if (Arc::as_ptr(&live_os) as *const () as usize) == addr {
+        if weak_os.ptr_eq(&identity) {
             found = Some(live_sem);
         }
         true
@@ -235,7 +237,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     }
 
     let sem = Arc::new(Semaphore::new(1));
-    entries.push((Arc::downgrade(inner), Arc::downgrade(&sem)));
+    entries.push((identity, Arc::downgrade(&sem)));
     sem
 }
 
@@ -317,7 +319,7 @@ impl LanceIndexStore {
             object_store.clone(),
             SchedulerConfig::max_bandwidth(&object_store),
         );
-        let prefetch_permits = prefetch_permits_for(&object_store.inner);
+        let prefetch_permits = prefetch_permits_for(&object_store);
         Self {
             object_store,
             index_dir,
@@ -348,7 +350,7 @@ impl LanceIndexStore {
     /// # use lance_core::cache::LanceCache;
     /// # use lance_index::scalar::lance_format::LanceIndexStore;
     /// # use lance_io::object_store::ObjectStore;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::Path;
     /// # async fn example() {
     /// let store = Arc::new(ObjectStore::memory());
     /// let segment = LanceIndexStore::new(
@@ -818,15 +820,18 @@ impl Reader for PermitGuardedReader {
         self.inner.io_parallelism()
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         self.inner.size()
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         self.inner.size_u64()
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range(range);
         async move {
@@ -840,7 +845,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<usize>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats(range, stats);
         async move {
@@ -850,7 +855,10 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_u64(range);
         async move {
@@ -860,14 +868,14 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         self.inner.try_get_range_sync(range)
     }
 
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_after_sync_miss_u64(range);
         async move {
@@ -881,7 +889,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self
             .inner
@@ -897,7 +905,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats_u64(range, stats);
         async move {
@@ -907,7 +915,7 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
 }
@@ -928,9 +936,55 @@ impl OpenedIndexFile {
         }
     }
 
-    /// Bound the I/O and Arrow scratch for reading distinct rows from a plain
-    /// Binary column without assuming uniform row sizes.
-    pub(super) fn plain_binary_read_bound(&self, column: &str, rows: usize) -> Option<u64> {
+    /// Split a plain Binary column into windows of whole pages, each of which
+    /// can be read within `limit` bytes of I/O and Arrow scratch. Pages that
+    /// are not plain, or that exceed `limit` alone, are in no window.
+    ///
+    /// The bound holds for any `rows` distinct rows of a window, without
+    /// assuming uniform row sizes. They are read in one stream, or by up to
+    /// `point_reads` concurrent reads of one row each.
+    pub(super) fn plain_binary_read_windows(
+        &self,
+        column: &str,
+        rows: usize,
+        point_reads: usize,
+        limit: u64,
+    ) -> Vec<BinaryReadWindow> {
+        let bound = |pages: &PlainBinaryPages| {
+            pages
+                .read_bound(rows, point_reads)
+                .filter(|bytes| *bytes <= limit)
+        };
+        let mut windows: Vec<(PlainBinaryPages, u64)> = Vec::new();
+        let mut first_row = 0;
+        for page in self.binary_pages(column).unwrap_or_default() {
+            let page_rows = first_row..first_row + page.num_rows as usize;
+            first_row = page_rows.end;
+            let Some(page) = PlainBinaryPages::try_new(page, page_rows) else {
+                continue;
+            };
+            let previous = windows
+                .last_mut()
+                .filter(|(pages, _)| pages.rows.end == page.rows.start);
+            if let Some((pages, bytes)) = previous
+                && let Some(joined_bytes) = bound(&pages.join(&page))
+            {
+                *pages = pages.join(&page);
+                *bytes = joined_bytes;
+            } else if let Some(bytes) = bound(&page) {
+                windows.push((page, bytes));
+            }
+        }
+        windows
+            .into_iter()
+            .map(|(pages, bytes)| BinaryReadWindow {
+                rows: pages.rows,
+                bytes,
+            })
+            .collect()
+    }
+
+    fn binary_pages(&self, column: &str) -> Option<&[PageInfo]> {
         let Self::Current(reader) = self else {
             return None;
         };
@@ -941,38 +995,73 @@ impl OpenedIndexFile {
         let [column_index] = projection.column_indices.as_slice() else {
             return None;
         };
-        let pages = &reader
+        let column = reader
             .0
             .metadata()
             .column_infos
-            .get(*column_index as usize)?
-            .page_infos;
-        let index_bytes = match pages.as_ref() {
-            // FullZip can schedule whole pages including their padding. Limit
-            // admission to one page, with one index copy per in-flight read.
-            [page] if matches!(page.encoding, PageEncoding::Structural(_)) => {
-                plain_full_zip_index_bytes(page)?
-            }
-            pages => {
-                pages.iter().try_for_each(plain_legacy_binary)?;
-                0
-            }
+            .get(*column_index as usize)?;
+        Some(&column.page_infos)
+    }
+}
+
+/// Rows of a plain Binary column that can be read together, and a bound on the
+/// memory for reading them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BinaryReadWindow {
+    pub(super) rows: Range<usize>,
+    pub(super) bytes: u64,
+}
+
+/// Consecutive plain Binary pages.
+struct PlainBinaryPages {
+    rows: Range<usize>,
+    /// File span of all page buffers. It includes gaps, which a scheduler may
+    /// read when coalescing buffers.
+    span: Range<u64>,
+    /// What a point read can load besides its own value: the page index, or
+    /// the other values of a chunk.
+    point_scratch: u64,
+}
+
+impl PlainBinaryPages {
+    fn try_new(page: &PageInfo, rows: Range<usize>) -> Option<Self> {
+        let point_scratch = if matches!(page.encoding, PageEncoding::Structural(_)) {
+            plain_full_zip_index_bytes(page).or_else(|| plain_mini_block_bytes(page))?
+        } else {
+            plain_legacy_binary(page)?;
+            0
         };
-        let (start, end) = pages.iter().try_fold((u64::MAX, 0), |span, page| {
-            page.buffer_offsets_and_sizes.iter().try_fold(
-                span,
-                |(start, end), &(position, size)| {
-                    Some((start.min(position), end.max(position.checked_add(size)?)))
-                },
-            )
-        })?;
-        // The span includes gaps a scheduler may read when coalescing buffers.
-        // Payloads for distinct rows are disjoint. Budget for their staging
-        // and copies, including repeated offset/index reads and Arrow scratch.
-        let scratch_per_read = index_bytes.checked_mul(3)?.checked_add(128)?;
-        end.checked_sub(start)?
+        let (start, end) = page.buffer_offsets_and_sizes.iter().try_fold(
+            (u64::MAX, 0),
+            |(start, end), &(position, size)| {
+                Some((start.min(position), end.max(position.checked_add(size)?)))
+            },
+        )?;
+        Some(Self {
+            rows,
+            span: start..end,
+            point_scratch,
+        })
+    }
+
+    fn join(&self, next: &Self) -> Self {
+        Self {
+            rows: self.rows.start..next.rows.end,
+            span: self.span.start.min(next.span.start)..self.span.end.max(next.span.end),
+            point_scratch: self.point_scratch.max(next.point_scratch),
+        }
+    }
+
+    /// FullZip can schedule whole pages including their padding, and payloads
+    /// for distinct rows are disjoint. Budget for their staging and copies,
+    /// including repeated offset/index reads and Arrow scratch.
+    fn read_bound(&self, rows: usize, point_reads: usize) -> Option<u64> {
+        self.span
+            .end
+            .checked_sub(self.span.start)?
+            .checked_add(self.point_scratch.checked_mul(point_reads as u64)?)?
             .checked_mul(3)?
-            .checked_add((rows as u64).checked_mul(scratch_per_read)?)
+            .checked_add((rows as u64).checked_mul(128)?)
     }
 }
 
@@ -1006,6 +1095,38 @@ fn plain_legacy_binary(page: &PageInfo) -> Option<()> {
     (plain_page_buffer(data, 8) && plain_page_buffer(offsets, 64)).then_some(())
 }
 
+/// Whether `encoding` stores variable-width values and their offsets as is.
+fn is_plain_variable(encoding: Option<&CompressiveEncoding>) -> bool {
+    let Some(Compression::Variable(values)) = encoding.and_then(|e| e.compression.as_ref()) else {
+        return false;
+    };
+    let offsets = values.offsets.as_ref().and_then(|e| e.compression.as_ref());
+    matches!(offsets, Some(Compression::Flat(flat)) if matches!(flat.bits_per_value, 32 | 64))
+}
+
+/// The size of all chunks of a plain mini-block page, the encoding of small
+/// values. The page description has no chunk sizes, so this is also the only
+/// bound on the size of one chunk.
+fn plain_mini_block_bytes(page: &PageInfo) -> Option<u64> {
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return None;
+    };
+    let Layout::MiniBlockLayout(layout) = layout.layout.as_ref()? else {
+        return None;
+    };
+    let [_, (_, chunk_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
+        return None;
+    };
+    (is_plain_variable(layout.value_compression.as_ref())
+        && layout.rep_compression.is_none()
+        && layout.def_compression.is_none()
+        && layout.dictionary.is_none()
+        && layout.num_buffers == 1
+        && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
+        && layout.num_items == page.num_rows)
+        .then_some(*chunk_bytes)
+}
+
 fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
     let PageEncoding::Structural(layout) = &page.encoding else {
         return None;
@@ -1013,24 +1134,17 @@ fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
     let Layout::FullZipLayout(layout) = layout.layout.as_ref()? else {
         return None;
     };
-    let Compression::Variable(values) = layout.value_compression.as_ref()?.compression.as_ref()?
-    else {
-        return None;
-    };
-    let Compression::Flat(offsets) = values.offsets.as_ref()?.compression.as_ref()? else {
-        return None;
-    };
     let [_, (_, index_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
         return None;
     };
     let index_width = index_bytes.checked_div(page.num_rows.checked_add(1)?)?;
-    (matches!(layout.details, Some(Details::BitsPerOffset(32)))
+    (is_plain_variable(layout.value_compression.as_ref())
+        && matches!(layout.details, Some(Details::BitsPerOffset(32)))
         && layout.bits_rep == 0
         && layout.bits_def == 0
         && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
         && u64::from(layout.num_items) == page.num_rows
         && layout.num_visible_items == layout.num_items
-        && matches!(offsets.bits_per_value, 32 | 64)
         && matches!(index_width, 1 | 2 | 4 | 8)
         && (page.num_rows + 1) * index_width == *index_bytes)
         .then_some(*index_bytes)
@@ -2480,6 +2594,55 @@ mod tests {
         writer.finish().await?;
         let reader = store.open_index_file("bounded.lance").await?;
         assert_eq!(reader.read_range(0..3, None).await?, batch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_windows_do_not_span_a_page_that_is_not_plain() -> Result<()> {
+        use lance_encoding::constants::{
+            COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        };
+
+        let tempdir = TempDir::default();
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::local()),
+            tempdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let encoding = HashMap::from([
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_FULLZIP.to_string(),
+            ),
+            (COMPRESSION_META_KEY.to_string(), "none".to_string()),
+        ]);
+        let field = Field::new("value", DataType::Binary, true).with_metadata(encoding);
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        // Every batch is flushed to a page of its own. The third one has
+        // definition levels.
+        let mut writer = store
+            .with_write_buffer_size(1)?
+            .new_index_file("pages.lance", schema.clone())
+            .await?;
+        for page in [0..4u8, 4..6, 6..8, 8..11] {
+            let values = page.map(|row| (row != 7).then(|| vec![row; 300 + row as usize]));
+            let values = arrow_array::BinaryArray::from_iter(values);
+            writer
+                .write_record_batch(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(values)],
+                )?)
+                .await?;
+        }
+        writer.finish().await?;
+        let file = store.open_bitmap_postings("pages.lance").await?;
+        let rows = file
+            .plain_binary_read_windows("value", 4, 0, u64::MAX)
+            .into_iter()
+            .map(|window| window.rows)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [0..6, 8..11]);
         Ok(())
     }
 

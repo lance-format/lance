@@ -14,12 +14,12 @@ use futures::TryStreamExt;
 use futures::future::try_join_all;
 use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
+use lance_io::storage::Path;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
@@ -116,11 +116,7 @@ impl<'a> CleanupTask<'a> {
                     async {
                         let location = state
                             .commit_handler
-                            .resolve_version_location(
-                                &state.base,
-                                version,
-                                &state.object_store.inner,
-                            )
+                            .resolve_version_location(&state.base, version, &state.object_store)
                             .await?;
                         super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)

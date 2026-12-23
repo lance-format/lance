@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use object_store::ObjectStore as OSObjectStore;
-use object_store::path::Path;
 use opendal::{Operator, services::Huggingface};
 use url::Url;
 
@@ -13,11 +12,14 @@ use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::storage_options::find_option;
 use crate::object_store::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE,
-    HF_DEFAULT_REVISION, HfRevisionResolution, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
-    ParsedHfUrl, StorageOptions, is_hf_repo_type_prefix, parse_hf_url, resolve_hf_revision,
-    resolve_hf_revision_inner, validate_hf_revision_option,
+    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, HF_DEFAULT_REVISION,
+    HfRevisionResolution, ObjectStoreParams, ObjectStoreProvider, ParsedHfUrl, StorageOptions,
+    is_hf_repo_type_prefix, parse_hf_url, resolve_hf_revision, resolve_hf_revision_inner,
+    validate_hf_revision_option,
 };
+#[cfg(any(test, feature = "test-util"))]
+use crate::object_store::{ObjectStore, ObjectStoreRegistry};
+use crate::storage::Path;
 use lance_core::error::{Error, Result};
 
 use super::opendal::finish_huggingface_store;
@@ -287,14 +289,14 @@ pub(in crate::object_store) fn needs_default_revision_pin(
 }
 
 impl HuggingfaceStoreProvider {
-    async fn new_store_impl(
+    async fn new_backend_impl(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
         endpoint: Option<&str>,
         pin_default_revision: bool,
-    ) -> Result<ObjectStore> {
+    ) -> Result<super::BackendConfig> {
         let ParsedHfUrl {
             repo_type,
             repo_id,
@@ -306,7 +308,6 @@ impl HuggingfaceStoreProvider {
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let revision = resolve_hf_revision(revision.as_deref(), Some(&storage_options.0))?;
-        let download_retry_count = storage_options.download_retry_count();
         let bound_revision = revision.as_deref().or_else(|| {
             (pin_default_revision && repo_type != "bucket").then_some(HF_DEFAULT_REVISION)
         });
@@ -355,33 +356,19 @@ impl HuggingfaceStoreProvider {
                 Arc::new(store)
             };
 
-        Ok(ObjectStore {
-            scheme: "hf".to_string(),
-            opendal_path_encoding: Some(Arc::downgrade(&inner)),
-            inner,
-            external_blob_inner: None,
-            mutation_backend: None,
-            _external_blob_origin: None,
-            local_dir_operations: None,
-            directory_store: None,
-            local_fsync: false,
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
-            download_retry_count,
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self
-                .calculate_object_store_prefix(&base_path, params.storage_options())?,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            paginated_lister: None,
-            native_s3_lister_backend: None,
-            builtin_physical_store: None,
-            commit_handler_type: None,
-        })
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(inner),
+            "hf",
+        );
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&base_path, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        config.opendal_path_encoding = true;
+        Ok(config)
     }
 
     /// Endpoint seam for the existing Hugging Face rate-limit tests.
@@ -392,7 +379,21 @@ impl HuggingfaceStoreProvider {
         params: &ObjectStoreParams,
         endpoint: &str,
     ) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, Some(endpoint), false)
+        self.new_store_with_test_endpoint(base_path, params, endpoint)
+            .await
+    }
+
+    /// Build a backend against an explicit local endpoint. This is a test-only
+    /// seam; it is not a production storage option.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub async fn new_backend_with_test_endpoint(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        endpoint: &str,
+    ) -> Result<super::BackendConfig> {
+        self.new_backend_impl(base_path, params, Some(endpoint), false)
             .await
     }
 
@@ -406,23 +407,36 @@ impl HuggingfaceStoreProvider {
         params: &ObjectStoreParams,
         endpoint: &str,
     ) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, Some(endpoint), false)
-            .await
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let config = self
+            .new_backend_impl(base_path, params, Some(endpoint), false)
+            .await?;
+        ObjectStoreRegistry::assemble(
+            config,
+            params,
+            &store_prefix,
+            params.scheduler_error_mode()?,
+        )
     }
 }
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, None, false).await
-    }
-
-    async fn new_store_for_authorized_read(
+    async fn new_backend(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, None, true).await
+    ) -> Result<super::BackendConfig> {
+        self.new_backend_impl(base_path, params, None, false).await
+    }
+
+    async fn new_backend_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        self.new_backend_impl(base_path, params, None, true).await
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -1095,7 +1109,7 @@ mod tests {
             ..Default::default()
         };
         let err = HuggingfaceStoreProvider
-            .new_store(
+            .new_backend(
                 Url::parse("hf://datasets/acme/repo/table.lance").unwrap(),
                 &params,
             )
@@ -1119,7 +1133,7 @@ mod tests {
             ..Default::default()
         };
         let err = HuggingfaceStoreProvider
-            .new_store(
+            .new_backend(
                 Url::parse("hf://datasets/acme/repo@pinned/table.lance").unwrap(),
                 &params,
             )

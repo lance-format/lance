@@ -11,12 +11,13 @@
 #![cfg(feature = "goosefs-test")]
 #![allow(clippy::print_stderr)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use object_store::ObjectStoreExt;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{Error as StorageError, Path};
 use opendal::{Operator, services::GooseFs};
-use std::collections::HashMap;
 
 fn get_operator() -> Operator {
     let addr = std::env::var("GOOSEFS_MASTER_ADDR").unwrap_or("127.0.0.1:9200".into());
@@ -81,8 +82,6 @@ async fn test_opendal_stat() {
 // Stage 3: Lance ObjectStore I/O tests
 // ============================================================
 
-use lance_io::object_store::ObjectStore;
-
 async fn get_lance_store() -> Arc<ObjectStore> {
     let addr = std::env::var("GOOSEFS_MASTER_ADDR").unwrap_or("127.0.0.1:9200".into());
     let uri = format!("goosefs://{}/lance-test/lance-io", addr);
@@ -93,25 +92,24 @@ async fn get_lance_store() -> Arc<ObjectStore> {
 #[tokio::test]
 async fn test_lance_objectstore_put_get() {
     let store = get_lance_store().await;
-    let path = object_store::path::Path::from("test_put_get.bin");
+    let path = Path::from("test_put_get.bin");
 
     // Cleanup
-    let _ = store.inner.delete(&path).await;
+    let _ = store.delete(&path).await;
 
     // Write
     store
-        .inner
-        .put(&path, (&b"lance-goosefs-test"[..]).into())
+        .put_payload(&path, "lance-goosefs-test".into())
         .await
         .unwrap();
 
     // Read
-    let result = store.inner.get(&path).await.unwrap();
+    let result = store.read_object(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
     assert_eq!(&bytes[..], b"lance-goosefs-test");
 
     // Cleanup
-    store.inner.delete(&path).await.unwrap();
+    store.delete(&path).await.unwrap();
 }
 
 #[ignore = "Requires GooseFS cluster"]
@@ -119,25 +117,17 @@ async fn test_lance_objectstore_put_get() {
 async fn test_lance_objectstore_list() {
     let store = get_lance_store().await;
 
-    let file_a = object_store::path::Path::from("list_a.bin");
-    let file_b = object_store::path::Path::from("list_b.bin");
+    let file_a = Path::from("list_a.bin");
+    let file_b = Path::from("list_b.bin");
 
     // Cleanup leftovers
-    let _ = store.inner.delete(&file_a).await;
-    let _ = store.inner.delete(&file_b).await;
+    let _ = store.delete(&file_a).await;
+    let _ = store.delete(&file_b).await;
 
-    store
-        .inner
-        .put(&file_a, (&b"aaa"[..]).into())
-        .await
-        .unwrap();
-    store
-        .inner
-        .put(&file_b, (&b"bbb"[..]).into())
-        .await
-        .unwrap();
+    store.put_payload(&file_a, "aaa".into()).await.unwrap();
+    store.put_payload(&file_b, "bbb".into()).await.unwrap();
 
-    let entries: Vec<_> = store.inner.list(None).try_collect().await.unwrap();
+    let entries: Vec<_> = store.list_objects(None).try_collect().await.unwrap();
     eprintln!("Listed {} entries", entries.len());
     assert!(
         entries.len() >= 2,
@@ -145,34 +135,32 @@ async fn test_lance_objectstore_list() {
         entries.len()
     );
 
-    store.inner.delete(&file_a).await.unwrap();
-    store.inner.delete(&file_b).await.unwrap();
+    store.delete(&file_a).await.unwrap();
+    store.delete(&file_b).await.unwrap();
 }
 
 #[ignore = "Requires GooseFS cluster"]
 #[tokio::test]
 async fn test_lance_objectstore_large_file() {
     let store = get_lance_store().await;
-    let path = object_store::path::Path::from("large_file.bin");
-    let _ = store.inner.delete(&path).await;
+    let path = Path::from("large_file.bin");
+    let _ = store.delete(&path).await;
 
     // Write 5MB file
     let data = vec![42u8; 5 * 1024 * 1024];
-    store.inner.put(&path, data.clone().into()).await.unwrap();
+    store.put_payload(&path, data.into()).await.unwrap();
 
-    let result = store.inner.get(&path).await.unwrap();
+    let result = store.read_object(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
     assert_eq!(bytes.len(), 5 * 1024 * 1024);
     assert_eq!(&bytes[..10], &[42u8; 10]);
 
-    store.inner.delete(&path).await.unwrap();
+    store.delete(&path).await.unwrap();
 }
 
 // ============================================================
 // Diagnostic: lance-io ObjectStore advanced write modes
 // ============================================================
-
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
 
 #[tokio::test]
 #[ignore = "Requires GooseFS cluster"]
@@ -199,12 +187,12 @@ async fn test_diag_lance_io_write_modes() {
     // `test_diag_concurrent_put_create_exactly_one_winner` test, which
     // uses a per-run filename so it does not share state with this test.
     for name in ["test_file.txt", "test_create.txt"].iter() {
-        let p = object_store::path::Path::parse(name).unwrap();
-        let _ = object_store.inner.delete(&p).await;
+        let p = Path::parse(name).unwrap();
+        let _ = object_store.delete(&p).await;
     }
 
     // Test 1: Basic put + get
-    let test_path = object_store::path::Path::parse("test_file.txt").unwrap();
+    let test_path = Path::parse("test_file.txt").unwrap();
     let test_data = bytes::Bytes::from("Hello from lance-io ObjectStore!");
 
     eprintln!(
@@ -212,8 +200,7 @@ async fn test_diag_lance_io_write_modes() {
         test_data.len()
     );
     match object_store
-        .inner
-        .put(&test_path, test_data.clone().into())
+        .put_payload(&test_path, test_data.clone().into())
         .await
     {
         Ok(_) => eprintln!("[DIAG] Write succeeded! ✅"),
@@ -225,7 +212,7 @@ async fn test_diag_lance_io_write_modes() {
     }
 
     eprintln!("[DIAG] Reading test_file.txt...");
-    match object_store.inner.get(&test_path).await {
+    match object_store.read_object(&test_path).await {
         Ok(result) => {
             let bytes = result.bytes().await.unwrap();
             let content = String::from_utf8_lossy(&bytes);
@@ -237,39 +224,22 @@ async fn test_diag_lance_io_write_modes() {
 
     // PutMode::Create (if_not_exists) — required by
     // ConditionalPutCommitHandler for concurrent-safe manifest commits.
-    let create_path = object_store::path::Path::parse("test_create.txt").unwrap();
+    let create_path = Path::parse("test_create.txt").unwrap();
     eprintln!("[DIAG] Writing with PutMode::Create (if_not_exists)...");
     object_store
-        .inner
-        .put_opts(
-            &create_path,
-            bytes::Bytes::from("conditional write!").into(),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                ..Default::default()
-            },
-        )
+        .put_if_absent(&create_path, "conditional write!".into())
         .await
         .expect("PutMode::Create should succeed for a new path");
     eprintln!("[DIAG] PutMode::Create succeeded! ✅");
 
     eprintln!("[DIAG] Second PutMode::Create on same path (expect AlreadyExists)...");
     let conflict = object_store
-        .inner
-        .put_opts(
-            &create_path,
-            bytes::Bytes::from("should not overwrite").into(),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                ..Default::default()
-            },
-        )
+        .put_if_absent(&create_path, "should not overwrite".into())
         .await;
     assert!(
         matches!(
             conflict,
-            Err(object_store::Error::AlreadyExists { .. })
-                | Err(object_store::Error::Precondition { .. })
+            Err(StorageError::AlreadyExists { .. }) | Err(StorageError::Precondition { .. })
         ),
         "second PutMode::Create must fail with AlreadyExists/Precondition, got: {conflict:?}"
     );
@@ -277,17 +247,15 @@ async fn test_diag_lance_io_write_modes() {
 
     // Test 3: rename_if_not_exists
     eprintln!("[DIAG] Testing rename_if_not_exists...");
-    let tmp_path = object_store::path::Path::parse("_tmp_rename.txt").unwrap();
-    let dest_path = object_store::path::Path::parse("renamed.txt").unwrap();
+    let tmp_path = Path::parse("_tmp_rename.txt").unwrap();
+    let dest_path = Path::parse("renamed.txt").unwrap();
     match object_store
-        .inner
-        .put(&tmp_path, bytes::Bytes::from("rename me!").into())
+        .put_payload(&tmp_path, "rename me!".into())
         .await
     {
         Ok(_) => {
             eprintln!("[DIAG] Tmp file written ✅");
             match object_store
-                .inner
                 .rename_if_not_exists(&tmp_path, &dest_path)
                 .await
             {
@@ -325,7 +293,7 @@ async fn test_diag_lance_io_write_modes() {
 ///    `ObjectStore` construction or filename-parse error is surfaced
 ///    rather than logged and skipped.
 /// 4. **Post-cleanup.** The winning path is removed on success; cleanup
-///    must report `Ok` or `NotFound`.
+///    must report `Ok`.
 ///
 /// Requires a live GooseFS cluster.
 #[tokio::test]
@@ -353,15 +321,15 @@ async fn test_diag_concurrent_put_create_exactly_one_winner() {
         .await
         .expect("Failed to create ObjectStore");
 
-    let race_path = object_store::path::Path::parse(&race_filename).unwrap();
+    let race_path = Path::parse(&race_filename).unwrap();
 
     // Pre-flight cleanup: the race path is per-run, so a leftover can
     // only come from a prior run that crashed before its post-cleanup
     // completed. `Ok` and `NotFound` are both expected; any other error
     // is a setup failure that would otherwise silently skip the race.
-    match object_store.inner.delete(&race_path).await {
+    match object_store.delete(&race_path).await {
         Ok(_) => {}
-        Err(object_store::Error::NotFound { .. }) => {}
+        Err(e) if e.is_not_found() => {}
         Err(e) => panic!("pre-cleanup of race path {race_filename} failed: {e:?}"),
     }
 
@@ -375,29 +343,13 @@ async fn test_diag_concurrent_put_create_exactly_one_winner() {
     eprintln!("[DIAG] Launching two concurrent PutMode::Create on fresh path...");
     let fut_a = tokio::spawn(async move {
         store_a
-            .inner
-            .put_opts(
-                &path_a,
-                payload_a.clone().into(),
-                object_store::PutOptions {
-                    mode: object_store::PutMode::Create,
-                    ..Default::default()
-                },
-            )
+            .put_if_absent(&path_a, payload_a.clone().into())
             .await
             .map(|_| payload_a)
     });
     let fut_b = tokio::spawn(async move {
         store_b
-            .inner
-            .put_opts(
-                &path_b,
-                payload_b.clone().into(),
-                object_store::PutOptions {
-                    mode: object_store::PutMode::Create,
-                    ..Default::default()
-                },
-            )
+            .put_if_absent(&path_b, payload_b.clone().into())
             .await
             .map(|_| payload_b)
     });
@@ -405,61 +357,27 @@ async fn test_diag_concurrent_put_create_exactly_one_winner() {
     let res_a = res_a.expect("writer A join");
     let res_b = res_b.expect("writer B join");
 
-    let mut wins = 0usize;
-    let mut conflicts = 0usize;
-    let mut other_err: Option<String> = None;
-    let mut winner_payload: Option<bytes::Bytes> = None;
-    match (&res_a, &res_b) {
-        (Ok(p), Err(_)) => {
-            wins = 1;
-            conflicts = 1;
-            winner_payload = Some(p.clone());
-        }
-        (Err(_), Ok(p)) => {
-            wins = 1;
-            conflicts = 1;
-            winner_payload = Some(p.clone());
-        }
-        (Ok(_), Ok(_)) => {
-            other_err = Some("both writers reported success — if-not-exists violated".into());
-        }
-        (Err(ea), Err(eb)) => {
-            other_err = Some(format!("both writers failed: a={ea:?} b={eb:?}"));
-        }
-    }
-    for r in [&res_a, &res_b] {
-        if let Err(e) = r {
-            let s = format!("{e:?}").to_lowercase();
-            assert!(
-                s.contains("already exists")
-                    || s.contains("precondition")
-                    || s.contains("conditionnotmatch")
-                    || s.contains("if_not_exists"),
-                "loser must report AlreadyExists/Precondition, got: {e:?}"
-            );
-        }
-    }
+    let (expected, conflict) = match (res_a, res_b) {
+        (Ok(payload), Err(error)) | (Err(error), Ok(payload)) => (payload, error),
+        (Ok(_), Ok(_)) => panic!("both writers succeeded on the same fresh path"),
+        (Err(a), Err(b)) => panic!("both writers failed: a={a:?} b={b:?}"),
+    };
     assert!(
-        other_err.is_none(),
-        "exactly-one-winner violated: {}",
-        other_err.unwrap()
-    );
-    assert_eq!(wins, 1, "exactly one writer must win (got {wins})");
-    assert_eq!(
-        conflicts, 1,
-        "exactly one writer must conflict (got {conflicts})"
+        matches!(
+            conflict,
+            StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }
+        ),
+        "loser must report AlreadyExists/Precondition, got: {conflict:?}"
     );
 
     // Read back — stored bytes must match the winner's payload exactly.
     let stored = object_store
-        .inner
-        .get(&race_path)
+        .read_object(&race_path)
         .await
         .expect("get winning payload")
         .bytes()
         .await
         .expect("read winning payload");
-    let expected = winner_payload.expect("winner payload recorded");
     assert_eq!(
         stored, expected,
         "stored bytes must match the winner's payload"
@@ -473,9 +391,9 @@ async fn test_diag_concurrent_put_create_exactly_one_winner() {
     // would mean the file never actually persisted, contradicting the
     // assertion above, so we surface it as a failure rather than masking
     // a real regression.
-    match object_store.inner.delete(&race_path).await {
+    match object_store.delete(&race_path).await {
         Ok(_) => {}
-        Err(object_store::Error::NotFound { .. }) => {
+        Err(e) if e.is_not_found() => {
             panic!(
                 "post-cleanup of race path {race_filename} reported NotFound after a winning write"
             )

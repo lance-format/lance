@@ -319,16 +319,22 @@ impl LabelListIndex {
             .await?;
         // Reserve one window outside all point-cache loads. If admission isn't
         // bounded we use each point's ordinary reservation and consume serially.
-        let _window = match parallel {
-            Some((_, bytes)) => reserve_index_load(metrics, || async { Ok(bytes) }).await,
+        let _window = match &parallel {
+            Some(reads) => reserve_index_load(metrics, || async { Ok(reads.bytes) }).await,
             None => None,
         };
-        let mut postings = futures::stream::iter(offsets)
-            .map(|row| {
-                self.values_index
-                    .search_exact_at(row, metrics, parallel.is_none())
+        let (width, windows) = match &parallel {
+            Some(reads) => (reads.width, reads.windows(offsets)),
+            None => (1, vec![offsets]),
+        };
+        let reserve = parallel.is_none();
+        let mut postings = futures::stream::iter(windows)
+            .map(|window| {
+                futures::stream::iter(window)
+                    .map(move |row| self.values_index.search_exact_at(row, metrics, reserve))
+                    .buffer_unordered(width)
             })
-            .buffer_unordered(parallel.map_or(1, |(width, _)| width));
+            .flatten();
         let Some(mut result) = intersection else {
             return self.set_union(postings, false).await;
         };
@@ -2346,13 +2352,13 @@ mod tests {
         let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
         let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
         let (budget, metrics) = budgeted();
-        let (width, charge) = index
+        let reads = index
             .values_index
             .parallel_posting_reads(&[0, 1], UNION_POSTING_READS, &metrics)
             .await
             .unwrap()
             .expect("the native fixture must qualify for parallel reads");
-        assert_eq!(width, 2);
+        assert_eq!(reads.width, 2);
         let query = LabelListQuery::HasAnyLabel(vec![7.into(), 9.into()]);
         let mut search = Box::pin(index.search(&query, &metrics));
         timeout(Duration::from_secs(5), async {
@@ -2363,7 +2369,7 @@ mod tests {
         })
         .await
         .expect("both label reads must be in flight");
-        assert_eq!(budget.reserved_bytes(), charge);
+        assert_eq!(budget.reserved_bytes(), reads.bytes);
         drop(search);
         assert_eq!(budget.reserved_bytes(), 0);
 
@@ -2377,6 +2383,40 @@ mod tests {
             panic!("label-list search must be exact");
         };
         assert_eq!(row_addrs(&found.true_rows()), vec![17, 23]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[rstest]
+    #[case::three_windows(&[140, 1, 40, 7, 79, 39])]
+    #[case::outside_of_all_windows(&[1, 40, 7, 81])]
+    #[tokio::test]
+    async fn test_labels_of_several_pages_stay_within_the_read_budget(#[case] labels: &[i32]) {
+        use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+
+        use crate::scalar::budget_test_util::Budgeted;
+
+        let (_directory, store, postings) = test_util::four_page_postings().await;
+        let bitmap = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let budget = Arc::new(ReadMemoryBudget::new(16 << 20));
+        let metrics = Budgeted(budget.reader(QueryId::unique()));
+        let selected: Vec<_> = labels.iter().map(|&key| &postings[key as usize]).collect();
+        let values: Vec<ScalarValue> = labels.iter().map(|&key| key.into()).collect();
+
+        let query = LabelListQuery::HasAnyLabel(values.clone());
+        let SearchResult::Exact(any) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(any.true_rows(), RowAddrTreeMap::union_all(&selected));
+        assert!(budget.stats().peak_reserved_bytes <= budget.unit_bytes());
+
+        let query = LabelListQuery::HasAllLabels(values);
+        let SearchResult::Exact(all) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&all.true_rows()), vec![test_util::SHARED_ROW]);
         assert_eq!(budget.reserved_bytes(), 0);
     }
 

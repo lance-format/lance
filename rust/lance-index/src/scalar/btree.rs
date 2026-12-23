@@ -88,13 +88,13 @@ use lance_datafusion_exec::{
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
 use lance_derive::async_trait;
+use lance_io::storage::Error as ObjectStoreError;
 use lance_select::NullableRowAddrSet;
 use log::{debug, warn};
-use object_store::Error as ObjectStoreError;
 use rangemap::RangeInclusiveMap;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize, Serializer};
-use tracing::{info, instrument};
+use tracing::instrument;
 
 pub mod arrow_row;
 mod cache_state;
@@ -1858,7 +1858,7 @@ impl BTreeIndex {
                     let page_number = matches.page_id();
                     metrics.record_index_cache_miss();
                     metrics.record_part_load();
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
+                    tracing::debug!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
                     let page =
                         Self::decode_page(serialized_page, self.frag_reuse_index.as_deref())?;
                     results.push(evaluate(&page, matches)?);
@@ -1956,7 +1956,7 @@ impl BTreeIndex {
         metrics: &dyn MetricsCollector,
     ) -> Result<FlatIndex> {
         metrics.record_part_load();
-        info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
+        tracing::debug!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
         self.remapped_page(serialized_page).await
     }
 
@@ -2193,6 +2193,40 @@ impl BTreeIndex {
             results_are_row_addresses,
             result_cache,
         ))
+    }
+
+    /// Share this index's decoded pages with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> Self {
+        debug_assert!(frag_reuse_index.is_none() || batch_remapper.is_none());
+        let index_cache = WeakLanceCache::from(index_cache);
+        let page_reader = LazyIndexReader::with_reader_cache(
+            store.clone(),
+            self.ranges_to_files.clone(),
+            index_cache.clone(),
+        );
+        let mut index = Self::from_parts(
+            self.page_lookup.clone(),
+            store,
+            self.data_type.clone(),
+            index_cache,
+            self.batch_size,
+            self.ranges_to_files.clone(),
+            frag_reuse_index,
+            self.results_are_row_addresses,
+            self.result_cache.clone(),
+            self.regular_u64_pages,
+            self.page_keys.clone(),
+            page_reader,
+        );
+        index.batch_remapper = batch_remapper;
+        index
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
@@ -2482,7 +2516,7 @@ impl Index for BTreeIndex {
                 let batch_remapper = self.batch_remapper.clone();
                 async move {
                     let (page_idx, mut serialized_page) = page?;
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_idx);
+                    tracing::debug!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_idx);
                     if let Some(remapper) = batch_remapper.as_ref() {
                         serialized_page =
                             remap_record_batch_async(remapper.as_ref(), serialized_page, 1).await?;
@@ -4251,12 +4285,15 @@ mod tests {
     use lance_core::deepsize::DeepSizeOf;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempObjDir;
+    use lance_core::utils::tracing::TRACE_IO_EVENTS;
     use lance_datafusion_exec::{chunker::break_stream, datagen::DatafusionDatagenExt};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_select::{RowAddrTreeMap, RowSetOps};
-    use object_store::path::Path;
     use roaring::RoaringTreemap;
+    use tracing::subscriber::NoSubscriber;
+    use tracing_mock::{expect, subscriber};
     use uuid::Uuid;
 
     use crate::Index;
@@ -9505,6 +9542,51 @@ mod tests {
             data_stream_iops,
             num_pages
         );
+    }
+
+    /// A page load fires once per page, so prewarming a large index emits tens
+    /// of thousands of them. They must stay below `info`.
+    #[tokio::test]
+    async fn test_page_loads_are_logged_at_debug() {
+        let num_pages = 4;
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        build_plain_btree(&store, 64, num_pages).await;
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let index = BTreeIndex::load(store.clone(), None, &cache, true)
+            .await
+            .unwrap();
+        let uncached_index = BTreeIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        let mut subscriber =
+            subscriber::mock().with_filter(|metadata| metadata.target() == TRACE_IO_EVENTS);
+        // The equality search loads one page. Prewarm and the uncached range
+        // search, which reads only row ids, each load all of them.
+        for _ in 0..2 * num_pages + 1 {
+            subscriber = subscriber.event(expect::event().at_level(tracing::Level::DEBUG));
+        }
+        let (subscriber, handle) = subscriber.only().run_with_handle();
+        // With a single dispatcher registered, tracing caches a callsite's
+        // interest from whichever thread fires it first, so a parallel test
+        // could disable the event here. A second one prevents that.
+        let _second_dispatcher = tracing::Dispatch::new(NoSubscriber::default());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let query = SargableQuery::Equals(ScalarValue::Int32(Some(0)));
+        index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        index.prewarm().await.unwrap();
+        let query = SargableQuery::Range(Bound::Unbounded, Bound::Unbounded);
+        uncached_index
+            .search(&query, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        drop(guard);
+        handle.assert_finished();
     }
 
     /// Records the budget of every `with_io_buffer_size` call made against the store it

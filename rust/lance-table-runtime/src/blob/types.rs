@@ -46,11 +46,11 @@ use lance_core::{
     },
     utils::blob::blob_path,
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     traits::{Reader, WriteExt, Writer},
 };
-use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use crate::paths::BLOBS_DIR;
