@@ -34,7 +34,8 @@ impl Table {
     /// ```
     /// # use lance_table_runtime::Table;
     /// # async fn example(table: &Table) -> lance_core::Result<()> {
-    /// let blobs = table.read_blobs("images")?.with_row_indices(vec![0, 2]).execute().await?;
+    /// let blobs = table.read_blobs("images")?.with_row_indices(vec![0, 2])
+    ///     .with_max_result_size_bytes(1024 * 1024).execute().await?;
     /// # let _ = blobs;
     /// # Ok(())
     /// # }
@@ -56,6 +57,7 @@ impl Table {
     /// # async fn example(table: &Table) -> lance_core::Result<()> {
     /// let chunks = table.read_blob_ranges("images")?
     ///     .with_row_indices([BlobRangeRequest::new(0, 0, 16)])
+    ///     .with_max_result_size_bytes(16)
     ///     .execute().await?;
     /// # let _ = chunks;
     /// # Ok(())
@@ -228,6 +230,7 @@ impl ReadBlobRangesSelection {
 struct ReadBlobsOptions {
     io_buffer_size_bytes: Option<u64>,
     io_parallelism: Option<usize>,
+    max_result_size_bytes: Option<u64>,
     preserve_order: bool,
 }
 
@@ -236,6 +239,7 @@ impl Default for ReadBlobsOptions {
         Self {
             io_buffer_size_bytes: None,
             io_parallelism: None,
+            max_result_size_bytes: None,
             preserve_order: true,
         }
     }
@@ -293,6 +297,13 @@ impl ReadBlobsBuilder {
     /// Set the positive maximum number of concurrent physical reads.
     pub fn with_io_parallelism(mut self, parallelism: usize) -> Self {
         self.options.io_parallelism = Some(parallelism);
+        self
+    }
+
+    /// Reject the selection before payload I/O if any non-null blob exceeds
+    /// `bytes`. Defaults to no limit, independent of the scheduler's I/O budget.
+    pub fn with_max_result_size_bytes(mut self, bytes: u64) -> Self {
+        self.options.max_result_size_bytes = Some(bytes);
         self
     }
 
@@ -464,6 +475,13 @@ impl ReadBlobRangesBuilder {
         self
     }
 
+    /// Reject the selection before payload I/O if a range on a non-null blob
+    /// exceeds `bytes`. Only the requested length counts. Defaults to no limit.
+    pub fn with_max_result_size_bytes(mut self, bytes: u64) -> Self {
+        self.inner.options.max_result_size_bytes = Some(bytes);
+        self
+    }
+
     /// Whether results must follow the caller's request order.
     pub fn preserve_order(mut self, preserve: bool) -> Self {
         self.inner.options.preserve_order = preserve;
@@ -571,7 +589,8 @@ impl ReadBlobRangesBuilder {
 /// # use lance_table_runtime::blob::read_blob_files;
 /// # async fn example(table: &Table) -> Result<()> {
 /// let handles = table.take_blobs_by_indices(&[0, 1], "images").await?;
-/// let blobs = read_blob_files(handles.iter().map(Option::as_ref)).execute().await?;
+/// let blobs = read_blob_files(handles.iter().map(Option::as_ref))
+///     .with_max_result_size_bytes(1024 * 1024).execute().await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -680,6 +699,13 @@ impl ReadBlobFilesBuilder {
     /// Set the maximum number of concurrent physical read plans. Must be positive.
     pub fn with_io_parallelism(mut self, io_parallelism: usize) -> Self {
         self.options.io_parallelism = Some(io_parallelism);
+        self
+    }
+
+    /// Reject the selection before payload I/O if any non-null result exceeds
+    /// `bytes`. For ranges only the requested length counts. Defaults to no limit.
+    pub fn with_max_result_size_bytes(mut self, bytes: u64) -> Self {
+        self.options.max_result_size_bytes = Some(bytes);
         self
     }
 
@@ -881,6 +907,21 @@ fn read_partitioned_blob_selection<T: Send + 'static>(
     partitioned: PartitionedBlobSelection<T>,
     into_value: impl Fn(IndexedReadBlob) -> Result<T> + Send + 'static,
 ) -> Result<BoxStream<'static, Result<T>>> {
+    // Null requests are already in ready_values. Check each logical result
+    // before coalescing reads or admitting a request larger than the I/O budget.
+    if let Some(limit) = options.max_result_size_bytes {
+        for entry in &partitioned.reads {
+            let size = entry
+                .requested_range
+                .map_or(entry.file.size(), |range| range.length);
+            if size > limit {
+                return Err(Error::invalid_input(format!(
+                    "Blob request {} would return {size} bytes, exceeding the per-result limit of {limit} bytes",
+                    entry.selection_index
+                )));
+            }
+        }
+    }
     let physical_buffer_size = options.io_buffer_size_bytes.unwrap_or_else(|| {
         store
             .map(|store| SchedulerConfig::max_bandwidth(store).io_buffer_size_bytes)

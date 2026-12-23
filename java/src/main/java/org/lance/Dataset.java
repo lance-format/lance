@@ -3056,7 +3056,10 @@ public class Dataset implements Closeable {
     return readBlobRanges(requests, column, BlobReadOptions.defaults());
   }
 
-  /** Read blob-local ranges selected by physical row addresses in this dataset version. */
+  /**
+   * Read blob-local ranges selected by physical row addresses in this dataset version. Each address
+   * preserves all 64 bits of the supplied {@code long}, including the sign bit.
+   */
   public BlobReadStream readBlobRangesByAddresses(
       List<BlobReads.RowRange> requests, String column, BlobReadOptions options)
       throws IOException {

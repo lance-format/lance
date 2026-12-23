@@ -85,6 +85,7 @@ import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -4102,6 +4103,126 @@ public class DatasetTest {
         assertNull(empty.next().getData());
         empty.cancel();
         assertNull(empty.next());
+      }
+    }
+  }
+
+  @Test
+  void testBlobBatchRejectsOversizedResultsBeforeReading(@TempDir Path tempDir) throws Exception {
+    long size = (long) Integer.MAX_VALUE + 1;
+    BlobReadOptions options = BlobReadOptions.builder().withIoBufferSizeBytes(1).build();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = createExternalBlobDataset(allocator, tempDir, size);
+        BlobFile file = dataset.takeBlobsByIndices(List.of(0L), "blobs").get(0)) {
+      assertEquals(size, file.size());
+      for (Executable open :
+          List.<Executable>of(
+              () -> BlobReads.readFiles(List.of(file), options),
+              () ->
+                  BlobReads.readFileRanges(
+                      List.of(new BlobReads.FileRange(file, 0, size)), options),
+              () -> dataset.readBlobsByIndices(List.of(0L), "blobs", options),
+              () ->
+                  dataset.readBlobRangesByIndices(
+                      List.of(new BlobReads.RowRange(0, 0, size)), "blobs", options))) {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, open);
+        assertTrue(error.getMessage().contains("2147483648 bytes"), error.getMessage());
+      }
+      try (BlobReadStream stream =
+          dataset.readBlobRangesByIndices(
+              List.of(new BlobReads.RowRange(1, 0, size), new BlobReads.RowRange(0, 1, 1)),
+              "blobs")) {
+        assertNull(stream.next().getData());
+        assertArrayEquals(new byte[] {10}, stream.next().getData());
+        assertNull(stream.next());
+      }
+    }
+  }
+
+  @Test
+  void testBlobRangesPreserveHighBitAddresses(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = createExternalBlobDataset(allocator, tempDir, 2)) {
+      long address = Long.MIN_VALUE;
+      try (BlobReadStream stream =
+          dataset.readBlobRangesByAddresses(
+              List.of(new BlobReads.RowRange(address, 1, 1)), "blobs")) {
+        assertArrayEquals(new byte[] {10}, stream.next().getData());
+        assertNull(stream.next());
+      }
+      for (BlobReads.RowRange invalid :
+          List.of(new BlobReads.RowRange(address, -1, 1), new BlobReads.RowRange(address, 0, -1))) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> dataset.readBlobRangesByAddresses(List.of(invalid), "blobs"));
+        assertTrue(error.getMessage().contains("must be nonnegative"), error.getMessage());
+      }
+    }
+  }
+
+  private static Dataset createExternalBlobDataset(
+      BufferAllocator allocator, Path tempDir, long size) throws IOException {
+    String path = tempDir.resolve("dataset").toString();
+    Path base = Files.createDirectory(tempDir.resolve("external"));
+    // Only the first two bytes are read, even when the descriptor models a multi-GiB blob.
+    Path file = Files.write(base.resolve("blob.bin"), new byte[] {0, 10});
+    Field blobField =
+        new Field(
+            "blobs",
+            new FieldType(
+                true,
+                ArrowType.Struct.INSTANCE,
+                null,
+                Map.of("ARROW:extension:name", "lance.blob.v2")),
+            List.of(
+                Field.nullable("data", ArrowType.LargeBinary.INSTANCE),
+                Field.nullable("uri", ArrowType.Utf8.INSTANCE),
+                Field.nullable("position", new ArrowType.Int(64, false)),
+                Field.nullable("size", new ArrowType.Int(64, false))));
+    Schema schema = new Schema(List.of(blobField));
+    try (Dataset empty =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(path)
+                .schema(schema)
+                .initialBases(
+                    List.of(
+                        new BasePath(1, Optional.of("external"), base.toUri().toString(), false)))
+                .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                .execute();
+        // Make the first physical address 0x8000000000000000 without writing extra fragments.
+        Transaction reserve =
+            new Transaction.Builder()
+                .readVersion(empty.version())
+                .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                .build();
+        Dataset reserved = new CommitBuilder(empty).execute(reserve);
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      StructVector blobs = (StructVector) root.getVector("blobs");
+      blobs.setIndexDefined(0);
+      ((VarCharVector) blobs.getChild("uri"))
+          .setSafe(0, file.toUri().toString().getBytes(StandardCharsets.UTF_8));
+      ((UInt8Vector) blobs.getChild("position")).setSafe(0, 0L);
+      ((UInt8Vector) blobs.getChild("size")).setSafe(0, size);
+      blobs.setNull(1);
+      root.setRowCount(2);
+      List<FragmentMetadata> fragments =
+          Fragment.create(
+              path,
+              allocator,
+              root,
+              new WriteParams.Builder()
+                  .withMode(WriteParams.WriteMode.APPEND)
+                  .withDataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_2)
+                  .build());
+      try (Transaction append =
+          new Transaction.Builder()
+              .readVersion(reserved.version())
+              .operation(Append.builder().fragments(fragments).build())
+              .build()) {
+        return new CommitBuilder(reserved).execute(append);
       }
     }
   }

@@ -24,6 +24,8 @@ use crate::traits::FromJString;
 use crate::{JNIEnvExt, block_on};
 
 const STREAM_FIELD: &str = "nativeReadStreamHandle";
+// JNI array lengths are signed 32-bit values even on a 64-bit JVM.
+const MAX_JAVA_ARRAY_LENGTH: u64 = i32::MAX as u64;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetBranch<'local>(
@@ -231,6 +233,7 @@ fn read_files<'local>(
     } else {
         read_blob_files(handles)
     }
+    .with_max_result_size_bytes(MAX_JAVA_ARRAY_LENGTH)
     .preserve_order(options.preserve_order);
     if let Some(bytes) = options.buffer {
         builder = builder.with_io_buffer_size_bytes(bytes);
@@ -309,7 +312,12 @@ fn read_rows<'local>(
         let mut requests = Vec::with_capacity(list.size(env)? as usize);
         while let Some(object) = iterator.next(env)? {
             let object = env.auto_local(object);
-            let row = env.get_u64_from_method(&object, "getRow")?;
+            let row = match selection {
+                Selection::Addresses => env.get_u64_bits_from_method(&object, "getRow")?,
+                Selection::Ids | Selection::Indices => {
+                    env.get_u64_from_method(&object, "getRow")?
+                }
+            };
             let offset = env.call_method(&object, "getOffset", "()J", &[])?.j()?;
             let length = env.call_method(&object, "getLength", "()J", &[])?.j()?;
             let offset = u64::try_from(offset)
@@ -318,7 +326,9 @@ fn read_rows<'local>(
                 .map_err(|_| Error::input_error("length must be nonnegative".into()))?;
             requests.push(BlobRangeRequest::new(row, offset, length));
         }
-        let builder = dataset.read_blob_ranges(column)?;
+        let builder = dataset
+            .read_blob_ranges(column)?
+            .with_max_result_size_bytes(MAX_JAVA_ARRAY_LENGTH);
         let mut builder = match selection {
             Selection::Ids => builder.with_row_ids(requests),
             Selection::Addresses => builder.with_row_addresses(requests),
@@ -343,7 +353,9 @@ fn read_rows<'local>(
             .into_iter()
             .map(|row| row as u64)
             .collect::<Vec<_>>();
-        let builder = dataset.read_blobs(column)?;
+        let builder = dataset
+            .read_blobs(column)?
+            .with_max_result_size_bytes(MAX_JAVA_ARRAY_LENGTH);
         let mut builder = match selection {
             Selection::Ids => builder.with_row_ids(rows),
             Selection::Addresses => builder.with_row_addresses(rows),

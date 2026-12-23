@@ -19,6 +19,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Streaming results from Lance's native batch blob reader.
  *
+ * <p>Opening a stream throws {@link IllegalArgumentException} before payload I/O if a non-null
+ * result exceeds {@link Integer#MAX_VALUE} bytes. Read larger blobs in smaller ranges. Each result
+ * must also fit in the JVM heap.
+ *
  * <p>Consume from one thread and close on task completion. Another thread may cancel a blocked
  * consumer. Already submitted backend I/O can continue after cancellation.
  *
