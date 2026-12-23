@@ -1872,8 +1872,8 @@ mod tests {
     use arrow_array::record_batch;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        Int32Array, Int64Array, RecordBatchIterator, StringArray, StructArray, UInt32Array,
-        UInt64Array,
+        Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatchIterator, StringArray,
+        StructArray, TimestampMicrosecondArray, UInt32Array, UInt64Array,
     };
     use arrow_schema::{Field, Schema as ArrowSchema};
     use arrow_select::concat::concat_batches;
@@ -1887,10 +1887,10 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_io::object_store::ObjectStoreParams;
+    use lance_io::utils::testing::DelayConfig;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
-    use object_store::throttle::ThrottleConfig;
     use rstest::rstest;
     use tokio::sync::Barrier;
 
@@ -2072,6 +2072,71 @@ mod tests {
             result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn test_ifnull_on_large_unsigned_integers() {
+        let ids = UInt64Array::from(vec![
+            Some(1 << 24),
+            Some((1 << 24) + 1),
+            Some(u64::MAX >> 1),
+            None,
+        ]);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as ArrayRef)]).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let mut dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("id", "ifnull(id, 0)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, (1 << 24) + 1, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+
+        dataset.delete("ifnull(id, 0) = 16777217").await.unwrap();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+    }
+
+    #[tokio::test]
+    async fn test_ifnull_with_float_and_decimal() {
+        let values = Float64Array::from(vec![Some(1e-16), Some(0.125), None]);
+        let defaults = Decimal128Array::from(vec![Some(100), Some(200), Some(456)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("v", Arc::new(values) as ArrayRef),
+            ("d", Arc::new(defaults) as ArrayRef),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("v", "ifnull(v, d)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = Float64Array::from(vec![1e-16, 0.125, 4.56]);
+        assert_eq!(batch["v"].as_ref(), &expected);
     }
 
     #[tokio::test]
@@ -2504,7 +2569,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -2515,7 +2580,7 @@ mod tests {
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
                 store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -2536,7 +2601,7 @@ mod tests {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
                         store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),
@@ -2598,7 +2663,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -2609,7 +2674,7 @@ mod tests {
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
                 store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -2630,7 +2695,7 @@ mod tests {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
                         store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),
@@ -3511,7 +3576,7 @@ mod tests {
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3617,7 +3682,7 @@ mod tests {
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing),
+                    backend_wrappers: vec![failing],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -6118,5 +6183,40 @@ mod tests {
             blobs_after_failed_update, blobs_before_conflicting_update,
             "confirmed NotPublished conflict on UpdateJob must reclaim newly written managed blob payloads"
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_fills_zoned_timestamp_from_utc_literal() {
+        let start = 1_704_110_400_000_000_i64; // 2024-01-01T12:00:00Z
+        let zoned = |values: Vec<Option<i64>>| {
+            Arc::new(TimestampMicrosecondArray::from(values).with_timezone("America/New_York"))
+                as ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([("ts", zoned(vec![Some(start + 1_000_000), None]))])
+                .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let literal = "TIMESTAMP '2024-01-01T12:00:00Z'";
+        let dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("ts", &format!("coalesce(ts, {literal})"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        let actual = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            &actual["ts"],
+            &zoned(vec![Some(start + 1_000_000), Some(start)])
+        );
+        let filter = format!("coalesce(ts > {literal}, FALSE)");
+        assert_eq!(dataset.count_rows(Some(filter)).await.unwrap(), 1);
     }
 }

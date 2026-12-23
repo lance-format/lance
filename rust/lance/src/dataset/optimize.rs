@@ -104,9 +104,10 @@ pub use planner::{
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
     COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
-    CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
-    IndexRemapMode, RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult,
-    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
+    CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionProgress,
+    CompactionProgressCallback, CompactionScope, CompactionTaskKind, IndexRemapMode,
+    RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult, SourceBudgetLimit,
+    SourceBudgetMode, SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
@@ -134,16 +135,53 @@ pub async fn compact_files(
     options: CompactionOptions,
     remap_options: Option<Arc<dyn IndexRemapperOptions>>, // These will be deprecated later
 ) -> Result<CompactionMetrics> {
+    compact_files_impl(dataset, options, remap_options, None).await
+}
+
+/// Compact files and report task execution progress as tasks complete.
+///
+/// The callback is called once with zero completed tasks and the plan's task
+/// count, then once per successfully executed task. Tasks may finish in any
+/// order. A count equal to the total does not mean the rewrite is committed;
+/// wait for this function to return successfully before treating it as published.
+/// A no-op plan reports zero completed and zero total tasks. Keep callbacks
+/// short and non-blocking.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn run(dataset: &mut Dataset) -> Result<()> {
+/// let _metrics = compact_files_with_progress(dataset, Default::default(), None, &|p| {
+///     tracing::info!(completed = p.completed_tasks, total = p.total_tasks);
+/// }).await?;
+/// # Ok(()) }
+/// ```
+pub async fn compact_files_with_progress(
+    dataset: &mut Dataset,
+    options: CompactionOptions,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+    progress: &CompactionProgressCallback<'_>,
+) -> Result<CompactionMetrics> {
+    compact_files_impl(dataset, options, remap_options, Some(progress)).await
+}
+
+async fn compact_files_impl(
+    dataset: &mut Dataset,
+    options: CompactionOptions,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+    progress: Option<&CompactionProgressCallback<'_>>,
+) -> Result<CompactionMetrics> {
     info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = &dataset.table_state.uri);
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let planner =
         DefaultCompactionPlanner::new(options)?.with_index_remapper(remap_options.as_ref());
     // Keep the compaction state machine from inflating callers' futures.
-    Box::pin(compact_files_with_planner(
+    Box::pin(compact_files_with_planner_impl(
         dataset,
         Some(remap_options),
         &planner,
+        progress,
     ))
     .await
 }
@@ -153,17 +191,27 @@ pub async fn compact_files_with_planner(
     remap_options: Option<Arc<dyn IndexRemapperOptions>>, // These will be deprecated later
     planner: &dyn CompactionPlanner,
 ) -> Result<CompactionMetrics> {
+    compact_files_with_planner_impl(dataset, remap_options, planner, None).await
+}
+
+async fn compact_files_with_planner_impl(
+    dataset: &mut Dataset,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+    planner: &dyn CompactionPlanner,
+    progress: Option<&CompactionProgressCallback<'_>>,
+) -> Result<CompactionMetrics> {
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let plan = planner.plan(dataset).await?;
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
-    let result = runtime::execute_compaction_plan_with_stages(
+    let result = runtime::execute_compaction_plan_with_progress(
         &mut table,
         plan.into(),
         &bindings.runtime(),
         &scope.stages(),
+        progress,
     )
     .await;
     dataset.set_table(table);

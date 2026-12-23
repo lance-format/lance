@@ -14,6 +14,7 @@ use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
 use lance_index::is_system_index;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -46,8 +47,6 @@ use lance_namespace::models::{
     UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
     UpdateTableTagResponse,
 };
-use object_store::path::{Path, PathPart};
-use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
@@ -343,7 +342,28 @@ impl LanceNamespace for DirectoryNamespace {
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
         self.record_op("drop_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.drop_table(request).await;
+            let is_listed_root = self.table_discovery_mode.has_directory_listing()
+                && request.id.as_ref().is_some_and(|id| id.len() == 1);
+            let not_found = match manifest_ns.drop_table(request.clone()).await {
+                Err(e) if is_listed_root && Self::is_manifest_table_absent_error(&e) => e,
+                result => return result,
+            };
+            // Reads also find a root table that only its directory records, such
+            // as one written before the manifest existed. Drop that directory
+            // below, unless a table registered under another ID uses it.
+            let Ok(table_name) = Self::table_name_from_id(&request.id) else {
+                return Err(not_found);
+            };
+            let status = self.check_table_status(&table_name).await?;
+            if !status.exists || status.is_deregistered {
+                return Err(not_found);
+            }
+            // Pass the escaped ID the catalog stores, so a `$` in the name cannot
+            // match the row of a child table such as `team$people`.
+            let object_id = super::manifest::ManifestNamespace::build_object_id(&[], &table_name);
+            manifest_ns
+                .validate_drop_location(&object_id, &format!("{}.lance", table_name))
+                .await?;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
@@ -1061,7 +1081,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Delete the staging manifest after successful copy
-        if let Err(e) = self.object_store.inner.delete(&staging_path).await {
+        if let Err(e) = self.object_store.delete(&staging_path).await {
             log::warn!(
                 "Failed to delete staging manifest at '{}': {:?}",
                 staging_path,

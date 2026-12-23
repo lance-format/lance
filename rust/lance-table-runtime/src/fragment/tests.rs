@@ -18,6 +18,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::IoStats;
+use lance_io::storage::Path;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{
     DataStorageFormat, Fragment, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -26,7 +27,6 @@ use lance_table::format::{
 use lance_table::io::deletion::write_deletion_file;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use lance_table::utils::stream::ReadBatchFutStream;
-use object_store::path::Path;
 use rstest::rstest;
 
 use super::{FragReadConfig, resolve_actual_row_ids};

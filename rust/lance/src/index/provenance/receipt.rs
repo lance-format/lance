@@ -9,7 +9,6 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
-use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -185,7 +184,7 @@ pub(super) const FILE_IDENTITY_CONCURRENCY: usize = 8;
 
 async fn staged_index_file_identities(
     store: &lance_io::object_store::ObjectStore,
-    directory: &object_store::path::Path,
+    directory: &lance_io::storage::Path,
     index_files: &[lance_table::format::IndexFile],
 ) -> Result<Vec<StagedIndexFile>> {
     let concurrency = FILE_IDENTITY_CONCURRENCY.min(store.io_parallelism()).max(1);
@@ -193,23 +192,19 @@ async fn staged_index_file_identities(
         .iter()
         .filter(|file| file.path != STAGED_COVERAGE_FILE)
         .map(|file| {
-            let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
+            let path = lance_io::storage::Path::parse(format!("{directory}/{}", file.path))?;
             Ok((file.path.clone(), path))
         })
         .collect::<Result<Vec<_>>>()?;
-    let inner = store.inner.clone();
     let mut files: Vec<StagedIndexFile> = futures::stream::iter(requests)
-        .map(|(name, path)| {
-            let inner = inner.clone();
-            async move {
-                let meta = inner.head(&path).await?;
-                Ok::<_, Error>(StagedIndexFile {
-                    path: name,
-                    size: meta.size,
-                    etag: meta.e_tag,
-                    version: meta.version,
-                })
-            }
+        .map(|(name, path)| async move {
+            let meta = store.stat(&path).await?;
+            Ok::<_, Error>(StagedIndexFile {
+                path: name,
+                size: meta.size,
+                etag: meta.e_tag,
+                version: meta.version,
+            })
         })
         .buffered(concurrency)
         .try_collect()
@@ -319,7 +314,7 @@ pub(in crate::index) async fn record_built_segment_coverage(
 async fn record_built_coverage_parts(
     dataset: &Dataset,
     store: &lance_io::object_store::ObjectStore,
-    directory: &object_store::path::Path,
+    directory: &lance_io::storage::Path,
     uuid: Uuid,
     fields: &[i32],
     covering_fields: &[i32],
@@ -410,9 +405,9 @@ pub(super) async fn read_staged_coverage_record(
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string())
         .join(STAGED_COVERAGE_FILE);
-    let result = match store.inner.get(&location).await {
+    let result = match store.read_object(&location).await {
         Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let record = serde_json::from_slice(&result.bytes().await?).map_err(|error| {
@@ -451,10 +446,11 @@ pub(super) async fn check_staged_coverage_record(
     };
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());
+    let fields = indexed.iter().copied().collect::<Vec<_>>();
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
         if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+            && !indexed_data_differs(&built, &current, id, &fields, overlay_watermark).await?
         {
             verified.insert(id);
         }

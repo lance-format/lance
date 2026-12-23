@@ -5,14 +5,11 @@ use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart, UpdateVersion};
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::{CommitHandler, VERSIONS_DIR};
 use lance_table::io::deletion::DELETIONS_DIR;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
-use object_store::{
-    Error as ObjectStoreError, UpdateVersion,
-    path::{Path, PathPart},
-};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -24,7 +21,7 @@ use lance_core::{Error, Result};
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::fmt::Formatter;
 use std::io::ErrorKind;
@@ -203,6 +200,15 @@ pub(crate) enum BranchCreation {
 #[derive(Debug, Clone)]
 pub struct Branches<'a> {
     refs: &'a Refs,
+}
+
+/// References observed by [`Branches::deletion_blockers`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct BranchDeletionBlockers {
+    /// Descendant names and the version of the target branch each depends on.
+    pub branches: Vec<(String, u64)>,
+    /// Tag names and the version each pins on the target branch.
+    pub tags: Vec<(String, u64)>,
 }
 
 impl Tags<'_> {
@@ -983,6 +989,71 @@ impl Branches<'_> {
         Ok((current, BranchUpdate::Overwrite(path)))
     }
 
+    // Flat and nested keys can decode to the same branch name. Choosing the
+    // last completed read could hide a dependency on the other lineage.
+    async fn deletion_lineage(&self) -> Result<HashMap<String, BranchContents>> {
+        let entries = self.fetch().await?;
+        let mut branches = HashMap::with_capacity(entries.len());
+        for (name, contents) in entries {
+            match branches.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(contents);
+                }
+                Entry::Occupied(entry) => {
+                    let other = entry.get();
+                    if other.identifier != contents.identifier
+                        || other.parent_branch != contents.parent_branch
+                        || other.parent_version != contents.parent_version
+                    {
+                        return Err(Error::RefConflict {
+                            message: format!("Conflicting branch metadata for {}", entry.key()),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(branches)
+    }
+
+    /// List descendants and tags that prevent deleting a named branch.
+    ///
+    /// This reads all branch and tag metadata without locking or modifying it.
+    /// The two listings can observe different instants. Even an empty result
+    /// cannot guarantee that [`Self::delete`] will succeed.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let blockers = refs.branches().deletion_blockers("dev").await?;
+    /// let pinned_versions: Vec<_> = blockers.tags.iter().map(|(_, version)| *version).collect();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn deletion_blockers(&self, branch: &str) -> Result<BranchDeletionBlockers> {
+        check_valid_branch(branch)?;
+        let branches = {
+            let all = self.deletion_lineage().await?;
+            let target = all.get(branch).ok_or_else(|| branch_not_found(branch))?;
+            target.identifier.collect_referenced_versions(&all)
+        };
+        let mut tags = self.referencing_tags(branch).await?;
+        tags.sort_unstable();
+        Ok(BranchDeletionBlockers { branches, tags })
+    }
+
+    async fn referencing_tags(&self, branch: &str) -> Result<Vec<(String, u64)>> {
+        // Deleting a branch removes its entire version chain, so every tagged version counts.
+        Ok(self
+            .refs
+            .tags()
+            .fetch_tags()
+            .await?
+            .into_iter()
+            .filter_map(|(name, contents)| {
+                (contents.branch.as_deref() == Some(branch)).then_some((name, contents.version))
+            })
+            .collect())
+    }
+
     /// Delete a branch
     ///
     /// If the `BranchContents` does not exist, it will return an error directly unless `force` is true.
@@ -1001,7 +1072,7 @@ impl Branches<'_> {
         force: bool,
         intent: &mut BranchIntent<'_>,
     ) -> Result<()> {
-        let all_branches = self.list().await?;
+        let all_branches = self.deletion_lineage().await?;
         let branch_id = all_branches
             .get(branch)
             .map(|contents| contents.identifier.clone());
@@ -1023,19 +1094,7 @@ impl Branches<'_> {
             log::warn!("BranchContents of {} does not exist", branch);
         }
 
-        // Tags identify snapshots by (branch, version). Deleting a branch removes its entire version chain,
-        // so any tag whose branch matches the deletion target blocks the operation, regardless of the tagged
-        // version.
-        let referenced_tags = self
-            .refs
-            .tags()
-            .fetch_tags()
-            .await?
-            .into_iter()
-            .filter_map(|(name, contents)| {
-                (contents.branch.as_deref() == Some(branch)).then_some((name, contents.version))
-            })
-            .collect_vec();
+        let referenced_tags = self.referencing_tags(branch).await?;
         if !referenced_tags.is_empty() {
             return Err(Error::RefConflict {
                 message: format!(
@@ -2104,7 +2163,7 @@ pub fn tag_name_from_selector(stem: &str) -> Result<Cow<'_, str>> {
 ///
 /// ```
 /// # use lance_table_runtime::refs::branch_contents_path;
-/// # use object_store::path::Path;
+/// # use lance_io::storage::Path;
 /// let path = branch_contents_path(&Path::from("dataset"), "feature/model");
 /// assert_eq!(path.as_ref(), "dataset/_refs/branches/feature%2Fmodel.json");
 /// ```
@@ -2418,9 +2477,19 @@ mod tests {
         let branches = refs.branches();
         let flat = branch_contents_path(&base, "a/b");
         let nested = base_branches_contents_path(&base).join("a").join("b.json");
-        for (path, version) in [(flat, 1), (nested, 2)] {
-            let json = format!(r#"{{"parentVersion":{version},"createAt":1,"manifestSize":12}}"#);
-            store.put(&path, json.as_bytes()).await.unwrap();
+        for (path, version) in [(&flat, 1), (&nested, 2)] {
+            let contents = BranchContents {
+                identifier: BranchIdentifier::new(&BranchIdentifier::main(), version),
+                parent_branch: None,
+                parent_version: version,
+                create_at: 1,
+                manifest_size: 12,
+                metadata: HashMap::new(),
+            };
+            store
+                .put(path, &serde_json::to_vec(&contents).unwrap())
+                .await
+                .unwrap();
         }
         assert_eq!(branches.fetch().await.unwrap().len(), 2);
         for (after, limit) in [(None, Some(1)), (None, Some(2)), (Some("a"), None)] {
@@ -2430,6 +2499,45 @@ mod tests {
             assert_eq!(page[0].1.parent_version, 1);
             assert!(next.is_none());
         }
+
+        let parent = branches.get("a/b").await.unwrap();
+        let child = BranchContents {
+            identifier: BranchIdentifier::new(&parent.identifier, 7),
+            parent_branch: Some("a/b".into()),
+            parent_version: 7,
+            ..parent.clone()
+        };
+        store
+            .put(
+                &branch_contents_path(&base, "child"),
+                &serde_json::to_vec(&child).unwrap(),
+            )
+            .await
+            .unwrap();
+        for err in [
+            branches.deletion_blockers("a/b").await.unwrap_err(),
+            branches.delete("a/b", false).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::RefConflict { .. }));
+            assert!(
+                err.to_string()
+                    .contains("Conflicting branch metadata for a/b"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            branches.get("a/b").await.unwrap().identifier,
+            parent.identifier
+        );
+
+        store
+            .put(&nested, &serde_json::to_vec(&parent).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            branches.deletion_blockers("a/b").await.unwrap().branches,
+            [("child".to_string(), 7)]
+        );
     }
 
     #[rstest]
@@ -3239,17 +3347,11 @@ mod tests {
             .await
             .unwrap();
 
-        let object = store
-            .inner
-            .get_opts(
-                &branch_file,
-                object_store::GetOptions::default().with_head(true),
-            )
-            .await
+        let local = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lance_io::local::path_to_filesystem(&branch_file).unwrap())
             .unwrap();
-        let object_store::GetResultPayload::File(local, _) = object.payload else {
-            panic!("the local store should return a file descriptor");
-        };
         local.try_lock().unwrap();
         let metadata = HashMap::from([("owner".to_string(), "new".to_string())]);
         let result = if delete {

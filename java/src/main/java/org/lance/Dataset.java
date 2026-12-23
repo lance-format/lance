@@ -34,6 +34,7 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
+import org.lance.index.PrewarmOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
@@ -1591,6 +1592,31 @@ public class Dataset implements Closeable {
   private native UUID nativeGetUUID();
 
   /**
+   * Identifies the opened version, to pass to {@link CommitBuilder#readSnapshot(ReadSnapshot)}.
+   *
+   * <p>The commit then fails if the table or branch was deleted and recreated under the same name
+   * since it was read. A {@link ReadSnapshot} can be serialized, so one process can read and
+   * another can commit.
+   *
+   * <p>On a branch other than main, this reads the manifest and the branch metadata again, in case
+   * the branch was recreated while it was opened.
+   *
+   * @return the snapshot of the opened version
+   * @throws IllegalArgumentException if the version is detached, or if this is the main branch of a
+   *     table that has neither a table UUID (see {@link #uuid()}) nor a transaction file
+   * @throws RuntimeException if the opened branch was deleted or recreated, or its opened version
+   *     was removed
+   */
+  public ReadSnapshot readSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadSnapshot();
+    }
+  }
+
+  private native ReadSnapshot nativeReadSnapshot();
+
+  /**
    * Get the version history of the dataset.
    *
    * @return the version history of the dataset
@@ -1637,6 +1663,73 @@ public class Dataset implements Closeable {
 
   private native List<Version> nativeListVersionsWithOptions(
       long offset, long limit, boolean descending);
+
+  /**
+   * Read retained versions strictly below a version number, newest first.
+   *
+   * <p>Pass the last version of a descending page on the same dataset handle. New commits do not
+   * shift the next page. The boundary may have been removed. A number does not identify a branch
+   * across reopens. Concurrent cleanup may remove versions or cause a read error.
+   *
+   * <p>Only selected manifests are read. Each call starts a fresh listing and may revisit newer
+   * entries. V1 and unordered stores list the full history.
+   *
+   * <pre>{@code
+   * List<Version> page = dataset.listVersionsBefore(7, Optional.of(3L));
+   * }</pre>
+   *
+   * @param beforeVersion exclusive upper bound on version numbers
+   * @param limit maximum results, empty for all matches or zero for no I/O
+   * @return a descending page of versions
+   */
+  public List<Version> listVersionsBefore(long beforeVersion, Optional<Long> limit) {
+    Preconditions.checkArgument(
+        beforeVersion >= 0, "beforeVersion must be non-negative, got %s", beforeVersion);
+    Preconditions.checkNotNull(limit, "limit must not be null");
+    limit.ifPresent(
+        value ->
+            Preconditions.checkArgument(value >= 0, "limit must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeListVersionsBefore(beforeVersion, limit.orElse(-1L));
+    }
+  }
+
+  private native List<Version> nativeListVersionsBefore(long beforeVersion, long limit);
+
+  /**
+   * Audit retained transactions on this branch, newest first.
+   *
+   * <p>Start at the checked-out attached version. To continue, pass the last version as the
+   * exclusive bound on the same handle. Gaps cover unlisted numbers below the bound through the
+   * last entry, and down to 1 on a short page. Cleanup can change later pages. Unreadable
+   * references fail the call. Use this for audit only.
+   *
+   * <pre>{@code
+   * TransactionHistoryPage page = dataset.transactionHistory(10, Optional.empty(), List.of());
+   * }</pre>
+   *
+   * @param limit maximum entries, zero for no I/O
+   * @param beforeVersion exclusive bound, at most the checked-out version plus one
+   * @param propertyKeys transaction properties to include, empty for none
+   * @return retained entries and inclusive gaps
+   */
+  public TransactionHistoryPage transactionHistory(
+      long limit, Optional<Long> beforeVersion, List<String> propertyKeys) {
+    Preconditions.checkArgument(limit >= 0, "limit must be non-negative, got %s", limit);
+    Preconditions.checkNotNull(beforeVersion, "beforeVersion must not be null");
+    beforeVersion.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value >= 0, "beforeVersion must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeTransactionHistory(limit, beforeVersion.orElse(-1L), List.copyOf(propertyKeys));
+    }
+  }
+
+  private native TransactionHistoryPage nativeTransactionHistory(
+      long limit, long beforeVersion, List<String> propertyKeys);
 
   /**
    * Get the number of versions in the current version history.
@@ -1971,6 +2064,41 @@ public class Dataset implements Closeable {
   private native void nativeDropIndex(String name);
 
   /**
+   * Prewarm an index by name.
+   *
+   * <p>This loads the whole index into memory and caches it, which avoids cold start latency on
+   * index queries. If the index does not fit in the index cache, the extra I/O is wasted.
+   *
+   * @param name the name of the index to prewarm
+   */
+  public void prewarmIndex(String name) {
+    prewarmIndex(name, PrewarmOptions.builder().build());
+  }
+
+  /**
+   * Prewarm an index by name with additional options.
+   *
+   * <pre>{@code
+   * dataset.prewarmIndex(
+   *     "text_idx", PrewarmOptions.builder().withPosition(true).build());
+   * }</pre>
+   *
+   * @param name the name of the index to prewarm
+   * @param options which segments to prewarm and what to load
+   */
+  public void prewarmIndex(String name, PrewarmOptions options) {
+    Preconditions.checkArgument(name != null && !name.isEmpty(), "name cannot be null or empty");
+    Preconditions.checkArgument(options != null, "options cannot be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativePrewarmIndex(name, options.isWithPosition(), options.getIndexSegments().orElse(null));
+    }
+  }
+
+  private native void nativePrewarmIndex(
+      String name, boolean withPosition, List<UUID> indexSegments);
+
+  /**
    * @deprecated Call {@link #createIndex(IndexOptions)} with {@link
    *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
    *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
@@ -2213,6 +2341,40 @@ public class Dataset implements Closeable {
    * @return the statistics of the dataset
    */
   private native DataStatistics nativeGetDataStatistics();
+
+  /**
+   * Read the I/O counters of this dataset without resetting them.
+   *
+   * <p>This includes the primary store and only base stores already opened through this handle.
+   * Stores shared with other handles include their activity too. For example, {@code
+   * dataset.ioStatsSnapshot().getReadBytes()} is the number of bytes read so far.
+   *
+   * @return the I/O counted so far
+   */
+  public IoStats ioStatsSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(false);
+    }
+  }
+
+  /**
+   * Read and reset the I/O counters that {@link #ioStatsSnapshot()} reads.
+   *
+   * <p>Use this to measure one operation: call it once to clear the counters, run the operation,
+   * and call it again. A reset affects every handle that shares a store with this dataset, and each
+   * store is reset separately.
+   *
+   * @return the I/O counted since the counters were last reset
+   */
+  public IoStats ioStatsIncremental() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(true);
+    }
+  }
+
+  private native IoStats nativeIoStats(boolean reset);
 
   /**
    * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each

@@ -47,7 +47,7 @@ struct CatchUpTransactionKey<'a> {
     location: &'a ManifestLocation,
     etag: &'a str,
     size: u64,
-    store: Weak<dyn object_store::ObjectStore>,
+    store: lance_io::object_store::BackendIdentity,
 }
 
 impl<'a> CatchUpTransactionKey<'a> {
@@ -60,12 +60,12 @@ impl<'a> CatchUpTransactionKey<'a> {
             location,
             etag,
             size: location.size?,
-            store: Arc::downgrade(&dataset.state.object_store.inner),
+            store: dataset.state.object_store.backend_identity(),
         })
     }
 
     fn store_address(&self) -> u64 {
-        self.store.as_ptr().cast::<()>() as usize as u64
+        self.store.addr() as u64
     }
 }
 
@@ -102,7 +102,7 @@ impl CacheKey for CatchUpTransactionKey<'_> {
 
 struct CatchUpTransaction {
     // Keep the allocation identity alive without retaining the object store.
-    store: Weak<dyn object_store::ObjectStore>,
+    store: lance_io::object_store::BackendIdentity,
     transaction: Arc<Transaction>,
     // The latest snapshot can be held by another catch-up reader or the
     // ordinary caches populated by a confirmed write.
@@ -202,7 +202,7 @@ pub(super) async fn read_rebase_parent_manifest(
     let state = &dataset.state;
     let location = state
         .commit_handler
-        .resolve_version_location(&state.base, version, &state.object_store.inner)
+        .resolve_version_location(&state.base, version, &state.object_store)
         .await?;
     if location.version != version {
         return Err(Error::corrupt_file(

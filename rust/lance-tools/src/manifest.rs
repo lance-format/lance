@@ -5,6 +5,7 @@ use crate::cli::LanceTableManifestArgs;
 use chrono::{DateTime, Utc};
 use lance_core::Result;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::{
     FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
@@ -25,8 +26,6 @@ use lance_table::format::{
 };
 use lance_table::format::{pb, pb_actions};
 use lance_table::io::manifest::read_manifest_proto;
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -211,14 +210,10 @@ async fn read_external_transaction(
     object_store: &ObjectStore,
     path: &Path,
 ) -> std::result::Result<pb::Transaction, String> {
-    let result = object_store
-        .inner
-        .get(path)
+    let data = object_store
+        .read_one_all(path)
         .await
         .map_err(|error| format!("failed to read external transaction {path}: {error}"))?;
-    let data = result.bytes().await.map_err(|error| {
-        format!("failed to read bytes for external transaction {path}: {error}")
-    })?;
     pb::Transaction::decode(data)
         .map_err(|error| format!("failed to decode external transaction {path}: {error}"))
 }

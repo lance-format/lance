@@ -1117,6 +1117,40 @@ mod tests {
         assert_eq!(matches.collect::<Vec<_>>(), [true, false], "{sql}");
     }
 
+    /// A common decimal type is capped at 38 digits, so a computed
+    /// `Decimal128(38, 0)` compared with a literal of a larger scale would be
+    /// cast to fewer integral digits and overflow. Such a comparison runs on
+    /// `Decimal256` and stays exact: a double would round
+    /// `0.00000000000000000001` to zero. `d` holds `units` and a NULL.
+    #[rstest]
+    #[case::tiny_literal("abs(d) > 0.00000000000000000001", 10_i128.pow(18), true)]
+    #[case::tiny_literal_not_in(
+        "abs(d) NOT IN (0.00000000000000000001, 0.5)",
+        10_i128.pow(18),
+        true
+    )]
+    #[case::zero_less("abs(d) < 0.00000000000000000001", 0, true)]
+    #[case::zero_equal("abs(d) = 0.00000000000000000001", 0, false)]
+    #[case::zero_between("abs(d) BETWEEN 0.00000000000000000001 AND 1", 0, false)]
+    #[case::zero_not_in("abs(d) NOT IN (0.00000000000000000001)", 0, true)]
+    #[case::zero_distinct("abs(d) IS DISTINCT FROM 0.00000000000000000001", 0, true)]
+    #[case::large_value("abs(d) > 0.5", 10_i128.pow(23), true)]
+    fn computed_decimal_without_room_for_literal_scale(
+        #[case] sql: &str,
+        #[case] units: i128,
+        #[case] expected: bool,
+    ) {
+        let batch = decimal_batch(&DataType::Decimal128(38, 0), units);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        // `IS DISTINCT FROM` is true for the NULL row too.
+        let null_row = sql.contains("DISTINCT");
+        assert_eq!(matches.collect::<Vec<_>>(), [expected, null_row], "{sql}");
+    }
+
     /// A `BETWEEN` bound or `IN` item that is not a literal keeps the exact
     /// lowering of the literal ones. `d` holds `units` hundredths and a NULL,
     /// `e` holds `other` hundredths.

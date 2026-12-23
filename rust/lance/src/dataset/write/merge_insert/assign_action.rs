@@ -75,6 +75,61 @@ fn qualify_unqualified_columns(expr: Expr, relation: &'static str) -> Result<Exp
     .map_err(crate::Error::from)
 }
 
+/// Make a nested field of `expr` null wherever one of its parents is null.
+///
+/// Arrow lets a null struct hide valid child values, and `get_field` returns the
+/// child array alone. The target is read from Lance files, which do not store
+/// hidden values, but a source batch comes from the caller and can hold them.
+///
+/// The unqualified `source` and `target` structs that [`bind_struct_columns`] uses
+/// are never null, so only the parents inside them are checked. A computed parent,
+/// such as `coalesce(source.s.inner, target.s.inner)`, is guarded the same way
+/// first, so the field reads inside it honor their own parents.
+pub fn null_fields_of_null_structs(expr: Expr) -> Result<Expr> {
+    expr.transform_down(|expr| {
+        let mut fields = Vec::new();
+        let mut root = &expr;
+        while let Expr::ScalarFunction(function) = root
+            && function.func.name() == "get_field"
+            && let Some((base, names)) = function.args.split_first()
+        {
+            fields.extend(names.iter().rev());
+            root = base;
+        }
+        // From the outermost name in: the field itself, then its parents.
+        let Some((field, parents)) = fields.split_first() else {
+            return Ok(Transformed::no(expr));
+        };
+        let field = (*field).clone();
+        let mut parents = parents.iter().rev().map(|name| (*name).clone());
+        let mut parent = null_fields_of_null_structs(root.clone())?;
+        if let Expr::Column(column) = &parent
+            && column.relation.is_none()
+            && matches!(column.name.as_str(), "source" | "target")
+        {
+            let Some(top_level) = parents.next() else {
+                return Ok(Transformed::no(expr));
+            };
+            parent = datafusion::functions::core::get_field().call(vec![parent, top_level]);
+        }
+        let mut has_value = parent.clone().is_not_null();
+        for name in parents {
+            parent = datafusion::functions::core::get_field().call(vec![parent, name]);
+            has_value = has_value.and(parent.clone().is_not_null());
+        }
+        let field = datafusion::functions::core::get_field().call(vec![parent, field]);
+        let guarded = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(has_value), Box::new(field))],
+            None,
+        ));
+        // The parents are guarded together and the base was guarded above.
+        Ok(Transformed::new(guarded, true, TreeNodeRecursion::Jump))
+    })
+    .data()
+    .map_err(crate::Error::from)
+}
+
 /// The `UpdateIf` condition, parsed against the dataset schema with the
 /// `source` / `target` qualifiers enabled.
 pub fn parse_update_condition(
@@ -88,9 +143,11 @@ pub fn parse_update_condition(
             let condition = planner.parse_filter(condition_str).map_err(|e| {
                 crate::Error::invalid_input(format!("Failed to parse UpdateIf condition: {}", e))
             })?;
-            Ok(Some(condition))
+            null_fields_of_null_structs(condition).map(Some)
         }
-        WhenMatched::UpdateIfExpr(condition) => Ok(Some(condition.clone())),
+        WhenMatched::UpdateIfExpr(condition) => {
+            null_fields_of_null_structs(condition.clone()).map(Some)
+        }
         _ => Ok(None),
     }
 }
@@ -206,6 +263,46 @@ pub fn struct_target_columns(condition: &Expr) -> Result<Vec<String>> {
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(columns)
+}
+
+/// The nested `target` fields a condition bound by [`bind_struct_columns`]
+/// reads, each as the field names from the top-level column down, in order
+/// of first reference. A read of a whole column is not listed.
+pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>> {
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    condition.apply(|expr| {
+        let mut names = Vec::new();
+        let mut root = expr;
+        while let Expr::ScalarFunction(function) = root
+            && function.func.name() == "get_field"
+            && let Some((base, fields)) = function.args.split_first()
+        {
+            names.extend(fields.iter().rev());
+            root = base;
+        }
+        let path = names
+            .iter()
+            .rev()
+            .map(|name| match name {
+                Expr::Literal(name, _) => name.try_as_str().flatten().map(str::to_string),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Expr::Column(root) = root
+            && root.relation.is_none()
+            && root.name == "target"
+            && let Some(path) = path
+            && path.len() > 1
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+            // The fields inside this path are part of the same read.
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(paths)
 }
 
 /// Transforms merge insert parameters into a logical expression. The output

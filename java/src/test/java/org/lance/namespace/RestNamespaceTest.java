@@ -16,16 +16,29 @@ package org.lance.namespace;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.WriteParams;
+import org.lance.namespace.errors.InvalidInputException;
+import org.lance.namespace.errors.TableBranchAlreadyExistsException;
+import org.lance.namespace.errors.TableBranchNotFoundException;
 import org.lance.namespace.model.AddColumnsEntry;
 import org.lance.namespace.model.AlterColumnsEntry;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
 import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.BatchCommitTablesRequest;
+import org.lance.namespace.model.BatchCommitTablesResponse;
+import org.lance.namespace.model.BatchCreateTableVersionsRequest;
+import org.lance.namespace.model.BatchCreateTableVersionsResponse;
+import org.lance.namespace.model.BranchContents;
+import org.lance.namespace.model.CommitTableOperation;
 import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableBranchRequest;
 import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableResponse;
+import org.lance.namespace.model.CreateTableVersionEntry;
+import org.lance.namespace.model.DeclareTableRequest;
+import org.lance.namespace.model.DeleteTableBranchRequest;
 import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.DescribeNamespaceResponse;
 import org.lance.namespace.model.DescribeTableIndexStatsRequest;
@@ -41,6 +54,8 @@ import org.lance.namespace.model.DropTableResponse;
 import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableBranchesRequest;
+import org.lance.namespace.model.ListTableBranchesResponse;
 import org.lance.namespace.model.ListTableIndicesRequest;
 import org.lance.namespace.model.ListTableIndicesResponse;
 import org.lance.namespace.model.ListTableVersionsRequest;
@@ -83,9 +98,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -528,6 +546,142 @@ public class RestNamespaceTest {
     TableExistsRequest existsReq =
         new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
     assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dir", "rest"})
+  void testTableBranchOperations(String impl) throws Exception {
+    List<String> tableId = Arrays.asList("test_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // "dir" opens the directory the adapter serves; "rest" goes through HTTP.
+    try (DirectoryNamespace directory = new DirectoryNamespace()) {
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      LanceNamespace client = impl.equals("dir") ? directory : namespace;
+
+      client.createTableBranch(
+          new CreateTableBranchRequest().id(tableId).name("dev").fromVersion(1L));
+      client.createTableBranch(
+          new CreateTableBranchRequest().id(tableId).name("child").fromBranch("dev"));
+
+      Map<String, BranchContents> branches =
+          client.listTableBranches(new ListTableBranchesRequest().id(tableId)).getBranches();
+      assertEquals(Set.of("dev", "child"), branches.keySet());
+      assertNull(branches.get("dev").getParentBranch());
+      assertEquals(Long.valueOf(1), branches.get("dev").getParentVersion());
+      assertEquals("dev", branches.get("child").getParentBranch());
+
+      ListTableBranchesResponse firstPage =
+          client.listTableBranches(new ListTableBranchesRequest().id(tableId).limit(1));
+      assertEquals(1, firstPage.getBranches().size());
+      assertNotNull(firstPage.getPageToken());
+      ListTableBranchesResponse secondPage =
+          client.listTableBranches(
+              new ListTableBranchesRequest()
+                  .id(tableId)
+                  .limit(1)
+                  .pageToken(firstPage.getPageToken()));
+      Set<String> paged = new HashSet<>(firstPage.getBranches().keySet());
+      paged.addAll(secondPage.getBranches().keySet());
+      assertEquals(branches.keySet(), paged);
+      assertNull(secondPage.getPageToken());
+
+      assertThrows(
+          TableBranchAlreadyExistsException.class,
+          () -> client.createTableBranch(new CreateTableBranchRequest().id(tableId).name("dev")));
+      assertThrows(
+          InvalidInputException.class,
+          () ->
+              client.createTableBranch(
+                  new CreateTableBranchRequest().id(tableId).name("orphan").fromBranch("missing")));
+
+      DeleteTableBranchRequest deleteChild =
+          new DeleteTableBranchRequest().id(tableId).name("child");
+      client.deleteTableBranch(deleteChild);
+      assertEquals(
+          Set.of("dev"),
+          client
+              .listTableBranches(new ListTableBranchesRequest().id(tableId))
+              .getBranches()
+              .keySet());
+      assertThrows(TableBranchNotFoundException.class, () -> client.deleteTableBranch(deleteChild));
+    }
+  }
+
+  @Test
+  void testBatchOperationsReachTheServer() throws Exception {
+    // No Lance backend implements the batch operations, so a stub server answers them.
+    Map<String, String> answers =
+        Map.of(
+            "/v1/table/version/batch-create",
+            "{\"transaction_id\":\"txn-1\","
+                + "\"versions\":[{\"version\":2,\"manifest_path\":\"final\"}]}",
+            "/v1/table/batch-commit",
+            "{\"transaction_id\":\"txn-2\","
+                + "\"results\":[{\"declare_table\":{\"location\":\"loc\"}}]}");
+    Map<String, JsonNode> requests = new ConcurrentHashMap<>();
+    ObjectMapper mapper = new ObjectMapper();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          try {
+            String path = exchange.getRequestURI().getPath();
+            requests.put(path, mapper.readTree(exchange.getRequestBody()));
+            byte[] answer = answers.getOrDefault(path, "{}").getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    try (RestNamespace client = new RestNamespace()) {
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      List<String> tableId = Arrays.asList("workspace", "test_table");
+
+      BatchCreateTableVersionsResponse created =
+          client.batchCreateTableVersions(
+              new BatchCreateTableVersionsRequest()
+                  .addEntriesItem(
+                      new CreateTableVersionEntry()
+                          .id(tableId)
+                          .version(2L)
+                          .manifestPath("staged")));
+      assertEquals("txn-1", created.getTransactionId());
+      assertEquals("final", created.getVersions().get(0).getManifestPath());
+      JsonNode entry = requests.get("/v1/table/version/batch-create").get("entries").get(0);
+      assertEquals("test_table", entry.get("id").get(1).asText());
+      assertEquals(2, entry.get("version").asLong());
+      assertEquals("staged", entry.get("manifest_path").asText());
+
+      BatchCommitTablesResponse committed =
+          client.batchCommitTables(
+              new BatchCommitTablesRequest()
+                  .addOperationsItem(
+                      new CommitTableOperation()
+                          .declareTable(new DeclareTableRequest().id(tableId))));
+      assertEquals("txn-2", committed.getTransactionId());
+      assertEquals("loc", committed.getResults().get(0).getDeclareTable().getLocation());
+      JsonNode operation = requests.get("/v1/table/batch-commit").get("operations").get(0);
+      assertEquals("test_table", operation.get("declare_table").get("id").get(1).asText());
+    } finally {
+      server.stop(0);
+    }
+
+    // An adapter whose backend lacks the operation reports the typed unsupported error.
+    org.lance.namespace.errors.UnsupportedOperationException unsupported =
+        assertThrows(
+            org.lance.namespace.errors.UnsupportedOperationException.class,
+            () ->
+                namespace.batchCommitTables(
+                    new BatchCommitTablesRequest().operations(new ArrayList<>())));
+    // The message comes from the server, so the request left the client.
+    assertTrue(
+        unsupported.getMessage().contains("batch_commit_tables not implemented"),
+        unsupported.getMessage());
   }
 
   @Test

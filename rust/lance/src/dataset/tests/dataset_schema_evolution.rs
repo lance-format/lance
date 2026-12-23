@@ -2402,7 +2402,7 @@ async fn add_columns_bounds_fragment_reads(#[case] registered: bool) -> crate::R
                 &uri,
                 ObjectStoreParams {
                     io_parallelism: Some(2),
-                    object_store_wrapper: Some(reads.clone()),
+                    backend_wrappers: vec![reads.clone()],
                     ..Default::default()
                 },
             )
@@ -2527,7 +2527,7 @@ async fn add_columns_bounds_data_file_reads(#[case] registered: bool) -> crate::
                 &uri,
                 ObjectStoreParams {
                     io_parallelism: Some(2),
-                    object_store_wrapper: Some(reads.clone()),
+                    backend_wrappers: vec![reads.clone()],
                     ..Default::default()
                 },
             )

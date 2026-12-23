@@ -6,7 +6,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 pub async fn write_vector_segment_metadata(
     dataset: &Dataset,
@@ -72,6 +72,14 @@ pub fn segment_from_metadata(metadata: &IndexMetadata) -> IndexSegment {
 }
 
 pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Dataset {
+    write_fragmented_vector_dataset_with(uri, dimension, false).await
+}
+
+pub async fn write_fragmented_vector_dataset_with(
+    uri: &str,
+    dimension: i32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new(
@@ -107,6 +115,7 @@ pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Datas
         Some(WriteParams {
             max_rows_per_group: 10,
             max_rows_per_file: 80,
+            enable_stable_row_ids,
             ..Default::default()
         }),
     )
@@ -855,7 +864,7 @@ pub async fn manifest_index_names(dataset: &Dataset) -> Vec<String> {
 
 #[derive(Debug)]
 pub struct RequestIndexStoreWrapper {
-    policy: Arc<Mutex<ProxyObjectStorePolicy>>,
+    policy: Arc<Mutex<ProxyBackendPolicy>>,
     pub revoked: Arc<AtomicBool>,
     pub requests: Arc<Mutex<Vec<String>>>,
 }
@@ -864,7 +873,7 @@ impl RequestIndexStoreWrapper {
     pub fn new(index_path: String) -> Self {
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         let policy_revoked = revoked.clone();
         let policy_requests = requests.clone();
         policy.set_before_policy(
@@ -873,7 +882,7 @@ impl RequestIndexStoreWrapper {
                 if path.as_ref().contains(&index_path) {
                     policy_requests.lock().unwrap().push(method.to_owned());
                     if policy_revoked.load(Ordering::Relaxed) {
-                        return Err(object_store::Error::Generic {
+                        return Err(lance_io::storage::Error::Generic {
                             store: "RequestIndexStoreWrapper",
                             source: "request credentials have been revoked".into(),
                         }
@@ -891,21 +900,13 @@ impl RequestIndexStoreWrapper {
     }
 }
 
-impl WrappingObjectStore for RequestIndexStoreWrapper {
+impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
 }
 

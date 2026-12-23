@@ -15,6 +15,7 @@ package org.lance.namespace;
 
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 
@@ -161,6 +162,30 @@ public class DynamicContextProviderTest {
         assertTrue(callCount.get() >= 2, "Context provider should be called for each operation");
         assertNotNull(listResp);
         assertTrue(listResp.getNamespaces().contains("workspace"));
+      }
+    }
+  }
+
+  @Test
+  void testRestNamespaceReportsProviderExceptionWhenRequestFails() {
+    DynamicContextProvider provider =
+        (operation, objectId) -> {
+          throw new IllegalStateException("token refresh failed");
+        };
+
+    Map<String, String> backendConfig = Map.of("root", tempDir.toString());
+    try (RestAdapter adapter = new RestAdapter("dir", backendConfig, "127.0.0.1", 0)) {
+      adapter.start();
+      try (RestNamespace namespace = new RestNamespace()) {
+        namespace.initialize(
+            Map.of("uri", "http://127.0.0.1:" + adapter.getPort()), allocator, provider);
+
+        // The server also rejects the request. That second error used to abort the JVM.
+        DescribeNamespaceRequest request =
+            new DescribeNamespaceRequest().id(Arrays.asList("missing"));
+        IllegalStateException e =
+            assertThrows(IllegalStateException.class, () -> namespace.describeNamespace(request));
+        assertEquals("token refresh failed", e.getMessage());
       }
     }
   }

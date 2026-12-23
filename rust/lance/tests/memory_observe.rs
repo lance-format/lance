@@ -41,14 +41,15 @@ use lance::index::{CreateIndexBuilder, DatasetIndexExt};
 use lance::memory::{
     METRIC_OPERATION_PEAK, METRIC_RSS, METRIC_RSS_PEAK, METRIC_STAGE_PEAK, refresh_metrics,
 };
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::utils::tracing::TRACE_MEMORY;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{BackendWrapper, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
 #[cfg(feature = "metrics")]
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
@@ -1126,15 +1127,15 @@ async fn run_maintenance() {
 /// around the store, so the write that fails is one the generation's commit
 /// makes.
 #[derive(Debug)]
-struct FailingGenerationWrapper(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct FailingGenerationWrapper(Arc<Mutex<ProxyBackendPolicy>>);
 
 impl FailingGenerationWrapper {
     fn new() -> Self {
         let generation_writes = AtomicUsize::new(0);
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy(
             "fail_first_generation_write",
-            Arc::new(move |method: &str, path: &object_store::path::Path| {
+            Arc::new(move |method: &str, path: &lance_io::storage::Path| {
                 // Below the MemWAL directory, so the temporary directory's
                 // own name cannot match.
                 let in_generation = path
@@ -1154,22 +1155,13 @@ impl FailingGenerationWrapper {
     }
 }
 
-impl WrappingObjectStore for FailingGenerationWrapper {
+impl BackendWrapper for FailingGenerationWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-    }
-
-    // Only writes fail, so listings keep their pushdown.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.0.clone()))
     }
 }
 
@@ -1187,7 +1179,7 @@ async fn run_retried_flush() {
         .unwrap();
     let failing = DatasetBuilder::from_uri(uri)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(FailingGenerationWrapper::new())),
+            backend_wrappers: vec![Arc::new(FailingGenerationWrapper::new())],
             ..Default::default()
         })
         .load()

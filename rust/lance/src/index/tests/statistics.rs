@@ -11,12 +11,12 @@ use crate::index::frag_reuse_reader::tests::{
 };
 use crate::index::vector::details::vector_index_details;
 use chrono::DateTime;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, utils::address::RowAddress};
 use lance_file::version::LanceFileVersion;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType, VectorIndexDetails, VectorMetricType};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
 use lance_table::format::{Fragment, IndexFile};
@@ -2175,31 +2175,23 @@ async fn test_index_scan_statistics_counts_unique_data_files(
 }
 
 #[derive(Debug)]
-struct ScanStatisticsStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct ScanStatisticsStore(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl WrappingObjectStore for ScanStatisticsStore {
+impl lance_io::storage::BackendWrapper for ScanStatisticsStore {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.0.clone()))
     }
 }
 
-type ScanRequests = Arc<Mutex<Vec<(String, object_store::path::Path)>>>;
+type ScanRequests = Arc<Mutex<Vec<(String, lance_io::storage::Path)>>>;
 
 fn observe_scan_requests(dataset: &Dataset) -> (Dataset, ScanRequests) {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let tracked = requests.clone();
     policy.set_before_policy(
         "record all requests",
@@ -2213,7 +2205,7 @@ fn observe_scan_requests(dataset: &Dataset) -> (Dataset, ScanRequests) {
     );
     let tracked = dataset
         .with_object_store_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
-            as Arc<dyn WrappingObjectStore>]);
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
     (tracked, requests)
 }
 
@@ -3974,7 +3966,7 @@ async fn test_index_scan_statistics_resolves_clone_data_sizes_once() {
         .unwrap();
 
     let heads = Arc::new(Mutex::new(Vec::new()));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let recorded = heads.clone();
     policy.set_obj_meta_policy(
         "record head",
@@ -3987,7 +3979,7 @@ async fn test_index_scan_statistics_resolves_clone_data_sizes_once() {
     );
     let tracked = cloned
         .with_object_store_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
-            as Arc<dyn WrappingObjectStore>]);
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
 
     let defaults = IndexScanStatisticsOptions::default();
     let names = ["first".to_owned(), "second".to_owned(), "first".to_owned()];

@@ -878,7 +878,7 @@ async fn in_process_run_keeps_the_landed_rewrite_when_its_repack_is_lost() {
     let mut dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(crate::dataset::ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()

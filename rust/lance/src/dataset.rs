@@ -27,9 +27,10 @@ use lance_file::versions as file_versions;
 use lance_index::{IndexType, progress::IndexBuildProgress};
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, StorageOptionsProvider, WrappingObjectStore,
+    StorageOptionsAccessor, StorageOptionsProvider,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::BackendWrapper;
 use lance_io::utils::CachedFileSize;
 use lance_namespace::LanceNamespace;
 use lance_table::format::{
@@ -42,12 +43,14 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance_io::storage::Path;
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
-pub use lance_table_runtime::{Version, VersionRef, VersionTransaction};
-use object_store::path::Path;
+pub use lance_table_runtime::{
+    TransactionHistoryPage, TransactionSummary, Version, VersionRef, VersionTransaction,
+};
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
 use rowids::get_row_id_index;
@@ -64,6 +67,7 @@ pub(crate) mod blob;
 pub(crate) use lance_table_runtime::branch_location;
 pub mod builder;
 pub mod cleanup;
+pub mod clone_preview;
 pub mod compaction_stats;
 mod data_file;
 pub mod deletions;
@@ -181,8 +185,8 @@ pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResul
 #[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    ExternalBlobMode, InsertBuilder, ReadSnapshot, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -863,7 +867,7 @@ impl Dataset {
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
     ///
-    /// `dest` can be a `&str`, `object_store::path::Path` or `Arc<Dataset>`.
+    /// `dest` can be a `&str`, `lance_io::storage::Path` or `Arc<Dataset>`.
     ///
     /// Returns the newly created [`Dataset`].
     /// Or Returns [Error] if the dataset already exists.
@@ -1133,6 +1137,41 @@ impl Dataset {
         self.table_view().branch_identifier().await
     }
 
+    /// Identify the opened version, to pass to [`CommitBuilder::with_read_snapshot`].
+    ///
+    /// The commit then fails if the table or branch was deleted and recreated
+    /// under the same name since it was read. A [`ReadSnapshot`] can be
+    /// serialized, so one process can read and another can commit.
+    ///
+    /// On a branch other than main, this reads the manifest and the branch
+    /// metadata again, in case the branch was recreated while it was opened.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
+    ///   of a table that has neither a table UUID (see [`Self::uuid`]) nor a
+    ///   transaction file.
+    /// - [`Error::RefNotFound`] if the opened branch was deleted or recreated.
+    /// - [`Error::VersionNotFound`] if the opened version of a branch was removed.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::dataset::transaction::{Operation, Transaction};
+    /// # async fn commit(dataset: Dataset, operation: Operation) -> Result<Dataset> {
+    /// let snapshot = dataset.read_snapshot().await?;
+    /// let transaction = Transaction::new(snapshot.version(), operation, None);
+    /// CommitBuilder::new(Arc::new(dataset))
+    ///     .with_read_snapshot(snapshot)
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn read_snapshot(&self) -> Result<ReadSnapshot> {
+        self.table_view().read_snapshot().await
+    }
+
     /// The persistent UUID shared by all versions and branches, or `None`
     /// if the table was created without one. Independent clones of an enabled
     /// table get their own UUID.
@@ -1271,6 +1310,44 @@ impl Dataset {
     /// ```
     pub async fn read_transaction_by_version(&self, version: u64) -> Result<Option<Transaction>> {
         self.table_view().read_transaction_by_version(version).await
+    }
+
+    /// Audit retained transactions on this branch, newest first.
+    ///
+    /// The first page starts at the checked-out attached version. Pass the last
+    /// version as the exclusive `before_version` on the same handle to resume.
+    /// The bound cannot exceed the checked-out version plus one. Zero `limit`
+    /// performs no I/O. Each page lists history anew, so cleanup can change
+    /// later pages or cause a read error.
+    ///
+    /// Gaps are inclusive ranges of unlisted numbers below the bound through
+    /// the last entry, extending to 1 only on a short page (including an empty
+    /// page). They do not establish why a number is absent. Use this for audit,
+    /// never for replay. Only requested transaction properties are returned.
+    /// Missing or unreadable referenced records fail the page.
+    ///
+    /// ```no_run
+    /// # use lance_core::Result;
+    /// # use lance::Dataset;
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let keys = ["job_id".to_owned()];
+    /// let page = ds.transaction_history(10, None, &keys).await?;
+    /// if let Some(last) = page.entries.last() {
+    ///     let next = ds.transaction_history(10, Some(last.version), &keys).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn transaction_history(
+        &self,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: &[String],
+    ) -> Result<TransactionHistoryPage> {
+        self.ensure_published()?;
+        self.table_view()
+            .transaction_history(limit, before_version, property_keys)
+            .await
     }
 
     /// List transactions for the dataset, up to a maximum number.
@@ -2392,7 +2469,7 @@ impl Dataset {
     /// object store params used when additional base stores are opened later.
     pub fn with_object_store_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
         let table = self.table_view().with_object_store_wrappers(wrappers);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
@@ -2920,6 +2997,40 @@ impl Dataset {
         Ok(version)
     }
 
+    /// Open the highest retained version matching an embedder's timestamp predicate.
+    /// The table registration must remain stable throughout lookup and checkout.
+    #[doc(hidden)]
+    pub async fn checkout_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<Self>, E>> {
+        let mut selected = None;
+        let version = self
+            .version_as_of_matching(|timestamp| {
+                selected = Some(timestamp);
+                matches_timestamp(timestamp)
+            })
+            .await?;
+        let version = match version {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+
+        // The main branch has no generation identifier. A replacement can
+        // reuse a version number between the comparison and numbered lookup.
+        let snapshot = self.checkout_version(version).await?;
+        if snapshot.uuid() != self.uuid()
+            || snapshot.version_id() != version
+            || Some(snapshot.manifest().timestamp()) != selected
+        {
+            return Err(Error::VersionNotFound {
+                message: format!("version {version} changed during as-of checkout"),
+            });
+        }
+        Ok(Ok(Some(snapshot)))
+    }
+
     /// Get one page of versions in the current version history.
     ///
     /// Versions are ordered ascending by version, or descending when `descending`
@@ -2947,6 +3058,40 @@ impl Dataset {
     ) -> Result<Vec<Version>> {
         self.table_state
             .versions_with_options(offset, limit, descending)
+            .await
+    }
+
+    /// Read retained versions strictly below `before_version`, newest first.
+    ///
+    /// Pass the last version of a descending page on the same handle. Newer
+    /// commits do not shift the next page. The boundary need not still exist.
+    /// This is a numeric bound, not a snapshot or a token for another handle.
+    /// Cleanup may remove versions or cause a read error during the call.
+    ///
+    /// To start at the checked-out snapshot, pass its version plus one.
+    /// Registered snapshots take precedence over storage-only history.
+    /// Only returned manifests are read. Each call starts a fresh listing and
+    /// can revisit newer entries. V1 and unordered stores list the full history.
+    /// `None` returns all matches. A zero limit performs no I/O.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let first = ds.versions_before(ds.version().version + 1, Some(10)).await?;
+    /// if let Some(last) = first.last() {
+    ///     let next = ds.versions_before(last.version, Some(10)).await?;
+    ///     assert!(next.iter().all(|v| v.version < last.version));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_before(
+        &self,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Version>> {
+        self.table_view()
+            .versions_before(before_version, limit)
             .await
     }
 
@@ -3634,20 +3779,12 @@ impl Dataset {
 
         let store_params = match store_params {
             Some(params) => params,
-            None => {
-                let mut params = self
-                    .table_state
-                    .store_params
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                // Inherit the custom store, but not its source dataset location.
-                #[allow(deprecated)]
-                if let Some((_, location)) = params.object_store.as_mut() {
-                    *location = lance_io::object_store::uri_to_url(target_path)?;
-                }
-                params
-            }
+            None => self
+                .table_state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
         };
         let (target_store, _) = ObjectStore::from_uri_and_params(
             self.session.store_registry(),
@@ -4614,7 +4751,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
 }
 
 /// Whether `meta` names a manifest, using the same parsing that manifest discovery uses.
-fn is_manifest_location(meta: &object_store::ObjectMeta) -> bool {
+fn is_manifest_location(meta: &lance_io::storage::ObjectMeta) -> bool {
     if ManifestLocation::try_from(meta.clone()).is_ok() {
         return true;
     }

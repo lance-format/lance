@@ -13,7 +13,7 @@ use std::{
 };
 
 use arrow_schema::DataType;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_core::{
     Error, Result,
@@ -40,6 +40,7 @@ use lance_index::{
         v3::subindex::SubIndexType,
     },
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
@@ -51,7 +52,6 @@ use lance_table::{
     format::{IndexMetadata as TableIndexMetadata, Manifest},
     transaction::action::Action,
 };
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::v2::{IVFIndex, IvfOpenContext};
@@ -254,10 +254,12 @@ impl PrevalidatedVectorContracts {
     }
 }
 
-enum BoundedFileProbe {
+pub(super) enum BoundedFileProbe {
     Ready {
         scheduler: FileScheduler,
         tail: Bytes,
+        metadata_bytes: u64,
+        needs_expanded_read: bool,
     },
     NeedsFullOpen,
 }
@@ -292,6 +294,36 @@ impl TailCachedRangeReader {
         }
         None
     }
+
+    fn split_overlapping_range(&self, range: &Range<u64>) -> Option<(Range<u64>, Bytes)> {
+        if range.start < self.tail_start
+            && range.end > self.tail_start
+            && range.end <= self.file_len
+        {
+            let tail_prefix_len = usize::try_from(range.end - self.tail_start).ok()?;
+            if tail_prefix_len <= self.tail.len() {
+                return Some((
+                    range.start..self.tail_start,
+                    self.tail.slice(0..tail_prefix_len),
+                ));
+            }
+        }
+        None
+    }
+
+    fn stitch_prefix_and_tail(
+        prefix_fut: BoxFuture<'static, lance_io::storage::Result<Bytes>>,
+        tail_suffix: Bytes,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+        async move {
+            let prefix = prefix_fut.await?;
+            let mut out = BytesMut::with_capacity(prefix.len() + tail_suffix.len());
+            out.extend_from_slice(&prefix);
+            out.extend_from_slice(&tail_suffix);
+            Ok(out.freeze())
+        }
+        .boxed()
+    }
 }
 
 impl Reader for TailCachedRangeReader {
@@ -308,41 +340,59 @@ impl Reader for TailCachedRangeReader {
     }
 
     #[allow(deprecated)]
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         let len = self.file_len;
-        futures::future::ready(
-            usize::try_from(len).map_err(|_| object_store::Error::Generic {
+        futures::future::ready(usize::try_from(len).map_err(|_| {
+            lance_io::storage::Error::Generic {
                 store: "TailCachedRangeReader",
                 source: format!("file length {len} exceeds usize::MAX").into(),
-            }),
-        )
+            }
+        }))
         .boxed()
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         futures::future::ready(Ok(self.file_len)).boxed()
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         self.slice_from_tail(&range).map(Ok)
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
 
     #[allow(deprecated)]
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let u64_range = range.start as u64..range.end as u64;
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
         }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&u64_range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_u64(prefix_range),
+                tail_suffix,
+            );
+        }
         self.inner.get_range(range)
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
+        }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_u64(prefix_range),
+                tail_suffix,
+            );
         }
         self.inner.get_range_u64(range)
     }
@@ -352,10 +402,16 @@ impl Reader for TailCachedRangeReader {
         &self,
         range: Range<usize>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let u64_range = range.start as u64..range.end as u64;
         if let Some(bytes) = self.slice_from_tail(&u64_range) {
             return futures::future::ready(Ok(bytes)).boxed();
+        }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&u64_range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_with_stats_u64(prefix_range, stats),
+                tail_suffix,
+            );
         }
         self.inner.get_range_with_stats(range, stats)
     }
@@ -364,9 +420,15 @@ impl Reader for TailCachedRangeReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         if let Some(bytes) = self.slice_from_tail(&range) {
             return futures::future::ready(Ok(bytes)).boxed();
+        }
+        if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&range) {
+            return Self::stitch_prefix_and_tail(
+                self.inner.get_range_with_stats_u64(prefix_range, stats),
+                tail_suffix,
+            );
         }
         self.inner.get_range_with_stats_u64(range, stats)
     }
@@ -381,6 +443,28 @@ async fn open_bounded_compat_file(
     path: &Path,
     known_size: Option<u64>,
     metadata_size_hint: Option<u64>,
+) -> Result<BoundedFileProbe> {
+    open_bounded_range_file(
+        object_store,
+        scheduler,
+        path,
+        known_size,
+        metadata_size_hint,
+        COMPAT_INITIAL_TAIL_READ_BYTES,
+    )
+    .await
+}
+
+/// Open a range reader (bypassing whole-object `SmallReader`), fetch at most
+/// `initial_tail_bytes` from EOF, and validate footer / GBO / column-metadata /
+/// schema byte bounds BEFORE handing off to `FileReader`.
+pub(super) async fn open_bounded_range_file(
+    object_store: &ObjectStore,
+    scheduler: &Arc<ScanScheduler>,
+    path: &Path,
+    known_size: Option<u64>,
+    metadata_size_hint: Option<u64>,
+    initial_tail_bytes: u64,
 ) -> Result<BoundedFileProbe> {
     if metadata_size_hint.is_some_and(|hint| hint > MAX_COMPAT_METADATA_BYTES) {
         return Ok(BoundedFileProbe::NeedsFullOpen);
@@ -398,12 +482,15 @@ async fn open_bounded_compat_file(
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
 
-    let tail_len = file_len.min(COMPAT_INITIAL_TAIL_READ_BYTES);
+    let tail_len = file_len.min(initial_tail_bytes.max(FOOTER_LEN as u64));
     let tail_start = file_len - tail_len;
     let tail = base_reader.get_range_u64(tail_start..file_len).await?;
     if tail.len() < FOOTER_LEN {
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
+
+    let mut metadata_bytes = 0u64;
+    let mut needs_expanded_read = false;
 
     let footer_slice = &tail[tail.len() - FOOTER_LEN..];
     if &footer_slice[36..40] == LANCE_MAGIC {
@@ -437,12 +524,15 @@ async fn open_bounded_compat_file(
                 return Ok(BoundedFileProbe::NeedsFullOpen);
             }
 
-            let schema_size = if global_buff_offsets_start >= tail_start {
+            let (schema_pos, schema_size) = if global_buff_offsets_start >= tail_start {
                 let rel = (global_buff_offsets_start - tail_start) as usize;
                 if rel + 16 > tail.len() {
                     return Ok(BoundedFileProbe::NeedsFullOpen);
                 }
-                u64::from_le_bytes(tail[rel + 8..rel + 16].try_into().unwrap())
+                (
+                    u64::from_le_bytes(tail[rel..rel + 8].try_into().unwrap()),
+                    u64::from_le_bytes(tail[rel + 8..rel + 16].try_into().unwrap()),
+                )
             } else {
                 let gbo0 = base_reader
                     .get_range_u64(global_buff_offsets_start..global_buff_offsets_start + 16)
@@ -450,17 +540,30 @@ async fn open_bounded_compat_file(
                 if gbo0.len() < 16 {
                     return Ok(BoundedFileProbe::NeedsFullOpen);
                 }
-                u64::from_le_bytes(gbo0[8..16].try_into().unwrap())
+                (
+                    u64::from_le_bytes(gbo0[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(gbo0[8..16].try_into().unwrap()),
+                )
             };
 
-            if schema_size > MAX_COMPAT_METADATA_BYTES
-                || gbo_bytes
-                    .saturating_add(cmo_bytes)
-                    .saturating_add(schema_size)
-                    > MAX_COMPAT_METADATA_BYTES
+            if schema_pos
+                .checked_add(schema_size)
+                .is_none_or(|end| end > file_len)
             {
                 return Ok(BoundedFileProbe::NeedsFullOpen);
             }
+
+            let total_meta_bytes = gbo_bytes
+                .saturating_add(cmo_bytes)
+                .saturating_add(schema_size);
+            if schema_size > MAX_COMPAT_METADATA_BYTES
+                || total_meta_bytes > MAX_COMPAT_METADATA_BYTES
+            {
+                return Ok(BoundedFileProbe::NeedsFullOpen);
+            }
+
+            metadata_bytes = total_meta_bytes;
+            needs_expanded_read = global_buff_offsets_start < tail_start || schema_pos < tail_start;
         }
     }
 
@@ -476,6 +579,8 @@ async fn open_bounded_compat_file(
     Ok(BoundedFileProbe::Ready {
         scheduler: file_scheduler,
         tail,
+        metadata_bytes,
+        needs_expanded_read,
     })
 }
 
@@ -569,6 +674,7 @@ pub async fn probe_vector_segment_compatibility(
         let BoundedFileProbe::Ready {
             scheduler: file_scheduler,
             tail,
+            ..
         } = open_bounded_compat_file(
             &object_store,
             &scheduler,
@@ -851,6 +957,14 @@ pub struct VectorQueryContract {
 }
 
 impl VectorQueryContract {
+    pub(crate) fn metric(&self) -> DistanceType {
+        self.metric
+    }
+
+    pub(crate) fn index_type(&self) -> IndexType {
+        self.index_type
+    }
+
     /// The contract of an opened segment, from the two accessors every
     /// vector index implements, legacy ones included.
     pub(crate) fn of_index(index: &dyn VectorIndex) -> Self {
@@ -1282,7 +1396,9 @@ async fn probe_vector_segment_contract(
     )
     .await
     {
-        Ok(BoundedFileProbe::Ready { scheduler, tail }) => (scheduler, tail),
+        Ok(BoundedFileProbe::Ready {
+            scheduler, tail, ..
+        }) => (scheduler, tail),
         Ok(BoundedFileProbe::NeedsFullOpen) => return Ok(ContractProbe::NeedsFullOpen),
         Err(error) if error.is_not_found() => return Ok(ContractProbe::Missing),
         Err(error) => return Err(error),

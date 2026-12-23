@@ -124,6 +124,12 @@ impl<'a> TransactionRebase<'a> {
             let pending = Footprint::of(&self.transaction, since);
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
+        if let Operation::Append { fragments } = &self.transaction.operation
+            && let Some((version, readded_by)) =
+                readded_written_field(fragments, since, latest, committed)
+        {
+            return Err(self.retryable_conflict_err(readded_by, version));
+        }
         let is_action_set = |index: usize| {
             matches!(
                 committed[index].1.operation,
@@ -359,6 +365,13 @@ impl<'a> TransactionRebase<'a> {
         for updated in updated_fragments {
             if !self.modified_fragment_ids.contains(&updated.id) {
                 continue;
+            }
+            if matches!(&self.transaction.operation, Operation::Delete { .. })
+                && !matches!(&other.operation, Operation::Delete { .. })
+            {
+                // The other operation may have moved or changed the rows this
+                // delete targets, so an overlapping row still needs a retry.
+                self.delete_row_overlap_requires_retry = true;
             }
             let Some((original, needs_rewrite)) = self.initial_fragments.get_mut(&updated.id)
             else {

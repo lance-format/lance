@@ -346,12 +346,12 @@ mod tests {
     use lance_core::utils::deletion::DeletionVector;
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_table::format::{
         DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta,
     };
     use lance_table::io::deletion::write_deletion_file;
     use lance_table::rowids::{RowIdSequence, write_row_ids};
-    use object_store::path::Path;
 
     #[tokio::test]
     async fn table_ignore_deletions_uses_declared_bitmap_bounds_for_overlap() {

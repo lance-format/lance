@@ -30,7 +30,11 @@ use super::{CommitArtifacts, CommitBuilder};
 pub struct DeleteResult {
     /// The new dataset after the delete operation.
     pub new_dataset: Arc<Dataset>,
-    /// The number of rows that were deleted.
+    /// The number of rows this commit removed.
+    ///
+    /// Rows a concurrent delete had already removed are not counted, so a delete
+    /// that overlaps another one reports only the rows it actually removed, and a
+    /// fully overlapping delete reports zero.
     pub num_deleted_rows: u64,
 }
 
@@ -45,7 +49,9 @@ pub struct UncommittedDelete {
     pub transaction: Transaction,
     /// The row addresses affected by the delete, if available.
     pub affected_rows: Option<RowAddrTreeMap>,
-    /// The number of rows that were deleted.
+    /// The number of rows the predicate selected in the snapshot this was staged
+    /// from. Rows a concurrent delete later removes are still included; the
+    /// committed [`DeleteResult::num_deleted_rows`] excludes them.
     pub num_deleted_rows: u64,
 }
 
@@ -398,10 +404,12 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 builder.with_artifacts(CommitArtifacts::new().with_deletion_files(deletion_files));
         }
 
-        let new_dataset = builder.execute(transaction).await.map(Arc::new)?;
+        let (new_dataset, stats) = builder.execute_with_stats(transaction).await?;
         Ok(DeleteResult {
-            new_dataset,
-            num_deleted_rows,
+            new_dataset: Arc::new(new_dataset),
+            // The resolver reports the rows this commit actually removed; a
+            // commit that did not rebase leaves the scanned count in place.
+            num_deleted_rows: stats.newly_deleted_rows.unwrap_or(num_deleted_rows),
         })
     }
 
@@ -1142,6 +1150,82 @@ mod tests {
         assert_eq!(deleted_rows, expected_deleted);
     }
 
+    /// A delete that overlaps rows a concurrent delete already removed rebases
+    /// without a retryable conflict: the two deletion vectors union, and deleting
+    /// an already-deleted row is a no-op. See #6149.
+    #[rstest]
+    #[tokio::test]
+    async fn test_overlapping_delete_rebases_without_retry(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "i",
+            DataType::UInt32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(UInt32Array::from_iter_values(0..10))])
+                .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+
+        let mut base = dataset.clone();
+        let stale = dataset.clone();
+        base.delete("i < 3").await.unwrap();
+
+        // Rows 0..3 are already gone and 3..5 are still live, so the stale delete
+        // covers both an overlapping and a new range.
+        let result = DeleteBuilder::new(Arc::new(stale), "i < 5")
+            .conflict_retries(0)
+            .execute()
+            .await
+            .unwrap();
+        // Only 3..5 are newly removed; 0..3 were already deleted.
+        assert_eq!(result.num_deleted_rows, 2);
+        assert_eq!(result.new_dataset.version().version, 3);
+        assert_eq!(result.new_dataset.count_rows(None).await.unwrap(), 5);
+
+        let remaining = result.new_dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            remaining["i"].as_primitive::<UInt32Type>().values(),
+            &(5..10).collect::<Vec<u32>>()[..]
+        );
+
+        // A delete whose rows a single concurrent delete already removed also
+        // commits, and reports that it removed nothing. (With more than one
+        // concurrent delete in between, the row-history check still retries on
+        // the intermediate mask; that case is not covered here.)
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let mut base = dataset.clone();
+        let fully_stale = dataset.clone();
+        base.delete("i < 3").await.unwrap();
+        let fully_overlapped = DeleteBuilder::new(Arc::new(fully_stale), "i < 3")
+            .conflict_retries(0)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(fully_overlapped.num_deleted_rows, 0);
+        assert_eq!(fully_overlapped.new_dataset.version().version, 3);
+        assert_eq!(
+            fully_overlapped.new_dataset.count_rows(None).await.unwrap(),
+            7
+        );
+    }
+
     #[tokio::test]
     #[rstest]
     async fn test_delete_concurrency(#[values(false, true)] enable_stable_row_ids: bool) {
@@ -1152,7 +1236,7 @@ mod tests {
         };
         use futures::future::try_join_all;
         use lance_io::object_store::ObjectStoreParams;
-        use object_store::throttle::ThrottleConfig;
+        use lance_io::utils::testing::DelayConfig;
         use tokio::sync::Barrier;
 
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -1171,7 +1255,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -1182,7 +1266,7 @@ mod tests {
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
                 store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -1203,7 +1287,7 @@ mod tests {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
                         store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),

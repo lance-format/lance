@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::vec;
 
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
@@ -15,6 +16,7 @@ use crate::io::ObjectStoreParams;
 use crate::session::Session;
 use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
+use lance_io::storage::Path;
 use lance_table::feature_flags::{
     FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
 };
@@ -24,9 +26,9 @@ use lance_table::io::commit::{
     ManifestNamingScheme, ManifestWriter,
 };
 use lance_table::transaction::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref, UserStep,
+    Action, AddDataFile, AddField, AddFragment, AddFragmentParts, CompositeOperation, FieldRef,
+    Ref, UserStep,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -48,9 +50,9 @@ use lance_core::Error;
 use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datagen::{BatchCount, RowCount, array};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 use crate::datafusion::LanceTableProvider;
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -61,7 +63,6 @@ use lance_datafusion::udf::register_functions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::tracking_store::IoStats;
-use object_store::ObjectStoreExt;
 
 #[tokio::test]
 async fn test_read_transaction_properties() {
@@ -210,9 +211,11 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .same_backend(&dataset2.table_state.object_store)
     );
 
     // If we create another with **different parameters**, it should create a new store.
@@ -230,9 +233,11 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .same_backend(&dataset3.table_state.object_store)
     );
 
     // Remove both datasets
@@ -333,6 +338,8 @@ async fn test_open_version_with_unknown_operation() {
     let tx = dataset.read_transaction().await.unwrap().unwrap();
     assert!(matches!(tx.operation, Operation::Unknown { .. }));
     assert_eq!(tx.uuid, "future");
+    let page = dataset.transaction_history(1, None, &[]).await.unwrap();
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Unknown"));
 
     // It can be neither re-encoded nor committed.
     assert!(lance_table::format::pb::Transaction::try_from(&tx).is_err());
@@ -403,7 +410,6 @@ async fn test_read_inline_transaction_from_deprecated_field() {
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&tx_path)
         .await
         .unwrap();
@@ -614,6 +620,80 @@ async fn write_versions(uri: &str, versions: usize, enable_v2_manifest_paths: bo
 }
 
 #[tokio::test]
+async fn test_retained_transactions_after_cleanup() {
+    let dir = TempStrDir::default();
+    let ds = write_versions(&dir, 10, true).await;
+    ds.tags().create("baseline", 1).await.unwrap();
+    let policy = || {
+        CleanupPolicyBuilder::default()
+            .versions((1..=8).collect())
+            .unwrap()
+            .error_if_tagged_old_versions(false)
+            .build()
+    };
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        7
+    );
+
+    let ds = reopen(&dir).await;
+    assert_eq!(ds.get_transactions(10).await.unwrap().len(), 2);
+    let delta = ds.delta().compared_against_version(1).build().unwrap();
+    assert!(matches!(
+        delta.list_transactions().await,
+        Err(Error::VersionNotFound { .. })
+    ));
+
+    let store = &ds.table_state.object_store;
+    store.io_stats_incremental();
+    let empty = ds.transaction_history(0, None, &[]).await.unwrap();
+    assert!(empty.entries.is_empty() && empty.gaps.is_empty());
+    assert!(store.io_stats_incremental().requests.is_empty());
+    let page = ds.transaction_history(2, None, &[]).await.unwrap();
+    let stats = store.io_stats_incremental();
+    let reads = stats
+        .requests
+        .iter()
+        .filter(|r| r.method == "get_opts")
+        .count();
+    assert_eq!(
+        reads, 2,
+        "expected one tail per selected manifest: {stats:?}"
+    );
+    assert_eq!(
+        page.entries.iter().map(|t| t.version).collect::<Vec<_>>(),
+        [10, 9]
+    );
+    assert!(page.gaps.is_empty());
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Append"));
+    assert_eq!(page.entries[0].timestamp, ds.version().timestamp);
+    let boundary = page.entries[1].version;
+    let last = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert_eq!(last.gaps, [2..=8]);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].version, 1);
+    assert_eq!(last.entries[0].operation.as_deref(), Some("Overwrite"));
+    let partial = ds.transaction_history(1, Some(6), &[]).await.unwrap();
+    assert_eq!(partial.gaps, [2..=5]);
+    assert!(ds.transaction_history(1, Some(12), &[]).await.is_err());
+
+    ds.tags().delete("baseline").await.unwrap();
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        1
+    );
+    let tail = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.gaps, [1..=8]);
+}
+
+#[tokio::test]
 async fn test_inline_transaction() {
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -654,7 +734,7 @@ async fn test_inline_transaction() {
                 .clone()
                 .join(TRANSACTIONS_DIR)
                 .join(tx_file.as_str());
-            let _ = ds.table_state.object_store.inner.delete(&tx_path).await; // ignore errors
+            let _ = ds.table_state.object_store.delete(&tx_path).await; // ignore errors
         }
     }
 
@@ -1296,10 +1376,14 @@ async fn test_read_version_transaction_on_branch() {
 }
 
 #[rstest::rstest]
-#[case::historical(false)]
-#[case::held(true)]
+#[case::historical(false, false)]
+#[case::held(true, false)]
+#[case::history(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_read_version_transaction_on_branch_during_recreation(#[case] held: bool) {
+async fn test_read_version_transaction_on_branch_during_recreation(
+    #[case] held: bool,
+    #[case] history: bool,
+) {
     use mock_instant::thread_local::MockClock;
     use prost::Message;
     use std::time::Duration;
@@ -1316,7 +1400,7 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
     let replace = Arc::new(AtomicBool::new(false));
     let pending = replace.clone();
     let writer = root.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "no_etag",
         Arc::new(|_, mut meta| {
@@ -1343,9 +1427,9 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
         }),
     );
     let store = Arc::make_mut(&mut reader.table_state.object_store);
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
     ));
     let cached = reader.checkout_version(2).await.unwrap();
     assert!(cached.manifest_location().size.is_some());
@@ -1353,7 +1437,14 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     replace.store(true, Ordering::SeqCst);
     let in_flight = if held { &cached } else { &reader };
-    let result = in_flight.read_version_transaction(2).await;
+    let result = if history {
+        in_flight
+            .transaction_history(1, None, &[])
+            .await
+            .map(|_| ())
+    } else {
+        in_flight.read_version_transaction(2).await.map(|_| ())
+    };
     assert!(!replace.load(Ordering::SeqCst));
     assert!(matches!(result, Err(Error::RefNotFound { .. })));
 
@@ -1601,6 +1692,31 @@ async fn test_large_transaction_spills_to_external_file() {
     .unwrap();
     let ds = reopen(&test_uri).await;
     assert!(ds.manifest.transaction_section.is_some());
+
+    let page = ds
+        .transaction_history(1, Some(2), &["payload".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries[0].transaction_properties["payload"].len(),
+        2 * MAX_INLINE_TRANSACTION_BYTES
+    );
+    let first = ds.checkout_version(1).await.unwrap();
+    let sidecar = ds
+        .transactions_dir()
+        .join(first.manifest.transaction_file.as_deref().unwrap());
+    ds.table_state.object_store.delete(&sidecar).await.unwrap();
+    assert_eq!(ds.versions_before(3, None).await.unwrap().len(), 2);
+    assert_eq!(
+        ds.transaction_history(1, None, &[]).await.unwrap().entries[0].version,
+        2
+    );
+    assert!(
+        ds.transaction_history(2, None, &[])
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
 }
 
 /// With the transaction file disabled, the inline copy is the only durable
@@ -3051,6 +3167,91 @@ async fn test_append_allows_compatible_concurrent_schema_change(#[case] change: 
     if change == "add" {
         assert_eq!(rows["y"].null_count(), 4);
     }
+}
+
+/// While field ids are reusable, a column added after a drop can take the
+/// dropped column's id. An append that read the table before both must not
+/// land its values for the dropped column in the new one.
+#[rstest::rstest]
+#[case::same_type(DataType::Int64, false)]
+#[case::other_type(DataType::Utf8, false)]
+#[case::same_type_action_set(DataType::Int64, true)]
+#[case::other_type_action_set(DataType::Utf8, true)]
+#[tokio::test]
+async fn test_append_conflicts_with_concurrent_drop_and_reused_field_id(
+    #[case] new_type: DataType,
+    #[case] add_as_action_set: bool,
+) {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes the file and nothing
+    // references the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut stale = dataset.clone();
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    let y = ArrowField::new("y", new_type, true);
+    if add_as_action_set {
+        // The column comes back through an `AddField` action, whose id is
+        // only minted when it applies.
+        let read_version = dataset.version().version;
+        let transaction = Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "add y",
+                vec![Action::AddField(AddField::new(
+                    0,
+                    LanceCoreField::try_from(&y).unwrap(),
+                ))],
+            )])),
+            None,
+        );
+        dataset = CommitBuilder::new(Arc::new(dataset))
+            .with_experimental_composite_operations(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+    } else {
+        dataset
+            .add_columns(
+                NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![y]))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let result = stale
+        .append(
+            RecordBatchIterator::new([Ok(append_batch.clone())], append_batch.schema()),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+
+    dataset.checkout_latest().await.unwrap();
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2]));
+    assert_eq!(rows["y"].null_count(), 2);
 }
 
 // Which clause rejects the lossy round-trip depends on the hole's
@@ -5829,15 +6030,22 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_a_commit_extends_an_index_segments_coverage() {
-        let dataset = test_dataset(false).await;
-        let segment = index_segment("by_a", vec![Ref::Committed(0)]);
-        let uuid = segment.parts().uuid;
-        let dataset = commit(dataset, vec![Action::AddIndexSegment(segment)]).await;
+    async fn test_a_commit_cannot_swap_index_coverage_onto_unrelated_rows() {
+        let mut dataset = test_dataset(false).await;
+        let segment = dataset
+            .create_index_builder(&["a"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("by_a".into())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let uuid = segment.uuid;
+        let mut dataset = commit(dataset, vec![add_built_segment(segment)]).await;
         assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
 
-        let dataset = commit(
-            dataset,
+        let version = dataset.version_id();
+        let error = try_commit(
+            dataset.clone(),
             vec![Action::AdjustIndexCoverage(
                 AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
                     uuid,
@@ -5850,9 +6058,27 @@ mod composite {
                 .unwrap(),
             )],
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("fragment 1"), "{message}");
+        assert!(message.contains("rewrite"), "{message}");
 
-        assert_eq!(index_coverage(&dataset, "by_a").await, vec![1]);
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+        assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
+        // The second fragment must still be scanned for rows missing from the B-tree.
+        let mut scan = dataset.scan();
+        scan.filter("a = 7").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["a"].as_ref(),
+            &Int32Array::from(vec![7]) as &dyn arrow_array::Array
+        );
     }
 
     /// Commit a segment a builder staged, as the action set a writer would

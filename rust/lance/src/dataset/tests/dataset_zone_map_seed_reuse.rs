@@ -1664,7 +1664,7 @@ impl Drop for ReadGuard<'_> {
 
 #[derive(Debug)]
 struct SlowReads {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn lance_io::storage::StorageBackend>,
     watch: Arc<ReadWatch>,
 }
 
@@ -1675,38 +1675,38 @@ impl std::fmt::Display for SlowReads {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for SlowReads {
+impl lance_io::storage::StorageBackend for SlowReads {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        bytes: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        bytes: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.target.put_opts(location, bytes, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.target.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         let _read = self.watch.enter().await;
         self.target.get_opts(location, options).await
     }
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         let _read = self.watch.enter().await;
         self.target.get_ranges(location, ranges).await
     }
@@ -1715,41 +1715,60 @@ impl object_store::ObjectStore for SlowReads {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.target.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.rename_opts(from, to, opts).await
     }
 }
@@ -1757,24 +1776,16 @@ impl object_store::ObjectStore for SlowReads {
 #[derive(Debug)]
 struct SlowReadsWrapper(Arc<ReadWatch>);
 
-impl lance_io::object_store::WrappingObjectStore for SlowReadsWrapper {
+impl lance_io::storage::BackendWrapper for SlowReadsWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        target: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        target: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(SlowReads {
             target,
             watch: self.0.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -1787,7 +1798,7 @@ impl lance_io::object_store::WrappingObjectStore for SlowReadsWrapper {
 async fn test_harvest_reads_are_bounded_and_concurrent() {
     let watch = Arc::new(ReadWatch::default());
     let store_params = lance_io::object_store::ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(SlowReadsWrapper(watch.clone()))),
+        backend_wrappers: vec![Arc::new(SlowReadsWrapper(watch.clone()))],
         ..Default::default()
     };
     // An in-memory store, so data-file reads go through the `object_store`

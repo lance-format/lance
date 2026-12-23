@@ -231,6 +231,15 @@ def _sample_scan(
     for batch in batches:
         if not len(batch):
             continue
+        if batch.num_columns == 0:
+            # Rows are indistinguishable and Arrow take loses their count.
+            size = min(len(batch), n)
+            for start in range(0, size, batch_size):
+                yield batch.slice(start, min(batch_size, size - start))
+            n -= size
+            if not n:
+                return
+            continue
         keys = np.random.random(len(batch))
         if cutoff < 1.0:
             positions = np.flatnonzero(keys <= cutoff)
@@ -255,6 +264,60 @@ def _sample_scan(
             keep = np.argpartition(np.concatenate(priorities), n - 1)[:n]
             result = result.take(keep)
         yield from result.to_batches(max_chunksize=batch_size)
+
+
+def _sample_saved_scan(
+    dataset: lance.LanceDataset,
+    n: int,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> pa.Table:
+    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Sample larger than population or is negative")
+    if isinstance(columns, tuple):
+        # take accepts a tuple of names, the scanner only a list.
+        columns = list(columns)
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if (
+        columns is not None
+        and defaults.get("columns") is not None
+        and type(dataset) is lance.LanceDataset
+        and "scanner" not in vars(dataset)
+    ):
+        # Explicit columns replace the saved ones, but the scanner builder keeps a
+        # saved list beside an explicit dict and cannot apply a saved dict, and
+        # the scan fails either way. Scan a copy without the saved columns. A
+        # subclass or a dataset whose scanner was replaced is not copied,
+        # because LanceDataset.__copy__ drops the override.
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = {
+            key: value for key, value in defaults.items() if key != "columns"
+        }
+    scanner = dataset.scanner(columns=columns)
+    if n == 0:
+        return scanner.projected_schema.empty_table()
+
+    def numbered():
+        # Number the rows so the sample can be put back in scan order.
+        start = 0
+        for batch in scanner.to_batches():
+            positions = pa.array(np.arange(start, start + len(batch), dtype=np.int64))
+            start += len(batch)
+            yield pa.RecordBatch.from_arrays(
+                [*batch.columns, positions],
+                schema=batch.schema.append(pa.field("", pa.int64())),
+            )
+
+    batches = list(_sample_scan(numbered(), n, n))
+    if sum(len(batch) for batch in batches) < n:
+        raise ValueError("Sample larger than population or is negative")
+    table = pa.Table.from_batches(batches)
+    last = table.num_columns - 1
+    # Shuffle with NumPy's state, which also picked the rows.
+    order = np.random.permutation(n) if shuffle else pc.sort_indices(table.column(last))
+    return table.take(order).remove_column(last)
 
 
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
@@ -346,8 +409,13 @@ def maybe_sample(
     if isinstance(columns, str):
         columns = [columns]
 
-    full_scan = n >= len(dataset)
-    scoped_sample = filt is None and _has_saved_row_selection(dataset)
+    live_rows = len(dataset)
+    full_scan = n >= live_rows
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    include_deleted = defaults.get("include_deleted_rows", False)
+    scoped_sample = filt is None and (
+        include_deleted or _has_saved_row_selection(dataset)
+    )
     if full_scan or scoped_sample:
         batches = dataset.to_batches(
             columns=columns,
@@ -355,7 +423,11 @@ def maybe_sample(
             filter=filt,
             **({"with_row_id": True} if with_row_id else {}),
         )
-        if full_scan:
+        # A scan including deleted rows can exceed the live row count even
+        # when the requested sample covers every live row.
+        if full_scan and (
+            not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+        ):
             yield from batches
         else:
             # Dataset.take uses positions in the whole dataset, not the saved scan.

@@ -32,7 +32,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::ROW_ID;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheTier, InternalCacheKey,
-    MokaCacheBackend,
+    MokaCacheBackend, WeakLanceCache,
 };
 use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
@@ -46,7 +46,14 @@ use lance_file::reader::{FileReader, FileReaderOptions, ReadEstimate};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
+use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::prefilter::NoFilter;
 use lance_index::scalar::ScalarIndexParams;
+use lance_index::vector::bq::builder::RabitQuantizer;
+use lance_index::vector::bq::planes::EntryColumns;
+use lance_index::vector::flat::index::FlatIndex;
+use lance_index::vector::storage::RABIT_PARTITION_PLANES;
+use lance_index::vector::{ApproxMode, Query, VectorIndex};
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{DEFAULT_MIN_UNIT_BYTES, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
@@ -66,13 +73,17 @@ use crate::dataset::{ColumnAlteration, ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::VectorIndexParams;
-use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_memory};
+use crate::index::vector::ivf::search_memory::{
+    PartitionReservation, PartitionSearchMemory, SegmentSearchMemory, with_partition_memory,
+};
+use crate::index::vector::ivf::v2::{IVFIndex, IvfFlatIndex, load_shared_quantized_partition};
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, GatherProbe, io_buffer_size,
 };
 use crate::io::exec::read_budget::{PROBE_UNIT_ROWS, ScanBudget, UnitSplitter, plan_units};
+use crate::io::exec::utils::IndexMetrics;
 use crate::io::exec::{LanceScanConfig, LanceScanExec, TakeExec};
-use crate::session::Session;
+use crate::session::{ResidentColumnsSetting, Session};
 use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
 
 /// The shapes of column the read budget is checked against.
@@ -1020,7 +1031,7 @@ async fn test_budgeted_reads_match_unbudgeted(
         assert_eq!(concurrent, expected);
     })
     .await;
-    assert_released(&dataset);
+    assert_released_eventually(&dataset).await;
 }
 
 /// Each read path reserves memory under a read memory limit. `TakeExec` takes its row
@@ -1246,7 +1257,8 @@ async fn test_cancelled_compaction_stops_waiting() {
     })
     .await;
     drop(held);
-    assert_released(&dataset);
+    // Aborting compaction does not join its spawned reads.
+    assert_released_eventually(&dataset).await;
 }
 
 /// Under a read memory limit, a filtered read has no I/O buffer of its own unless one is
@@ -1744,34 +1756,27 @@ async fn test_rabit_partition_loads_wait_for_the_budget(
     assert_waits_for_the_budget(&dataset, search, &expected).await;
 }
 
-/// Loads IVF partition 0 of `dataset`'s vector index, an IVF_RQ one when
-/// `rabit`, as one budgeted query does, and returns the entry it holds.
-async fn load_ivf_partition(
-    dataset: &Arc<Dataset>,
-    rabit: bool,
-    write_cache: bool,
-) -> Box<dyn std::any::Any + Send> {
-    use crate::index::vector::ivf::v2::{IVFIndex, IvfFlatIndex};
-    use lance_index::vector::bq::builder::RabitQuantizer;
-    use lance_index::vector::flat::index::FlatIndex;
+async fn open_budgeted_ivf(dataset: &Dataset) -> (Arc<dyn VectorIndex>, IndexMetrics) {
     let metadata = dataset
         .load_index_by_name("value_idx")
         .await
         .unwrap()
         .unwrap();
     let index = dataset
-        .open_vector_index(
-            "value",
-            &metadata.uuid,
-            &lance_index::metrics::NoOpMetricsCollector,
-        )
+        .open_vector_index("value", &metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    let metrics = crate::io::exec::utils::IndexMetrics::new(
-        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-        0,
-    )
-    .with_read_budget(&dataset.session, &context());
+    let metrics =
+        IndexMetrics::new(&Default::default(), 0).with_read_budget(&dataset.session, &context());
+    (index, metrics)
+}
+
+async fn load_ivf_partition(
+    dataset: &Arc<Dataset>,
+    rabit: bool,
+    write_cache: bool,
+) -> Box<dyn std::any::Any + Send> {
+    let (index, metrics) = open_budgeted_ivf(dataset).await;
     let index = index.as_any();
     if rabit {
         let ivf = index
@@ -1782,6 +1787,235 @@ async fn load_ivf_partition(
         let ivf = index.downcast_ref::<IvfFlatIndex>().unwrap();
         Box::new(ivf.load_partition(0, write_cache, &metrics).await.unwrap())
     }
+}
+
+/// A plane in RAM at admission can be evicted before the load reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_quantized_batch_charges_planes_evicted_after_admission() {
+    let dir = TempStrDir::default();
+    write_rabit_indexed(&dir).await;
+    let session = Session::default()
+        .with_index_resident_columns(ResidentColumnsSetting::On)
+        .with_rabit_scan_factory(Arc::new(PlaneCacheScan))
+        .with_read_memory_limit(64 * 1024 * 1024);
+    let dataset = open_with(&dir, session).await;
+    let (index, metrics) = open_budgeted_ivf(&dataset).await;
+    let storage = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap()
+        .storage();
+    let metadata = dataset
+        .load_index_by_name("value_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    let store = dataset.object_store_for_index(&metadata).await.unwrap();
+    let path = dataset
+        .indice_files_dir(&metadata)
+        .unwrap()
+        .join(metadata.uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    let cache = WeakLanceCache::from(
+        &dataset
+            .session
+            .index_cache
+            .with_key_prefix("ivf-file")
+            .with_key_prefix(&store.store_prefix)
+            .with_key_prefix(path.as_ref()),
+    );
+    storage.load_plane_entry(0, 0, &cache, None).await.unwrap();
+    assert_eq!(storage.plane_tier(0, 0, &cache).await, CacheTier::Resident);
+    assert_eq!(storage.plane_tier(0, 1, &cache).await, CacheTier::Absent);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let memory = SegmentSearchMemory::for_quantized_batch(search, &index, false);
+    let admitted = memory.try_reserve(0).await.unwrap();
+    dataset.session.set_index_cache_capacity(0).unwrap();
+    assert_eq!(storage.plane_tier(0, 0, &cache).await, CacheTier::Absent);
+
+    let load = |reservation| {
+        load_shared_quantized_partition(
+            index.as_ref(),
+            0,
+            Arc::new(NoFilter),
+            &metrics,
+            None,
+            reservation,
+        )
+    };
+    let budget = dataset.session.read_budget().unwrap();
+    let unpooled = load(None).await.unwrap();
+    let loaded_bytes = budget.reserved_bytes();
+    assert!(loaded_bytes > 0);
+    drop(unpooled);
+    let pooled = load(Some(admitted)).await.unwrap();
+    assert_eq!(pool.reserved() as u64, loaded_bytes);
+    assert_eq!(budget.reserved_bytes(), 0);
+    drop(pooled);
+    assert_eq!(pool.reserved(), 0);
+    assert_released(&dataset);
+}
+
+#[rstest]
+#[case::native(false, false)]
+#[case::planes(true, false)]
+#[case::rerank_bypasses_planes(true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_quantized_batch_rabit_partition_reservations(
+    #[values(ResidentColumnsSetting::On, ResidentColumnsSetting::Off)]
+    resident: ResidentColumnsSetting,
+    #[case] planes: bool,
+    #[case] is_reranking: bool,
+) {
+    let dir = TempStrDir::default();
+    write_rabit_indexed(&dir).await;
+    let mut session = Session::default()
+        .with_index_resident_columns(resident)
+        .with_read_memory_limit(64 * 1024 * 1024);
+    if planes {
+        session = session.with_rabit_scan_factory(Arc::new(PlaneCacheScan));
+    }
+    let dataset = open_with(&dir, session).await;
+    let (index, metrics) = open_budgeted_ivf(&dataset).await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let memory = SegmentSearchMemory::for_quantized_batch(search, &index, is_reranking);
+    let load = |reservation| {
+        load_shared_quantized_partition(
+            index.as_ref(),
+            0,
+            Arc::new(NoFilter),
+            &metrics,
+            is_reranking.then_some(4),
+            Some(reservation),
+        )
+    };
+
+    let cold = memory.try_reserve(0).await.unwrap();
+    let charge = pool.reserved();
+    assert!(charge > 0);
+    assert!(memory.try_reserve(0).await.is_none());
+    let loaded = load(cold).await.unwrap();
+    assert_eq!(pool.reserved(), charge);
+    drop(loaded);
+
+    let first = memory.try_reserve(0).await.unwrap();
+    let second = memory.try_reserve(0).await.unwrap();
+    assert_eq!(pool.reserved(), 0);
+    drop(second);
+
+    // Scoring must reuse the pinned inputs even after the cache evicts them.
+    dataset.session.set_index_cache_capacity(0).unwrap();
+    let io = metrics.io_stats().unwrap();
+    let bytes_read = io.snapshot().bytes_read;
+    let reloaded = load(first).await.unwrap();
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(dataset.session.read_budget().unwrap().reserved_bytes(), 0);
+    let query = Query {
+        column: "value".into(),
+        key: Arc::new(query_vector()),
+        k: 4,
+        lower_bound: None,
+        upper_bound: (!is_reranking).then_some(f32::MAX),
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: None,
+        use_index: true,
+        query_parallelism: 0,
+        dist_q_c: 0.0,
+        approx_mode: ApproxMode::Accurate,
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    let actual = reloaded.search(&query).await.unwrap();
+    assert_eq!(actual.num_rows(), query.k);
+    assert_eq!(io.snapshot().bytes_read, bytes_read);
+    drop(reloaded);
+
+    let fresh = load(memory.try_reserve(0).await.unwrap()).await.unwrap();
+    assert!(io.snapshot().bytes_read > bytes_read);
+    assert_eq!(fresh.search(&query).await.unwrap(), actual);
+    drop(fresh);
+    assert_eq!(pool.reserved(), 0);
+    assert_released(&dataset);
+}
+
+/// A cold plane load is charged for every column its cache entries hold.
+#[rstest]
+#[case::codes(ResidentColumnsSetting::On, EntryColumns::Codes)]
+#[case::all(ResidentColumnsSetting::Off, EntryColumns::All)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_quantized_batch_charges_plane_entry_columns(
+    #[case] resident: ResidentColumnsSetting,
+    #[case] entry_columns: EntryColumns,
+) {
+    let dir = TempStrDir::default();
+    write_rabit_indexed(&dir).await;
+    let session = Session::default()
+        .with_index_resident_columns(resident)
+        .with_rabit_scan_factory(Arc::new(PlaneCacheScan));
+    let dataset = open_with(&dir, session).await;
+    let (index, _) = open_budgeted_ivf(&dataset).await;
+    let storage = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap()
+        .storage();
+    assert_eq!(storage.entry_columns(), entry_columns);
+
+    // Derive the projection from actual entries so the test can detect a
+    // column omitted from the admission estimate.
+    let estimate = |partition: usize, columns| async move {
+        let rows = storage.partition_row_range(partition);
+        assert!(!rows.is_empty());
+        let mut bytes = 0;
+        let mut held = 0;
+        for plane in RABIT_PARTITION_PLANES {
+            let entry = storage
+                .read_plane_entry_with(partition, plane, columns, None)
+                .await
+                .unwrap();
+            held += entry.get_array_memory_size();
+            let schema = entry.schema();
+            let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+            let projection = lance_file::versions::reader_projection_from_column_names(
+                storage.reader().metadata().version(),
+                storage.file_schema(),
+                &names,
+            )
+            .unwrap();
+            let read = storage
+                .reader()
+                .estimate_read(&[rows.start as u64..rows.end as u64], Some(projection))
+                .await
+                .unwrap();
+            bytes += read.total_bytes() as usize;
+        }
+        assert!(bytes >= held);
+        bytes
+    };
+    let first_codes = estimate(0, EntryColumns::Codes).await;
+    let codes = first_codes + estimate(1, EntryColumns::Codes).await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(codes));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let memory = SegmentSearchMemory::for_quantized_batch(search, &index, false);
+
+    let first = memory.try_reserve(0).await.unwrap();
+    let expected = match entry_columns {
+        EntryColumns::Codes => first_codes,
+        EntryColumns::All => estimate(0, entry_columns).await,
+    };
+    assert_eq!(pool.reserved(), expected);
+    // A pool that fits both partitions' codes cannot also fit their other columns.
+    let second = memory.try_reserve(1).await;
+    assert_eq!(second.is_some(), entry_columns == EntryColumns::Codes);
+    drop((first, second));
+    assert_eq!(pool.reserved(), 0);
 }
 
 /// A partition no cache keeps stays charged while the partition search that
@@ -2364,7 +2598,7 @@ async fn test_failed_budgeted_reads_release() {
     }
     let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(store),
+            backend_wrappers: vec![store],
             ..Default::default()
         })
         .with_session(Arc::new(
@@ -4208,7 +4442,7 @@ async fn test_row_stream_probe_lifecycle_stale_cancel_and_error() {
         DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
             .with_session(session)
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
             .load()
@@ -4831,7 +5065,7 @@ async fn test_inherited_query_id_no_leak_and_no_extra_io(#[case] stamped_root: b
                 Session::default().with_read_memory_limit(16 * 1024 * 1024),
             ))
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
             .load()
@@ -5036,7 +5270,7 @@ async fn compressed_narrow_page_charges_only_aligned_buffers_between_units() {
 }
 
 struct NarrowPage {
-    path: object_store::path::Path,
+    path: lance_io::storage::Path,
     buffers: Arc<[(u64, u64)]>,
 }
 

@@ -38,18 +38,18 @@ use uuid::Uuid;
 
 use super::provenance::plain_fts_merge_source_coverage;
 use super::segment::{merged_minor_version, needs_deletion_cleanup, written_minor_version};
-use super::vector::ivf::{
-    IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
-    optimize_vector_indices, select_steady_state_rebalance, trailing_shared_model_segments,
-    vector_segment_compatibility,
-};
+use super::vector::ivf::{IVFIndex, inspect_vector_segment_query_summary, optimize_vector_indices};
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
-use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
+use crate::index::frag_reuse::{
+    CompatibilityFriSession, MergeClaim, OpenPurpose, tagged_merge_claim,
+};
+
+mod vector_plan;
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
@@ -57,6 +57,9 @@ use crate::index::scalar::{
 };
 use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
+use vector_plan::{
+    VectorWritePlan, plan_vector_index_write, validate_maintenance_segment_metadata,
+};
 
 #[derive(Debug, Clone)]
 pub struct IndexMergeResults<'a> {
@@ -2209,6 +2212,20 @@ async fn merge_indices_impl<'a>(
                 tagged_coverage.as_ref(),
             );
             if !dormant_segments.is_empty() && !live_segments.is_empty() && !options.retrain {
+                // Preserve provisional-alias and FRI maintenance validation
+                // (`Unsupported`/`Unverifiable`/`Corrupt`) on dormant segments
+                // being superseded, without opening their physical index files.
+                {
+                    let fri_session = CompatibilityFriSession::default();
+                    for dormant in &dormant_segments {
+                        validate_maintenance_segment_metadata(
+                            dataset.as_ref(),
+                            dormant,
+                            Some(&fri_session),
+                        )
+                        .await?;
+                    }
+                }
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
                 let mut merged = merge_indices_with_unindexed_frags(
@@ -2243,47 +2260,106 @@ async fn merge_indices_impl<'a>(
                 return train_from_definition(&dataset, old_indices, &field_path, options).await;
             }
 
-            // The maintenance opener: a segment the tagged reader excludes
-            // from the listing (its coverage was withdrawn) is still here,
-            // opened as contributing nothing, so it can be replaced.
-            let full_logical_index = dataset
-                .open_logical_vector_index_for_maintenance(&field_path, &old_indices[0].name)
-                .await?;
-            let mut opened_indices_by_uuid = full_logical_index
-                .iter()
-                .map(|(metadata, index)| (metadata.uuid, (metadata.clone(), index.clone())))
-                .collect::<std::collections::HashMap<_, _>>();
-            let mut selected_metadatas = Vec::with_capacity(old_indices.len());
-            let mut selected_indices = Vec::with_capacity(old_indices.len());
-            for metadata in old_indices {
-                let (selected_metadata, selected_index) = opened_indices_by_uuid.remove(&metadata.uuid).ok_or_else(|| {
-                Error::index(format!(
-                    "Append index: logical vector index '{}' does not contain requested segment {}",
-                    old_indices[0].name, metadata.uuid
-                ))
-            })?;
-                selected_metadatas.push(selected_metadata);
-                selected_indices.push(selected_index);
-            }
-            let logical_index = LogicalVectorIndex::try_new(
-                old_indices[0].name.clone(),
-                field_path.clone(),
-                selected_metadatas
+            // Metadata-only maintenance visibility resolution: validates all
+            // registered segments of the logical index (column ownership,
+            // derived vs stored FRI coverage, identity domain) without opening
+            // any unselected sibling segments.
+            let logical_index_name = old_indices[0].name.clone();
+            let selected_metadatas = {
+                let registered = dataset
+                    .load_logical_vector_segment_metadatas_for_maintenance(
+                        &field_path,
+                        &logical_index_name,
+                    )
+                    .await?;
+                crate::index::vector::vector_segments_are_address_domain(registered.iter())?;
+                let mut registered_by_uuid = registered
                     .into_iter()
-                    .zip(selected_indices)
-                    .collect(),
-            )?;
+                    .map(|metadata| (metadata.uuid, metadata))
+                    .collect::<HashMap<_, _>>();
+                let mut selected = Vec::with_capacity(old_indices.len());
+                for metadata in old_indices {
+                    let selected_metadata =
+                        registered_by_uuid.remove(&metadata.uuid).ok_or_else(|| {
+                            Error::index(format!(
+                                "Append index: logical vector index '{}' does not contain requested segment {}",
+                                logical_index_name, metadata.uuid
+                            ))
+                        })?;
+                    selected.push(selected_metadata);
+                }
+                selected
+            };
 
             if options.retrain || rebuild_dormant || options.max_rows_to_upgrade.is_some() {
-                let (reference_metadata, reference_index) =
-                    logical_index.iter().last().ok_or_else(|| {
+                // Validate maintenance preconditions across every selected
+                // segment before replacing them from source rows (metadata-only;
+                // superseded physical payloads and auxiliary files are skipped
+                // on the reference fast path because raw rows replace them).
+                let params = {
+                    let fri_session = CompatibilityFriSession::default();
+                    let mut last_frag_reuse_uuid = None;
+                    for metadata in &selected_metadatas {
+                        last_frag_reuse_uuid = validate_maintenance_segment_metadata(
+                            dataset.as_ref(),
+                            metadata,
+                            Some(&fri_session),
+                        )
+                        .await?;
+                    }
+                    let reference_metadata = selected_metadatas.last().ok_or_else(|| {
                         Error::index(format!(
                             "Optimize vector index: logical index '{}' has no physical segments",
-                            logical_index.name()
+                            logical_index_name
                         ))
                     })?;
-                let params =
-                    fresh_vector_segment_params(reference_metadata, reference_index.as_ref())?;
+                    let fast_path_params = if let Some(details_params) = reference_metadata
+                        .index_details
+                        .as_deref()
+                        .and_then(details::vector_params_from_details)
+                    {
+                        match inspect_vector_segment_query_summary(
+                            dataset.as_ref(),
+                            &field_path,
+                            reference_metadata,
+                            false,
+                            None,
+                            last_frag_reuse_uuid.as_ref(),
+                        )
+                        .await?
+                        {
+                            Some(summary)
+                                if details_params.metric_type == summary.metric
+                                    && details_params.index_type() == summary.index_type() =>
+                            {
+                                Some(details_params)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match fast_path_params {
+                        Some(params) => params,
+                        None => {
+                            let reference_index =
+                                vector_plan::open_vector_segment_for_fallback_inspection(
+                                    dataset.as_ref(),
+                                    &field_path,
+                                    reference_metadata,
+                                    last_frag_reuse_uuid.as_ref(),
+                                    Some(&fri_session),
+                                )
+                                .await?;
+                            let params = fresh_vector_segment_params(
+                                reference_metadata,
+                                reference_index.as_ref(),
+                            )?;
+                            drop(reference_index);
+                            params
+                        }
+                    }
+                };
                 // An upgrade rebuilds these segments over the fragments they
                 // cover; the others read the whole column.
                 let fragment_bitmap = if options.retrain || rebuild_dormant {
@@ -2302,7 +2378,7 @@ async fn merge_indices_impl<'a>(
                 };
                 let segment = rebuild_vector_segment(
                     dataset.as_ref(),
-                    logical_index.name(),
+                    &logical_index_name,
                     &params,
                     &field_path,
                     &fragment_bitmap,
@@ -2322,256 +2398,271 @@ async fn merge_indices_impl<'a>(
                 .map(Some);
             }
 
-            let ivf_view = logical_index.as_ivf()?;
-            let compatibility =
-                vector_segment_compatibility(&ivf_view, "optimizing logical vector index")?;
-            // New rows would be indexed next to every segment, and the index
-            // cannot be searched while one of them is unreadable.
-            if !unindexed.is_empty() {
-                for (_, index) in logical_index.iter() {
-                    check_legacy_segment_readable(index.as_ref())?;
-                }
-            }
-            let explicit_append = options.num_indices_to_merge == Some(0);
-            // A rebalancing append weighs the newest segments that share a
-            // model; if their partitions need no adjustment it still appends.
-            let rebalancing_append_window = (explicit_append
-                && options.enable_partition_rebalancing)
-                .then(|| trailing_shared_model_segments(&ivf_view))
-                .filter(|&num_segments| num_segments > 0);
-            let default_append_for_heterogeneous_models = options.num_indices_to_merge.is_none()
-                && compatibility == VectorSegmentCompatibility::QueryCompatibleModelsDiffer;
-            // A legacy merge cannot drop the postings of rows an update moved
-            // under their stable row ids (see `optimize_vector_indices`).
-            let default_append_for_legacy_stable_row_ids = options.num_indices_to_merge.is_none()
-                && dataset.manifest.uses_stable_row_ids()
-                && logical_index
-                    .iter()
-                    .any(|(_, index)| index.as_any().is::<IVFIndex>());
+            let num_selected = selected_metadatas.len();
+            let results_are_row_addrs = selected_metadatas[0].results_are_row_addrs();
+            let io_concurrency = dataset
+                .table_state
+                .object_store
+                .io_parallelism()
+                .clamp(1, 32);
+            let write_plan = plan_vector_index_write(
+                &dataset,
+                &logical_index_name,
+                &field_path,
+                &selected_metadatas,
+                !unindexed.is_empty(),
+                options,
+            )
+            .await?;
 
-            if !unindexed.is_empty()
-                && ((explicit_append && rebalancing_append_window.is_none())
-                    || default_append_for_heterogeneous_models
-                    || default_append_for_legacy_stable_row_ids)
-            {
-                // CreateIndex commits append new segments at the end of the manifest's
-                // stable index order. Reusing the current suffix model keeps consecutive
-                // appends directly mergeable without requiring unrelated older segments
-                // to share that model.
-                let (reference_metadata, reference_index) =
-                    logical_index.iter().last().ok_or_else(|| {
-                        Error::index(format!(
-                            "Optimize vector index: logical index '{}' has no physical segments",
-                            logical_index.name()
-                        ))
-                    })?;
-                return append_vector_segment(
-                    dataset.as_ref(),
-                    &field_path,
-                    column.nullable,
+            match write_plan {
+                VectorWritePlan::NoOp => return Ok(None),
+                VectorWritePlan::Append {
                     reference_metadata,
                     reference_index,
-                    unindexed,
-                    options,
-                )
-                .await
-                .map(Some);
-            }
-
-            // Append is a steady-state no-op when every fragment is already
-            // indexed. Default optimize may still rebalance one segment.
-            if unindexed.is_empty() && options.num_indices_to_merge == Some(0) {
-                return Ok(None);
-            }
-            let steady_state_rebalance =
-                if unindexed.is_empty() && options.num_indices_to_merge.is_none() {
-                    let Some(rebalance) = select_steady_state_rebalance(&ivf_view, compatibility)?
-                    else {
-                        return Ok(None);
+                } => {
+                    let reference_index = match reference_index {
+                        Some(index) => index,
+                        None => {
+                            dataset
+                                .open_vector_index_from_metadata_with_purpose(
+                                    &field_path,
+                                    &reference_metadata,
+                                    &NoOpMetricsCollector,
+                                    OpenPurpose::Maintenance,
+                                )
+                                .await?
+                        }
                     };
-                    Some(rebalance)
-                } else {
-                    None
-                };
-
-            if let Some(SteadyStateRebalance::Segment(selected_segment_id)) = steady_state_rebalance
-                && logical_index.num_segments() > 1
-            {
-                let removed_segment = old_indices
-                .iter()
-                .copied()
-                .find(|metadata| metadata.uuid == selected_segment_id)
-                .ok_or_else(|| {
-                    Error::index(format!(
-                        "Append index: logical vector index '{}' does not contain selected segment {}",
-                        old_indices[0].name, selected_segment_id
-                    ))
-                })?;
-                let (selected_metadata, selected_index) = logical_index
-                .iter()
-                .find(|(metadata, _)| metadata.uuid == selected_segment_id)
-                .map(|(metadata, index)| (metadata.clone(), index.clone()))
-                .ok_or_else(|| {
-                    Error::index(format!(
-                        "Append index: failed to materialize selected segment {} from logical vector index '{}'",
-                        selected_segment_id, old_indices[0].name
-                    ))
-                })?;
-                let selected_logical_index = LogicalVectorIndex::try_new(
-                    old_indices[0].name.clone(),
-                    field_path.clone(),
-                    vec![(selected_metadata, selected_index)],
-                )?;
-                let selected_ivf_view = selected_logical_index.as_ivf()?;
-                let (new_uuid, indices_merged, files) = Box::pin(optimize_vector_indices(
-                    dataset.as_ref().clone(),
-                    Option::<
-                        lance_io::stream::RecordBatchStreamAdapter<
-                            futures::stream::Empty<lance_core::Result<arrow_array::RecordBatch>>,
-                        >,
-                    >::None,
-                    &field_path,
-                    &selected_ivf_view,
-                    options,
-                ))
-                .await?;
-                if indices_merged == 0 {
-                    return Ok(None);
-                }
-
-                // The rebalanced file was read through the translating
-                // loader, so on a tagged table it holds live addresses under
-                // the segment's stored provenance: publish that provenance,
-                // as a merge does, not stored ∩ live, which is empty for
-                // retired sources and would turn indexed rows into scans.
-                let new_fragment_bitmap = if tagged_coverage.is_some() {
-                    removed_segment.fragment_bitmap.clone().unwrap_or_default()
-                } else {
-                    removed_segment
-                        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                        .or_else(|| removed_segment.fragment_bitmap.clone())
-                        .unwrap_or_default()
-                };
-
-                Ok((
-                    new_uuid,
-                    vec![removed_segment],
-                    new_fragment_bitmap,
-                    (
-                        removed_segment
-                            .index_details
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_else(vector_index_details_default),
-                        removed_segment.index_version as u32,
-                        files,
-                    ),
-                    removed_segment.dataset_version,
-                ))
-            } else {
-                let mut frag_bitmap = base_unindexed_bitmap.clone();
-                let num_segments_to_merge = rebalancing_append_window
-                    .or(options.num_indices_to_merge)
-                    .unwrap_or(logical_index.num_segments())
-                    .min(logical_index.num_segments());
-                let merge_start = logical_index
-                    .num_segments()
-                    .saturating_sub(num_segments_to_merge);
-                let merge_logical_index = LogicalVectorIndex::try_new(
-                    old_indices[0].name.clone(),
-                    field_path.clone(),
-                    logical_index
-                        .iter()
-                        .skip(merge_start)
-                        .map(|(metadata, index)| (metadata.clone(), index.clone()))
-                        .collect(),
-                )?;
-                let merge_ivf_view = merge_logical_index.as_ivf()?;
-
-                let new_data_stream = if unindexed.is_empty() {
-                    None
-                } else {
-                    Some(
-                        scan_vector_fragments(
-                            dataset.as_ref(),
-                            &field_path,
-                            column.nullable,
-                            unindexed,
-                            merge_logical_index.results_are_row_addrs(),
-                        )
-                        .await?,
+                    // CreateIndex commits append new segments at the end of the manifest's
+                    // stable index order. Reusing the current suffix model keeps consecutive
+                    // appends directly mergeable without requiring unrelated older segments
+                    // to share that model.
+                    return append_vector_segment(
+                        dataset.as_ref(),
+                        &field_path,
+                        column.nullable,
+                        &reference_metadata,
+                        &reference_index,
+                        unindexed,
+                        options,
                     )
-                };
-
-                let (new_uuid, indices_merged, files) = optimize_vector_indices(
-                    dataset.as_ref().clone(),
-                    new_data_stream,
-                    &field_path,
-                    &merge_ivf_view,
-                    options,
-                )
-                .boxed()
-                .await?;
-
-                let removed_indices = old_indices[old_indices.len() - indices_merged..].to_vec();
-                let new_dataset_version = removed_indices
-                    .iter()
-                    .map(|index| index.dataset_version)
-                    .min()
-                    .unwrap_or(dataset.manifest.version);
-                // Metadata must come from an actual merge source. Older incompatible
-                // segments outside the selected suffix may describe a different model.
-                let (reference_metadata, reference_index) =
-                    merge_logical_index.iter().last().ok_or_else(|| {
-                        Error::index(
-                            "Optimize vector index merge did not select a reference segment"
-                                .to_string(),
+                    .await
+                    .map(Some);
+                }
+                VectorWritePlan::SingleSegmentRebalance {
+                    selected_segment_id,
+                } => {
+                    let removed_segment = old_indices
+                        .iter()
+                        .copied()
+                        .find(|metadata| metadata.uuid == selected_segment_id)
+                        .ok_or_else(|| {
+                            Error::index(format!(
+                                "Append index: logical vector index '{}' does not contain selected segment {}",
+                                logical_index_name, selected_segment_id
+                            ))
+                        })?;
+                    let selected_metadata = selected_metadatas
+                        .into_iter()
+                        .find(|metadata| metadata.uuid == selected_segment_id)
+                        .ok_or_else(|| {
+                            Error::index(format!(
+                                "Append index: failed to materialize selected segment {} from logical vector index '{}'",
+                                selected_segment_id, logical_index_name
+                            ))
+                        })?;
+                    let selected_index = dataset
+                        .open_vector_index_from_metadata_with_purpose(
+                            &field_path,
+                            &selected_metadata,
+                            &NoOpMetricsCollector,
+                            OpenPurpose::Maintenance,
                         )
-                    })?;
-                for removed in &removed_indices {
-                    let stored = removed.fragment_bitmap.as_ref().ok_or_else(|| {
-                        Error::index(format!(
-                            "Vector index merge: segment {} is missing fragment coverage",
-                            removed.uuid
-                        ))
-                    })?;
-                    frag_bitmap |= stored;
-                }
-                // Tagged histories need the source IDs for translation. Legacy IVF_PQ
-                // copies retired row addresses, so its bitmap must still reserve those IDs.
-                if tagged_coverage.is_none() && !reference_index.as_any().is::<IVFIndex>() {
-                    frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
-                }
-                let index_details = removed_indices
-                    .iter()
-                    .rev()
-                    .filter_map(|idx| idx.index_details.as_ref())
-                    .find(|d| !d.value.is_empty())
-                    .map(|d| d.as_ref().clone())
-                    .or_else(|| {
-                        reference_metadata
-                            .index_details
-                            .as_deref()
-                            .filter(|details| !details.value.is_empty())
-                            .cloned()
-                    })
-                    .unwrap_or_else(vector_index_details_default);
-                // The merged segment replaces the sources it absorbed and
-                // stores what they stored, so it keeps their version -- which
-                // is also what records their identity domain.
-                let index_version = if let Some(metadata) = removed_indices.first() {
-                    metadata.index_version as u32
-                } else {
-                    reference_metadata.index_version as u32
-                };
+                        .await?;
+                    let selected_logical_index = LogicalVectorIndex::try_new(
+                        logical_index_name,
+                        field_path.clone(),
+                        vec![(selected_metadata, selected_index)],
+                    )?;
+                    let selected_ivf_view = selected_logical_index.as_ivf()?;
+                    let (new_uuid, indices_merged, files) = Box::pin(optimize_vector_indices(
+                        dataset.as_ref().clone(),
+                        Option::<
+                            lance_io::stream::RecordBatchStreamAdapter<
+                                futures::stream::Empty<
+                                    lance_core::Result<arrow_array::RecordBatch>,
+                                >,
+                            >,
+                        >::None,
+                        &field_path,
+                        &selected_ivf_view,
+                        options,
+                    ))
+                    .await?;
+                    drop(selected_logical_index);
+                    if indices_merged == 0 {
+                        return Ok(None);
+                    }
 
-                Ok((
-                    new_uuid,
-                    removed_indices,
-                    frag_bitmap,
-                    (index_details, index_version, files),
-                    new_dataset_version,
-                ))
+                    // The rebalanced file was read through the translating
+                    // loader, so on a tagged table it holds live addresses under
+                    // the segment's stored provenance: publish that provenance,
+                    // as a merge does, not stored ∩ live, which is empty for
+                    // retired sources and would turn indexed rows into scans.
+                    let new_fragment_bitmap = if tagged_coverage.is_some() {
+                        removed_segment.fragment_bitmap.clone().unwrap_or_default()
+                    } else {
+                        removed_segment
+                            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                            .or_else(|| removed_segment.fragment_bitmap.clone())
+                            .unwrap_or_default()
+                    };
+
+                    Ok((
+                        new_uuid,
+                        vec![removed_segment],
+                        new_fragment_bitmap,
+                        (
+                            removed_segment
+                                .index_details
+                                .as_deref()
+                                .cloned()
+                                .unwrap_or_else(vector_index_details_default),
+                            removed_segment.index_version as u32,
+                            files,
+                        ),
+                        removed_segment.dataset_version,
+                    ))
+                }
+                VectorWritePlan::Merge {
+                    merge_start,
+                    opened_suffix,
+                } => {
+                    let mut frag_bitmap = base_unindexed_bitmap.clone();
+                    let merge_segments = if !opened_suffix.is_empty() {
+                        opened_suffix
+                    } else {
+                        stream::iter((merge_start..num_selected).map(|idx| {
+                            let ds = dataset.clone();
+                            let fp = field_path.clone();
+                            let metadata = selected_metadatas[idx].clone();
+                            async move {
+                                let index = ds
+                                    .open_vector_index_from_metadata_with_purpose(
+                                        &fp,
+                                        &metadata,
+                                        &NoOpMetricsCollector,
+                                        OpenPurpose::Maintenance,
+                                    )
+                                    .await?;
+                                Ok::<_, Error>((metadata, index))
+                            }
+                        }))
+                        .buffered(io_concurrency)
+                        .try_collect::<Vec<_>>()
+                        .await?
+                    };
+                    let merge_logical_index = LogicalVectorIndex::try_new(
+                        logical_index_name,
+                        field_path.clone(),
+                        merge_segments,
+                    )?;
+                    let merge_ivf_view = merge_logical_index.as_ivf()?;
+
+                    let new_data_stream = if unindexed.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            scan_vector_fragments(
+                                dataset.as_ref(),
+                                &field_path,
+                                column.nullable,
+                                unindexed,
+                                results_are_row_addrs,
+                            )
+                            .await?,
+                        )
+                    };
+
+                    let (new_uuid, indices_merged, files) = optimize_vector_indices(
+                        dataset.as_ref().clone(),
+                        new_data_stream,
+                        &field_path,
+                        &merge_ivf_view,
+                        options,
+                    )
+                    .boxed()
+                    .await?;
+
+                    let removed_indices =
+                        old_indices[old_indices.len() - indices_merged..].to_vec();
+                    let new_dataset_version = removed_indices
+                        .iter()
+                        .map(|index| index.dataset_version)
+                        .min()
+                        .unwrap_or(dataset.manifest.version);
+                    // Metadata must come from an actual merge source. Older incompatible
+                    // segments outside the selected suffix may describe a different model.
+                    let (reference_metadata, reference_is_legacy) = {
+                        let (reference_metadata, reference_index) =
+                            merge_logical_index.iter().last().ok_or_else(|| {
+                                Error::index(
+                                    "Optimize vector index merge did not select a reference segment"
+                                        .to_string(),
+                                )
+                            })?;
+                        (
+                            reference_metadata.clone(),
+                            reference_index.as_any().is::<IVFIndex>(),
+                        )
+                    };
+                    drop(merge_logical_index);
+                    for removed in &removed_indices {
+                        let stored = removed.fragment_bitmap.as_ref().ok_or_else(|| {
+                            Error::index(format!(
+                                "Vector index merge: segment {} is missing fragment coverage",
+                                removed.uuid
+                            ))
+                        })?;
+                        frag_bitmap |= stored;
+                    }
+                    // Tagged histories need the source IDs for translation. Legacy IVF_PQ
+                    // copies retired row addresses, so its bitmap must still reserve those IDs.
+                    if tagged_coverage.is_none() && !reference_is_legacy {
+                        frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
+                    }
+                    let index_details = removed_indices
+                        .iter()
+                        .rev()
+                        .filter_map(|idx| idx.index_details.as_ref())
+                        .find(|d| !d.value.is_empty())
+                        .map(|d| d.as_ref().clone())
+                        .or_else(|| {
+                            reference_metadata
+                                .index_details
+                                .as_deref()
+                                .filter(|details| !details.value.is_empty())
+                                .cloned()
+                        })
+                        .unwrap_or_else(vector_index_details_default);
+                    // The merged segment replaces the sources it absorbed and
+                    // stores what they stored, so it keeps their version -- which
+                    // is also what records their identity domain.
+                    let index_version = if let Some(metadata) = removed_indices.first() {
+                        metadata.index_version as u32
+                    } else {
+                        reference_metadata.index_version as u32
+                    };
+
+                    Ok((
+                        new_uuid,
+                        removed_indices,
+                        frag_bitmap,
+                        (index_details, index_version, files),
+                        new_dataset_version,
+                    ))
+                }
             }
         } else if options.num_indices_to_merge == Some(0)
             && fts_segments_to_replace.is_empty()
@@ -3082,6 +3173,9 @@ async fn merge_indices_impl<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::vector::ivf::{
+        SteadyStateRebalance, VectorSegmentCompatibility, select_steady_state_rebalance,
+    };
     use super::*;
 
     use crate::index::DatasetIndexExt;
@@ -3200,7 +3294,7 @@ mod tests {
         }
     }
 
-    fn clustered_vector_batch(
+    pub(super) fn clustered_vector_batch(
         schema: Arc<Schema>,
         start_id: i32,
         rows: usize,
@@ -6158,22 +6252,26 @@ mod tests {
         }
     }
 
+    /// `test_json_needs_type_rebuild` in lance-index covers which appended
+    /// values rebuild a fallback target. These cases run the optimize path end
+    /// to end: each target, incremental and retraining, with and without
+    /// stable row ids.
     #[rstest]
-    #[case::empty(&[], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
-    #[case::untrained(&[Some(r#"{"x":5}"#)], false, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
-    #[case::missing(&[Some("{}")], true, (r#"{"x":true}"#, "json_extract(doc, 'x') = 'true'", JsonTargetDataType::Boolean))]
-    #[case::json_null(&[Some(r#"{"x":null}"#)], true, (r#"{"x":1.5}"#, "json_get_float(doc, 'x') = 1.5", JsonTargetDataType::Float64))]
-    #[case::null_column(&[None], true, (r#"{"x":"value"}"#, "json_get_string(doc, 'x') = 'value'", JsonTargetDataType::Utf8))]
-    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
+    #[case::empty(&[], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), false, false)]
+    #[case::untrained(&[Some(r#"{"x":5}"#)], false, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), true, true)]
+    #[case::missing(&[Some("{}")], true, (r#"{"x":true}"#, "json_extract(doc, 'x') = 'true'", JsonTargetDataType::Boolean), false, true)]
+    #[case::json_null(&[Some(r#"{"x":null}"#)], true, (r#"{"x":1.5}"#, "json_get_float(doc, 'x') = 1.5", JsonTargetDataType::Float64), true, false)]
+    #[case::null_column(&[None], true, (r#"{"x":"value"}"#, "json_get_string(doc, 'x') = 'value'", JsonTargetDataType::Utf8), false, true)]
+    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), true, true)]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_json_optimize_infers_type_for_all_null_target(
         #[case] initial_docs: &[Option<&str>],
         #[case] is_trained: bool,
         #[case] new_value: (&str, &str, JsonTargetDataType),
+        #[case] is_retraining: bool,
+        #[case] has_stable_row_ids: bool,
         #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
-        #[values(false, true)] is_retraining: bool,
-        #[values(false, true)] has_stable_row_ids: bool,
     ) {
         let (new_doc, predicate, target_data_type) = new_value;
         let doc_field = Field::new("doc", DataType::Utf8, true).with_metadata(
@@ -6510,12 +6608,29 @@ mod tests {
         assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
     }
 
+    /// Each kind of null runs once per target here; `test_json_needs_type_rebuild`
+    /// in lance-index covers every kind against every value type.
     #[rstest]
-    #[case::int64(r#"{"x":8}"#, JsonTargetDataType::Int64, "json_get_int(doc, 'x') = 8")]
-    #[case::utf8(
+    #[case::int64_missing(
+        r#"{"x":8}"#,
+        JsonTargetDataType::Int64,
+        "json_get_int(doc, 'x') = 8",
+        "missing",
+        false
+    )]
+    #[case::int64_json_null(
+        r#"{"x":8}"#,
+        JsonTargetDataType::Int64,
+        "json_get_int(doc, 'x') = 8",
+        "json_null",
+        true
+    )]
+    #[case::utf8_null_column(
         r#"{"x":"value"}"#,
         JsonTargetDataType::Utf8,
-        "json_get_string(doc, 'x') = 'value'"
+        "json_get_string(doc, 'x') = 'value'",
+        "null_column",
+        true
     )]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
@@ -6523,9 +6638,9 @@ mod tests {
         #[case] value: &str,
         #[case] target_type: JsonTargetDataType,
         #[case] predicate: &str,
+        #[case] null_kind: &str,
+        #[case] has_stable_row_ids: bool,
         #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
-        #[values("missing", "json_null", "null_column")] null_kind: &str,
-        #[values(false, true)] has_stable_row_ids: bool,
     ) {
         let (schema, _) = json_btree_schema_and_batch(0..0);
         let schema = Arc::new(Schema::new(vec![
@@ -9382,7 +9497,8 @@ mod tests {
     #[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
         MetricType::Dot,
         IvfBuildParams::new(4),
-        HnswBuildParams::default(),
+        // The search returns every row, so graph quality does not matter.
+        HnswBuildParams::default().num_edges(12).ef_construction(40),
         PQBuildParams::new(8, 8),
     ))]
     #[case::control_l2(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::L2, 10))]
@@ -9481,3 +9597,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod vector_retention_tests;

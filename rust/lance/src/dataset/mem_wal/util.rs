@@ -4,7 +4,7 @@
 //! Utility functions for MemWAL operations.
 
 use lance_io::object_store::ObjectStoreParams;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use uuid::Uuid;
 
 pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
@@ -147,11 +147,7 @@ pub fn parse_bit_reversed_filename(filename: &str) -> Option<u64> {
 ///
 /// Only the base's *own* URI may reuse the params verbatim.
 pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStoreParams {
-    #[allow(deprecated)]
-    ObjectStoreParams {
-        object_store: None,
-        ..params.clone()
-    }
+    params.clone()
 }
 
 /// Path to the MemWAL root directory.
@@ -180,6 +176,30 @@ pub fn shard_wal_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
 /// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/manifest/`
 pub fn shard_manifest_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
     shard_base_path(base_path, dir_id, shard_id).join("manifest")
+}
+
+/// Registered `base_paths` ID used by MemWAL SSTables for the base table's
+/// managed Blob v2 root (`{base_uri}`).
+///
+/// Managed Blob v2 payloads written by MemWAL live directly under
+/// `{base_path}/_blobs/` so SSTable→base compaction can adopt them without
+/// copying payload bytes and standard `cleanup_old_versions` GC owns their
+/// lifecycle. Distinct from `PRIMARY_BASE_ID` (0), which identifies the
+/// SSTable's own root.
+pub const MEM_WAL_BLOB_BASE_ID: u32 = 1;
+
+/// Base table URI suitable for registering as a MemWAL SSTable's
+/// [`MEM_WAL_BLOB_BASE_ID`] base path.
+///
+/// Strips any query string (e.g. external manifest parameters) and trailing
+/// slashes from `base_uri`.
+pub(crate) fn base_blobs_uri(base_uri: &str) -> String {
+    base_uri
+        .split('?')
+        .next()
+        .unwrap_or(base_uri)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Path to an SSTable directory.
@@ -332,6 +352,15 @@ mod tests {
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
         );
 
+        assert_eq!(
+            base_blobs_uri("s3://bucket/my/dataset/"),
+            "s3://bucket/my/dataset"
+        );
+        assert_eq!(
+            base_blobs_uri("s3+ddb://bucket/my/dataset/?ddbTableName=meta"),
+            "s3+ddb://bucket/my/dataset"
+        );
+
         // Test with empty base path
         let empty_base = Path::from("");
         assert_eq!(
@@ -416,16 +445,11 @@ mod tests {
     /// The path-bound store binding is the only thing dropped — credentials and
     /// storage options must still reach the generation's store.
     #[test]
-    fn test_derived_store_params_drops_only_the_path_bound_store() {
+    fn test_derived_store_params_preserves_options() {
         let accessor = lance_io::object_store::StorageOptionsAccessor::with_static_options(
             std::collections::HashMap::from([("access_key_id".to_string(), "key".to_string())]),
         );
-        #[allow(deprecated)]
         let params = ObjectStoreParams {
-            object_store: Some((
-                std::sync::Arc::new(object_store::memory::InMemory::new()),
-                url::Url::parse("memory:///base").unwrap(),
-            )),
             block_size: Some(1234),
             storage_options_accessor: Some(std::sync::Arc::new(accessor)),
             ..Default::default()
@@ -433,13 +457,6 @@ mod tests {
 
         let derived = derived_store_params(&params);
 
-        #[allow(deprecated)]
-        {
-            assert!(
-                derived.object_store.is_none(),
-                "a store pinned to the base path must not be reused for a generation URI"
-            );
-        }
         assert_eq!(derived.block_size, Some(1234));
         assert_eq!(
             derived

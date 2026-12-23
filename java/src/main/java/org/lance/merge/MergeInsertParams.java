@@ -57,6 +57,10 @@ public class MergeInsertParams {
    *
    * <p>This can be used to achieve upsert behavior.
    *
+   * <p>A source struct that supplies only part of a target struct updates only the supplied
+   * children of a matched row. A partial struct that omits a non-nullable child cannot update a row
+   * whose struct is null, so supply every child of the struct for such rows.
+   *
    * @return This MergeInsertParams instance
    */
   public MergeInsertParams withMatchedUpdateAll() {
@@ -100,6 +104,10 @@ public class MergeInsertParams {
    * <p>The expression can reference source tables' columns with <code>source.</code> and target
    * tables' columns with <code>target.</code> This is an example: <code>
    * source.column1 = target.column1 AND source.column2 = target.column2</code>
+   *
+   * <p>A source struct that supplies only part of a target struct updates only the supplied
+   * children of a matched row. A partial struct that omits a non-nullable child cannot update a row
+   * whose struct is null, so supply every child of the struct for such rows.
    *
    * @param expr The expression to evaluate on the rows in the source table and target table.
    * @return This MergeInsertParams instance

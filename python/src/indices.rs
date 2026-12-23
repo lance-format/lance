@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod partition_artifact;
+pub(crate) mod scalar;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -1461,6 +1462,7 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexConfig>()?;
     indices.add_class::<PyIndexSegment>()?;
     indices.add_class::<PyIndexDescription>()?;
+    indices.add_class::<scalar::PyScalarIndexEvaluation>()?;
     indices.add_class::<PyIndexScanStatistics>()?;
     indices.add_class::<PyIndexScanCoverage>()?;
     indices.add_class::<PyIndexScanSegmentStatistics>()?;

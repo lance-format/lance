@@ -178,8 +178,8 @@ mod tests {
     use lance_core::utils::tempfile::TempStdDir;
     use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjPath;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjPath;
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

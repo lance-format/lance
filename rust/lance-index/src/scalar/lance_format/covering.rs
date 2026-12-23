@@ -18,7 +18,7 @@ use lance_file::{
     versions,
 };
 use lance_io::scheduler::{FileScheduler, ScanScheduler};
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::{CurrentIndexReader, IndexReader};
 

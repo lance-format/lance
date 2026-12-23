@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_table::format::BasePath;
-use object_store::path::Path;
 
 use super::{WriteMode, WriteParams, WriteParamsWithSession};
 use crate::base::{log_unregistered_base_scoped_options, matching_base_params};

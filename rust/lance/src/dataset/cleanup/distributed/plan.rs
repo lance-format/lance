@@ -132,7 +132,7 @@ pub(super) async fn protection(
                         &base,
                         version,
                         &meta.location,
-                        state.object_store.inner.as_ref(),
+                        state.object_store.as_ref(),
                     )
                     .await?
                 {
@@ -207,16 +207,12 @@ impl CleanupOperation<'_> {
         // Inspect MemWAL before capturing the manifest snapshot so any
         // subsequent compaction is reflected in `manifests` or rejected by the
         // finalizer's protection check.
-        let root_mem_wal = if root.fast_path {
-            mem_wal::MemWalBlobsGuard::default()
-        } else {
-            mem_wal::MemWalBlobsGuard::inspect(
-                self.dataset,
-                root.discovery_start,
-                root.unverified_min_age,
-            )
-            .await
-        };
+        let root_mem_wal = mem_wal::MemWalBlobsGuard::inspect(
+            self.dataset,
+            root.discovery_start,
+            root.unverified_min_age,
+        )
+        .await;
         // Build all work from the exact enumeration covered by the digest.
         let mut manifests = HashMap::new();
         let branches = self.dataset.branches().list().await?;
@@ -350,7 +346,6 @@ impl DistributedCleanupPlan {
         };
         let guard = match mem_wal_guard {
             Some(guard) => guard,
-            None if task.fast_path => mem_wal::MemWalBlobsGuard::default(),
             None => {
                 mem_wal::MemWalBlobsGuard::inspect(
                     dataset,
