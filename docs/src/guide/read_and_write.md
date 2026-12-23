@@ -715,11 +715,33 @@ filter and columns. Bind values such as `now()` as literals first.
     ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
     ```
 
-Use `with_row_id_prefilter` in Rust or `rowIdAllowlist` and `rowIdBlocklist`
+Use `row_addr_allowlist` and `row_addr_blocklist` in Python,
+`with_row_id_prefilter` in Rust, or `rowIdAllowlist` and `rowIdBlocklist`
 in Java to filter by `_rowid` values from the same dataset version. With
 stable row IDs enabled, these values can differ from physical addresses
 (`_rowaddr`). An empty allowlist selects no rows. An empty blocklist excludes
 no rows. If a row appears in both lists, the blocklist wins.
+
+In Python, `to_table()`, `to_batches()` and `to_pandas()` accept the same
+row ID lists as `scanner()`. This example keeps IDs 2 and 7 if they exist
+in the snapshot.
+
+```python
+import lance
+
+mask = {
+    "row_addr_allowlist": lance.serialize_row_addrs([2, 5, 7]),
+    "row_addr_blocklist": lance.serialize_row_addrs([5]),
+}
+table = ds.to_table(**mask)
+for split in ds.scanner(**mask).plan_splits(max_rows=100_000):
+    part = ds.to_table(fragment_slices=split, **mask)
+```
+
+For a [Substrait aggregate](#aggregate-scan-splits-in-python), use
+`ds.to_table(substrait_aggregate=aggregate_bytes, **mask)` for a single
+read. For distributed aggregation, pass the same arguments to
+`ds.scanner()` on the coordinator and every worker.
 
 In Java, serialize the IDs once and reuse the bytes for ordinary reads,
 split scans and aggregates. This example keeps IDs 2 and 7 from a candidate

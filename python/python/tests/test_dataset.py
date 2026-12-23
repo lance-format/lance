@@ -7007,7 +7007,7 @@ def test_plan_splits_index_limits_empty_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("saved_max", [False, True])
-def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
+def test_dataset_reads_forward_substrait_aggregate(tmp_path, saved_max):
     data = pa.table({"x": [4, 5, 6]})
     ds = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
     total = _substrait_aggregate(data, "SELECT sum(x) AS value FROM source")
@@ -7017,14 +7017,67 @@ def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
             ds.uri, default_scan_options={"substrait_aggregate": maximum}
         )
         assert pa.Table.from_batches(ds.to_batches()).to_pylist() == [{"value": 6}]
+        assert ds.to_table().to_pylist() == [{"value": 6}]
     else:
         assert pa.Table.from_batches(ds.to_batches()).equals(data)
+        assert ds.to_table().equals(data)
 
     expected = ds.scanner(substrait_aggregate=total).to_table()
     assert expected.to_pylist() == [{"value": 15}]
+    assert ds.to_table(substrait_aggregate=total).equals(expected)
+    tm.assert_frame_equal(ds.to_pandas(substrait_aggregate=total), expected.to_pandas())
     assert pa.Table.from_batches(ds.to_batches(substrait_aggregate=total)).equals(
         expected
     )
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize(
+    "allow,block,expected",
+    [
+        ([0, 1, 4, 5, 6, 7], None, [1, 4, 5, 7]),
+        (None, [2, 5], [1, 3, 4, 7]),
+        ([0, 1, 4, 5, 6, 7], [2, 5], [1, 4, 7]),
+        ([], None, []),
+        (None, [], [1, 2, 3, 4, 5, 7]),
+    ],
+)
+def test_row_id_masks_across_splits(tmp_path, stable, allow, block, expected):
+    data = pa.table({"id": range(8)})
+    ds = lance.write_dataset(
+        data, tmp_path, max_rows_per_file=4, enable_stable_row_ids=stable
+    )
+    ids = ds.to_table(with_row_id=True)["_rowid"].to_pylist()
+    ds.delete("id = 6")
+    options = {"filter": "id > 0"}
+    if allow is not None:
+        options["row_addr_allowlist"] = lance.serialize_row_addrs(ids[i] for i in allow)
+    if block is not None:
+        options["row_addr_blocklist"] = lance.serialize_row_addrs(ids[i] for i in block)
+
+    assert ds.to_table(**options)["id"].to_pylist() == expected
+    assert ds.to_pandas(**options)["id"].tolist() == expected
+    worker = lance.dataset(ds.uri, version=ds.version)
+    rows = []
+    for split in ds.scanner(**options).plan_splits(max_rows=2):
+        rows.extend(worker.to_table(fragment_slices=split, **options)["id"].to_pylist())
+    assert rows == expected
+
+    aggregate = _substrait_aggregate(
+        data, "SELECT count(*) AS n, sum(id) AS total FROM source"
+    )
+    totals = [{"n": len(expected), "total": sum(expected) if expected else None}]
+    table = ds.to_table(substrait_aggregate=aggregate, **options)
+    assert table.to_pylist() == totals
+    tm.assert_frame_equal(
+        ds.to_pandas(substrait_aggregate=aggregate, **options), table.to_pandas()
+    )
+    scanner = worker.scanner(substrait_aggregate=aggregate, **options)
+    plan = scanner.plan_aggregate_splits(max_rows=2)
+    batches = (
+        b for split in plan.splits for b in scanner.execute_aggregate_split(split)
+    )
+    assert plan.merge(batches).read_all().to_pylist() == totals
 
 
 @pytest.fixture
