@@ -899,6 +899,8 @@ class LanceDataset(pa.dataset.Dataset):
              raise ``ValueError`` because serialization loses ``skip_nulls``.
              Use a null-free value set combined with an explicit ``is_null()``
              expression to match null rows.
+             As in PyArrow, ``isin`` is false for a null row, so ``~isin`` keeps
+             null rows. The SQL filter ``NOT IN`` drops them.
 
             - VectorSearchQuery is a vector search that can only be applied to full
              text search. Example:

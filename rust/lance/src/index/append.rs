@@ -6252,22 +6252,26 @@ mod tests {
         }
     }
 
+    /// `test_json_needs_type_rebuild` in lance-index covers which appended
+    /// values rebuild a fallback target. These cases run the optimize path end
+    /// to end: each target, incremental and retraining, with and without
+    /// stable row ids.
     #[rstest]
-    #[case::empty(&[], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
-    #[case::untrained(&[Some(r#"{"x":5}"#)], false, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
-    #[case::missing(&[Some("{}")], true, (r#"{"x":true}"#, "json_extract(doc, 'x') = 'true'", JsonTargetDataType::Boolean))]
-    #[case::json_null(&[Some(r#"{"x":null}"#)], true, (r#"{"x":1.5}"#, "json_get_float(doc, 'x') = 1.5", JsonTargetDataType::Float64))]
-    #[case::null_column(&[None], true, (r#"{"x":"value"}"#, "json_get_string(doc, 'x') = 'value'", JsonTargetDataType::Utf8))]
-    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64))]
+    #[case::empty(&[], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), false, false)]
+    #[case::untrained(&[Some(r#"{"x":5}"#)], false, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), true, true)]
+    #[case::missing(&[Some("{}")], true, (r#"{"x":true}"#, "json_extract(doc, 'x') = 'true'", JsonTargetDataType::Boolean), false, true)]
+    #[case::json_null(&[Some(r#"{"x":null}"#)], true, (r#"{"x":1.5}"#, "json_get_float(doc, 'x') = 1.5", JsonTargetDataType::Float64), true, false)]
+    #[case::null_column(&[None], true, (r#"{"x":"value"}"#, "json_get_string(doc, 'x') = 'value'", JsonTargetDataType::Utf8), false, true)]
+    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true, (r#"{"x":5}"#, "json_get_int(doc, 'x') = 5", JsonTargetDataType::Int64), true, true)]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_json_optimize_infers_type_for_all_null_target(
         #[case] initial_docs: &[Option<&str>],
         #[case] is_trained: bool,
         #[case] new_value: (&str, &str, JsonTargetDataType),
+        #[case] is_retraining: bool,
+        #[case] has_stable_row_ids: bool,
         #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
-        #[values(false, true)] is_retraining: bool,
-        #[values(false, true)] has_stable_row_ids: bool,
     ) {
         let (new_doc, predicate, target_data_type) = new_value;
         let doc_field = Field::new("doc", DataType::Utf8, true).with_metadata(
@@ -6604,12 +6608,29 @@ mod tests {
         assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
     }
 
+    /// Each kind of null runs once per target here; `test_json_needs_type_rebuild`
+    /// in lance-index covers every kind against every value type.
     #[rstest]
-    #[case::int64(r#"{"x":8}"#, JsonTargetDataType::Int64, "json_get_int(doc, 'x') = 8")]
-    #[case::utf8(
+    #[case::int64_missing(
+        r#"{"x":8}"#,
+        JsonTargetDataType::Int64,
+        "json_get_int(doc, 'x') = 8",
+        "missing",
+        false
+    )]
+    #[case::int64_json_null(
+        r#"{"x":8}"#,
+        JsonTargetDataType::Int64,
+        "json_get_int(doc, 'x') = 8",
+        "json_null",
+        true
+    )]
+    #[case::utf8_null_column(
         r#"{"x":"value"}"#,
         JsonTargetDataType::Utf8,
-        "json_get_string(doc, 'x') = 'value'"
+        "json_get_string(doc, 'x') = 'value'",
+        "null_column",
+        true
     )]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
@@ -6617,9 +6638,9 @@ mod tests {
         #[case] value: &str,
         #[case] target_type: JsonTargetDataType,
         #[case] predicate: &str,
+        #[case] null_kind: &str,
+        #[case] has_stable_row_ids: bool,
         #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
-        #[values("missing", "json_null", "null_column")] null_kind: &str,
-        #[values(false, true)] has_stable_row_ids: bool,
     ) {
         let (schema, _) = json_btree_schema_and_batch(0..0);
         let schema = Arc::new(Schema::new(vec![

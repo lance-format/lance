@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import operator
 from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
@@ -83,6 +84,15 @@ class TransactionHistoryPage(TypedDict):
 
 class VersionRef(TypedDict):
     version: int
+
+
+def _page_limit(limit: int) -> int:
+    if isinstance(limit, bool):
+        raise TypeError("limit must be an integer, got bool")
+    limit = operator.index(limit)
+    if limit < 0:
+        raise ValueError(f"limit must be non-negative, got {limit}")
+    return limit
 
 
 class Tags:
@@ -173,6 +183,34 @@ class Tags:
             the other record has an escaped key accepted by :meth:`get`.
         """
         return self._ds.tags()
+
+    def list_page(
+        self, limit: int, *, start_after: str | None = None
+    ) -> tuple[dict[str, Tag], str | None]:
+        """Read up to ``limit`` tags in ascending name order.
+
+        Return a dictionary and an exclusive continuation key. Pass the key
+        unchanged as ``start_after`` until it is ``None``. Keys include escaped
+        selectors for historical tags, as in :meth:`list`. If a selected tag
+        disappears before it can be read, the request fails.
+
+        Each call lists current names and reads metadata only for the selected
+        keys. Concurrent changes can affect later pages. A zero limit returns
+        an empty page and no continuation without listing names.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1]}), "memory://")
+        >>> ds.tags.create("beta", 1)
+        >>> ds.tags.create("alpha", 1)
+        >>> first, cursor = ds.tags.list_page(1)
+        >>> last, cursor = ds.tags.list_page(1, start_after=cursor)
+        >>> list(first), list(last), cursor
+        (['alpha'], ['beta'], None)
+        """
+        return self._ds.tags_page(_page_limit(limit), start_after)
 
     def get_version(self, tag: str) -> int:
         """
@@ -343,6 +381,33 @@ class Branches:
             A dictionary mapping branch names to branch metadata.
         """
         return self._ds.branches()
+
+    def list_page(
+        self, limit: int, *, start_after: str | None = None
+    ) -> tuple[dict[str, Branch], str | None]:
+        """Read up to ``limit`` named branches in ascending name order.
+
+        Return a dictionary and an exclusive continuation key. Pass the key
+        unchanged as ``start_after`` until it is ``None``, even if the page is
+        empty. A branch can disappear between listing and reading its metadata.
+        If multiple paths represent one branch, the native listing selects a
+        single record, preferring the current storage adapter's write path.
+
+        Each call lists current names and reads metadata only for the selected
+        keys. Concurrent changes can affect later pages. A zero limit returns
+        an empty page and no continuation without listing names.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1]}), "memory://")
+        >>> dev = ds.create_branch("feature/dev")
+        >>> page, cursor = ds.branches.list_page(10)
+        >>> list(page), cursor
+        (['feature/dev'], None)
+        """
+        return self._ds.branches_page(_page_limit(limit), start_after)
 
     def list_ordered(self, order: Optional[str] = None) -> List[Tuple[str, Branch]]:
         """
