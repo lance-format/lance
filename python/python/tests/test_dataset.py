@@ -571,6 +571,30 @@ def test_pydantic_serialized_embeddings(tmp_path, value, dtype):
     assert ds.to_table().to_pylist() == [row.model_dump()]
 
 
+def test_pydantic_nested_dump_keys(tmp_path):
+    from pydantic import ConfigDict, Field, model_serializer
+
+    class Payment(BaseModel):
+        amount: int
+
+        @model_serializer
+        def dollars(self):
+            return {"dollars": self.amount / 100}
+
+    class Invoice(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        payments: list[Payment]
+        label: str | None = Field(None, serialization_alias="note")
+
+    class Row(BaseModel):
+        invoice: Invoice
+
+    row = Row(invoice=Invoice(payments=[Payment(amount=175)]))
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+    assert ds.schema.field("invoice").type.field("note").type == pa.string()
+
+
 def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
     from pydantic import field_serializer
 

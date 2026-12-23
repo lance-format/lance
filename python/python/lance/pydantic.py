@@ -756,20 +756,40 @@ def _matches_dump(value, stored):
     return value == stored
 
 
-def _declared_dump_type(annotation, field):
+def _dump_fields(model, rows):
+    aliases = {
+        field.serialization_alias: field
+        for field in model.model_fields.values()
+        if field.serialization_alias
+    }
+    names = dict.fromkeys(key for row in rows for key in row)
+    for name in names if rows else model.model_fields:
+        yield name, model.model_fields.get(name) or aliases.get(name)
+
+
+def _declared_dump_type(annotation, field, values):
     annotation = _unwrap_optional_annotation(annotation) or annotation
     if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
+        rows = [v for v in values if isinstance(v, dict)]
         fields = []
-        for name, child in annotation.model_fields.items():
-            dtype = _declared_dump_type(child.annotation, child)
-            fields.append(
-                pa.field(name, dtype, pa.types.is_null(dtype) or is_nullable(child))
+        for name, child in _dump_fields(annotation, rows):
+            if child is None:
+                continue
+            dtype = _declared_dump_type(
+                child.annotation, child, (row.get(name) for row in rows)
             )
+            nullable = (
+                pa.types.is_null(dtype)
+                or is_nullable(child)
+                or any(row.get(name) is None for row in rows)
+            )
+            fields.append(pa.field(name, dtype, nullable))
         return pa.struct(fields)
     if getattr(annotation, "__origin__", None) is list and getattr(
         annotation, "__args__", ()
     ):
-        return pa.list_(_declared_dump_type(annotation.__args__[0], field))
+        items = (item for row in values if isinstance(row, list) for item in row)
+        return pa.list_(_declared_dump_type(annotation.__args__[0], field, items))
     try:
         return _pydantic_type_to_arrow_type(annotation, field)
     except (TypeError, ValueError, NotImplementedError):
@@ -899,17 +919,14 @@ def _serialized_table(model, data, schema):
 
     # Keep declared vector dimensions, dictionary encoding and all-null types
     # when they still describe the dump. Infer changed or additional columns.
-    fields = {
-        field.serialization_alias or name: field
-        for name, field in model.model_fields.items()
-    }
     columns = []
     inferred_fields = []
-    for name in dict.fromkeys(key for row in rows for key in row):
+    for name, field in _dump_fields(model, rows):
         values = [row.get(name) for row in rows]
-        field = model.model_fields.get(name) or fields.get(name)
         dtype = (
-            _declared_dump_type(field.annotation, field) if field is not None else None
+            _declared_dump_type(field.annotation, field, values)
+            if field is not None
+            else None
         )
         nullable = True
         column = _inferred_column(name, values, dtype)
