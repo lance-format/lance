@@ -659,6 +659,9 @@ class _Dataset:
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]: ...
+    def index_top_terms(
+        self, index_name: str, limit: int
+    ) -> list[IndexTermStatistics]: ...
     def index_label_statistics(
         self, index_name: str, labels: Sequence[Any]
     ) -> list[IndexLabelStatistics]: ...

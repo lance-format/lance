@@ -4,11 +4,19 @@
 use super::*;
 use crate::commit::{CommitDecision, CommitLifecycleHook, ManifestPublication, PreparedCommit};
 use crate::paths::TRANSACTIONS_DIR;
+use crate::refs::branch_contents_path;
 use crate::{InsertBuilder, WriteParams};
+use lance_io::object_store::providers::memory::MemoryStoreProvider;
+use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
+use lance_io::storage::BackendWrapper;
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestObjectStoreProvider};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::format::is_detached_version;
 use lance_table::io::commit::VERSIONS_DIR;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
+use url::Url;
 
 pub(super) struct PauseNewHistory {
     barrier: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
@@ -743,4 +751,385 @@ async fn pinned_decision_after_two_winners(
     );
     assert_eq!(values(&head).await, expected);
     assert_eq!(values(&initial).await, [0, 1]);
+}
+
+async fn shared_memory_main_table() -> Table {
+    // Register one shared in-memory backend so wrapped stores created through
+    // CommitDestination::Uri still see the same table and branch files.
+    let session = Arc::new(crate::TableSession::default());
+    let config = MemoryStoreProvider
+        .new_backend(
+            Url::parse("memory:///").unwrap(),
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+    session
+        .store_registry()
+        .insert("memory", Arc::new(TestObjectStoreProvider(config)));
+    let (store, base) = ObjectStore::from_uri_and_params(
+        session.store_registry(),
+        "memory:///table",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let schema = Schema::try_from(&ArrowSchema::new(vec![
+        ArrowField::new("a", DataType::Int32, false),
+        ArrowField::new("b", DataType::Int32, true),
+    ]))
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::from(&schema)),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            Arc::new(Int32Array::from(vec![Some(0), Some(0)])),
+        ],
+    )
+    .unwrap();
+    let file = write_file(&store, &base, "0.lance", &batch, ConcreteFileVersion::V2_1).await;
+    let operation = Operation::Overwrite {
+        schema,
+        fragments: vec![Fragment {
+            files: vec![file],
+            physical_rows: Some(2),
+            ..Fragment::new(0)
+        }],
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+    CommitBuilder::new("memory:///table")
+        .with_session(session)
+        .with_object_store(store)
+        .execute(Transaction::new(0, operation, None))
+        .await
+        .unwrap()
+}
+
+async fn create_test_branch(source: &Table, name: &str) -> Table {
+    let reservation = source.reserve_branch(name, 1).await.unwrap();
+    let location = source.branch_location().find_branch(Some(name)).unwrap();
+    let destination = CommitBuilder::new(&location.uri)
+        .with_session(source.session())
+        .with_object_store(source.state.object_store.clone())
+        .with_source_store(source.state.object_store.clone());
+    source
+        .branches()
+        .complete_reservation(&reservation, destination, None)
+        .await
+        .unwrap()
+}
+
+struct ArmFaultAfterCommit {
+    armed: Arc<AtomicBool>,
+}
+
+#[lance_derive::async_trait]
+impl CommitLifecycleHook for ArmFaultAfterCommit {
+    async fn copy_managed_blobs(
+        &self,
+        _source: Table,
+        _destination_store: &ObjectStore,
+        _destination_base: &Path,
+        _destination_uri: &str,
+        _manifest: &mut Manifest,
+    ) -> lance_core::Result<()> {
+        unreachable!("this fixture does not copy blobs")
+    }
+
+    async fn after_commit(&self, _table: &Table, _manifest: &Manifest) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+fn fail_branch_read_after_manifest_put(
+    branch_file: Path,
+    allow_post_put_reads: usize,
+    external_arm: Option<Arc<AtomicBool>>,
+) -> (Arc<dyn BackendWrapper>, Arc<AtomicUsize>) {
+    let manifest_put_seen = AtomicBool::new(false);
+    let post_put_reads = AtomicUsize::new(0);
+    let injected_failures = Arc::new(AtomicUsize::new(0));
+
+    let mut policy = ProxyBackendPolicy::new();
+    let injected_failures_policy = injected_failures.clone();
+    policy.set_before_policy(
+        "fail_branch_read_after_manifest_put",
+        Arc::new(move |method, path| {
+            if method == "put" && path.as_ref().ends_with(".manifest") {
+                manifest_put_seen.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let armed = match &external_arm {
+                Some(flag) => flag.load(Ordering::SeqCst),
+                None => manifest_put_seen.load(Ordering::SeqCst),
+            };
+            if armed && method == "get_opts" && path == &branch_file {
+                let read_index = post_put_reads.fetch_add(1, Ordering::SeqCst);
+                if read_index >= allow_post_put_reads {
+                    injected_failures_policy.fetch_add(1, Ordering::SeqCst);
+                    return Err(Error::io("injected transient branch ref read error"));
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let policy = Arc::new(Mutex::new(policy));
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone())) as Arc<dyn StorageBackend>
+    }));
+    (wrapper, injected_failures)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BranchPostPublishRead {
+    DirectAfterPut,
+    RecordCommitBeforeCache,
+    RecordCommitAfterHook,
+    VerifiedReadbackAfterConflict,
+    VerifiedReadbackAfterHook,
+    DetachedAfterPut,
+    DetachedAfterUnknown,
+    UriExistingBranch,
+}
+
+#[rstest::rstest]
+#[case::direct_after_put(BranchPostPublishRead::DirectAfterPut)]
+#[case::record_commit_before_cache(BranchPostPublishRead::RecordCommitBeforeCache)]
+#[case::record_commit_after_hook(BranchPostPublishRead::RecordCommitAfterHook)]
+#[case::verified_readback_after_conflict(BranchPostPublishRead::VerifiedReadbackAfterConflict)]
+#[case::verified_readback_after_hook(BranchPostPublishRead::VerifiedReadbackAfterHook)]
+#[case::detached_after_put(BranchPostPublishRead::DetachedAfterPut)]
+#[case::detached_after_unknown(BranchPostPublishRead::DetachedAfterUnknown)]
+#[case::uri_existing_branch(BranchPostPublishRead::UriExistingBranch)]
+#[tokio::test]
+async fn branch_commit_status_transient_read_after_publish(#[case] case: BranchPostPublishRead) {
+    let main = shared_memory_main_table().await;
+    let branch = create_test_branch(&main, "dev").await;
+    let tx = append_transaction(&branch, "branch-post-publish.lance", &[7]).await;
+    let branch_file = branch_contents_path(&main.state.base, "dev");
+
+    let after_commit_hook = matches!(
+        case,
+        BranchPostPublishRead::RecordCommitAfterHook
+            | BranchPostPublishRead::VerifiedReadbackAfterHook
+    )
+    .then(|| ArmFaultAfterCommit {
+        armed: Arc::new(AtomicBool::new(false)),
+    });
+    let external_arm = after_commit_hook.as_ref().map(|hook| hook.armed.clone());
+    let lifecycle: Option<&dyn CommitLifecycleHook> = after_commit_hook
+        .as_ref()
+        .map(|hook| hook as &dyn CommitLifecycleHook);
+
+    let allow_post_put_reads = match case {
+        BranchPostPublishRead::DirectAfterPut
+        | BranchPostPublishRead::RecordCommitAfterHook
+        | BranchPostPublishRead::VerifiedReadbackAfterConflict
+        | BranchPostPublishRead::VerifiedReadbackAfterHook
+        | BranchPostPublishRead::DetachedAfterPut
+        | BranchPostPublishRead::DetachedAfterUnknown => 0,
+        BranchPostPublishRead::RecordCommitBeforeCache => 1,
+        BranchPostPublishRead::UriExistingBranch => 3,
+    };
+    let (wrapper, injected_failures) =
+        fail_branch_read_after_manifest_put(branch_file, allow_post_put_reads, external_arm);
+
+    let mut publication = ManifestPublication::NotPublished;
+    let error = match case {
+        BranchPostPublishRead::UriExistingBranch => {
+            let params = ObjectStoreParams {
+                backend_wrappers: vec![wrapper],
+                ..Default::default()
+            };
+            CommitBuilder::new(branch.uri())
+                .with_session(main.session())
+                .with_store_params(params)
+                .execute_with_publication(tx, None, Some(&mut publication))
+                .await
+                .expect_err("transient branch read failure after publish must fail")
+        }
+        _ => {
+            let faulty_branch = branch.with_object_store_wrappers([wrapper]);
+            let mut builder = CommitBuilder::new(Arc::new(faulty_branch));
+            match case {
+                BranchPostPublishRead::VerifiedReadbackAfterConflict
+                | BranchPostPublishRead::VerifiedReadbackAfterHook => {
+                    builder = builder.with_commit_handler(Arc::new(ConflictHandler {
+                        conflict: InjectedConflict::AfterWrite,
+                        conflicts: 1,
+                        ..Default::default()
+                    }));
+                }
+                BranchPostPublishRead::DetachedAfterPut => {
+                    builder = builder.with_detached(true);
+                }
+                BranchPostPublishRead::DetachedAfterUnknown => {
+                    builder = builder.with_detached(true).with_commit_handler(Arc::new(
+                        ConflictHandler {
+                            conflict: InjectedConflict::AfterWriteWithoutVerification,
+                            conflicts: 1,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                _ => {}
+            }
+            builder
+                .execute_with_publication(tx, lifecycle, Some(&mut publication))
+                .await
+                .expect_err("transient branch read failure after publish must fail")
+        }
+    };
+
+    assert!(
+        injected_failures.load(Ordering::SeqCst) > 0,
+        "fault policy must have injected a branch read failure"
+    );
+    assert!(
+        error.is_commit_status_unknown(),
+        "expected CommitStatusUnknown after manifest landed, got {error:?}"
+    );
+    let expected_message = match case {
+        BranchPostPublishRead::DetachedAfterUnknown => "could not be read back for verification",
+        _ => "injected transient branch ref read error",
+    };
+    assert!(
+        error.to_string().contains(expected_message),
+        "expected {expected_message:?} in {error}"
+    );
+    match case {
+        BranchPostPublishRead::UriExistingBranch => {
+            assert_eq!(publication, ManifestPublication::Published(2));
+        }
+        BranchPostPublishRead::DetachedAfterPut => {
+            assert!(
+                matches!(
+                    publication,
+                    ManifestPublication::Published(version) if is_detached_version(version)
+                ),
+                "expected Published detached version, got {publication:?}"
+            );
+        }
+        _ => assert_eq!(publication, ManifestPublication::Unknown),
+    }
+
+    match case {
+        BranchPostPublishRead::DetachedAfterPut | BranchPostPublishRead::DetachedAfterUnknown => {
+            let manifests = main
+                .state
+                .object_store
+                .list(Some(branch.state.base.join(VERSIONS_DIR)))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let manifest_count = manifests
+                .iter()
+                .filter(|meta| meta.location.as_ref().ends_with(".manifest"))
+                .count();
+            assert_eq!(manifest_count, 2, "detached manifest must have landed");
+            let head = main.checkout_branch("dev").await.unwrap();
+            assert_eq!(head.version_id(), 1);
+        }
+        _ => {
+            let reopened = main.checkout_branch("dev").await.unwrap();
+            assert_eq!(reopened.version_id(), 2);
+            assert_eq!(reopened.count_rows().await.unwrap(), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn branch_commit_status_transient_read_after_new_branch_publish() {
+    let main = shared_memory_main_table().await;
+    let reservation = main.reserve_branch("dev", 1).await.unwrap();
+    let location = main.branch_location().find_branch(Some("dev")).unwrap();
+    let branch_file = branch_contents_path(&main.state.base, "dev");
+    let (wrapper, injected_failures) = fail_branch_read_after_manifest_put(branch_file, 0, None);
+
+    let mut wrapped_store = main.state.object_store.as_ref().clone();
+    wrapped_store.apply_wrapper(wrapper.as_ref());
+    let destination = CommitBuilder::new(&location.uri)
+        .with_session(main.session())
+        .with_object_store(Arc::new(wrapped_store))
+        .with_source_store(main.state.object_store.clone());
+
+    let error = main
+        .branches()
+        .complete_reservation(&reservation, destination, None)
+        .await
+        .expect_err("transient branch read after new branch publish must fail");
+
+    assert!(
+        injected_failures.load(Ordering::SeqCst) > 0,
+        "fault policy must have injected a branch read failure"
+    );
+    assert!(
+        error.is_commit_status_unknown(),
+        "expected CommitStatusUnknown after new branch manifest landed, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected transient branch ref read error"),
+        "{error}"
+    );
+
+    let reopened = main.checkout_branch("dev").await.unwrap();
+    assert_eq!(reopened.version_id(), 1);
+    assert_eq!(reopened.count_rows().await.unwrap(), 2);
+
+    // Deleting the branch must succeed: the clone manifest already landed, so
+    // the failed identifier lookup must not leave a publish intent behind.
+    main.branches().delete("dev", false).await.unwrap();
+}
+
+struct DeleteBranchAfterCommit {
+    main: Table,
+    branch_name: &'static str,
+}
+
+#[lance_derive::async_trait]
+impl CommitLifecycleHook for DeleteBranchAfterCommit {
+    async fn copy_managed_blobs(
+        &self,
+        _source: Table,
+        _destination_store: &ObjectStore,
+        _destination_base: &Path,
+        _destination_uri: &str,
+        _manifest: &mut Manifest,
+    ) -> lance_core::Result<()> {
+        unreachable!("this fixture does not copy blobs")
+    }
+
+    async fn after_commit(&self, _table: &Table, _manifest: &Manifest) {
+        self.main
+            .branches()
+            .delete(self.branch_name, false)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn branch_commit_status_deleted_after_publish_still_returns_ref_not_found() {
+    let main = shared_memory_main_table().await;
+    let branch = create_test_branch(&main, "dev").await;
+    let tx = append_transaction(&branch, "deleted-after-put.lance", &[9]).await;
+
+    let hook = DeleteBranchAfterCommit {
+        main,
+        branch_name: "dev",
+    };
+    let mut publication = ManifestPublication::NotPublished;
+    let error = CommitBuilder::new(Arc::new(branch))
+        .execute_with_publication(tx, Some(&hook), Some(&mut publication))
+        .await
+        .expect_err("deleting the branch after publish must still return RefNotFound");
+
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(!error.is_commit_status_unknown(), "{error}");
+    assert!(error.to_string().contains("dev"), "{error}");
+    assert_eq!(publication, ManifestPublication::Unknown);
 }

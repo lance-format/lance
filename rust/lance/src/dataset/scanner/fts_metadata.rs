@@ -397,9 +397,15 @@ impl Scanner {
         stored: &[IndexMetadata],
         schedulers: &IndexReadSchedulers,
     ) -> Result<Arc<InvertedIndex>> {
-        let index =
-            open_scalar_index_for_pruning(&self.dataset, column, segment, stored, Some(schedulers))
-                .await?;
+        let index = open_scalar_index_for_pruning(
+            &self.dataset,
+            column,
+            segment,
+            stored,
+            None,
+            Some(schedulers),
+        )
+        .await?;
         let inverted = index
             .as_any()
             .downcast_ref::<InvertedIndex>()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import pickle
 import sqlite3
@@ -306,8 +307,12 @@ def normalize_transform(
                 sample_batch, pd.DataFrame
             ):
                 sample_batch = pa.RecordBatch.from_pandas(sample_batch)
-            udf_like.output_schema = sample_batch.schema
-            udf_like._is_schema_inferred = True
+            # The inferred schema belongs to this data source, so keep it off
+            # the caller's UDF, which may be applied to another one.
+            inferred = copy.copy(udf_like)
+            inferred.output_schema = sample_batch.schema
+            inferred._is_schema_inferred = True
+            return inferred
 
         return udf_like
     elif isinstance(udf_like, dict):

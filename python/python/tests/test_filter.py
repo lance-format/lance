@@ -84,6 +84,47 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("f32").isin([0.1, 0.7]), id="float32"),
+        pytest.param(~pc.field("f32").isin([0.1]), id="float32_not"),
+        pytest.param(
+            (pc.field("f32") > 0.5) & pc.field("f32").isin([0.7]), id="float32_and"
+        ),
+        pytest.param(pc.field("i64").isin([float(2**53)]), id="int64"),
+        pytest.param(pc.field("u64").isin([float(2**53)]), id="uint64"),
+        pytest.param(pc.field("s", "f32").isin([0.1]), id="struct_field"),
+    ],
+)
+@pytest.mark.parametrize("use_index", [False, True])
+def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
+    """PyArrow casts an `isin` value set to the column's type. Widening the
+    column to float64 instead makes 0.1 miss the float32 nearest to it, and
+    makes 2**53 match 2**53 + 1 as well."""
+    table = pa.table(
+        {
+            "id": range(4),
+            "f32": pa.array([0.1, 0.5, 0.7, 1.0], pa.float32()),
+            "i64": pa.array([1, 2**53, 2**53 + 1, 5], pa.int64()),
+            "u64": pa.array([1, 2**53, 2**53 + 1, 5], pa.uint64()),
+            "s": pa.array(
+                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0]],
+                pa.struct([("f32", pa.float32())]),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if use_index:
+        for column in ["f32", "i64", "u64"]:
+            dataset.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(dataset.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert dataset.count_rows(filter=expr) == len(expected)
+
+
 @pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
 @pytest.mark.parametrize("skip_nulls", [False, True])
 @pytest.mark.parametrize("use_index", [False, True])
@@ -124,7 +165,17 @@ def test_pyarrow_isin_null_value_set(
             )
             assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
     else:
-        assert dataset.to_table(filter=expr) == table.filter(expr)
+        # A null value is not in the set, so PyArrow keeps null rows under ~isin.
+        for predicate in [
+            expr,
+            ~expr,
+            ~(expr | (pc.field("i") == 2)),
+            expr == pc.scalar(False),
+            ~expr.isin([False]),
+        ]:
+            expected = table.filter(predicate)
+            assert dataset.to_table(filter=predicate) == expected
+            assert dataset.count_rows(filter=predicate) == expected.num_rows
 
     assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
         value for value in values if value == 1
@@ -247,6 +298,67 @@ def test_sql_current_date(tmp_path: Path):
 
     filtered = dataset.to_table(filter="date <= current_date()")
     assert filtered.equals(dataset.to_table())
+
+
+def _float_dictionary_table() -> pa.Table:
+    # Both signs of zero and of NaN, as plain floats and dictionary encoded.
+    negative_nan = float(np.copysign(np.nan, -1.0))
+    values = [-1.0, -0.0, 0.0, 1.0, float("nan"), negative_nan, None]
+    other = [0.0, 0.0, -0.0, 1.0, negative_nan, negative_nan, None]
+
+    def encoded(column):
+        keys = pa.array([0, 1, 2, 3, 4, 5, None], pa.int32())
+        return pa.DictionaryArray.from_arrays(keys, pa.array(column[:6]))
+
+    return pa.table(
+        {
+            "id": range(7),
+            "plain": pa.array(values),
+            "plain_other": pa.array(other),
+            "encoded": encoded(values),
+            "encoded_other": encoded(other),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("{c} = 0.0", [1, 2]),
+        ("{c} != 0.0", [0, 3, 4, 5]),
+        ("{c} < 0.0", [0]),
+        ("{c} >= 0.0", [1, 2, 3, 4, 5]),
+        ("{c} <= 1.0", [0, 1, 2, 3]),
+        ("{c} IN (0.0, 1.0)", [1, 2, 3]),
+        ("{c} NOT IN (0.0, 7.0, 8.0, 9.0)", [0, 3, 4, 5]),
+        ("{c} BETWEEN 0.0 AND 1.0", [1, 2, 3]),
+        ("{c} = CAST('NaN' AS DOUBLE)", [4, 5]),
+        ("{c} < CAST('NaN' AS DOUBLE)", [0, 1, 2, 3]),
+        ("{c} = {c}_other", [1, 2, 3, 4, 5]),
+        ("{c} < {c}_other", [0]),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "BTREE", "BITMAP"])
+def test_sql_filter_on_float_dictionary(tmp_path: Path, predicate, expected, index):
+    # The sign of a zero or of a NaN takes no part in a comparison, however the
+    # column is encoded.
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    if index is not None:
+        dataset.create_scalar_index("plain", index)
+        dataset.create_scalar_index("encoded", index)
+
+    def ids(column):
+        rows = dataset.to_table(columns=["id"], filter=predicate.format(c=column))
+        return sorted(rows["id"].to_pylist())
+
+    assert ids("plain") == expected
+    assert ids("encoded") == expected
+
+
+def test_delete_with_float_dictionary_filter(tmp_path: Path):
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    dataset.delete("encoded = 0.0")
+    assert dataset.to_table(columns=["id"])["id"].to_pylist() == [0, 3, 4, 5, 6]
 
 
 def test_illegal_predicates(dataset):

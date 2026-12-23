@@ -496,56 +496,98 @@ impl StatisticsAccumulator {
 macro_rules! find_extrema_primitive {
     ($array:expr, $arrow_type:ty) => {{
         let typed = $array.as_primitive::<$arrow_type>();
-        let mut min_idx: Option<usize> = None;
-        let mut max_idx: Option<usize> = None;
-        let mut min_val = None;
-        let mut max_val = None;
-        for i in 0..typed.len() {
-            if typed.is_null(i) {
-                continue;
+        let values = typed.values();
+        let mut min_idx = 0usize;
+        let mut max_idx = 0usize;
+        let mut initialized = false;
+        if typed.null_count() == 0 {
+            if let Some((&first, rest)) = values.split_first() {
+                let mut min_val = first;
+                let mut max_val = first;
+                initialized = true;
+                for (offset, &v) in rest.iter().enumerate() {
+                    if v < min_val {
+                        min_val = v;
+                        min_idx = offset + 1;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                        max_idx = offset + 1;
+                    }
+                }
             }
-            let v = typed.value(i);
-            if min_val.is_none() || v < *min_val.as_ref().unwrap() {
-                min_val = Some(v);
-                min_idx = Some(i);
-            }
-            if max_val.is_none() || v > *max_val.as_ref().unwrap() {
-                max_val = Some(v);
-                max_idx = Some(i);
+        } else if let Some(nulls) = typed.nulls() {
+            let mut slices = nulls.valid_slices();
+            if let Some((start, end)) = slices.find(|&(start, end)| start < end) {
+                let slice = &values[start..end];
+                let mut min_val = slice[0];
+                let mut max_val = slice[0];
+                min_idx = start;
+                max_idx = start;
+                initialized = true;
+                for (offset, &v) in slice[1..].iter().enumerate() {
+                    if v < min_val {
+                        min_val = v;
+                        min_idx = start + 1 + offset;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                        max_idx = start + 1 + offset;
+                    }
+                }
+                for (start, end) in slices {
+                    for (offset, &v) in values[start..end].iter().enumerate() {
+                        if v < min_val {
+                            min_val = v;
+                            min_idx = start + offset;
+                        }
+                        if v > max_val {
+                            max_val = v;
+                            max_idx = start + offset;
+                        }
+                    }
+                }
             }
         }
-        (min_idx, max_idx)
+        if initialized {
+            (Some(min_idx), Some(max_idx))
+        } else {
+            (None, None)
+        }
     }};
 }
 
 macro_rules! find_extrema_float {
     ($array:expr, $arrow_type:ty) => {{
         let typed = $array.as_primitive::<$arrow_type>();
+        let values = typed.values();
         let mut min_idx: Option<usize> = None;
         let mut max_idx: Option<usize> = None;
-        let mut min_val = None;
-        let mut max_val = None;
-        for i in 0..typed.len() {
-            if typed.is_null(i) {
-                continue;
+        let mut min_val = <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::INFINITY;
+        let mut max_val =
+            <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::NEG_INFINITY;
+        let mut scan = |start: usize, end: usize| {
+            for (offset, &v) in values[start..end].iter().enumerate() {
+                if v.is_nan() {
+                    continue;
+                }
+                // Use total_cmp for a consistent total ordering that
+                // distinguishes -0.0 from 0.0 (matching ArrowScalar's Ord).
+                if min_idx.is_none() || v.total_cmp(&min_val) == std::cmp::Ordering::Less {
+                    min_val = v;
+                    min_idx = Some(start + offset);
+                }
+                if max_idx.is_none() || v.total_cmp(&max_val) == std::cmp::Ordering::Greater {
+                    max_val = v;
+                    max_idx = Some(start + offset);
+                }
             }
-            let v = typed.value(i);
-            if v.is_nan() {
-                continue;
-            }
-            // Use total_cmp for a consistent total ordering that
-            // distinguishes -0.0 from 0.0 (matching ArrowScalar's Ord).
-            if min_val.is_none()
-                || v.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
-            {
-                min_val = Some(v);
-                min_idx = Some(i);
-            }
-            if max_val.is_none()
-                || v.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
-            {
-                max_val = Some(v);
-                max_idx = Some(i);
+        };
+        if typed.null_count() == 0 {
+            scan(0, values.len());
+        } else if let Some(nulls) = typed.nulls() {
+            for (start, end) in nulls.valid_slices() {
+                scan(start, end);
             }
         }
         (min_idx, max_idx)
@@ -2143,5 +2185,297 @@ mod tests {
         assert_eq!(stats.null_count, 3);
         assert_eq!(stats.nan_count, None);
         assert!(stats.buffer_memory > 0);
+    }
+
+    fn oracle_extrema_primitive<T: arrow_array::types::ArrowPrimitiveType>(
+        array: &ArrayRef,
+    ) -> (Option<usize>, Option<usize>) {
+        let typed = array.as_primitive::<T>();
+        let mut min_idx: Option<usize> = None;
+        let mut max_idx: Option<usize> = None;
+        let mut min_val = None;
+        let mut max_val = None;
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let v = typed.value(i);
+            if min_val.is_none() || v < min_val.unwrap() {
+                min_val = Some(v);
+                min_idx = Some(i);
+            }
+            if max_val.is_none() || v > max_val.unwrap() {
+                max_val = Some(v);
+                max_idx = Some(i);
+            }
+        }
+        (min_idx, max_idx)
+    }
+
+    macro_rules! oracle_extrema_float {
+        ($array:expr, $ty:ty) => {{
+            let typed = $array.as_primitive::<$ty>();
+            let mut min_idx: Option<usize> = None;
+            let mut max_idx: Option<usize> = None;
+            let mut min_val = None;
+            let mut max_val = None;
+            for i in 0..typed.len() {
+                if typed.is_null(i) {
+                    continue;
+                }
+                let v = typed.value(i);
+                if v.is_nan() {
+                    continue;
+                }
+                if min_val.is_none()
+                    || v.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
+                {
+                    min_val = Some(v);
+                    min_idx = Some(i);
+                }
+                if max_val.is_none()
+                    || v.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
+                {
+                    max_val = Some(v);
+                    max_idx = Some(i);
+                }
+            }
+            (min_idx, max_idx)
+        }};
+    }
+
+    #[test]
+    fn test_extrema_primitive_valid_slices_oracle_and_edge_cases() {
+        use arrow_array::{Decimal128Array, Int64Array};
+
+        let i64_cases: Vec<ArrayRef> = vec![
+            // Empty
+            Arc::new(Int64Array::from(Vec::<Option<i64>>::new())),
+            // Single element
+            Arc::new(Int64Array::from(vec![Some(42)])),
+            // Single null
+            Arc::new(Int64Array::from(vec![None])),
+            // All null
+            Arc::new(Int64Array::from(vec![None, None, None, None])),
+            // No nulls with duplicate min/max (first index must win)
+            Arc::new(Int64Array::from(vec![5, -3, 10, -3, 10, 0])),
+            // Sparse and leading/trailing nulls with ties across valid runs
+            Arc::new(Int64Array::from(vec![
+                None,
+                None,
+                Some(7),
+                Some(-9),
+                None,
+                Some(12),
+                Some(-9),
+                Some(12),
+                None,
+                Some(0),
+                None,
+            ])),
+            // High null density
+            Arc::new(Int64Array::from(vec![
+                None,
+                None,
+                None,
+                Some(i64::MAX),
+                None,
+                None,
+                Some(i64::MIN),
+                None,
+                None,
+                Some(i64::MIN),
+                None,
+            ])),
+        ];
+
+        for array in &i64_cases {
+            let expected = oracle_extrema_primitive::<Int64Type>(array);
+            assert_eq!(find_min_max_indices(array).unwrap(), expected);
+            // Non-zero offset slices covering null boundaries, ties, and all-valid sub-slices.
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    let expected_sliced = oracle_extrema_primitive::<Int64Type>(&sliced);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        expected_sliced,
+                        "mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        // Verify explicit first-occurrence tie index on a sliced array.
+        let tied = Arc::new(Int64Array::from(vec![
+            Some(-100), // sliced out
+            None,
+            Some(-5),
+            Some(9),
+            None,
+            Some(-5),
+            Some(9),
+            Some(100), // sliced out
+        ])) as ArrayRef;
+        let sliced_tied = tied.slice(1, 6);
+        assert_eq!(
+            find_min_max_indices(&sliced_tied).unwrap(),
+            (Some(1), Some(2))
+        );
+
+        // Decimal128 with nulls and non-zero slice offset.
+        let dec = Arc::new(
+            Decimal128Array::from(vec![
+                Some(-999i128),
+                None,
+                Some(10),
+                Some(-5),
+                None,
+                Some(10),
+                Some(-5),
+                Some(999),
+            ])
+            .with_precision_and_scale(10, 2)
+            .unwrap(),
+        ) as ArrayRef;
+        assert_eq!(
+            find_min_max_indices(&dec).unwrap(),
+            oracle_extrema_primitive::<Decimal128Type>(&dec)
+        );
+        let dec_slice = dec.slice(1, 6);
+        assert_eq!(
+            find_min_max_indices(&dec_slice).unwrap(),
+            oracle_extrema_primitive::<Decimal128Type>(&dec_slice)
+        );
+        assert_eq!(
+            find_min_max_indices(&dec_slice).unwrap(),
+            (Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn test_extrema_float_valid_slices_oracle_and_edge_cases() {
+        use arrow_array::{Float16Array, Float32Array, Float64Array};
+        use half::f16;
+
+        let f32_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(Vec::<Option<f32>>::new())),
+            Arc::new(Float32Array::from(vec![Some(f32::NAN)])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NAN),
+                None,
+                Some(-f32::NAN),
+            ])),
+            Arc::new(Float32Array::from(vec![Some(f32::INFINITY)])),
+            Arc::new(Float32Array::from(vec![Some(f32::NEG_INFINITY)])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::INFINITY),
+                Some(f32::INFINITY),
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(0.0f32),
+                Some(-0.0f32),
+                Some(-0.0f32),
+                Some(0.0f32),
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NEG_INFINITY),
+                None,
+                Some(f32::NAN),
+                Some(0.0),
+                None,
+                Some(-0.0),
+                Some(1.5),
+                Some(1.5),
+                None,
+                Some(f32::INFINITY),
+            ])),
+        ];
+
+        for array in &f32_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float32Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float32Type),
+                        "f32 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        let f64_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float64Array::from(Vec::<Option<f64>>::new())),
+            Arc::new(Float64Array::from(vec![None, None, None])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NAN),
+                None,
+                Some(-f64::NAN),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NEG_INFINITY),
+                Some(0.0),
+                None,
+                Some(-0.0),
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                None,
+                Some(-0.0),
+                Some(0.0),
+            ])),
+        ];
+
+        for array in &f64_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float64Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float64Type),
+                        "f64 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        let f16_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float16Array::from(Vec::<Option<f16>>::new())),
+            Arc::new(Float16Array::from(vec![Some(f16::NAN), None])),
+            Arc::new(Float16Array::from(vec![
+                Some(f16::NEG_INFINITY),
+                None,
+                Some(f16::from_f32(0.0)),
+                Some(f16::from_f32(-0.0)),
+                Some(f16::NAN),
+                None,
+                Some(f16::INFINITY),
+            ])),
+        ];
+
+        for array in &f16_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float16Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float16Type),
+                        "f16 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
     }
 }

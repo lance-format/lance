@@ -2679,6 +2679,54 @@ mod test {
         Ok(())
     }
 
+    /// The handle a write returns keeps the dictionary values it was inferred with,
+    /// and the manifest that another commit makes it reload does not.
+    #[rstest]
+    #[tokio::test]
+    async fn test_add_columns_to_dictionary_dataset_after_other_commit(
+        #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+    ) -> Result<()> {
+        let dictionary: DictionaryArray<Int32Type> = ["a", "b", "a"].into_iter().collect();
+        let batch = RecordBatch::try_from_iter([
+            ("i", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("d", Arc::new(dictionary) as ArrayRef),
+        ])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                data_storage_version: Some(data_storage_version),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+
+        let mut other = Dataset::open(&test_dir).await?;
+        other.update_config([("key", "value")]).await?;
+
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("j".into(), "i + 1".into())]),
+                None,
+                None,
+            )
+            .await?;
+        dataset.validate().await?;
+
+        let result = Dataset::open(&test_dir)
+            .await?
+            .scan()
+            .try_into_batch()
+            .await?;
+        assert_eq!(&result["d"], &batch["d"]);
+        assert_eq!(result["j"].as_primitive::<Int32Type>().values(), &[1, 2, 3]);
+        Ok(())
+    }
+
     /// A zero batch size cannot slice the fragment read into batches, so it must be
     /// rejected as invalid input instead of panicking in the read planner.
     #[tokio::test]
