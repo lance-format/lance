@@ -631,6 +631,18 @@ def test_image_array_from_permuted_tensor_array():
     assert np.array_equal(images.to_numpy(), pixels)
 
 
+def test_permuted_image_slice_owns_pixels():
+    pixels = np.arange(24, dtype=np.uint8)
+    storage = pa.FixedSizeListArray.from_arrays(pixels, 6)
+    tensor_type = pa.fixed_shape_tensor(pa.uint8(), [2, 1, 3], permutation=[1, 0, 2])
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+
+    images = ImageArray.from_array(tensors.slice(1, 2))
+    pixels.fill(0)
+    assert list(images.type.shape) == [1, 2, 3]
+    assert images.to_pylist() == [list(range(6, 12)), list(range(12, 18))]
+
+
 def test_image_to_tensor_keeps_singleton_axis(png_uris):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
     # The stride of a singleton axis is never used, so these strides are
