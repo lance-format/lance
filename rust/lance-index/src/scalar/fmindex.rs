@@ -442,6 +442,40 @@ impl FMWorkingSetBudget {
         Self::metadata_and_doc_map_bytes(file_size_bytes, 0)
             .saturating_add(chunk_bytes.saturating_mul(2))
     }
+
+    /// Conservative reservation for partition rewrite maintenance paths (`merge_segments`
+    /// and `remap_with`).
+    ///
+    /// Covers two non-overlapping phases (because `remap_partition` drops the translator
+    /// map and original address buffer before calling `write_partition_addresses`):
+    /// - Translation phase (when `with_translator` is true): 2x reader schema metadata +
+    ///   stored & translated `u64` arrays (<= 0.5x) + worst-case `Batch` `RowAddrTranslatorRef`
+    ///   deduped vectors & `HashMap` (~2x) = 4.5x `file_size_bytes` + metadata overhead.
+    /// - Write phase (`write_partition_addresses`): 2x reader schema metadata + `addresses`
+    ///   (<= 0.25x) + hex-encoded `row_ids` (<= 0.5x) + cloned output metadata (<= 1.0x)
+    ///   + 64-row streaming read/write buffers (4 MiB) <= 4x `file_size_bytes` + 4 MiB.
+    fn rewrite_reservation_bytes(file_size_bytes: u64, with_translator: bool) -> usize {
+        const REWRITE_STREAM_BUFFER_BYTES: usize = 64 * BLOCK_BYTES * 2; // 4 MiB
+        let base = FM_READER_METADATA_OVERHEAD_BYTES.saturating_add(REWRITE_STREAM_BUFFER_BYTES);
+        if file_size_bytes == 0 {
+            return base;
+        }
+        let file_bytes = file_size_bytes as usize;
+        let write_phase = file_bytes
+            .saturating_mul(4)
+            .saturating_add(REWRITE_STREAM_BUFFER_BYTES)
+            .max(base);
+        if with_translator {
+            let translate_phase = file_bytes
+                .saturating_mul(4)
+                .saturating_add(file_bytes / 2)
+                .saturating_add(FM_READER_METADATA_OVERHEAD_BYTES)
+                .max(base);
+            write_phase.max(translate_phase)
+        } else {
+            write_phase
+        }
+    }
 }
 
 fn fmindex_partition_path(partition_id: u64) -> String {
@@ -3452,9 +3486,9 @@ impl FMIndexScalarIndex {
                 readers.push_back(async move {
                     let permit = index
                         .budget
-                        .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                        .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
                             partition.size_bytes,
-                            0,
+                            false,
                         ))
                         .await?;
                     let reader = index.store.open_index_file(&partition.path).await?;
@@ -3566,9 +3600,9 @@ impl FMIndexScalarIndex {
     ) -> Result<Option<IndexFile>> {
         let _permit = self
             .budget
-            .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+            .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
                 partition.size_bytes,
-                0,
+                true,
             ))
             .await?;
         let tombstone = RowAddress::TOMBSTONE_ROW;
@@ -3595,6 +3629,11 @@ impl FMIndexScalarIndex {
                 }
             })
             .collect::<Vec<_>>();
+        // Release the per-partition translator map and original row-address buffer
+        // before cloning metadata and buffering writes so translation and write peaks
+        // do not overlap.
+        drop(mapping);
+        drop(stored);
         if addresses.iter().all(|&address| address == tombstone) {
             return Ok(None);
         }
@@ -7488,6 +7527,27 @@ mod tests {
         assert!(
             max_concurrent_io as usize * (30 * 1024 * 1024) <= FM_WORKING_SET_BUDGET_BYTES,
             "250k-row IO concurrency {max_concurrent_io} * 30 MiB exceeds budget (res={io_res})"
+        );
+
+        let merge_rewrite_res =
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, false);
+        let remap_rewrite_res =
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, true);
+        let max_concurrent_merge =
+            (budget.max_permits / budget.permits_for_bytes(merge_rewrite_res)) as usize;
+        let max_concurrent_remap =
+            (budget.max_permits / budget.permits_for_bytes(remap_rewrite_res)) as usize;
+        assert!(
+            merge_rewrite_res > FMWorkingSetBudget::metadata_and_doc_map_bytes(file_250k_short, 0),
+            "rewrite reservation must exceed read-only metadata_and_doc_map_bytes"
+        );
+        assert!(
+            max_concurrent_merge * (36 * 1024 * 1024) <= FM_WORKING_SET_BUDGET_BYTES,
+            "250k-row merge rewrite concurrency {max_concurrent_merge} * 36 MiB exceeds budget (res={merge_rewrite_res})"
+        );
+        assert!(
+            max_concurrent_remap * (38 * 1024 * 1024) <= FM_WORKING_SET_BUDGET_BYTES,
+            "250k-row remap rewrite concurrency {max_concurrent_remap} * 38 MiB exceeds budget (res={remap_rewrite_res})"
         );
 
         let file_1m1_one_byte: u64 = 36_000_000;
