@@ -5616,9 +5616,14 @@ async fn test_delete_preserves_branch_created_during_cleanup(
 }
 
 /// On a store without directories, deleting `a/b` must not remove a sibling
-/// `a/c` that is created after the delete lists the remaining branches.
+/// `a/c` created while the delete runs. A sibling created before cleanup's
+/// final listing survives the cleanup. A sibling created during removal is
+/// refused by the delete's subtree intent and succeeds on retry.
+#[rstest]
+#[case::before_final_listing(false)]
+#[case::during_removal(true)]
 #[tokio::test]
-async fn test_delete_preserves_sibling_created_during_cleanup() {
+async fn test_delete_preserves_sibling_created_during_cleanup(#[case] during_removal: bool) {
     let mut dataset = Dataset::write(id_rows(0, 2), "memory://", None)
         .await
         .unwrap();
@@ -5636,9 +5641,10 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
             .build()
             .unwrap()
             .block_on(async move {
-                creator.create_branch("a/c", 1, None).await.unwrap();
+                let result = creator.create_branch("a/c", 1, None).await.map(|_| ());
                 done_tx.send(()).unwrap();
-            });
+                result
+            })
     });
 
     let target = branch_contents_path(&dataset.table_state.base, "a/b");
@@ -5647,12 +5653,12 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
     let done_rx = Mutex::new(done_rx);
     let has_created_sibling = Arc::new(AtomicBool::new(false));
     let paused = has_created_sibling.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
-    // The pause point assumes that `delete` unlinks the ref, lists the
-    // surviving branches, and only then cleans up storage, and that cleanup
-    // starts with a `list` or `delete` under `tree/`. `list_with_delimiter`
-    // does not reach this hook. The assertion after the delete catches a
-    // cleanup that never pauses here.
+    let mut policy = ProxyBackendPolicy::new();
+    // The pause points assume that `delete` unlinks the ref, then registers
+    // its subtree intent before the final listing, then removes storage
+    // under `tree/` with a `list` or `delete`. `list_with_delimiter` does not
+    // reach this hook. The assertion after the delete catches a cleanup that
+    // never pauses.
     policy.set_before_policy(
         "create_during_cleanup",
         Arc::new(move |method, path| {
@@ -5660,9 +5666,16 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
                 unlinked.store(true, AtomicOrdering::SeqCst);
                 return Ok(());
             }
+            let is_pause_point = if during_removal {
+                matches!(method, "list" | "delete") && path.prefix_matches(&tree)
+            } else {
+                method == "put"
+                    && path
+                        .filename()
+                        .is_some_and(|name| name.starts_with("delete-"))
+            };
             if unlinked.load(AtomicOrdering::SeqCst)
-                && matches!(method, "list" | "delete")
-                && path.prefix_matches(&tree)
+                && is_pause_point
                 && !paused.swap(true, AtomicOrdering::SeqCst)
             {
                 start_tx.send(()).unwrap();
@@ -5676,10 +5689,7 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
         }),
     );
     let mut store = dataset.table_state.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
         dataset.commit_handler(),
@@ -5689,9 +5699,16 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
     dataset.delete_branch("a/b").await.unwrap();
     assert!(
         has_created_sibling.load(AtomicOrdering::SeqCst),
-        "cleanup never paused: no `list` or `delete` under tree/ after the ref was unlinked"
+        "cleanup never paused after the ref was unlinked"
     );
-    creator_thread.join().unwrap();
+    let created = creator_thread.join().unwrap();
+    if during_removal {
+        let error = created.unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+        dataset.create_branch("a/c", 1, None).await.unwrap();
+    } else {
+        created.unwrap();
+    }
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.keys().collect::<Vec<_>>(), vec!["a/c"]);
     let sibling = dataset.checkout_branch("a/c").await.unwrap();
