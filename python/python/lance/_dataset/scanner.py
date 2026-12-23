@@ -576,11 +576,16 @@ def _substrait_only_calls_functions(message: bytes) -> bool:
         return False
     while expressions:
         expression = expressions.pop()
+        kinds = [number for number, _ in _protobuf_bytes_fields(expression)]
         # Expression.literal, .selection and .scalar_function
-        if any(n not in (1, 2, 3) for n, _ in _protobuf_bytes_fields(expression)):
+        if not kinds or any(kind not in (1, 2, 3) for kind in kinds):
             return False
+        # FieldReference.expression: the struct that a field is read from
+        expressions += _protobuf_children(expression, 2, 3)
         # ScalarFunction.arguments -> FunctionArgument.value
         expressions += _protobuf_children(expression, 3, 4, 3)
+        # ScalarFunction.args, which FunctionArgument replaced
+        expressions += _protobuf_children(expression, 3, 2)
     return True
 
 
@@ -688,14 +693,14 @@ def _serialize_expression(
                 serialized = serialize_expressions(
                     [expression], ["my_filter"], us_schema
                 )
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            except pa.ArrowException:
                 pass
         if serialized is None:
             try:
                 serialized = serialize_expressions(
                     [expression], ["my_filter"], wide_schema
                 )
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            except pa.ArrowException:
                 # PyArrow also casts a dictionary column to compare it.
                 decoded_schema = pa.schema(
                     [
@@ -709,12 +714,12 @@ def _serialize_expression(
                     serialized = serialize_expressions(
                         [expression], ["my_filter"], decoded_schema
                     )
-                except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                except pa.ArrowException:
                     raise err
-                # Lance and PyArrow differ on `isin` and `if_else` where a value
-                # is null or a float list meets large integers. Keep rejecting
-                # them here, so that a filter does not select, or delete, rows
-                # that PyArrow leaves out.
+                # Lance and PyArrow differ on `isin` with a float list and large
+                # integers, and on `if_else` with a null condition. Keep
+                # rejecting both here, so that a filter does not select, or
+                # delete, rows that PyArrow leaves out.
                 if not _substrait_only_calls_functions(bytes(serialized)):
                     raise err
             # Wider columns do not change what a comparison returns, but they do

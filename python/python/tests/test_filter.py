@@ -785,6 +785,8 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
         pytest.param((pc.field("tag") == "b").is_null(), id="string_is_null"),
         pytest.param(pc.field("name") != "b", id="large_string"),
         pytest.param(pc.field("code") > 10, id="int16_values"),
+        pytest.param(pc.field("raw") == b"b", id="binary"),
+        pytest.param(pc.field("large_raw") > b"a", id="large_binary"),
         pytest.param(pc.field("s", "tag") == "a", id="struct_field"),
         pytest.param(
             (pc.field("tag") == "a") | (pc.field("code") == 30), id="two_columns"
@@ -798,6 +800,7 @@ def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
     result."""
     tags = [None, "a", "b", "c", "a", "b"]
     codes = [None, 10, 20, 30, 10, 20]
+    raw = [None if v is None else v.encode() for v in tags]
     tag_type = pa.dictionary(pa.int32(), pa.string())
     table = pa.table(
         {
@@ -808,6 +811,8 @@ def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
             .dictionary_encode()
             .cast(pa.dictionary(pa.int8(), pa.large_string())),
             "code": pa.array(codes, pa.int16()).dictionary_encode(),
+            "raw": pa.array(raw, pa.binary()).dictionary_encode(),
+            "large_raw": pa.array(raw, pa.large_binary()).dictionary_encode(),
             "s": pa.array([{"tag": v} for v in tags], pa.struct([("tag", tag_type)])),
         }
     )
@@ -867,17 +872,26 @@ def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr)
         pytest.param(
             (pc.field("tag") == "b") | ~pc.field("code").isin([0]), id="nested_isin"
         ),
+        pytest.param(
+            pc.struct_field(
+                pc.if_else(pc.field("tag") == "a", pc.field("s"), pc.field("s")), "tag"
+            )
+            == "a",
+            id="field_of_if_else",
+        ),
     ],
 )
 def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr):
-    """Lance evaluates `isin` and `if_else` differently from PyArrow for null
-    values, and `isin` for floats and large integers. On a dictionary column they
+    """Lance evaluates `isin` with a float list on large integers, and `if_else`
+    with a null condition, differently from PyArrow. On a dictionary column both
     are rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
+    struct_type = pa.struct([("tag", pa.dictionary(pa.int32(), pa.string()))])
     table = pa.table(
         {
             "id": range(3),
             "tag": pa.array(["a", None, "b"]).dictionary_encode(),
             "code": pa.array([2**53, 2**53 + 1, None], pa.int64()).dictionary_encode(),
+            "s": pa.array([{"tag": v} for v in ["a", None, "b"]], struct_type),
         }
     )
     ds = lance.write_dataset(table, tmp_path)
