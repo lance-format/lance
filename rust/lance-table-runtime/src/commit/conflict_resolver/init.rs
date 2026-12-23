@@ -584,25 +584,35 @@ pub(super) fn index_segments_changed(
     else {
         return false;
     };
-    let segments = |indices: &[IndexMetadata], name: &str| {
-        indices
-            .iter()
-            .filter(|index| index.name == name)
-            .map(|index| index.uuid)
-            .collect::<HashSet<_>>()
-    };
-    new_indices
+    let created = new_indices
+        .iter()
+        .map(|index| index.name.as_str())
+        .collect::<HashSet<_>>();
+    let touched = new_indices
         .iter()
         .chain(removed_indices)
-        .filter(|index| index.name != FRAG_REUSE_INDEX_NAME)
-        .any(|index| {
-            let latest_segments = segments(latest, &index.name);
-            let creates_segment = new_indices
-                .iter()
-                .any(|new_index| new_index.name == index.name);
-            (creates_segment || !latest_segments.is_empty())
-                && latest_segments != segments(read, &index.name)
-        })
+        .map(|index| index.name.as_str())
+        .filter(|name| *name != FRAG_REUSE_INDEX_NAME)
+        .collect::<HashSet<_>>();
+    // Group each list once. A drop names every segment of its index, so
+    // rescanning both lists per touched segment is quadratic in their number.
+    let mut read_segments = HashMap::<&str, HashSet<_>>::new();
+    let mut latest_segments = HashMap::<&str, HashSet<_>>::new();
+    for (segments, indices) in [(&mut read_segments, read), (&mut latest_segments, latest)] {
+        for index in indices
+            .iter()
+            .filter(|index| touched.contains(index.name.as_str()))
+        {
+            segments
+                .entry(index.name.as_str())
+                .or_default()
+                .insert(index.uuid);
+        }
+    }
+    touched.iter().any(|name| {
+        let at_latest = latest_segments.get(name);
+        (created.contains(name) || at_latest.is_some()) && at_latest != read_segments.get(name)
+    })
 }
 
 /// Whether a schema change hidden in a history gap could be undone or violated

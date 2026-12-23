@@ -1589,6 +1589,21 @@ async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
 #[case::drop_after_drop(&[("a", 1)], &[], &[], &[("a", 1)], false)]
 #[case::drop_after_remap(&[("a", 1)], &[("a", 2)], &[], &[("a", 1)], true)]
 #[case::drop_after_append_segment(&[("a", 1)], &[("a", 1), ("a", 2)], &[], &[("a", 1)], true)]
+// A drop names every segment of its index.
+#[case::drop_all_segments(
+    &[("a", 1), ("a", 2), ("b", 1)],
+    &[("a", 1), ("a", 2), ("b", 2)],
+    &[],
+    &[("a", 1), ("a", 2)],
+    false
+)]
+#[case::drop_all_segments_after_one_replaced(
+    &[("a", 1), ("a", 2)],
+    &[("a", 1), ("a", 3)],
+    &[],
+    &[("a", 1), ("a", 2)],
+    true
+)]
 // Every change to the MemWAL index replaces its one segment.
 #[case::mem_wal_rewrite(
     &[(MEM_WAL_INDEX_NAME, 1)],
