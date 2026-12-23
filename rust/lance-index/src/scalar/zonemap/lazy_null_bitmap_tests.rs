@@ -1434,7 +1434,7 @@ async fn test_merge_zonemap_preloads_null_bitmaps_concurrently_respects_min_cap(
                 )],
             )
             .await;
-            expected_nulls.insert((u64::from(frag) << 32) | 0);
+            expected_nulls.insert(u64::from(frag) << 32);
             expected_nulls.insert((u64::from(frag) << 32) | 2);
 
             let wrapped = Arc::new(PreloadTrackingStore {
@@ -1557,9 +1557,8 @@ async fn test_merge_zonemap_preload_preserves_first_error_order() {
         .zip(filters.iter())
         .map(|(idx, filter)| (idx.as_ref(), filter))
         .collect();
-    let err = match merge_zonemap_indices_with_filters(&sources, &dest_store).await {
-        Ok(_) => panic!("expected preload error"),
-        Err(err) => err,
+    let Err(err) = merge_zonemap_indices_with_filters(&sources, &dest_store).await else {
+        panic!("expected preload error");
     };
     assert!(
         err.to_string().contains("source 0 preload failed"),
