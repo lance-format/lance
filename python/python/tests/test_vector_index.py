@@ -2276,13 +2276,15 @@ def test_cuvs_direct_io_uri(caplog):
 
     assert _direct_io_uri("file:///data/ds") == "file+direct:///data/ds"
     assert _direct_io_uri("file+direct:///data/ds") == "file+direct:///data/ds"
-    assert _direct_io_uri("/data/ds") == "file+direct:///data/ds"
+    # Plain paths are made absolute first: "/data" may become "D:/data" on Windows.
+    data = Path(os.path.abspath("/data")).as_uri()[len("file://") :]
+    assert _direct_io_uri("/data/ds") == f"file+direct://{data}/ds"
     # Already escaped file URIs keep their escapes.
     assert _direct_io_uri("file:///data/a%23b") == "file+direct:///data/a%23b"
     # Characters with URI meaning are escaped in plain paths.
-    assert _direct_io_uri("/data/vectors#run") == "file+direct:///data/vectors%23run"
-    assert _direct_io_uri("/data/vectors?run") == "file+direct:///data/vectors%3Frun"
-    assert _direct_io_uri("/data/vectors%41") == "file+direct:///data/vectors%2541"
+    assert _direct_io_uri("/data/vectors#run") == f"file+direct://{data}/vectors%23run"
+    assert _direct_io_uri("/data/vectors?run") == f"file+direct://{data}/vectors%3Frun"
+    assert _direct_io_uri("/data/vectors%41") == f"file+direct://{data}/vectors%2541"
 
     # O_DIRECT applies to local datasets only: other URIs pass through.
     with caplog.at_level("WARNING", logger="lance.cuvs"):
@@ -2290,7 +2292,20 @@ def test_cuvs_direct_io_uri(caplog):
     assert "ignored for the non-local dataset s3://bucket/ds" in caplog.text
 
 
-@pytest.mark.parametrize("name", ["vectors#run", "vectors?run", "vectors%41"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "vectors#run",
+        pytest.param(
+            "vectors?run",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="Windows does not allow '?' in file names",
+            ),
+        ),
+        "vectors%41",
+    ],
+)
 def test_cuvs_direct_io_uri_keeps_dataset_identity(tmp_path, name):
     from lance.cuvs import _direct_io_uri
 
