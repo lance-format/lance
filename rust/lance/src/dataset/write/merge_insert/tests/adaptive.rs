@@ -8,6 +8,8 @@ use super::*;
 use crate::dataset::transaction::UpdateMode;
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_arrow::json::ARROW_JSON_EXT_NAME;
+use lance_io::assert_io_lt;
+use lance_io::utils::tracking_store::IOTracker;
 
 const ROWS_PER_FRAGMENT: i64 = 200;
 const FRAGMENTS: i64 = 2;
@@ -35,9 +37,9 @@ fn payload(id: i64, tag: &str) -> String {
     format!("{tag}{id:04}{noise}")
 }
 
-/// `FRAGMENTS` fragments of `ROWS_PER_FRAGMENT` rows with columns `id` (BTree
-/// indexed), `payload` and a JSON `meta`, after deleting the rows with
-/// `id < deleted_below`.
+/// `FRAGMENTS` fragments of `ROWS_PER_FRAGMENT` rows, or more if `params` asks
+/// for smaller files, with columns `id` (BTree indexed), `payload` and a JSON
+/// `meta`, after deleting the rows with `id < deleted_below`.
 async fn indexed_dataset(params: WriteParams, deleted_below: i64) -> Arc<Dataset> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),
@@ -62,7 +64,7 @@ async fn indexed_dataset(params: WriteParams, deleted_below: i64) -> Arc<Dataset
         RecordBatchIterator::new([Ok(batch)], schema),
         "memory://",
         Some(WriteParams {
-            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            max_rows_per_file: params.max_rows_per_file.min(ROWS_PER_FRAGMENT as usize),
             ..params
         }),
     )
@@ -202,6 +204,44 @@ async fn test_auto_picks_cheaper_strategy(
     assert_eq!(update_mode(&merged).await, expected);
     assert_eq!(stats.num_updated_rows, updated.len() as u64);
     assert_rows(&merged, deleted_below, &updated).await;
+}
+
+/// The omitted columns of a batch are read from all of its fragments at once,
+/// so the reads that wait for each other do not grow with the fragments.
+#[tokio::test]
+async fn test_moved_rows_read_fragments_concurrently() {
+    let rows_per_file = 16;
+    let fragments = ROWS_PER_FRAGMENT * FRAGMENTS / rows_per_file;
+    let io = Arc::new(IOTracker::default());
+    // The delay keeps concurrent reads overlapping, so that they count as one stage.
+    let delay = Arc::new(ThrottledStoreWrapper {
+        config: DelayConfig {
+            wait_get_per_call: Duration::from_millis(5),
+            ..Default::default()
+        },
+    });
+    let ds = indexed_dataset(
+        WriteParams {
+            max_rows_per_file: rows_per_file as usize,
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![delay, io.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0,
+    )
+    .await;
+    assert_eq!(ds.get_fragments().len() as i64, fragments);
+
+    let updated: Vec<i64> = (0..fragments).map(|i| i * rows_per_file + i % 5).collect();
+    io.incremental_stats();
+    let merged = merge(&ds, &updated, MergeInsertWriteMode::Auto).await;
+    let stats = io.incremental_stats();
+
+    assert_eq!(update_mode(&merged).await, Some(UpdateMode::RewriteRows));
+    assert_rows(&merged, 0, &updated).await;
+    assert_io_lt!(stats, num_stages, fragments as u64);
 }
 
 #[tokio::test]

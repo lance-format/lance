@@ -405,14 +405,17 @@ impl MergeInsertJob {
         } else {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
-        if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
+        if may_move_rows
+            && let Some(gather_rows) =
+                adaptive::plan_move(&dataset, &source_schema, on, &counts).await?
+        {
             return adaptive::move_rows(
                 &dataset,
                 &source_schema,
                 on,
-                group_stream,
+                capped_stream,
+                gather_rows,
                 write_version,
                 &write_params,
                 &target_bases_info,
@@ -421,6 +424,8 @@ impl MergeInsertJob {
             )
             .await;
         }
+
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
         // Can update the fragments in parallel.
         let rewritten = Arc::new(Mutex::new(Vec::<FragmentColumnRewrite>::new()));
