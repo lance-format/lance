@@ -3,6 +3,7 @@
 
 use super::*;
 use arrow_array::LargeBinaryArray;
+use lance_arrow::RecordBatchExt;
 
 /// Four rows keyed by `interval_idx` with `cells` (a `list<struct>`) null,
 /// and a BTree index on the key so the merge takes the indexed join path.
@@ -578,12 +579,20 @@ async fn test_indexed_partial_update_if_nested_subset(
 /// An `update_if` condition may read a struct field that a partial source
 /// omits. The indexed take projected only the source's fields, so planning
 /// the condition failed with "Field b not found in struct". A condition over
-/// the whole struct still sees the source's fields only on the indexed join.
-/// Row 1 fails the test on `b` and row 3 the test on `t_start`.
+/// a whole struct, top-level or nested, still sees the source's fields only on
+/// the indexed join. Row 1 fails the test on `b` and row 3 the test on
+/// `t_start`. Row 1 has the same `inner.x` on both sides.
 #[rstest::rstest]
 #[case::full_table("target.meta.b > 100 AND target.t_start = 0", false, 1, vec![10, 88, 30])]
 #[case::indexed("target.meta.b > 100 AND target.t_start = 0", true, 1, vec![10, 88, 30])]
+#[case::indexed_nested("target.meta.inner.y > 500", true, 2, vec![10, 88, 77])]
 #[case::indexed_whole_struct("source.meta != target.meta", true, 3, vec![99, 88, 77])]
+#[case::indexed_whole_nested_struct(
+    "source.meta.inner != target.meta.inner",
+    true,
+    2,
+    vec![10, 88, 77]
+)]
 #[tokio::test]
 async fn test_partial_struct_update_if_reads_omitted_field(
     #[case] condition: &str,
@@ -591,8 +600,14 @@ async fn test_partial_struct_update_if_reads_omitted_field(
     #[case] updated: u64,
     #[case] expected_a: Vec<i64>,
 ) {
-    let meta = StructArray::from(
+    let with_inner = |meta: RecordBatch, inner: RecordBatch| {
+        let inner = StructArray::from(inner);
+        let field = Field::new("inner", inner.data_type().clone(), true);
+        StructArray::from(meta.try_with_column(field, Arc::new(inner)).unwrap())
+    };
+    let meta = with_inner(
         record_batch!(("a", Int64, [10, 20, 30]), ("b", Int64, [50, 200, 300])).unwrap(),
+        record_batch!(("x", Int64, [1, 2, 3]), ("y", Int64, [500, 600, 700])).unwrap(),
     );
     let target = RecordBatch::try_from_iter_with_nullable([
         (
@@ -627,7 +642,10 @@ async fn test_partial_struct_update_if_reads_omitted_field(
     )
     .await
     .unwrap();
-    let meta = StructArray::from(record_batch!(("a", Int64, [99, 88, 77])).unwrap());
+    let meta = with_inner(
+        record_batch!(("a", Int64, [99, 88, 77])).unwrap(),
+        record_batch!(("x", Int64, [1, 22, 33])).unwrap(),
+    );
     let source = RecordBatch::try_from_iter_with_nullable([
         (
             "interval_idx",
@@ -659,6 +677,10 @@ async fn test_partial_struct_update_if_reads_omitted_field(
     assert_eq!(
         meta["b"].as_primitive::<arrow_array::types::Int64Type>(),
         &Int64Array::from(vec![50, 200, 300])
+    );
+    assert_eq!(
+        meta["inner"].as_struct()["y"].as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(vec![500, 600, 700])
     );
 }
 

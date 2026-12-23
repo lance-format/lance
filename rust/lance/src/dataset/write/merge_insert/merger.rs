@@ -628,6 +628,20 @@ fn target_schema_for(
     Ok(Schema::new(fields))
 }
 
+/// Whether `fields` carry the field at `path`. A path that continues into a
+/// field that is not a struct, such as a map key, is carried with that field.
+fn carries_path(fields: &Fields, path: &[String]) -> bool {
+    let Some((name, rest)) = path.split_first() else {
+        return true;
+    };
+    fields
+        .find(name)
+        .is_some_and(|(_, field)| match field.data_type() {
+            DataType::Struct(children) => carries_path(children, rest),
+            _ => true,
+        })
+}
+
 /// A "when matched update if" condition in the form the merger evaluates it:
 /// over a `source` struct of the source columns and a `target` struct of the
 /// target columns the join carries (see [`combined_schema`]).
@@ -640,9 +654,11 @@ pub(super) struct MergerCondition {
     /// Dataset columns among `target_columns` that the source does not carry,
     /// which the join must take from the target as well.
     pub(super) target_only_columns: Vec<String>,
-    /// Field paths of the nested fields the condition reads inside dataset
-    /// columns the source carries. The indexed take projects such a column to
-    /// the source's fields, so it must take these as well.
+    /// Field paths of the nested fields the condition reads and the source
+    /// omits, inside dataset columns the source carries. The indexed take
+    /// projects such a column to the source's fields, so it must take these as
+    /// well. A nested struct the source carries in part is not listed: the
+    /// condition compares the fields the source has, as for a whole column.
     pub(super) target_nested_fields: Vec<String>,
 }
 
@@ -686,7 +702,9 @@ impl MergerCondition {
         let target_columns = struct_target_columns(&expr)?;
         let target_nested_fields = struct_target_nested_fields(&expr)?
             .iter()
-            .filter(|path| source.column_with_name(&path[0]).is_some())
+            .filter(|path| {
+                source.column_with_name(&path[0]).is_some() && !carries_path(&source.fields, path)
+            })
             .map(|path| format_field_path(&path.iter().map(String::as_str).collect::<Vec<_>>()))
             .collect();
         let expr = null_fields_of_null_structs(expr)?;
