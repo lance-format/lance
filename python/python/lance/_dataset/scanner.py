@@ -503,8 +503,8 @@ def _widen_for_substrait(
     """
     if decode_dictionaries and pa.types.is_dictionary(t):
         values = t.value_type
-        # Only the value types that Lance filters the same way in a dictionary
-        # as in a plain column. Floats, for one, differ on signed zero.
+        # Lance cannot plan a comparison on a dictionary of booleans, and floats
+        # would need their own checks for NaN and signed zero.
         if (
             pa.types.is_integer(values)
             or pa.types.is_string(values)

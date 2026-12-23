@@ -924,9 +924,9 @@ def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
     ],
 )
 def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr):
-    """Lance does not filter a dictionary of floats or booleans the way it
-    filters a plain column of them. It compares -0.0 and 0.0 in a dictionary
-    as different values, for one. These filters are still rejected."""
+    """Lance cannot plan a comparison on a dictionary of booleans, and floats
+    would need their own checks for NaN and signed zero. These filters are
+    still rejected."""
     table = pa.table({"id": range(3), "d": values.dictionary_encode()})
     ds = lance.write_dataset(table, tmp_path)
     with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
