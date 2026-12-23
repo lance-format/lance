@@ -6,6 +6,7 @@
 mod blob_objects;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::{
@@ -445,10 +446,14 @@ impl<'a> DatasetStatistics<'a> {
     /// positions. Values are row addresses when the table does not use stable
     /// row ids, and row ids when it does. The positions come from the index
     /// bitmap and do not scan data files. Later deletions do not remove stored
-    /// positions. After compaction and version cleanup, stable row ids are
-    /// recovered from remaining rewrite metadata when the training snapshot is
-    /// gone. If those exact positions cannot be reconstructed, the call returns
-    /// an error instead of a partial list.
+    /// positions. Each segment leaves out the positions it stored for a
+    /// fragment that is still in the table but no longer in the segment's
+    /// `fragment_bitmap`, so values replaced by an in-place column rewrite are
+    /// not reported as null. Positions stored for a fragment that compaction
+    /// has since replaced are still returned. After compaction and version
+    /// cleanup, stable row ids are recovered from remaining rewrite metadata
+    /// when the training snapshot is gone. If those exact positions cannot be
+    /// reconstructed, the call returns an error instead of a partial list.
     ///
     /// # Example
     ///
@@ -508,12 +513,18 @@ impl<'a> DatasetStatistics<'a> {
                     idx.uuid
                 )));
             };
+            let Some(stored_nulls) = zonemap.persisted_null_rows().await? else {
+                return Ok(None);
+            };
+            let withdrawn = withdrawn_fragments(
+                dataset,
+                idx.fragment_bitmap.as_ref(),
+                stored_nulls.as_ref(),
+                &idx.local_fragment_aliases,
+            );
             if stable_row_ids {
-                let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
-                    return Ok(None);
-                };
                 let aliased = apply_local_fragment_aliases(
-                    segment_nulls.as_ref(),
+                    stored_nulls.as_ref(),
                     &idx.local_fragment_aliases,
                 );
                 let segment_ids = stable_row_ids_for_segment(
@@ -521,6 +532,7 @@ impl<'a> DatasetStatistics<'a> {
                     zonemap,
                     idx.dataset_version,
                     &aliased,
+                    &withdrawn,
                     &mut lineage_snapshots,
                     &mut remaining_fragments,
                 )
@@ -530,6 +542,7 @@ impl<'a> DatasetStatistics<'a> {
                 let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
                     return Ok(None);
                 };
+                let segment_nulls = without_fragments(&segment_nulls, &withdrawn);
                 values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
             }
         }
@@ -753,6 +766,52 @@ fn apply_local_fragment_aliases(
     translated
 }
 
+/// Fragments a segment stored null positions for that are still in the table
+/// but no longer in the segment's coverage.
+///
+/// An in-place column rewrite removes a fragment from the segment's coverage
+/// and leaves its positions in the index file, where they describe values
+/// that were replaced. The ids are the committed ones, after `aliases`. A
+/// fragment that is no longer in the table is never listed: deletion and
+/// compaction do not remove stored positions.
+fn withdrawn_fragments(
+    dataset: &Dataset,
+    segment_coverage: Option<&RoaringBitmap>,
+    stored_nulls: &RowAddrTreeMap,
+    aliases: &BTreeMap<u32, u32>,
+) -> RoaringBitmap {
+    let Some(coverage) = segment_coverage else {
+        return RoaringBitmap::new();
+    };
+    let live = dataset.table_state.fragment_bitmap.as_ref();
+    stored_nulls
+        .iter()
+        .map(|(fragment_id, _)| aliases.get(fragment_id).copied().unwrap_or(*fragment_id))
+        .filter(|fragment_id| live.contains(*fragment_id) && !coverage.contains(*fragment_id))
+        .collect()
+}
+
+/// `null_addrs` without the positions of the `withdrawn` fragments.
+///
+/// A withdrawn fragment was not compacted, so it has the same id before and
+/// after fragment-reuse remapping.
+fn without_fragments<'a>(
+    null_addrs: &'a RowAddrTreeMap,
+    withdrawn: &RoaringBitmap,
+) -> Cow<'a, RowAddrTreeMap> {
+    if withdrawn.is_empty() {
+        return Cow::Borrowed(null_addrs);
+    }
+    let mut kept = null_addrs.clone();
+    kept.retain_fragments(
+        null_addrs
+            .iter()
+            .map(|(fragment_id, _)| *fragment_id)
+            .filter(|fragment_id| !withdrawn.contains(*fragment_id)),
+    );
+    Cow::Owned(kept)
+}
+
 fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
     null_addrs
         .iter()
@@ -781,10 +840,14 @@ async fn stable_row_ids_for_segment(
     dataset: &Dataset,
     zonemap: &ZoneMapIndex,
     dataset_version: u64,
-    aliased_nulls: &RowAddrTreeMap,
+    stored_nulls: &RowAddrTreeMap,
+    withdrawn: &RoaringBitmap,
     lineage_snapshots: &mut HashMap<u64, Dataset>,
     remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
 ) -> Result<Vec<u64>> {
+    let aliased_nulls = without_fragments(stored_nulls, withdrawn);
+    let aliased_nulls: &RowAddrTreeMap = &aliased_nulls;
+
     // Live fragments still hold the stored addresses, including after cleanup
     // removes the training snapshot. Resolve IDs from the current snapshot and
     // skip retained-history reconstruction.
@@ -818,18 +881,20 @@ async fn stable_row_ids_for_segment(
     // Fragment reuse can translate surviving addresses after the training
     // snapshot is gone. It drops rows deleted before compaction, so a shorter
     // remapped set is not the exact stored positions.
-    let stored_count = count_null_row_addrs(aliased_nulls);
+    // Compare the counts before leaving out the withdrawn fragments, so this
+    // step accepts and refuses the same segments as it would without them.
+    let stored_count = count_null_row_addrs(stored_nulls);
     let Some(remapped) = zonemap.remapped_null_rows().await? else {
         return Err(Error::invalid_input(
             "zone_null_rows: persisted null bitmap disappeared while resolving stable row ids",
         ));
     };
-    if stored_count.is_some()
-        && count_null_row_addrs(&remapped) == stored_count
-        && segment_fragments_present(dataset, &remapped)
-    {
-        let addresses = expand_null_row_addrs(dataset, &remapped)?;
-        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    if stored_count.is_some() && count_null_row_addrs(&remapped) == stored_count {
+        let remapped = without_fragments(&remapped, withdrawn);
+        if segment_fragments_present(dataset, &remapped) {
+            let addresses = expand_null_row_addrs(dataset, &remapped)?;
+            return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+        }
     }
 
     Err(Error::invalid_input(
@@ -2401,6 +2466,293 @@ mod tests {
                 .as_ref(),
             &[1, 3, 5]
         );
+    }
+
+    async fn zone_null_rows(dataset: &Dataset) -> Vec<u64> {
+        dataset
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_withdrawn_segment_coverage(#[case] stable_row_ids: bool) {
+        // An in-place column rewrite withdraws fragment 1 from the segment
+        // while leaving its null positions in the file. The row it filled in
+        // must no longer be reported as null.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(
+            before,
+            expected_null_positions(&dataset, stable_row_ids).await
+        );
+        assert_eq!(before.len(), 3);
+
+        let source = record_batch!(("id", Int32, [5]), ("x", Int32, [50])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(
+            indices[0].fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([0])
+        );
+        let live_nulls = expected_null_positions(&dataset, stable_row_ids).await;
+        assert_eq!(live_nulls, before[..2]);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+
+        // A new segment takes over fragment 1. The old one still holds its
+        // leftover position.
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("x_zonemap")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_deleted_fragment(#[case] stable_row_ids: bool) {
+        // Deleting every row of fragment 1 removes it from the table. Its
+        // stored positions stay, as they do for any later deletion.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(before.len(), 3);
+        dataset.delete("id >= 4").await.unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        assert_eq!(
+            expected_null_positions(&dataset, stable_row_ids).await,
+            before[..2]
+        );
+        assert_eq!(zone_null_rows(&dataset).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_row_addresses_after_deferred_compaction() {
+        // The positions were stored for fragments that compaction replaced,
+        // so the coverage rule leaves the remapped addresses alone.
+        let mut dataset = write_null_zonemap_dataset(false, true).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let live_nulls = expected_null_positions(&dataset, false).await;
+        assert_eq!(live_nulls.len(), 3);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_withdrawn_fragment_beside_compaction(
+        #[case] defer_index_remap: bool,
+    ) {
+        // Fragment 2 is withdrawn by an in-place rewrite and stays in the
+        // table. Fragments 0 and 1 are compacted away and their training
+        // snapshot is cleaned up, so their ids come from retained history.
+        let dir = TempStrDir::default();
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5),
+                    None,
+                    Some(6),
+                    Some(7),
+                    Some(8)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ("untouched", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5, 8]);
+
+        let source = record_batch!(("id", Int32, [8]), ("x", Int32, [80])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert_eq!(
+            expected_null_positions(&reopened, true).await,
+            vec![1, 3, 5]
+        );
+        assert_eq!(zone_null_rows(&reopened).await, [1, 3, 5]);
+
+        if defer_index_remap {
+            // One more commit lets cleanup remove the compaction transaction
+            // as well. Only fragment reuse can still translate the positions.
+            let mut dataset = reopened;
+            append_one_row(&mut dataset, &batch).await;
+            cleanup_retaining_latest(&dataset).await;
+            let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+            assert_eq!(zone_null_rows(&reopened).await, [1, 3, 5]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_rewrite_after_compaction_ignores_history() {
+        // Compaction replaced the fragments the positions were stored for
+        // before the rewrite, so the coverage rule does not apply. The answer
+        // must not depend on the history that cleanup removes.
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+
+        let source = record_batch!(("id", Int32, [1, 3, 5]), ("x", Int32, [10, 30, 50])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
+        let with_history = zone_null_rows(&dataset).await;
+
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        append_one_row(&mut dataset, &batch).await;
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert_eq!(zone_null_rows(&reopened).await, with_history);
+    }
+
+    /// Commits one more version of a stable-row-id table by appending the
+    /// first row of `batch`.
+    async fn append_one_row(dataset: &mut Dataset, batch: &RecordBatch) {
+        let row = batch.slice(0, 1);
+        let reader = RecordBatchIterator::new(vec![Ok(row.clone())], row.schema());
+        dataset
+            .append(
+                reader,
+                Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
