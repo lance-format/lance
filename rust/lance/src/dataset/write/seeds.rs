@@ -981,7 +981,7 @@ mod tests {
         #[derive(Debug)]
         struct FailOnceBaseProvider {
             inner: Arc<dyn ObjectStoreProvider>,
-            target_path: String,
+            target_url: Url,
             source_attempts: Arc<AtomicUsize>,
         }
 
@@ -992,7 +992,12 @@ mod tests {
                 base_path: Url,
                 params: &ObjectStoreParams,
             ) -> Result<ObjectStore> {
-                if base_path.path().contains(&self.target_path) {
+                let target_str = self.target_url.as_str();
+                let base_str = base_path.as_str();
+                if base_path.scheme() == "file"
+                    && (base_str.trim_end_matches('/') == target_str.trim_end_matches('/')
+                        || base_str.starts_with(target_str))
+                {
                     let attempt = self.source_attempts.fetch_add(1, Ordering::SeqCst);
                     if attempt == 0 {
                         return Err(lance_core::Error::io(
@@ -1004,9 +1009,17 @@ mod tests {
             }
         }
 
-        let source_dir = tempfile::tempdir().unwrap();
+        let source_root = tempfile::tempdir().unwrap();
+        let source_path = source_root.path().join("base dataset");
+        std::fs::create_dir_all(&source_path).unwrap();
+        let target_url = Url::from_directory_path(&source_path)
+            .expect("source path should convert to a file directory URL");
+        assert!(
+            target_url.as_str().contains("base%20dataset"),
+            "expected percent-encoded space in target URL, got {target_url}"
+        );
         let clone_dir = tempfile::tempdir().unwrap();
-        let source_uri = source_dir.path().to_str().unwrap();
+        let source_uri = source_path.to_str().unwrap();
         let clone_uri = clone_dir.path().to_str().unwrap();
 
         let mut source = create_multi_col_dataset(source_uri, 2, 32).await;
@@ -1038,7 +1051,7 @@ mod tests {
             "file",
             Arc::new(FailOnceBaseProvider {
                 inner: file_provider,
-                target_path: source_uri.to_string(),
+                target_url,
                 source_attempts: source_attempts.clone(),
             }),
         );
@@ -1201,5 +1214,24 @@ mod tests {
         let c1_id = ds.schema().field("c1").unwrap().id;
         assert_eq!(rows_per_zone.get(&c0_id), Some(&16));
         assert!(!rows_per_zone.contains_key(&c1_id));
+    }
+
+    fn assert_send<F: std::future::Future + Send>(_fut: F) {}
+
+    #[test]
+    fn test_seed_discovery_futures_are_send() {
+        fn check<'a>(dataset: &'a Dataset, indices: &'a [IndexMetadata], schema: &'a Schema) {
+            let _ = || {
+                assert_send(index_rows_per_zone_for(dataset, indices));
+                assert_send(seed_writers_for(
+                    dataset,
+                    indices,
+                    schema,
+                    None,
+                    ZoneMapSeedVersion::V1,
+                ));
+            };
+        }
+        let _ = check;
     }
 }
