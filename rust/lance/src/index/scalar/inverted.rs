@@ -306,13 +306,13 @@ impl ResolvedFtsField {
             DocumentGranularity::Row => {
                 documents.reserve(num_rows);
                 for row_index in 0..num_rows {
-                    let mut text = String::new();
-                    // A row with no value (a NULL, or NULLs all the way down) is no
-                    // document, as the index skips a NULL top-level value. Empty
-                    // text would still give some tokenizers an empty token.
-                    if !append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)? {
+                    // A NULL JSON value is no document, as the index skips it.
+                    // Empty text would still give some tokenizers an empty token.
+                    if matches!(self.traversal, FtsTraversal::Json) && column.is_null(row_index) {
                         continue;
                     }
+                    let mut text = String::new();
+                    append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
                     documents.push(FtsDocument {
                         row_index,
                         text,
@@ -394,26 +394,22 @@ fn append_row_text(
     array: &dyn Array,
     index: usize,
     output: &mut String,
-) -> Result<bool> {
-    let mut found = false;
+) -> Result<()> {
     match traversal {
         FtsTraversal::Text => {
             if let Some(text) = string_value(array, index)? {
                 append_text(output, text);
-                found = true;
             }
         }
         FtsTraversal::Json => {
             if let Some(text) = json_value(array, index)? {
                 append_text(output, &text);
-                found = true;
             }
         }
         FtsTraversal::Struct { child_index, child } => {
             if !array.is_null(index) {
                 let structs = array.as_struct();
-                found =
-                    append_row_text(child, structs.column(*child_index).as_ref(), index, output)?;
+                append_row_text(child, structs.column(*child_index).as_ref(), index, output)?;
             }
         }
         FtsTraversal::List { child } => match array.data_type() {
@@ -424,8 +420,7 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        found |=
-                            append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
                     }
                 }
             }
@@ -436,8 +431,7 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        found |=
-                            append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
                     }
                 }
             }
@@ -448,7 +442,7 @@ fn append_row_text(
             }
         },
     }
-    Ok(found)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1013,12 +1007,9 @@ pub(crate) fn flatten_fts_document_column(
         let documents = resolved
             .documents_from_array(source, batch.num_rows())
             .map_err(DataFusionError::from)?;
-        // Rows without a value have no document; keep them aligned as empty text.
-        let mut row_texts = vec![""; batch.num_rows()];
-        for document in &documents {
-            row_texts[document.row_index] = document.text.as_str();
-        }
-        let texts = Arc::new(StringArray::from_iter_values(row_texts)) as ArrayRef;
+        let texts = Arc::new(StringArray::from_iter_values(
+            documents.iter().map(|document| document.text.as_str()),
+        )) as ArrayRef;
         let mut columns = batch.columns().to_vec();
         match replaced {
             Some(index) => columns[index] = texts,
