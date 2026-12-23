@@ -11319,8 +11319,53 @@ def test_index_scan_statistics_fts_list_elements(tmp_path):
     assert [r.term for r in results] == terms
     assert [r.document_frequency for r in results] == [3, 2, 0, 3, 0]
     assert all(r.posting_bytes is None for r in results)
+    top = ds.index_top_terms(name, 2)
+    assert [(r.term, r.document_frequency) for r in top] == [("alpha", 3), ("gamma", 2)]
+    assert ds.index_top_terms(name, 0) == []
     with pytest.raises(KeyError, match="missing"):
         ds.index_term_statistics("missing", ["alpha"])
+
+
+def test_index_top_terms_ranks_after_combining_segments(tmp_path):
+    # The global winner is second in both segments. Token IDs also follow
+    # ingestion order, not dictionary order.
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "text": [
+                    "zebra common",
+                    "zebra common",
+                    "zebra",
+                    "walnut common",
+                    "walnut common",
+                    "walnut",
+                ]
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=3,
+    )
+    name = "text_fts"
+    segments = [
+        ds.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name=name,
+            fragment_ids=[fragment.fragment_id],
+            stem=False,
+            remove_stop_words=False,
+        )
+        for fragment in ds.get_fragments()
+    ]
+    ds = ds.commit_existing_index_segments(name, "text", segments)
+
+    def stats(k):
+        return [(r.term, r.document_frequency) for r in ds.index_top_terms(name, k)]
+
+    assert stats(1) == [("common", 4)]
+    assert stats(20) == [("common", 4), ("walnut", 3), ("zebra", 3)]
+    with pytest.raises(KeyError, match="missing"):
+        ds.index_top_terms("missing", 1)
 
 
 @pytest.mark.parametrize(
