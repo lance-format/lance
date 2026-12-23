@@ -8,10 +8,10 @@ use lance::dataset::refs::{
 };
 use lance::session::Session;
 use lance_core::{Error, Result};
+use lance_io::storage::Path;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, DescribeTableResponse};
 use lance_namespace::schema::arrow_schema_to_json;
-use object_store::path::Path;
 use std::{collections::HashMap, sync::Arc};
 
 use super::{DirectoryNamespace, manifest};

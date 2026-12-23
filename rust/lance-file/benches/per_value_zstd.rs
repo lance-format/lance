@@ -33,8 +33,8 @@ use lance_file::versions::create_writer;
 use lance_file::writer::FileWriterOptions;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const ROWS: usize = 128;

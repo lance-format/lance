@@ -2567,7 +2567,7 @@ mod tests {
     fn make_mem_store() -> Arc<LanceIndexStore> {
         Arc::new(LanceIndexStore::with_format_version(
             Arc::new(ObjectStore::memory()),
-            object_store::path::Path::from("index"),
+            lance_io::storage::Path::from("index"),
             Arc::new(LanceCache::no_cache()),
             lance_file::version::ConcreteFileVersion::V2_2,
         ))

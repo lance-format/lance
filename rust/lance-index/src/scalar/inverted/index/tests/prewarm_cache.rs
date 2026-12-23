@@ -1913,7 +1913,7 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     let legacy_fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
         "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
     );
-    let legacy_obj_path = object_store::path::Path::from_filesystem_path(&legacy_fixture_path)
+    let legacy_obj_path = lance_io::storage::Path::from_filesystem_path(&legacy_fixture_path)
         .expect("valid legacy fixture path");
     let legacy_inner: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
         ObjectStore::local().into(),

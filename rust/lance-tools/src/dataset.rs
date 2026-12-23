@@ -14,8 +14,8 @@ use lance_core::{Error, Result};
 use lance_file::reader::FileReader;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 use crate::cli::{
     LanceDatasetLocateArgs, LanceDatasetRepairArgs, LanceDatasetRestoreArgs,

@@ -6,8 +6,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::Path;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url};
-use object_store::path::Path;
 use wiremock::matchers::header;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

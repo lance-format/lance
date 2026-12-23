@@ -8,12 +8,14 @@ use std::time::Duration;
 use arrow_array::{Int32Array, record_batch};
 use futures::TryStreamExt;
 use lance_core::Error;
-use lance_core::utils::testing::CountingObjectStore;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore};
+use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+};
+use lance_io::utils::testing::{CountingBackend, memory_backend};
 use lance_table::io::commit::ManifestNamingScheme;
-use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
-use object_store::memory::InMemory;
-use object_store::{ListResult, ObjectStore, ObjectStoreExt, path::Path};
 use tokio::sync::Notify;
 
 use crate::Dataset;
@@ -47,39 +49,113 @@ const CONTINUATION: ListRequest = ListRequest {
 
 // The native S3 provider owns the pagination capability. Replace both of its
 // APIs with an in-memory fixture so the tests use the normal Lance entry points.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct PaginatedS3 {
-    objects: Arc<InMemory>,
+    objects: Arc<dyn StorageBackend>,
     requests: Arc<Mutex<Vec<ListRequest>>>,
     ordinary_lists: Arc<AtomicUsize>,
     pause_next: Arc<Mutex<Option<Arc<ListPause>>>>,
     disable_pagination: bool,
 }
 
-impl WrappingObjectStore for PaginatedS3 {
-    fn wrap(&self, _store_prefix: &str, _store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        Arc::new(CountingObjectStore::new(
-            self.objects.clone(),
-            self.ordinary_lists.clone(),
-        ))
+impl Default for PaginatedS3 {
+    fn default() -> Self {
+        Self {
+            objects: memory_backend(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            ordinary_lists: Arc::new(AtomicUsize::new(0)),
+            pause_next: Arc::new(Mutex::new(None)),
+            disable_pagination: false,
+        }
     }
+}
 
-    fn wrap_paginated(
+impl std::fmt::Display for PaginatedS3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PaginatedS3({})", self.objects)
+    }
+}
+
+impl BackendWrapper for PaginatedS3 {
+    fn wrap(
         &self,
         _store_prefix: &str,
-        _lister: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        (!self.disable_pagination).then(|| Arc::new(self.clone()) as Arc<dyn PaginatedListStore>)
+        _store: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        Arc::new(self.clone())
     }
 }
 
 #[lance_derive::async_trait]
-impl PaginatedListStore for PaginatedS3 {
+impl StorageBackend for PaginatedS3 {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StorageResult<PutResult> {
+        self.objects.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        self.objects.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.objects.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.objects.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
+        self.objects.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone()).list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone())
+            .list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
+        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone())
+            .list_with_delimiter(prefix)
+            .await
+    }
+
     async fn list_paginated(
         &self,
         prefix: Option<&str>,
         options: PaginatedListOptions,
-    ) -> object_store::Result<PaginatedListResult> {
+    ) -> StorageResult<PaginatedListResult> {
+        if self.disable_pagination {
+            return Err(lance_io::storage::Error::NotSupported {
+                source: "pagination disabled".into(),
+            });
+        }
         assert!(options.delimiter.is_none());
         assert_eq!(prefix, Some("table/_versions/"));
         self.requests.lock().unwrap().push(ListRequest {
@@ -117,6 +193,14 @@ impl PaginatedListStore for PaginatedS3 {
             page_token,
         })
     }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+        self.objects.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+        self.objects.rename_opts(from, to, opts).await
+    }
 }
 
 impl PaginatedS3 {
@@ -136,7 +220,7 @@ impl PaginatedS3 {
                     .map(|(key, val)| (key.into(), val.into()))
                     .collect(),
             ))),
-            object_store_wrapper: Some(Arc::new(self.clone())),
+            backend_wrappers: vec![Arc::new(self.clone())],
             ..Default::default()
         }
     }

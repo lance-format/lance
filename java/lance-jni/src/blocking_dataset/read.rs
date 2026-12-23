@@ -742,6 +742,40 @@ fn inner_get_data_statistics<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeIoStats<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    reset: jboolean,
+) -> JObject<'local> {
+    ok_or_throw!(env, inner_io_stats(&mut env, java_dataset, reset != 0))
+}
+
+fn inner_io_stats<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    reset: bool,
+) -> Result<JObject<'local>> {
+    let stats = {
+        let dataset = clone_dataset(env, &java_dataset)?;
+        if reset {
+            dataset.inner.io_stats_incremental()
+        } else {
+            dataset.inner.io_stats_snapshot()
+        }
+    };
+    Ok(env.new_object(
+        "org/lance/IoStats",
+        "(JJJJ)V",
+        &[
+            JValue::Long(stats.read_iops as jlong),
+            JValue::Long(stats.read_bytes as jlong),
+            JValue::Long(stats.write_iops as jlong),
+            JValue::Long(stats.written_bytes as jlong),
+        ],
+    )?)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetConfig<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

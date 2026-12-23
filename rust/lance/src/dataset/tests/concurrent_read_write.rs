@@ -63,7 +63,7 @@ fn with_gate(uri: &str, gate: &ReadGate, session: Arc<Session>) -> DatasetBuilde
     DatasetBuilder::from_uri(uri)
         .with_session(session)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(gate.clone())),
+            backend_wrappers: vec![Arc::new(gate.clone())],
             ..Default::default()
         })
 }

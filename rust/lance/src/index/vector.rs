@@ -51,7 +51,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::storage::{file_identity_column, identity_column_for_version};
-use object_store::path::Path;
+use lance_io::storage::Path;
 pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;

@@ -84,12 +84,11 @@ use lance::index::DatasetIndexExt;
 use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult,
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as OSResult, StorageBackend,
 };
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -129,7 +128,7 @@ struct DeleteCountSnapshot {
 /// benchmark works for both implementations.
 #[derive(Debug)]
 struct CountingStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     counters: Arc<DeleteCounters>,
 }
 
@@ -140,7 +139,7 @@ impl std::fmt::Display for CountingStore {
 }
 
 #[async_trait]
-impl OSObjectStore for CountingStore {
+impl StorageBackend for CountingStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -200,6 +199,14 @@ impl OSObjectStore for CountingStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
@@ -214,25 +221,16 @@ struct CountingStoreWrapper {
     counters: Arc<DeleteCounters>,
 }
 
-impl WrappingObjectStore for CountingStoreWrapper {
+impl BackendWrapper for CountingStoreWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(CountingStore {
             inner: original,
             counters: Arc::clone(&self.counters),
         })
-    }
-
-    // The wrapper only observes deletes, so listings can keep their pushdown.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -244,7 +242,7 @@ impl WrappingObjectStore for CountingStoreWrapper {
 /// than per-object cost.
 #[derive(Debug)]
 struct SlowListStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     delay: std::time::Duration,
 }
 
@@ -255,7 +253,7 @@ impl std::fmt::Display for SlowListStore {
 }
 
 #[async_trait]
-impl OSObjectStore for SlowListStore {
+impl StorageBackend for SlowListStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -275,6 +273,10 @@ impl OSObjectStore for SlowListStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
         self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
@@ -318,6 +320,15 @@ impl OSObjectStore for SlowListStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
@@ -332,24 +343,16 @@ struct SlowListWrapper {
     delay: std::time::Duration,
 }
 
-impl WrappingObjectStore for SlowListWrapper {
+impl BackendWrapper for SlowListWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(SlowListStore {
             inner: original,
             delay: self.delay,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -392,9 +395,9 @@ async fn write_dataset(dir: &TempDir, counters: Arc<DeleteCounters>, versions: u
     let write_params = || WriteParams {
         mode: WriteMode::Overwrite,
         store_params: Some(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CountingStoreWrapper {
+            backend_wrappers: vec![Arc::new(CountingStoreWrapper {
                 counters: Arc::clone(&counters),
-            })),
+            })],
             ..Default::default()
         }),
         skip_auto_cleanup: true,
@@ -834,7 +837,7 @@ async fn setup_with_list_delay(versions: usize, delay: std::time::Duration) -> (
     let params = || WriteParams {
         mode: WriteMode::Overwrite,
         store_params: Some(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(SlowListWrapper { delay })),
+            backend_wrappers: vec![Arc::new(SlowListWrapper { delay })],
             ..Default::default()
         }),
         skip_auto_cleanup: true,

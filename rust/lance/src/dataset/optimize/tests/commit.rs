@@ -1267,7 +1267,7 @@ async fn test_compaction_data_files_after_commit_failure(#[case] in_process: boo
     let mut dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(crate::dataset::ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1361,7 +1361,7 @@ async fn assert_blob_compaction_after_commit_failure(
     let mut dataset = DatasetBuilder::from_uri(format!("file-object-store://{path_prefix}{uri}"))
         .with_read_params(crate::dataset::ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1918,7 +1918,7 @@ impl CommitHandler for LandThenFail {
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &ObjectStore,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
@@ -1955,9 +1955,9 @@ impl CommitHandler for LandThenFail {
 
     async fn resolve_version_location(
         &self,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        object_store: &lance_io::object_store::ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         match &self.action {
             AfterRewrite::DropIndex { fail_resolve: true }

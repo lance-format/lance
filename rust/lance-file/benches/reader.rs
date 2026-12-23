@@ -18,12 +18,12 @@ use lance_file::{
     versions as file_versions,
     writer::FileWriterOptions,
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 use std::collections::HashMap;
 use tokio::runtime::Runtime;
 

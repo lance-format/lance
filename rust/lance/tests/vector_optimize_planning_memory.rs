@@ -40,10 +40,10 @@ use lance_index::{
     },
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path as ObjectPath;
 use lance_linalg::distance::MetricType;
 use lance_table::transaction::{Operation, Transaction};
 use lance_testing::datagen::generate_random_array_with_seed;
-use object_store::path::Path as ObjectPath;
 use prost::Message;
 use serial_test::serial;
 

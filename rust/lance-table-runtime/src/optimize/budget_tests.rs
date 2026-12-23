@@ -24,20 +24,19 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::versions as file_versions;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path as ObjPath, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+};
 use lance_io::stream::RecordBatchStreamAdapter;
 use lance_io::stream::chunker::chunk_stream;
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::Fragment;
-use object_store::list::PaginatedListStore;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult, path::Path as ObjPath,
-};
 use rstest::rstest;
 use tokio::sync::{Mutex, Notify};
 
@@ -275,7 +274,7 @@ async fn test_v1_writer_holds_buffered_row_group_batches_in_read_budget() {
 
     let pause = PauseState::new();
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(PausingWrapper(pause.clone()))),
+        backend_wrappers: vec![Arc::new(PausingWrapper(pause.clone()))],
         ..Default::default()
     };
 
@@ -366,7 +365,7 @@ async fn test_v1_writer_holds_buffered_row_group_batches_in_read_budget() {
     let table_b = TableBuilder::from_uri(uri_b)
         .with_session(session_b)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(PausingWrapper(pause_b.clone()))),
+            backend_wrappers: vec![Arc::new(PausingWrapper(pause_b.clone()))],
             ..Default::default()
         })
         .load()
@@ -497,7 +496,7 @@ async fn test_v1_writer_preserves_overdraft_for_concurrent_query_at_limit_one() 
             TableSession::default().with_read_budget(budget.clone()),
         ))
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(PausingWrapper(pause_a.clone()))),
+            backend_wrappers: vec![Arc::new(PausingWrapper(pause_a.clone()))],
             ..Default::default()
         })
         .load()
@@ -1137,7 +1136,7 @@ impl PauseState {
 
 #[derive(Debug)]
 struct PausingStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     state: Arc<PauseState>,
 }
 
@@ -1148,7 +1147,7 @@ impl fmt::Display for PausingStore {
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for PausingStore {
+impl StorageBackend for PausingStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -1197,6 +1196,14 @@ impl OSObjectStore for PausingStore {
         self.inner.list_with_offset(prefix, offset)
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
@@ -1213,24 +1220,16 @@ impl OSObjectStore for PausingStore {
 #[derive(Debug)]
 struct PausingWrapper(Arc<PauseState>);
 
-impl WrappingObjectStore for PausingWrapper {
+impl BackendWrapper for PausingWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(PausingStore {
             inner: original,
             state: self.0.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
     }
 }
 
@@ -1295,7 +1294,7 @@ async fn test_blob_v2_accounting_all_three_paths_pause_handoff_and_cancel(
     let budget = Arc::new(ReadMemoryBudget::new(4 << 20));
     let session = Arc::new(TableSession::default().with_read_budget(budget.clone()));
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(PausingWrapper(pause.clone()))),
+        backend_wrappers: vec![Arc::new(PausingWrapper(pause.clone()))],
         ..Default::default()
     };
     let table = TableBuilder::from_uri(uri)
@@ -1369,7 +1368,7 @@ async fn test_blob_v2_accounting_all_three_paths_pause_handoff_and_cancel(
     // Also verify mid-flight cancellation while paused releases all reservations to 0.
     let cancel_pause = PauseState::new();
     let cancel_store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(PausingWrapper(cancel_pause.clone()))),
+        backend_wrappers: vec![Arc::new(PausingWrapper(cancel_pause.clone()))],
         ..Default::default()
     };
     let cancel_table = TableBuilder::from_uri(uri)

@@ -785,7 +785,7 @@ async fn cleanup_thinning_fails_on_invalid_hint(
             .resolve_version_location(
                 &dataset.table_state.base,
                 hinted_version,
-                dataset.table_state.object_store.inner.as_ref(),
+                dataset.table_state.object_store.as_ref(),
             )
             .await
             .unwrap();
@@ -830,7 +830,7 @@ async fn cleanup_thinning_falls_back_when_historical_hint_target_was_expired() {
         .resolve_version_location(
             &dataset.table_state.base,
             1,
-            dataset.table_state.object_store.inner.as_ref(),
+            dataset.table_state.object_store.as_ref(),
         )
         .await
         .unwrap();

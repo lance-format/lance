@@ -19,12 +19,12 @@ use lance_core::{
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::object_writer::PendingSinglePutCollector;
+use lance_io::storage::Path;
 use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
 use lance_table::format::{DataFile, Fragment};
-use object_store::path::Path;
 use tracing::info;
 
 use super::bases::blob_base_resolver;

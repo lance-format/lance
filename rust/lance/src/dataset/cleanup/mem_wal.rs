@@ -22,10 +22,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{GetOptions, Path};
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
-use object_store::GetOptions;
-use object_store::path::Path;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -290,9 +289,9 @@ impl MemWalBlobsGuard {
 
 async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Result<Vec<Uuid>> {
     let prefix = mem_wal_path(base, dir_id);
-    let list_result = match store.inner.list_with_delimiter(Some(&prefix)).await {
+    let list_result = match store.list_with_delimiter(Some(&prefix)).await {
         Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(Vec::new()),
+        Err(Error::NotFound { .. }) => return Ok(Vec::new()),
         Err(error) => {
             return Err(Error::io(format!(
                 "failed to list MemWAL shard directories at {prefix}: {error}"
@@ -384,7 +383,7 @@ async fn inspect_shard(
         };
         let next_manifest_path = manifest_dir.clone().join(manifest_filename(next_version));
         match store.stat(&next_manifest_path).await {
-            Err(object_store::Error::NotFound { .. }) => break,
+            Err(lance_io::storage::Error::NotFound { .. }) => break,
             Ok(_) => {
                 let latest = manifest_store.latest().await?;
                 // Only a flush moves `replay_after`, and only then can WAL GC
@@ -455,14 +454,13 @@ async fn probe_wal(
     let mut missing_in_a_row = 0;
     for position in (start..).take(MAX_WAL_PROBE_POSITIONS as usize) {
         let wal_path = wal_dir.clone().join(wal_entry_filename(position));
-        let header_range = GetOptions::new().with_range(Some(0..WAL_HEADER_PROBE_BYTES));
-        let bytes = match store.inner.get_opts(&wal_path, header_range).await {
-            Ok(data) => data.bytes().await.map_err(|error| {
-                Error::io(format!(
-                    "failed to read WAL entry {position} for shard {shard_id}: {error}"
-                ))
-            })?,
-            Err(object_store::Error::NotFound { .. }) => {
+        let header = GetOptions {
+            range: Some(0..WAL_HEADER_PROBE_BYTES),
+            ..Default::default()
+        };
+        let mut body = match store.read_object_stream(&wal_path, header).await {
+            Ok((_, _, body)) => body,
+            Err(lance_io::storage::Error::NotFound { .. }) => {
                 saw_missing = true;
                 missing_in_a_row += 1;
                 if missing_in_a_row >= max_in_flight_puts {
@@ -479,9 +477,19 @@ async fn probe_wal(
                 )));
             }
         };
+        // Only a missing object can advance the probe. A body failure must stop GC.
+        let mut bytes = bytes::BytesMut::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|error| {
+                Error::io(format!(
+                    "failed to read WAL entry {position} for shard {shard_id}: {error}"
+                ))
+            })?;
+            bytes.extend_from_slice(&chunk);
+        }
         missing_in_a_row = 0;
         let fetched = bytes.len() as u64;
-        let stamp = match read_entry_stamp(bytes) {
+        let stamp = match read_entry_stamp(bytes.freeze()) {
             Ok(stamp) => stamp,
             Err(_) if fetched >= WAL_HEADER_PROBE_BYTES => {
                 warn!(

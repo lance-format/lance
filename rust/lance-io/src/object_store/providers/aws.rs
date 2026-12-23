@@ -41,14 +41,15 @@ use url::Url;
 
 use crate::object_store::storage_options::find_option;
 use crate::object_store::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
+    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, MutationBackend, ObjectStoreParams,
+    ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
     dynamic_credentials::{NamespaceCredentialsProvider, build_dynamic_credential_provider},
     throttle::{
-        AimdThrottleConfig, AimdThrottleState, ThrottleDefaults, Transport, cloud_http_connector,
-        reject_http_connector_for_opendal, shared_throttle_state, with_throttling,
+        AimdThrottleConfig, AimdThrottleState, ThrottleDefaults, cloud_http_connector,
+        reject_http_connector_for_opendal, shared_throttle_state,
     },
 };
+use crate::storage::transport::Transport;
 use lance_core::error::{Error, Result};
 use lance_core::utils::{aimd::AimdConfig, parse::str_is_truthy};
 
@@ -68,9 +69,9 @@ pub struct AwsStoreProvider;
 /// object_store converts every HTTP 409 into AlreadyExists, including S3
 /// bucket-lock policy errors. Only a conditional-write conflict is retryable
 /// by a tag writer which rereads the current tag.
-pub(in crate::object_store) fn is_conditional_put_conflict(error: &object_store::Error) -> bool {
+pub(in crate::object_store) fn is_conditional_put_conflict(error: &crate::storage::Error) -> bool {
     match error {
-        object_store::Error::AlreadyExists { source, .. } => {
+        crate::storage::Error::AlreadyExists { source, .. } => {
             // The native client's typed HTTP response error is private.
             let Some(response) = source.source() else {
                 return false;
@@ -86,7 +87,7 @@ pub(in crate::object_store) fn is_conditional_put_conflict(error: &object_store:
                 Some("ConditionalRequestConflict" | "OperationAborted")
             )
         }
-        object_store::Error::Generic { source, .. } => source
+        crate::storage::Error::Generic { source, .. } => source
             .downcast_ref::<opendal::Error>()
             .is_some_and(|e| e.kind() == opendal::ErrorKind::Conflict),
         _ => false,
@@ -207,7 +208,7 @@ impl AwsStoreProvider {
 
         let (aws_creds, region) = build_aws_credential_with_profile(
             params.s3_credentials_refresh_offset,
-            params.aws_credentials.clone(),
+            None,
             Some(&resolved_s3_options.options),
             region,
             accessor,
@@ -267,30 +268,34 @@ impl AwsStoreProvider {
                         cloud_http_connector(
                             throttle_state,
                             metrics_base.clone(),
-                            Transport::new(params.http_connector.as_ref()),
+                            Transport::new(params.http_client_wrapper.as_ref()),
                         ),
                         aws_creds,
                     ))
-                    .build()?,
+                    .build()
+                    .map_err(crate::storage::backend::object_store::from_error)?,
             ) as Arc<dyn OSObjectStore>)
         };
         builder = builder.with_http_connector(MarkerConnector::files(cloud_http_connector(
             throttle_state,
             metrics_base,
-            Transport::new(params.http_connector.as_ref()),
+            Transport::new(params.http_client_wrapper.as_ref()),
         )));
 
         let use_multipart_copy = builder
             .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
             .is_some_and(|mode| mode.trim() == "multipart");
-        let store = Arc::new(builder.clone().build()?);
+        let store = Arc::new(
+            builder
+                .clone()
+                .build()
+                .map_err(crate::storage::backend::object_store::from_error)?,
+        );
         let inner: Arc<dyn OSObjectStore> = if use_multipart_copy || conditional_updates {
-            Arc::new(ConditionalS3Store::new(
-                store.clone(),
-                builder,
-                client_options,
-                use_multipart_copy,
-            )?)
+            Arc::new(
+                ConditionalS3Store::new(store.clone(), builder, client_options, use_multipart_copy)
+                    .map_err(crate::storage::backend::object_store::from_error)?,
+            )
         } else {
             store.clone()
         };
@@ -301,7 +306,6 @@ impl AwsStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-        aws_credentials: Option<&AwsCredentialProvider>,
     ) -> Result<crate::object_store::opendal_store::OpendalStore> {
         let bucket = base_path
             .host_str()
@@ -319,16 +323,6 @@ impl AwsStoreProvider {
                 "OpendalStore does not currently support an explicit provider_scheme (currently set to {:?})",
                 provider_scheme
             )));
-        }
-
-        // The provider reaches the native store through the params, which this
-        // arm does not pass on, so a request here would be signed with whatever
-        // credentials OpenDAL resolves for itself instead.
-        if aws_credentials.is_some() {
-            return Result::Err(Error::not_supported(
-                "OpendalStore does not currently support an explicit aws_credentials provider"
-                    .to_string(),
-            ));
         }
 
         // Set required OpenDAL configuration
@@ -360,125 +354,6 @@ impl ObjectStoreProvider for AwsStoreProvider {
             super::BuiltinPhysicalStoreKind::Aws,
         ))
     }
-    async fn new_store(
-        &self,
-        mut base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
-        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
-        let mut storage_options =
-            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
-        storage_options.with_env_s3();
-        let download_retry_count = storage_options.download_retry_count();
-
-        let use_opendal = storage_options
-            .0
-            .get("use_opendal")
-            .map(|v| str_is_truthy(v))
-            .unwrap_or(false);
-
-        let explicit_profile = explicit_s3_profile(&storage_options);
-        let SelectedS3Profile {
-            config,
-            credentials,
-        } = select_s3_profile(explicit_profile).await;
-        let resolved_s3_options = ResolvedS3StorageOptions::new(
-            storage_options.as_s3_options(),
-            config.as_ref(),
-            credentials,
-        )?;
-
-        // Determine S3 Express and constant size upload parts before building the store
-        let is_s3_express = check_s3_express(&base_path, &storage_options);
-
-        let use_constant_size_upload_parts =
-            resolved_s3_options.requires_constant_size_upload_parts();
-
-        // Keyed like the registry cache so per-dataset stores share the bucket's budget.
-        let store_prefix =
-            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
-        let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
-        let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
-
-        let update_conditions = resolved_s3_options.conditional_updates;
-        let (inner, paginated_lister, directory_store) = if use_opendal {
-            reject_http_connector_for_opendal(params)?;
-            // Use OpenDAL implementation
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            let store = self
-                .build_opendal_s3_store(
-                    &base_path,
-                    &storage_options,
-                    params.aws_credentials.as_ref(),
-                )
-                .await?;
-            (
-                Arc::new(store.clone()) as Arc<dyn OSObjectStore>,
-                None,
-                Some(Arc::new(store.directory_view()) as Arc<dyn OSObjectStore>),
-            )
-        } else {
-            // Use default Amazon S3 implementation
-            let (inner, store, directory_store) = self
-                .build_amazon_s3_store(
-                    &mut base_path,
-                    params,
-                    &storage_options,
-                    resolved_s3_options,
-                    is_s3_express,
-                    throttle_state.as_ref(),
-                )
-                .await?;
-            (
-                inner,
-                Some(store as Arc<dyn PaginatedListStore>),
-                directory_store,
-            )
-        };
-        let directory_store = directory_store
-            .map(|store| with_throttling(throttle_state.clone(), !use_opendal, store, None).0);
-        let (inner, paginated_lister) =
-            with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
-
-        Ok(ObjectStore {
-            directory_store: directory_store.map(|store| (store, Arc::downgrade(&inner))),
-            native_s3_lister_backend: (!use_opendal && !is_s3_express)
-                .then(|| Arc::downgrade(&inner)),
-            mutation_backend: update_conditions.then(|| {
-                let kind = if use_opendal {
-                    MutationBackend::OpenDalS3
-                } else {
-                    MutationBackend::ETag
-                };
-                (kind, Arc::downgrade(&inner))
-            }),
-            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
-            builtin_physical_store: Some((
-                super::BuiltinPhysicalStoreKind::Aws,
-                Arc::downgrade(&inner),
-            )),
-            inner,
-            external_blob_inner: None,
-            _external_blob_origin: None,
-            local_dir_operations: None,
-            local_fsync: false,
-            scheme: String::from(base_path.scheme()),
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts,
-            list_is_lexically_ordered: !is_s3_express,
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
-            download_retry_count,
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self
-                .calculate_object_store_prefix(&base_path, params.storage_options())?,
-            paginated_lister,
-            commit_handler_type: None,
-        })
-    }
-
     async fn new_backend(
         &self,
         mut base_path: Url,
@@ -518,11 +393,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
         let (backend, directory_backend) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
-                .build_opendal_s3_store(
-                    &base_path,
-                    &storage_options,
-                    params.aws_credentials.as_ref(),
-                )
+                .build_opendal_s3_store(&base_path, &storage_options)
                 .await?;
             let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
                 store.clone(),
@@ -690,8 +561,9 @@ async fn resolve_s3_region(
             }
         }
 
-        let bucket_region =
-            object_store::aws::resolve_bucket_region(bucket, &client_options).await?;
+        let bucket_region = object_store::aws::resolve_bucket_region(bucket, &client_options)
+            .await
+            .map_err(crate::storage::backend::object_store::from_error)?;
         Ok(Some(bucket_region))
     } else {
         Ok(resolved_s3_options.profile_region.clone())
@@ -1068,16 +940,19 @@ impl AwsCredentialAdapter {
         let credentials = Arc::new(result.map_err(|error| {
             let message = format!("Failed to get AWS credentials: {error:?}");
             // Keep the connector timeout typed so callers can use their own retry policy.
-            if matches!(error, CredentialsError::ProviderError(_))
+            let lance_err = if matches!(error, CredentialsError::ProviderError(_))
                 && std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
                     cause
                         .downcast_ref::<ConnectorError>()
                         .is_some_and(ConnectorError::is_timeout)
-                })
-            {
+                }) {
                 Error::io_source(Box::new(io::Error::new(io::ErrorKind::TimedOut, message)))
             } else {
                 Error::io(message)
+            };
+            object_store::Error::Generic {
+                store: "AWS",
+                source: Box::new(lance_err),
             }
         })?);
         *self.credentials.write().await = Some(credentials.clone());
@@ -1160,37 +1035,19 @@ impl StorageOptions {
     }
 }
 
-impl ObjectStoreParams {
-    /// Create a new instance of [`ObjectStoreParams`] based on the AWS credentials.
-    pub fn with_aws_credentials(
-        aws_credentials: Option<AwsCredentialProvider>,
-        region: Option<String>,
-    ) -> Self {
-        let storage_options_accessor = region.map(|region| {
-            let opts: HashMap<String, String> =
-                [("region".into(), region)].iter().cloned().collect();
-            Arc::new(StorageOptionsAccessor::with_static_options(opts))
-        });
-        Self {
-            aws_credentials,
-            storage_options_accessor,
-            ..Default::default()
-        }
-    }
-}
-
 pub type DynamicStorageOptionsCredentialProvider =
     NamespaceCredentialsProvider<ObjectStoreAwsCredential>;
 
 #[cfg(test)]
 mod tests {
+    use crate::object_store::ObjectStore;
     use crate::object_store::ObjectStoreRegistry;
     use crate::object_store::StorageOptionsProvider;
+    use crate::storage::Path;
     #[allow(deprecated)]
     use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
     use aws_smithy_runtime_api::client::result::SdkError;
     use mock_instant::thread_local::MockClock;
-    use object_store::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::matchers::{any, header, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1361,7 +1218,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            matches!(error, object_store::Error::Precondition { .. }),
+            matches!(error, crate::storage::Error::Precondition { .. }),
             conflict,
             "{error}"
         );
@@ -1400,7 +1257,7 @@ mod tests {
             ..Default::default()
         };
         let error = AwsStoreProvider
-            .new_store(Url::parse("s3://bucket/tag").unwrap(), &params)
+            .new_backend(Url::parse("s3://bucket/tag").unwrap(), &params)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
@@ -1661,41 +1518,6 @@ mod tests {
         assert_eq!(first.unwrap().key_id, "key-2");
         assert_eq!(second.unwrap().key_id, "key-2");
         assert_eq!(inner.calls.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn test_injected_aws_creds_option_is_used() {
-        let mock_provider = Arc::new(MockAwsCredentialsProvider::default());
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let connector = Arc::new(RecordingConnector::default());
-
-        let params = ObjectStoreParams {
-            aws_credentials: Some(mock_provider.clone() as AwsCredentialProvider),
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([("region".to_string(), "us-east-1".to_string())]),
-            ))),
-            http_connector: Some(connector.clone()),
-            ..ObjectStoreParams::default()
-        };
-
-        let (store, _) = ObjectStore::from_uri_and_params(registry, "s3://not-a-bucket", &params)
-            .await
-            .unwrap();
-
-        assert!(!mock_provider.called.load(Ordering::Relaxed));
-        assert!(connector.requests.lock().unwrap().is_empty());
-
-        let result =
-            object_store::ObjectStoreExt::get(store.inner.as_ref(), &Path::from("file")).await;
-
-        assert!(mock_provider.called.load(Ordering::Relaxed));
-        let error = result.unwrap_err();
-        assert!(matches!(error, object_store::Error::NotFound { .. }));
-        assert!(error.to_string().contains("file"), "{error}");
-        assert!(connector.connects.load(Ordering::SeqCst) >= 1);
-        let requests = connector.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert!(requests[0].ends_with("/file"), "{requests:?}");
     }
 
     #[tokio::test]
@@ -1962,10 +1784,9 @@ mod tests {
     }
 
     async fn probe_store(store: &ObjectStore) {
-        let result =
-            object_store::ObjectStoreExt::get(store.inner.as_ref(), &Path::from("probe")).await;
+        let result = store.inner.get(&Path::from("probe")).await;
         assert!(
-            matches!(result, Err(object_store::Error::NotFound { .. })),
+            matches!(result, Err(crate::storage::Error::NotFound { .. })),
             "{result:?}"
         );
     }
@@ -2146,45 +1967,17 @@ mod tests {
         };
 
         let store = provider
-            .new_store(url.clone(), &params_with_flag)
+            .new_backend(url.clone(), &params_with_flag)
             .await
             .unwrap();
         assert_eq!(store.scheme, "s3");
     }
 
-    /// A credential provider handed to the OpenDAL arm would be dropped, and
-    /// the requests signed from the environment instead.
-    #[tokio::test]
-    async fn test_use_opendal_rejects_an_explicit_credential_provider() {
-        use crate::object_store::StorageOptionsAccessor;
-        let provider = AwsStoreProvider;
-        let url = Url::parse("s3://test-bucket/path").unwrap();
-        let params = ObjectStoreParams {
-            aws_credentials: Some(
-                Arc::new(MockAwsCredentialsProvider::default()) as AwsCredentialProvider
-            ),
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([
-                    ("use_opendal".to_string(), "true".to_string()),
-                    ("region".to_string(), "us-west-2".to_string()),
-                ]),
-            ))),
-            ..Default::default()
-        };
-
-        let err = provider.new_store(url, &params).await.unwrap_err();
-        assert!(
-            matches!(err, Error::NotSupported { .. }),
-            "got: {err:?}, expected NotSupported"
-        );
-        assert!(err.to_string().contains("aws_credentials"), "got: {err}");
-    }
-
-    /// OpenDAL opens its own clients, so a connector handed to it would be dropped.
+    /// OpenDAL opens its own clients, so an HTTP client wrapper handed to it would be dropped.
     #[tokio::test]
     async fn test_use_opendal_rejects_an_explicit_http_connector() {
         let params = ObjectStoreParams {
-            http_connector: Some(Arc::new(RecordingConnector::default())),
+            http_client_wrapper: Some(Arc::new(RecordingConnector::default())),
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("use_opendal".to_string(), "true".to_string()),
@@ -2195,12 +1988,18 @@ mod tests {
         };
 
         let url = Url::parse("s3://test-bucket/path").unwrap();
-        let err = AwsStoreProvider.new_store(url, &params).await.unwrap_err();
+        let err = AwsStoreProvider
+            .new_backend(url, &params)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, Error::NotSupported { .. }),
             "got: {err:?}, expected NotSupported"
         );
-        assert!(err.to_string().contains("http_connector"), "got: {err}");
+        assert!(
+            err.to_string().contains("http_client_wrapper"),
+            "got: {err}"
+        );
     }
 
     /// S3 Express ignores `start-after` and does not list in key order, but it does hand back
@@ -2214,7 +2013,13 @@ mod tests {
         #[case] use_opendal: &str,
         #[case] paginated: bool,
     ) {
-        let provider = AwsStoreProvider;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<ListBucketResult><Name>test-bucket--use1-az4--x-s3</Name><IsTruncated>true</IsTruncated><NextContinuationToken>tok-1</NextContinuationToken></ListBucketResult>"#,
+            ))
+            .mount(&server)
+            .await;
         // Express bucket names carry their availability zone, which the S3 client validates.
         let url = Url::parse("s3://test-bucket--use1-az4--x-s3/path").unwrap();
         let params = ObjectStoreParams {
@@ -2222,15 +2027,44 @@ mod tests {
                 HashMap::from([
                     ("use_opendal".to_string(), use_opendal.to_string()),
                     ("region".to_string(), "us-east-1".to_string()),
+                    ("aws_endpoint".to_string(), server.uri()),
+                    ("aws_access_key_id".to_string(), "key".to_string()),
+                    ("aws_secret_access_key".to_string(), "secret".to_string()),
+                    ("aws_skip_signature".to_string(), "true".to_string()),
+                    ("allow_http".to_string(), "true".to_string()),
+                    (
+                        "virtual_hosted_style_request".to_string(),
+                        "false".to_string(),
+                    ),
                 ]),
             ))),
             ..Default::default()
         };
 
-        let store = provider.new_store(url, &params).await.unwrap();
+        let store = ObjectStoreRegistry::default()
+            .new_store(url, &params)
+            .await
+            .unwrap();
 
         assert!(!store.list_is_lexically_ordered);
-        assert_eq!(store.paginated_lister.is_some(), paginated);
+        let result = store
+            .inner
+            .list_paginated(
+                Some("path/"),
+                crate::storage::PaginatedListOptions {
+                    max_keys: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if paginated {
+            assert_eq!(result.unwrap().page_token.as_deref(), Some("tok-1"));
+        } else {
+            assert!(matches!(
+                result,
+                Err(crate::storage::Error::NotSupported { .. })
+            ));
+        }
     }
 
     #[tokio::test]
@@ -2246,18 +2080,20 @@ mod tests {
                     ("allow_http".to_string(), "true".to_string()),
                 ]),
             ))),
-            http_connector: Some(connector.clone()),
+            http_client_wrapper: Some(connector.clone()),
             ..Default::default()
         };
         assert_ne!(params, ObjectStoreParams::default());
 
         let url = Url::parse("s3://bucket/path").unwrap();
-        let store = AwsStoreProvider.new_store(url, &params).await.unwrap();
-        let found =
-            object_store::ObjectStoreExt::get(store.inner.as_ref(), &Path::from("path/file")).await;
+        let store = ObjectStoreRegistry::default()
+            .new_store(url, &params)
+            .await
+            .unwrap();
+        let found = store.read_object(&Path::from("path/file")).await;
 
         assert!(
-            matches!(found, Err(object_store::Error::NotFound { .. })),
+            matches!(found, Err(crate::storage::Error::NotFound { .. })),
             "{found:?}"
         );
         assert!(connector.connects.load(Ordering::SeqCst) >= 1);

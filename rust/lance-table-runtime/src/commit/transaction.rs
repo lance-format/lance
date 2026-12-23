@@ -552,6 +552,7 @@ pub struct CommitTransactionOptions<'a> {
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    read_snapshot: Option<&'a super::ReadSnapshot>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -574,6 +575,7 @@ impl<'a> CommitTransactionOptions<'a> {
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
+            read_snapshot: None,
             publication: None,
         }
     }
@@ -622,6 +624,12 @@ impl<'a> CommitTransactionOptions<'a> {
 
     pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
         self.allow_overwrite_rebase = allow_overwrite_rebase;
+        self
+    }
+
+    /// The snapshot that the committed table was checked out from.
+    pub(super) fn with_read_snapshot(mut self, snapshot: Option<&'a super::ReadSnapshot>) -> Self {
+        self.read_snapshot = snapshot;
         self
     }
 
@@ -701,13 +709,26 @@ fn clustering_identity_fence(
 
 fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
-    if expected.table_uuid != observed.table_uuid {
+    ensure_same_table_uuid(
+        dataset.uri(),
+        (expected.version, expected.table_uuid),
+        (observed.version, observed.table_uuid),
+    )
+}
+
+/// Refuse a commit that read one table and would write to another. Each side is
+/// a version and the table UUID it carries.
+pub(super) fn ensure_same_table_uuid(
+    uri: &str,
+    (expected_version, expected): (u64, Option<Uuid>),
+    (observed_version, observed): (u64, Option<Uuid>),
+) -> Result<()> {
+    if expected != observed {
         let message = format!(
-            "Cannot commit across a change in table identity: version {} has table_uuid {:?}, version {} has table_uuid {:?}",
-            expected.version, expected.table_uuid, observed.version, observed.table_uuid
+            "Cannot commit across a change in table identity: version {expected_version} has table_uuid {expected:?}, version {observed_version} has table_uuid {observed:?}"
         );
-        if expected.table_uuid.is_some() && observed.table_uuid.is_some() {
-            return Err(Error::dataset_not_found(dataset.uri(), message.into()));
+        if expected.is_some() && observed.is_some() {
+            return Err(Error::dataset_not_found(uri, message.into()));
         }
         return Err(Error::RefConflict { message });
     }
@@ -1108,6 +1129,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
+        read_snapshot,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1279,12 +1301,7 @@ async fn commit_transaction_inner(
             }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
-            let CommitWindow {
-                dataset: loaded_dataset,
-                mut rebase,
-                other_transactions,
-                latest_location: location,
-            } = check_commit_window(
+            let window = check_commit_window(
                 &original_dataset,
                 &dataset,
                 &read_version_dataset,
@@ -1296,7 +1313,23 @@ async fn commit_transaction_inner(
                 identity_fence.as_ref(),
                 registered.take(),
             )
-            .await?;
+            .await;
+            // A replacement table can reuse the same path and version numbers. Only
+            // interpret newer versions, or retry, if the original is still there.
+            if let Some(snapshot) = read_snapshot
+                && (backoff.attempt() > 0
+                    || !window
+                        .as_ref()
+                        .is_ok_and(|window| window.dataset.manifest.version == read_version))
+            {
+                snapshot.recheck_main(&read_version_dataset).await?;
+            }
+            let CommitWindow {
+                dataset: loaded_dataset,
+                mut rebase,
+                other_transactions,
+                latest_location: location,
+            } = window?;
             dataset = loaded_dataset;
             latest_location = location.filter(|_| reuse_read_location);
 
@@ -1579,7 +1612,7 @@ async fn commit_transaction_inner(
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
                 if commit_handler.returns_written_manifest_etag()
-                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                    && object_store.same_backend(&dataset.state.object_store)
                 {
                     cache_catch_up_transaction(
                         &dataset,
@@ -1655,6 +1688,9 @@ async fn commit_transaction_inner(
                     .await;
                 }
                 if duplicate_append {
+                    if let Some(snapshot) = read_snapshot {
+                        snapshot.recheck_main(&read_version_dataset).await?;
+                    }
                     return Err(Error::append_already_committed(target_version));
                 }
             }

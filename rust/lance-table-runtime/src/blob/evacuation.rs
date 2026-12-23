@@ -25,6 +25,7 @@ use lance_core::{
     utils::deletion::DeletionVector,
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
@@ -34,7 +35,6 @@ use lance_io::{
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{DataFile, Fragment};
 use lance_table::transaction::DataReplacementGroup;
-use object_store::path::Path;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use super::{

@@ -27,9 +27,10 @@ use lance_file::versions as file_versions;
 use lance_index::{IndexType, progress::IndexBuildProgress};
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, StorageOptionsProvider, WrappingObjectStore,
+    StorageOptionsAccessor, StorageOptionsProvider,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::BackendWrapper;
 use lance_io::utils::CachedFileSize;
 use lance_namespace::LanceNamespace;
 use lance_table::format::{
@@ -42,12 +43,12 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance_io::storage::Path;
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
 pub use lance_table_runtime::{Version, VersionRef, VersionTransaction};
-use object_store::path::Path;
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
 use rowids::get_row_id_index;
@@ -182,8 +183,8 @@ pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResul
 #[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    ExternalBlobMode, InsertBuilder, ReadSnapshot, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -864,7 +865,7 @@ impl Dataset {
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
     ///
-    /// `dest` can be a `&str`, `object_store::path::Path` or `Arc<Dataset>`.
+    /// `dest` can be a `&str`, `lance_io::storage::Path` or `Arc<Dataset>`.
     ///
     /// Returns the newly created [`Dataset`].
     /// Or Returns [Error] if the dataset already exists.
@@ -1132,6 +1133,41 @@ impl Dataset {
 
     pub async fn branch_identifier(&self) -> Result<BranchIdentifier> {
         self.table_view().branch_identifier().await
+    }
+
+    /// Identify the opened version, to pass to [`CommitBuilder::with_read_snapshot`].
+    ///
+    /// The commit then fails if the table or branch was deleted and recreated
+    /// under the same name since it was read. A [`ReadSnapshot`] can be
+    /// serialized, so one process can read and another can commit.
+    ///
+    /// On a branch other than main, this reads the manifest and the branch
+    /// metadata again, in case the branch was recreated while it was opened.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
+    ///   of a table that has neither a table UUID (see [`Self::uuid`]) nor a
+    ///   transaction file.
+    /// - [`Error::RefNotFound`] if the opened branch was deleted or recreated.
+    /// - [`Error::VersionNotFound`] if the opened version of a branch was removed.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::dataset::transaction::{Operation, Transaction};
+    /// # async fn commit(dataset: Dataset, operation: Operation) -> Result<Dataset> {
+    /// let snapshot = dataset.read_snapshot().await?;
+    /// let transaction = Transaction::new(snapshot.version(), operation, None);
+    /// CommitBuilder::new(Arc::new(dataset))
+    ///     .with_read_snapshot(snapshot)
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn read_snapshot(&self) -> Result<ReadSnapshot> {
+        self.table_view().read_snapshot().await
     }
 
     /// The persistent UUID shared by all versions and branches, or `None`
@@ -2393,7 +2429,7 @@ impl Dataset {
     /// object store params used when additional base stores are opened later.
     pub fn with_object_store_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
         let table = self.table_view().with_object_store_wrappers(wrappers);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
@@ -3669,20 +3705,12 @@ impl Dataset {
 
         let store_params = match store_params {
             Some(params) => params,
-            None => {
-                let mut params = self
-                    .table_state
-                    .store_params
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                // Inherit the custom store, but not its source dataset location.
-                #[allow(deprecated)]
-                if let Some((_, location)) = params.object_store.as_mut() {
-                    *location = lance_io::object_store::uri_to_url(target_path)?;
-                }
-                params
-            }
+            None => self
+                .table_state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
         };
         let (target_store, _) = ObjectStore::from_uri_and_params(
             self.session.store_registry(),
@@ -4649,7 +4677,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
 }
 
 /// Whether `meta` names a manifest, using the same parsing that manifest discovery uses.
-fn is_manifest_location(meta: &object_store::ObjectMeta) -> bool {
+fn is_manifest_location(meta: &lance_io::storage::ObjectMeta) -> bool {
     if ManifestLocation::try_from(meta.clone()).is_ok() {
         return true;
     }

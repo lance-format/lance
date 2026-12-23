@@ -19,7 +19,7 @@ use lance_encoding::decoder::{
 use lance_file::reader::{FileReader, FileReaderOptions, ReaderProjection};
 use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::metadata::{CountFileMetadata, read_exact};
 use super::{CountBudget, Reservation, exhausted};

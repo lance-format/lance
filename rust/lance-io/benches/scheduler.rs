@@ -7,9 +7,9 @@ use lance_core::Result;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::Path,
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 use rand::{RngCore, seq::SliceRandom};
 use std::{fmt::Display, num::NonZeroU32, process::Command, sync::Arc};
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};

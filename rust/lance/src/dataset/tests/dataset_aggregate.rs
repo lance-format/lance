@@ -8,8 +8,8 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{
-    FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
-    record_batch,
+    Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator,
+    StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::prelude::SessionContext;
@@ -1005,6 +1005,103 @@ async fn test_distinct_aggregate_splits_from_substrait(
         );
         for name in ["unique_sum", "unique_avg", "unique_min", "unique_max"] {
             assert!(merged[name].is_null(0));
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn dispersion_aggregate_splits_from_substrait(#[values(false, true)] grouped: bool) {
+    let data = record_batch!(
+        ("k", Int32, [1, 1, 2, 1, 3, 2, 3]),
+        (
+            "x",
+            Int32,
+            [Some(2), Some(4), Some(7), Some(12), None, None, None]
+        )
+    )
+    .unwrap();
+    let schema = data.schema();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let functions = "VAR_SAMP(x), VAR_POP(x), STDDEV_SAMP(x), STDDEV_POP(x)";
+    let sql = if grouped {
+        format!("SELECT k, {functions} FROM source GROUP BY k")
+    } else {
+        format!("SELECT {functions} FROM source")
+    };
+    let query = ctx.sql(&sql).await.unwrap();
+    let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut scan = ds.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    let unsplit = scan.try_into_batch().await.unwrap();
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(3),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 3);
+    let worker = scan.clone();
+    let partials = stream::iter(plan.splits().to_vec().into_iter().rev())
+        .then(move |split| {
+            let worker = worker.clone();
+            async move { worker.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let batches = plan
+        .merge(partials)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(merged.schema(), unsplit.schema());
+    for batch in [&unsplit, &merged] {
+        assert_eq!(batch.num_rows(), if grouped { 3 } else { 1 });
+        for row in 0..batch.num_rows() {
+            let (sample, population): (Option<f64>, Option<f64>) = if grouped {
+                match batch["k"].as_primitive::<Int32Type>().value(row) {
+                    1 => (Some(28.0), Some(56.0 / 3.0)), // [2, 4, 12]
+                    2 => (None, Some(0.0)),              // one non-null value
+                    3 => (None, None),                   // all nulls
+                    key => panic!("unexpected group {key}"),
+                }
+            } else {
+                (Some(56.75 / 3.0), Some(56.75 / 4.0)) // [2, 4, 7, 12]
+            };
+            let expected = [
+                sample,
+                population,
+                sample.map(f64::sqrt),
+                population.map(f64::sqrt),
+            ];
+            for (i, expected) in expected.into_iter().enumerate() {
+                let column = i + usize::from(grouped);
+                let values = batch.column(column).as_primitive::<Float64Type>();
+                assert_eq!(
+                    values.is_null(row),
+                    expected.is_none(),
+                    "column {column}, row {row}"
+                );
+                if let Some(expected) = expected {
+                    let actual = values.value(row);
+                    assert!(
+                        (actual - expected).abs() < 1e-10,
+                        "column {column}: {actual} != {expected}"
+                    );
+                }
+            }
         }
     }
 }

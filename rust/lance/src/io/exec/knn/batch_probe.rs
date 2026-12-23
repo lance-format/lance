@@ -156,9 +156,14 @@ pub(super) async fn plan_batch_probes(
     // environment overrides, so it is selected here rather than on the CPU pool.
     let policy =
         AutoProbePolicy::from_env(&query, index.as_ref(), prefilter, segment_prefilter).await?;
-    let filtered_budget =
-        FilteredProbeBudget::from_prefilter(&query, index.as_ref(), prefilter, segment_prefilter)
-            .await?;
+    let filtered_budget = FilteredProbeBudget::from_prefilter(
+        &query,
+        index.as_ref(),
+        Some(index.num_rows()),
+        prefilter,
+        segment_prefilter,
+    )
+    .await?;
     let total_work = query_count
         .saturating_mul(index.total_partitions())
         .saturating_mul(dim);

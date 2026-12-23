@@ -32,7 +32,14 @@ def _normalize_vectors(vectors, ndim):
         if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
             ndim = vectors.shape[1]
         else:
-            ndim = len(next(iter(vectors)))
+            try:
+                first = next(iter(vectors))
+            except StopIteration:
+                raise ValueError(
+                    "Cannot infer vector dimensionality from empty input; "
+                    "pass ndim explicitly"
+                ) from None
+            ndim = len(first)
     values = np.array(vectors, dtype="float32", order="C").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 

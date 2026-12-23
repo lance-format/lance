@@ -270,7 +270,7 @@ impl MergeInsertJob {
         indexed_keys: Vec<(String, IndexMetadata)>,
         source_projection: Option<Arc<Schema>>,
         source_comparison: SchemaComparison,
-        condition_columns: &[String],
+        update_condition: Option<&MergerCondition>,
     ) -> Result<SendableRecordBatchStream> {
         // This relies on a few non-standard physical operators and so we cannot use the
         // datafusion dataframe API and need to construct the plan manually :'(
@@ -425,7 +425,17 @@ impl MergeInsertJob {
 
         // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
         //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
-        //     condition may read target columns the source omits.
+        //     condition may read target columns the source omits, and fields
+        //     of a struct the source supplies in part. A nested path the
+        //     dataset does not have is left for planning to reject.
+        let (condition_columns, condition_nested_fields) = update_condition
+            .map(|condition| {
+                (
+                    condition.target_only_columns.as_slice(),
+                    condition.target_nested_fields.as_slice(),
+                )
+            })
+            .unwrap_or_default();
         let projection = self
             .dataset
             .empty_projection()
@@ -435,7 +445,8 @@ impl MergeInsertJob {
                     .iter()
                     .map(|name| format_field_path(&[name.as_str()])),
                 OnMissing::Error,
-            )?;
+            )?
+            .union_columns(condition_nested_fields, OnMissing::Ignore)?;
         let mut target = versions::merge_insert_indexed_take(
             self.dataset
                 .manifest()
@@ -686,17 +697,19 @@ impl MergeInsertJob {
         let session_ctx = merge_session_context(self, Some(1), true);
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
+        // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let join_cols = self
             .params
             .on // columns to join on
             .iter()
-            .map(|c| c.as_str())
-            .collect::<Vec<_>>(); // vector of strings of col names to join
+            .map(|c| format!("\"{}\"", c))
+            .collect::<Vec<_>>();
+        let join_cols = join_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let target_cols = self
             .params
             .on
             .iter()
-            .map(|c| format!("target_{}", c))
+            .map(|c| format!("\"target_{}\"", c))
             .collect::<Vec<_>>();
         let target_cols = target_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
@@ -1745,7 +1758,9 @@ impl MergeInsertJob {
                     indexed_keys,
                     source_projection,
                     source_comparison,
-                    &condition_columns,
+                    // This join projects a struct to the source's fields, so it
+                    // also takes the nested fields the condition reads.
+                    update_condition.as_ref(),
                 )
                 .await?
             }

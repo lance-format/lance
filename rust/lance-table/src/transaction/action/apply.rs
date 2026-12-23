@@ -426,8 +426,8 @@ pub struct WorkingManifest {
     /// Segments an [`AddIndexSegment`](super::AddIndexSegment) supplied, whose
     /// details are the set's rather than committed state.
     added_index_segments: Arc<HashSet<Uuid>>,
-    /// New coverage asserted on an existing segment without rewriting its files.
-    adjusted_index_coverage: Arc<HashMap<Uuid, RoaringBitmap>>,
+    /// Keep each adjustment's own sources until all fragment actions have run.
+    adjusted_index_coverage: Arc<HashMap<Uuid, Vec<CoverageSwap>>>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -513,6 +513,12 @@ struct TombstonedField {
     data_change: bool,
     /// Whether an [`AddDataFile`](super::AddDataFile) has bound it again.
     rebound: bool,
+}
+
+#[derive(Clone)]
+struct CoverageSwap {
+    added: RoaringBitmap,
+    released: RoaringBitmap,
 }
 
 /// A fragment a [`RemoveFragment`](super::RemoveFragment) removed.
@@ -802,6 +808,7 @@ impl WorkingManifest {
         self.check_row_id_counter()?;
         self.fragment_high_water_after_reservation()?;
         validate_index_segment_sets(&self.indices, &self.touched_index_names)?;
+        self.check_index_coverage_swaps()?;
         Transaction::normalize_fragments(&mut dirty_fragments).map_err(ApplyError::rejection)?;
         Transaction::check_row_lineage_carriers(&dirty_fragments)
             .map_err(|(_, error)| ApplyError::rejection(error))?;
@@ -824,6 +831,7 @@ impl WorkingManifest {
         self.check_reencodes_are_rebound()?;
         self.check_value_changes_are_restamped()?;
         let publishes_frag_reuse = self.finish_frag_reuse_history()?;
+        self.check_index_coverage_swaps()?;
 
         let mut next_row_id = current_manifest
             .uses_stable_row_ids()
@@ -1207,12 +1215,66 @@ impl WorkingManifest {
         Ok(&mut Arc::make_mut(&mut self.indices)[position])
     }
 
-    pub(super) fn record_added_index_coverage(&mut self, uuid: Uuid, added: RoaringBitmap) {
-        if !added.is_empty() {
-            *Arc::make_mut(&mut self.adjusted_index_coverage)
-                .entry(uuid)
-                .or_default() |= added;
+    pub(super) fn record_index_coverage_swap(
+        &mut self,
+        uuid: Uuid,
+        added: RoaringBitmap,
+        released: RoaringBitmap,
+    ) {
+        Arc::make_mut(&mut self.adjusted_index_coverage)
+            .entry(uuid)
+            .or_default()
+            .push(CoverageSwap { added, released });
+    }
+
+    /// A removal can come after the adjustment. Without an explicit mapping,
+    /// any source of a non-data-changing rewrite can feed any destination.
+    fn check_index_coverage_swaps(&self) -> ApplyResult<()> {
+        if self.adjusted_index_coverage.is_empty() {
+            return Ok(());
         }
+        let mut sources = self
+            .removed_fragments
+            .iter()
+            .filter(|(_, removal)| !removal.data_change)
+            .peekable();
+        for (uuid, swaps) in self.adjusted_index_coverage.iter() {
+            for swap in swaps {
+                if let Some(fragment) = swap.added.iter().find(|&id| !self.is_rearranged(id.into()))
+                {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage for segment {uuid} adds fragment {fragment}, which \
+                         this operation did not add as a rewrite destination with data_change = false"
+                    )));
+                }
+                if sources.peek().is_none() {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage for segment {uuid} adds fragments {:?} without a \
+                         rewrite removing any source fragments with data_change = false",
+                        swap.added
+                    )));
+                }
+                for (&source, removal) in sources.clone() {
+                    if removal.modified {
+                        return Err(ApplyError::rejected(format!(
+                            "AdjustIndexCoverage for segment {uuid} adds fragments {:?} from \
+                             rewrite source fragment {source}, which was modified before removal",
+                            swap.added
+                        )));
+                    }
+                    if self.base_fragment(source).is_none()
+                        || !u32::try_from(source).is_ok_and(|id| swap.released.contains(id))
+                    {
+                        return Err(ApplyError::rejected(format!(
+                            "AdjustIndexCoverage for segment {uuid} adds fragments {:?} but does \
+                             not release existing coverage of rewrite source fragment {source}",
+                            swap.added
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A shared handle, because callers hold the lineage across a mutable
@@ -4892,7 +4954,7 @@ mod tests {
 
     #[test]
     fn test_index_coverage_across_multi_step_additions_rewrites_and_removals() {
-        use crate::transaction::action::test_support::frag_reuse::table;
+        use crate::transaction::action::test_support::frag_reuse::{compaction, table};
 
         let base = table(2, true);
         let config = default_build_config();
@@ -4904,7 +4966,7 @@ mod tests {
         };
 
         let steps = vec![
-            UserStep::new("append_frag_2", whole_fragment(0)),
+            UserStep::new("compact_frag_1_into_2", compaction(&[1], 0, true, None)),
             UserStep::new(
                 "cover_frag_2",
                 vec![Action::AdjustIndexCoverage(
@@ -4912,7 +4974,7 @@ mod tests {
                         uuid: seg_uuid,
                         name: "idx".into(),
                         add_fragments: vec![Ref::Local(0)],
-                        remove_fragments: Vec::new(),
+                        remove_fragments: vec![1],
                         fields: vec![FieldRef::Committed(0)],
                         covering_fields: Vec::new(),
                     })
@@ -4926,12 +4988,6 @@ mod tests {
                     reencode_field_zero(true),
                     refresh(&[0]),
                 ],
-            ),
-            UserStep::new(
-                "remove_frag_1",
-                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
-                    1,
-                )))],
             ),
         ];
 

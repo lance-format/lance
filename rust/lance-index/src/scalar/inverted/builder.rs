@@ -37,6 +37,7 @@ use lance_core::utils::tokio::{
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_select::RowSetOps;
 #[cfg(test)]
 use memory::FtsBuildMemoryPolicy;
@@ -45,7 +46,6 @@ use memory::{
     PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
     resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap};

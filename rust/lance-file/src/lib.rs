@@ -23,7 +23,7 @@ pub use io::LanceEncodingsIo;
 use format::MAGIC;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use version::ConcreteFileVersion;
 
 pub async fn determine_file_version(

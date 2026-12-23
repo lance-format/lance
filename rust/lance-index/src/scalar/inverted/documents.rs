@@ -23,8 +23,8 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_io::storage::Path;
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 

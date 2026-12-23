@@ -3676,7 +3676,7 @@ async fn test_fts_global_statistics_bounded_handles_and_single_pass_reads() {
     ] {
         let io = Arc::new(IOTracker::default());
         let store_params = ObjectStoreParams {
-            object_store_wrapper: Some(io.clone()),
+            backend_wrappers: vec![io.clone()],
             io_parallelism: Some(io_parallelism),
             ..Default::default()
         };

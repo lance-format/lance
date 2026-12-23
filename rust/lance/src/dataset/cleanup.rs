@@ -88,11 +88,11 @@ use lance_core::{
     },
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::{ManifestLocation, ManifestNamingScheme},
 };
-use object_store::path::Path;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,

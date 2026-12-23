@@ -1516,6 +1516,70 @@ async fn test_merge_insert_mixed_case_key() {
     }
 }
 
+/// A partial struct source without an index on the key takes the full table
+/// join, which must also keep the case of the key column.
+#[tokio::test]
+async fn test_merge_insert_mixed_case_key_partial_struct() {
+    let meta = StructArray::from(
+        record_batch!(("a", Int64, [10, 20, 30]), ("b", Int64, [100, 200, 300])).unwrap(),
+    );
+    let target = RecordBatch::try_from_iter_with_nullable([
+        (
+            "userId",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            true,
+        ),
+        ("meta", Arc::new(meta) as ArrayRef, true),
+    ])
+    .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let meta = StructArray::from(record_batch!(("a", Int64, [99, 88])).unwrap());
+    let source = RecordBatch::try_from_iter_with_nullable([
+        (
+            "userId",
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            true,
+        ),
+        ("meta", Arc::new(meta) as ArrayRef, true),
+    ])
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["userId".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    let after = ds
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first("userId".into())]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let meta = after["meta"].as_struct();
+    assert_eq!(
+        meta["a"].as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(vec![99, 88, 30])
+    );
+    assert_eq!(
+        meta["b"].as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(vec![100, 200, 300])
+    );
+}
+
 mod external_error {
     use super::*;
     use arrow_schema::{ArrowError, Field as ArrowField, Schema as ArrowSchema};
