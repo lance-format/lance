@@ -7112,22 +7112,23 @@ def test_aggregate_split_defaults(aggregate_split_data):
     total = _substrait_aggregate(data, "SELECT sum(x) AS total FROM source")
     defaults = {"filter": "id < 11", "substrait_aggregate": count}
     scoped = lance.dataset(ds.uri, default_scan_options=defaults)
+    masked = lance.dataset(
+        ds.uri, default_scan_options={"row_addr_allowlist": serialize_row_addrs([0])}
+    ).scanner(substrait_aggregate=count)
     for scanner, expected in [
         (scoped.scanner(), {"n": 10}),
         (scoped.scanner(substrait_aggregate=total), {"total": 34}),
+        (masked, {"n": 1}),
     ]:
         plan = scanner.plan_aggregate_splits()
         batches = (
             b for split in plan.splits for b in scanner.execute_aggregate_split(split)
         )
         assert plan.merge(batches).read_all().to_pylist() == [expected]
-    masked = lance.dataset(
-        ds.uri, default_scan_options={"row_addr_allowlist": serialize_row_addrs([0])}
-    ).scanner(substrait_aggregate=count)
-    with pytest.raises(NotImplementedError, match="row mask"):
-        masked.plan_aggregate_splits()
-    with pytest.raises(NotImplementedError, match="row mask"):
-        masked.execute_aggregate_split([])
+    empty = masked.execute_aggregate_split([])
+    assert masked.plan_aggregate_splits().merge(empty).read_all().to_pylist() == [
+        {"n": 0}
+    ]
 
 
 def test_aggregate_split_merge_errors(aggregate_split_data):
