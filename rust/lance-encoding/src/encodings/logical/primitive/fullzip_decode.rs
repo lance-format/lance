@@ -3224,6 +3224,10 @@ struct FixedFullZipDecodeTask {
     bytes_per_value: usize,
 }
 
+/// Alignment a custom-owned buffer needs to be reused as a decoded page without a copy.
+/// Matches the alignment Lance gives the buffers it allocates itself.
+const PAGE_ALIGNMENT: usize = 64;
+
 impl DecodePageTask for FixedFullZipDecodeTask {
     fn decode(self: Box<Self>) -> Result<DecodedPage> {
         let estimated_size_bytes = if self.details.bytes_per_word() == 0 {
@@ -3290,7 +3294,17 @@ impl DecodePageTask for FixedFullZipDecodeTask {
                                 reuse = true;
                                 arrow_buffer::Buffer::from(buffer).into()
                             }
-                            Err(input) => input.into(),
+                            Err(input) => {
+                                // Arrow only converts standard allocations. A uniquely owned
+                                // custom allocation (for example an aligned direct-I/O read
+                                // buffer) fails that conversion too, but nothing else can
+                                // observe it, so it can also become the page as is. Without
+                                // this, every such page is copied into a fresh allocation,
+                                // which costs page faults and a full pass over the data.
+                                reuse = input.strong_count() == 1
+                                    && (input.as_ptr() as usize).is_multiple_of(PAGE_ALIGNMENT);
+                                input.into()
+                            }
                         }
                     } else {
                         input.into()
@@ -3785,9 +3799,40 @@ pub(super) mod tests {
         assert_eq!(values.data.len(), num_rows * 4);
     }
 
+    /// Bytes at a chosen alignment, followed by `extra` bytes of hidden capacity.
+    struct OffsetBacking {
+        bytes: Vec<u8>,
+        start: usize,
+        len: usize,
+    }
+
+    impl OffsetBacking {
+        fn new(data: &[u8], extra: usize, misalignment: usize) -> Self {
+            let bytes = vec![0_u8; data.len() + extra + 128];
+            let base = bytes.as_ptr() as usize;
+            let start = (misalignment + 64 - base % 64) % 64;
+            let mut backing = Self {
+                bytes,
+                start,
+                len: data.len() + extra,
+            };
+            backing.bytes[start..start + data.len()].copy_from_slice(data);
+            backing
+        }
+    }
+
+    struct SharedBacking(Arc<OffsetBacking>);
+
+    impl AsRef<[u8]> for SharedBacking {
+        fn as_ref(&self) -> &[u8] {
+            &self.0.bytes[self.0.start..self.0.start + self.0.len]
+        }
+    }
+
     #[rstest]
     fn test_fixed_fullzip_real_fsl_reuses_only_compact_input(
-        #[values("owned", "shared", "custom", "prefix", "suffix")] ownership: &str,
+        #[values("owned", "shared", "custom", "custom_aligned", "prefix", "suffix")]
+        ownership: &str,
         #[values(false, true)] packed: bool,
     ) {
         let num_rows = 64;
@@ -3823,13 +3868,14 @@ pub(super) mod tests {
         plane.data = match ownership {
             "owned" => plane.data.deep_copy(),
             "shared" => plane.data,
-            "custom" => {
-                let mut bytes = plane.data.to_vec();
-                bytes.resize(expected_size + 4096, 0);
-                let backing: Arc<[u8]> = bytes.into();
+            "custom" | "custom_aligned" => {
+                // Unaligned custom owners are copied, 64-byte aligned ones are reused.
+                let misalignment = if ownership == "custom" { 8 } else { 0 };
+                let backing = Arc::new(OffsetBacking::new(&plane.data, 4096, misalignment));
                 owner = Some(Arc::downgrade(&backing));
                 // Slice before wrapping so Arrow cannot see the owner's extra capacity.
-                let visible = bytes::Bytes::from_owner(backing).slice(..expected_size);
+                let visible =
+                    bytes::Bytes::from_owner(SharedBacking(backing)).slice(..expected_size);
                 let input = LanceBuffer::from_bytes(visible, 1);
                 assert_eq!(input.clone().into_buffer().capacity(), expected_size);
                 input
@@ -3861,8 +3907,10 @@ pub(super) mod tests {
         );
         let fsl = decoded.as_fixed_size_list_ref().unwrap();
         let values = fsl.child.as_fixed_width_ref().unwrap();
-        assert_eq!(values.data.as_ptr() == input, ownership == "owned");
-        assert!(owner.is_none_or(|weak| weak.upgrade().is_none()));
+        let reused = matches!(ownership, "owned" | "custom_aligned");
+        assert_eq!(values.data.as_ptr() == input, reused);
+        // A custom owner stays alive exactly when its allocation became the decoded page.
+        assert!(owner.is_none_or(|weak| weak.upgrade().is_some() == reused));
         drop(alias);
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
