@@ -1735,7 +1735,7 @@ async fn test_fts_9058_phrase_corpus(
     .await;
     let query = PhraseQuery::new("alpha beta".to_owned())
         .with_column(Some("text".to_owned()))
-        .with_recheck_text(!with_position);
+        .with_allow_text_fallback(!with_position);
     let mut observations = Vec::with_capacity(4);
     for stage in ["partial_index", "complete_index"] {
         if stage == "complete_index" {

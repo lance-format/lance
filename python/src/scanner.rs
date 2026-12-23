@@ -626,18 +626,18 @@ impl PyFullTextQuery {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (query, column, slop, document_granularity=None, recheck_text=false))]
+    #[pyo3(signature = (query, column, slop, document_granularity=None, allow_text_fallback=false))]
     fn phrase_query(
         query: String,
         column: String,
         slop: u32,
         document_granularity: Option<&str>,
-        recheck_text: bool,
+        allow_text_fallback: bool,
     ) -> PyResult<Self> {
         let mut query = PhraseQuery::new(query)
             .with_column(Some(column))
             .with_slop(slop)
-            .with_recheck_text(recheck_text);
+            .with_allow_text_fallback(allow_text_fallback);
         if let Some(document_granularity) = document_granularity {
             query = query.with_document_granularity(
                 DocumentGranularity::try_from(document_granularity)

@@ -78,7 +78,7 @@ public class FullTextQueryTest {
     assertEquals("exact match", q.getQueryText());
     assertEquals("content", q.getColumn());
     assertEquals(0, q.getSlop());
-    assertFalse(q.isRecheckText());
+    assertFalse(q.isAllowTextFallback());
     assertEquals(Optional.empty(), q.getDocumentGranularity());
   }
 
@@ -253,9 +253,9 @@ public class FullTextQueryTest {
   }
 
   @Test
-  void testPhraseQueryRecheckText() {
+  void testPhraseQueryAllowTextFallback() {
     FullTextQuery a = FullTextQuery.phrase("hello world", "body", 1, true);
-    assertTrue(((FullTextQuery.PhraseQuery) a).isRecheckText());
+    assertTrue(((FullTextQuery.PhraseQuery) a).isAllowTextFallback());
     assertEquals(a, FullTextQuery.phrase("hello world", "body", 1, true));
     assertFalse(a.equals(FullTextQuery.phrase("hello world", "body", 1)));
   }

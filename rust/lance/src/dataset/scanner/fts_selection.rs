@@ -171,7 +171,7 @@ impl Scanner {
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
                 index.validate_target(&self.dataset, column, granularity)?;
-                if !index.details.with_position && !(standalone && query.recheck_text) {
+                if !index.details.with_position && !(standalone && query.allow_text_fallback) {
                     return Err(phrase_needs_positions(&index.segments[0].name, standalone));
                 }
                 query.column = Some(index.field.canonical_path.clone());

@@ -81,14 +81,14 @@ impl JsonParser for PhraseQuery {
         let slop = parse_bounded_u64(&value["slop"], "slop", u32::MAX as u64)?
             .map(|v| v as u32)
             .unwrap_or(0);
-        let recheck_text = parse_bool(value, "recheck_text")?;
+        let allow_text_fallback = parse_bool(value, "allow_text_fallback")?;
         let document_granularity = parse_document_granularity(value)?;
 
         Ok(Self {
             column,
             terms,
             slop,
-            recheck_text,
+            allow_text_fallback,
             document_granularity,
         })
     }
@@ -445,7 +445,7 @@ mod tests {
                 "column": "text",
                 "terms": "hello world",
                 "slop": 1,
-                "recheck_text": true
+                "allow_text_fallback": true
             }
         }"#;
         let fts_query = from_json(json).unwrap();
@@ -453,17 +453,20 @@ mod tests {
             column: Some("text".to_string()),
             terms: "hello world".to_string(),
             slop: 1,
-            recheck_text: true,
+            allow_text_fallback: true,
             document_granularity: None,
         });
         assert_eq!(fts_query, expected_query);
 
         for value in ["1", "\"true\"", "[]"] {
             let json = format!(
-                r#"{{ "phrase": {{ "column": "text", "terms": "hello", "recheck_text": {value} }} }}"#
+                r#"{{ "phrase": {{ "column": "text", "terms": "hello", "allow_text_fallback": {value} }} }}"#
             );
             let err = from_json(&json).unwrap_err().to_string();
-            assert!(err.contains("recheck_text must be a boolean"), "{err}");
+            assert!(
+                err.contains("allow_text_fallback must be a boolean"),
+                "{err}"
+            );
         }
     }
 

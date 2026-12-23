@@ -5389,7 +5389,7 @@ def test_fts_phrase_query(tmp_path):
     )
 
 
-# With recheck_text, an index without positions answers a phrase query by
+# With allow_text_fallback, an index without positions answers a phrase query by
 # confirming the candidates of its conjunction on their text. These tests check
 # it against an index with positions on the same rows: same rows, same scores.
 PHRASE_FALLBACK_WORDS = (
@@ -5523,7 +5523,7 @@ def test_phrase_without_positions_matches_positions(
 ):
     positioned, unpositioned = phrase_fallback_datasets[layout]
     text, slop = PHRASE_FALLBACK_QUERIES[query_name]
-    query = PhraseQuery(text, "text", slop=slop, recheck_text=True)
+    query = PhraseQuery(text, "text", slop=slop, allow_text_fallback=True)
     for search in PHRASE_FALLBACK_SEARCHES.values():
         assert_same_phrase_hits(positioned, unpositioned, query, **search)
     if query_name == "exact":
@@ -5545,7 +5545,7 @@ def test_phrase_without_positions_top_k_reads_past_first_batch(tmp_path):
         texts += [" ".join(filler[: 1 + row % 4]) for row in range(24)]
         texts.append(" ".join(["brown fox", *filler * (1 + (39 - phrase_row) // 4)]))
     table = pa.table({"id": range(len(texts)), "text": texts})
-    query = PhraseQuery("brown fox", "text", recheck_text=True)
+    query = PhraseQuery("brown fox", "text", allow_text_fallback=True)
     datasets = []
     for with_position in (True, False):
         ds = lance.write_dataset(table, tmp_path / str(with_position))
@@ -5567,7 +5567,7 @@ def test_phrase_without_positions_ties_at_cutoff(tmp_path, stable_row_ids, num_t
     for _ in range(num_tied):
         texts += ["quick brown fox", "fox quick brown", "brown quick fox"]
     table = pa.table({"id": range(len(texts)), "text": texts})
-    query = PhraseQuery("quick brown fox", "text", recheck_text=True)
+    query = PhraseQuery("quick brown fox", "text", allow_text_fallback=True)
     datasets = []
     for with_position in (True, False):
         ds = lance.write_dataset(
@@ -5609,7 +5609,7 @@ def test_phrase_without_positions_code_analyzer(tmp_path):
         datasets.append(ds)
     positioned, unpositioned = datasets
     for text in ["new_dataset", "user name", "load_dataset make_data", "getUserName"]:
-        query = PhraseQuery(text, "code", recheck_text=True)
+        query = PhraseQuery(text, "code", allow_text_fallback=True)
         assert_same_phrase_hits(positioned, unpositioned, query, limit=10)
         assert_same_phrase_hits(positioned, unpositioned, query)
 
@@ -5618,15 +5618,17 @@ def test_phrase_without_positions_errors(tmp_path):
     data = pa.table({"text": ["quick brown fox", "brown fox", "quick fox"]})
     ds = lance.write_dataset(data, tmp_path / "simple")
     ds.create_scalar_index("text", "INVERTED", with_position=False)
-    with pytest.raises(ValueError, match="with_position=True.* set recheck_text=True"):
+    with pytest.raises(
+        ValueError, match="with_position=True.* set allow_text_fallback=True"
+    ):
         ds.to_table(full_text_query=PhraseQuery("brown fox", "text"))
 
     ds = lance.write_dataset(data, tmp_path / "ngram")
     ds.create_scalar_index(
         "text", "INVERTED", base_tokenizer="ngram", with_position=False
     )
-    with pytest.raises(ValueError, match="recheck_text does not support"):
-        query = PhraseQuery("brown fox", "text", recheck_text=True)
+    with pytest.raises(ValueError, match="allow_text_fallback does not support"):
+        query = PhraseQuery("brown fox", "text", allow_text_fallback=True)
         ds.to_table(full_text_query=query)
 
 

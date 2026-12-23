@@ -741,7 +741,7 @@ pub struct PhraseQuery {
     /// needs positions, and so do list-element documents and the ngram and JSON
     /// tokenizers. Defaults to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub recheck_text: bool,
+    pub allow_text_fallback: bool,
     /// The requested logical document unit.
     ///
     /// When absent, query planning uses the granularity stored by the unique
@@ -758,7 +758,7 @@ impl PhraseQuery {
             column: None,
             terms,
             slop: 0,
-            recheck_text: false,
+            allow_text_fallback: false,
             document_granularity: None,
         }
     }
@@ -773,9 +773,9 @@ impl PhraseQuery {
         self
     }
 
-    /// See [`Self::recheck_text`].
-    pub fn with_recheck_text(mut self, recheck_text: bool) -> Self {
-        self.recheck_text = recheck_text;
+    /// See [`Self::allow_text_fallback`].
+    pub fn with_allow_text_fallback(mut self, allow_text_fallback: bool) -> Self {
+        self.allow_text_fallback = allow_text_fallback;
         self
     }
 
@@ -2012,15 +2012,15 @@ mod tests {
         let query: PhraseQuery = serde_json::from_value(query).unwrap();
         assert_eq!(query, expected);
 
-        assert!(!query.recheck_text);
+        assert!(!query.allow_text_fallback);
         let serialized = serde_json::to_value(&query).unwrap();
-        assert!(serialized.get("recheck_text").is_none());
-        let recheck = query.clone().with_recheck_text(true);
-        let serialized = serde_json::to_value(&recheck).unwrap();
-        assert_eq!(serialized["recheck_text"], true);
+        assert!(serialized.get("allow_text_fallback").is_none());
+        let fallback = query.clone().with_allow_text_fallback(true);
+        let serialized = serde_json::to_value(&fallback).unwrap();
+        assert_eq!(serialized["allow_text_fallback"], true);
         assert_eq!(
             serde_json::from_value::<PhraseQuery>(serialized).unwrap(),
-            recheck
+            fallback
         );
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);

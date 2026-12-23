@@ -669,10 +669,10 @@ impl ExecutionPlan for PhraseQueryExec {
             let mut tokenizer = first_index.tokenizer();
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
             record_tokenized_query(&tokenized_query, &tokens);
-            // With `recheck_text`, segments built without positions confirm the
+            // With `allow_text_fallback`, segments built without positions confirm the
             // phrase on its candidates' text; see `phrase_text`.
-            let confirms_on_text =
-                query.recheck_text && indices.iter().any(|index| !index.params().has_positions());
+            let confirms_on_text = query.allow_text_fallback
+                && indices.iter().any(|index| !index.params().has_positions());
             if confirms_on_text
                 && (document_granularity.is_list_element()
                     || tokenizer.query_tokens_are_independent()
@@ -680,7 +680,7 @@ impl ExecutionPlan for PhraseQueryExec {
                     || params.expands_vocabulary())
             {
                 return Err(Error::invalid_input(format!(
-                    "recheck_text does not support this phrase query on column '{column}' \
+                    "allow_text_fallback does not support this phrase query on column '{column}' \
                      (list-element documents, ngram or JSON tokens, or vocabulary expansion); \
                      recreate the FTS index with positions"
                 ))
@@ -742,7 +742,7 @@ impl ExecutionPlan for PhraseQueryExec {
             let text_search = if confirms_on_text {
                 if stable_bounded {
                     return Err(Error::invalid_input(format!(
-                        "recheck_text does not support the stable row id tie-break of a phrase \
+                        "allow_text_fallback does not support the stable row id tie-break of a phrase \
                          query on column '{column}'; recreate the FTS index with positions"
                     ))
                     .into());
@@ -1141,7 +1141,7 @@ mod tests {
 
     /// An exec built without the planner needs the flag too.
     #[tokio::test]
-    async fn test_phrase_query_exec_rechecks_text_only_with_the_flag() {
+    async fn test_phrase_query_exec_reads_text_only_with_the_flag() {
         let batch = record_batch!(("text", Utf8, ["quick brown fox", "brown quick fox"])).unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
@@ -1151,11 +1151,11 @@ mod tests {
             .await
             .unwrap();
         let dataset = Arc::new(dataset);
-        let exec = |recheck_text| {
+        let exec = |allow_text_fallback| {
             let query = PhraseQuery::new("quick brown".to_string())
                 .with_column(Some("text".to_string()))
                 .with_document_granularity(DocumentGranularity::Row)
-                .with_recheck_text(recheck_text);
+                .with_allow_text_fallback(allow_text_fallback);
             let params = FtsSearchParams::default();
             PhraseQueryExec::new(dataset.clone(), query, params, PreFilterSource::None).unwrap()
         };

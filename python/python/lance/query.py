@@ -328,7 +328,7 @@ class PhraseQuery(FullTextQuery):
         *,
         slop: int = 0,
         document_granularity: Optional[DocumentGranularity] = None,
-        recheck_text: bool = False,
+        allow_text_fallback: bool = False,
     ):
         """
         Phrase query for full-text search.
@@ -346,7 +346,7 @@ class PhraseQuery(FullTextQuery):
             the indexed granularity is inferred. When both granularities are indexed
             for the field, specify this or select a logical index with the scanner's
             ``index_name`` option. With no index, ``ROW`` is used.
-        recheck_text : bool, default False
+        allow_text_fallback : bool, default False
             If the index stores no positions, confirm the phrase on the text of
             each candidate row instead of raising an error. The rows and scores
             are those of an index with positions, but reading the text is much
@@ -361,7 +361,7 @@ class PhraseQuery(FullTextQuery):
             document_granularity=(
                 document_granularity.value if document_granularity is not None else None
             ),
-            recheck_text=recheck_text,
+            allow_text_fallback=allow_text_fallback,
         )
 
     def query_type(self) -> FullTextQueryType:

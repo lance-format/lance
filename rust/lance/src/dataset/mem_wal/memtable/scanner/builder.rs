@@ -476,9 +476,9 @@ fn to_local_expr(query: &IndexFtsQuery) -> Result<FtsQueryExpr> {
             },
             m.column.as_ref(),
         ),
-        IndexFtsQuery::Phrase(p) if p.recheck_text => {
+        IndexFtsQuery::Phrase(p) if p.allow_text_fallback => {
             return Err(Error::not_supported(
-                "recheck_text is not supported for MemTable full text search yet",
+                "allow_text_fallback is not supported for MemTable full text search yet",
             ));
         }
         IndexFtsQuery::Phrase(p) => bind(
@@ -2258,9 +2258,9 @@ mod tests {
 
         // A MemTable index without positions finds no phrase, so the flag is
         // refused instead of losing the unflushed rows.
-        let recheck = FullTextSearchQuery::new_query(phrase.with_recheck_text(true).into());
-        let err = local_fts_query(recheck, None).unwrap_err();
-        assert!(err.to_string().contains("recheck_text"), "{err}");
+        let fallback = FullTextSearchQuery::new_query(phrase.with_allow_text_fallback(true).into());
+        let err = local_fts_query(fallback, None).unwrap_err();
+        assert!(err.to_string().contains("allow_text_fallback"), "{err}");
 
         // Compound (boolean) -> mapped onto the index's own tree, clause for
         // clause, rather than refused.

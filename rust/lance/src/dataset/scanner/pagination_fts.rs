@@ -126,8 +126,8 @@ pub(super) fn encode_fts_query_canonical(query: &FtsQuery, out: &mut Vec<u8>) {
         FtsQuery::Match(m) => encode_match_query(m, out),
         FtsQuery::Phrase(p) => {
             // A separate tag for the flag, as for `last_as_prefix` above.
-            let tag: &[u8] = if p.recheck_text {
-                b"PhraseRecheckText"
+            let tag: &[u8] = if p.allow_text_fallback {
+                b"PhraseAllowTextFallback"
             } else {
                 b"Phrase"
             };
@@ -416,7 +416,7 @@ impl Scanner {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
             if !details.with_position {
                 let standalone = !was_unwrapped_boolean;
-                if standalone && phrase.recheck_text {
+                if standalone && phrase.allow_text_fallback {
                     // The indexed search-after cannot confirm a phrase on text; the
                     // general path pages the exact phrase plan in the same order.
                     return Ok(None);
@@ -746,7 +746,7 @@ mod tests {
             ),
             (
                 phrase.clone().into(),
-                phrase.with_recheck_text(true).into(),
+                phrase.with_allow_text_fallback(true).into(),
                 b"Phrase".as_slice(),
             ),
         ] {
@@ -1909,11 +1909,11 @@ mod tests {
         let ds = Arc::new(ds);
         let phrase =
             PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned()));
-        let recheck = phrase.clone().with_recheck_text(true);
-        for (query, suggests_recheck) in [
+        let fallback = phrase.clone().with_allow_text_fallback(true);
+        for (query, suggests_fallback) in [
             (FtsQuery::from(phrase), true),
             (
-                BooleanQuery::new([(Occur::Must, recheck.clone().into())]).into(),
+                BooleanQuery::new([(Occur::Must, fallback.clone().into())]).into(),
                 false,
             ),
         ] {
@@ -1929,11 +1929,15 @@ mod tests {
             };
             let error = error.to_string();
             assert!(error.contains("position is not found"), "{error}");
-            assert_eq!(error.contains("recheck_text"), suggests_recheck, "{error}");
+            assert_eq!(
+                error.contains("allow_text_fallback"),
+                suggests_fallback,
+                "{error}"
+            );
         }
 
         // The pages keep the unpaginated order across the tie of the three-word rows.
-        let query = FullTextSearchQuery::new_query(recheck.into());
+        let query = FullTextSearchQuery::new_query(fallback.into());
         let oracle = collect_fts_oracle(&ds, |s| {
             s.full_text_search(query.clone()).unwrap();
         })

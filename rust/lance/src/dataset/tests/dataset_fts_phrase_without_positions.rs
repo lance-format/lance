@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! `PhraseQuery::recheck_text` on full text indexes built without positions.
+//! `PhraseQuery::allow_text_fallback` on full text indexes built without positions.
 
 use arrow_array::RecordBatchIterator;
 use arrow_array::cast::AsArray;
@@ -52,7 +52,7 @@ async fn test_fts_phrase_without_positions_top_k(#[case] limit: Option<i64>) {
     let batch = arrow_array::record_batch!(("id", UInt64, ids), ("text", Utf8, texts)).unwrap();
     let query = FullTextSearchQuery::new_query(
         PhraseQuery::new("the brown foxes".to_owned())
-            .with_recheck_text(true)
+            .with_allow_text_fallback(true)
             .into(),
     );
     let mut rows = Vec::with_capacity(2);
@@ -148,7 +148,7 @@ async fn test_fts_phrase_without_positions_top_k(#[case] limit: Option<i64>) {
 #[rstest]
 #[tokio::test]
 async fn test_fts_phrase_without_positions_errors(
-    #[values(false, true)] recheck_text: bool,
+    #[values(false, true)] allow_text_fallback: bool,
     #[values(false, true)] unindexed_fragment: bool,
     #[values(None, Some("text_idx"))] index_name: Option<&str>,
 ) {
@@ -190,16 +190,16 @@ async fn test_fts_phrase_without_positions_errors(
 
     let phrase = PhraseQuery::new("brown fox".to_owned())
         .with_column(Some("text".to_owned()))
-        .with_recheck_text(recheck_text);
+        .with_allow_text_fallback(allow_text_fallback);
     let result = search(phrase.clone().into()).await;
-    if recheck_text {
+    if allow_text_fallback {
         let expected = if unindexed_fragment { 4 } else { 2 };
         assert_eq!(result.unwrap().num_rows(), expected);
     } else {
         let error = result.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         let error = error.to_string();
-        for part in [message, "recheck_text", "text_idx"] {
+        for part in [message, "allow_text_fallback", "text_idx"] {
             assert!(error.contains(part), "{error}");
         }
     }
@@ -225,6 +225,6 @@ async fn test_fts_phrase_without_positions_errors(
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         let error = error.to_string();
         assert!(error.contains(message), "{error}");
-        assert!(!error.contains("recheck_text"), "{error}");
+        assert!(!error.contains("allow_text_fallback"), "{error}");
     }
 }

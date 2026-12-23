@@ -188,12 +188,12 @@ pub(super) async fn load_physical_fts_details(
 }
 
 /// The error for a phrase on an index without positions. Only a `standalone`
-/// phrase query can use `recheck_text`: the compound scorer checks positions
+/// phrase query can use `allow_text_fallback`: the compound scorer checks positions
 /// while it iterates postings and cannot read text, so a phrase inside a Boolean
 /// or Boost query needs positions, even when each leaf gets its own plan.
 pub(super) fn phrase_needs_positions(index_name: &str, standalone: bool) -> Error {
     let hint = if standalone {
-        ", or set recheck_text=True on the phrase query to check the text of each candidate row"
+        ", or set allow_text_fallback=True on the phrase query to check each candidate row's text"
     } else {
         ""
     };
@@ -2112,7 +2112,7 @@ impl Scanner {
                         })?,
                 };
                 let details = load_segment_details(&self.dataset, &column, &segments).await?;
-                if !details.with_position && !(standalone && query.recheck_text) {
+                if !details.with_position && !(standalone && query.allow_text_fallback) {
                     return Err(phrase_needs_positions(&index.name, standalone));
                 }
 
@@ -2292,10 +2292,10 @@ impl Scanner {
             }) {
                 return Ok(None);
             }
-            // An index without positions cannot run an indexed phrase unless it rechecks text.
+            // An index without positions cannot run an indexed phrase unless it may read text.
             // Its phrase planner keeps reporting that, or scans a selection of unindexed
             // fragments only.
-            if phrase.is_some_and(|phrase| !phrase.recheck_text)
+            if phrase.is_some_and(|phrase| !phrase.allow_text_fallback)
                 && details.iter().any(|details| !details.with_position)
             {
                 return Ok(None);

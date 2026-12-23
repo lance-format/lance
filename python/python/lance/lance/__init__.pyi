@@ -1539,7 +1539,7 @@ class PyFullTextQuery:
         column: str,
         slop: int,
         document_granularity: Optional[str] = None,
-        recheck_text: bool = False,
+        allow_text_fallback: bool = False,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def boost_query(

@@ -4981,7 +4981,7 @@ class LanceDataset(pa.dataset.Dataset):
             This is for the ``INVERTED`` index. If True, the index will store the
             positions of the words in the document, so that you can conduct phrase
             query. This will significantly increase the index size. Without
-            positions, a phrase query fails unless it sets ``recheck_text``; see
+            positions, a phrase query fails unless it sets ``allow_text_fallback``; see
             :class:`lance.query.PhraseQuery`.
             It won't impact the performance of non-phrase queries even if it is set to
             True.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! `PhraseQuery::recheck_text`: phrase search on index segments built without positions.
+//! `PhraseQuery::allow_text_fallback`: phrase search on index segments built without positions.
 //!
 //! A positional segment confirms a phrase on its stored positions. Without them,
 //! the phrase's conjunction (its tokens as an AND with one group per query

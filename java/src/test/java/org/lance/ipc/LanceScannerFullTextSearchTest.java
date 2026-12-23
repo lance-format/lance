@@ -392,7 +392,7 @@ class LanceScannerFullTextSearchTest {
     assertTrue(error.getMessage().contains("with_position=True"), error.getMessage());
 
     runFtsQuery(
-        "memory://fts_java_phrase_recheck_text",
+        "memory://fts_java_phrase_text_fallback",
         FullTextQuery.phrase("hello world", "doc", 0, true),
         1L,
         documents,
