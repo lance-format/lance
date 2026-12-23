@@ -785,8 +785,10 @@ def _declared_dump_type(annotation, field, values):
             )
             fields.append(pa.field(name, dtype, nullable))
         return pa.struct(fields)
-    if getattr(annotation, "__origin__", None) is list and getattr(
-        annotation, "__args__", ()
+    if (
+        getattr(annotation, "__origin__", None) in (list, tuple)
+        and getattr(annotation, "__args__", ())
+        and not _is_mixed_tuple(annotation)
     ):
         items = (item for row in values if isinstance(row, list) for item in row)
         return pa.list_(_declared_dump_type(annotation.__args__[0], field, items))

@@ -571,7 +571,8 @@ def test_pydantic_serialized_embeddings(tmp_path, value, dtype):
     assert ds.to_table().to_pylist() == [row.model_dump()]
 
 
-def test_pydantic_nested_dump_keys(tmp_path):
+@pytest.mark.parametrize("container", [list, tuple])
+def test_pydantic_nested_dump_keys(tmp_path, container):
     from pydantic import ConfigDict, Field, model_serializer
 
     class Payment(BaseModel):
@@ -583,7 +584,7 @@ def test_pydantic_nested_dump_keys(tmp_path):
 
     class Invoice(BaseModel):
         model_config = ConfigDict(serialize_by_alias=True)
-        payments: list[Payment]
+        payments: list[Payment] if container is list else tuple[Payment, ...]
         label: str | None = Field(None, serialization_alias="note")
 
     class Row(BaseModel):
@@ -591,7 +592,7 @@ def test_pydantic_nested_dump_keys(tmp_path):
 
     row = Row(invoice=Invoice(payments=[Payment(amount=175)]))
     ds = lance.write_dataset([row], tmp_path)
-    assert ds.to_table().to_pylist() == [row.model_dump()]
+    assert ds.to_table().to_pylist() == [row.model_dump(mode="json")]
     assert ds.schema.field("invoice").type.field("note").type == pa.string()
 
 
