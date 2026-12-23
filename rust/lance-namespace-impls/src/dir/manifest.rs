@@ -457,6 +457,18 @@ enum ConflictResolution<O> {
     SucceedIfAbsent { object_id: String, output: O },
 }
 
+/// Whether a manifest commit that returned an error took effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestCommitOutcome {
+    /// The target version holds our transaction.
+    Landed,
+    /// The target version holds another transaction, so our staged files are unreferenced.
+    NotLanded,
+    /// The target version could not be read. Our commit may have landed or may still land,
+    /// so the staged files must be kept.
+    Unknown,
+}
+
 trait ManifestStreamMutation: Send {
     type Output: Clone + Send + 'static;
 
@@ -2090,9 +2102,9 @@ impl ManifestNamespace {
     }
 
     /// Delete the staged (uncommitted) data files and index directories for a rewrite.
-    /// Only call this once the rewrite is known *not* to have landed (a put-if-not-exists
-    /// conflict, or an ambiguous error whose target version does not reference our data
-    /// file) — otherwise it would orphan files a committed manifest still references.
+    /// Only call this once the rewrite is known *not* to have landed (it was never
+    /// submitted, or [`Self::manifest_commit_outcome`] returned `NotLanded`). Otherwise it
+    /// would delete files a committed manifest still references.
     async fn cleanup_staged_manifest_files(
         &self,
         object_store: &ObjectStore,
@@ -2182,25 +2194,35 @@ impl ManifestNamespace {
             .map(|_location| ())
     }
 
-    /// After an ambiguous commit error, determine whether our overwrite actually landed at
-    /// `target_version`. A network failure can leave the manifest committed even though the
-    /// client observed an error; in that case the committed version references one of our
-    /// staged data files, and deleting them would corrupt the catalog.
-    async fn manifest_commit_landed(
+    /// After a commit error, determine whether our overwrite landed at `target_version`. A
+    /// network failure can leave the manifest committed even though the client observed an
+    /// error.
+    ///
+    /// The commit is recognized by its transaction rather than by its data files, because a
+    /// rewrite that empties the catalog stages index files but no data file.
+    async fn manifest_commit_outcome(
         &self,
         dataset: &Dataset,
         target_version: u64,
-        data_files: &HashSet<String>,
-    ) -> bool {
-        let Ok(committed) = dataset.checkout_version(target_version).await else {
-            return false;
-        };
-        committed.manifest().fragments.iter().any(|fragment| {
-            fragment
-                .files
-                .iter()
-                .any(|file| data_files.contains(file.path.as_str()))
-        })
+        transaction_uuid: &str,
+    ) -> ManifestCommitOutcome {
+        match dataset.read_transaction_by_version(target_version).await {
+            Ok(Some(committed)) if committed.uuid == transaction_uuid => {
+                ManifestCommitOutcome::Landed
+            }
+            Ok(_) => ManifestCommitOutcome::NotLanded,
+            // A missing version is not proof either: a timed-out PUT may still finish
+            // after this read.
+            Err(err) => {
+                log::warn!(
+                    "Could not verify the manifest commit for version {}; treating its status \
+                     as unknown: {}",
+                    target_version,
+                    err
+                );
+                ManifestCommitOutcome::Unknown
+            }
+        }
     }
 
     /// Resolve a storage commit conflict against the latest committed catalog state.
@@ -2319,8 +2341,7 @@ impl ManifestNamespace {
                 }
                 .into());
             };
-            // Unique data files this attempt staged. Used to clean up orphans and to
-            // attribute an ambiguous commit error back to us.
+            // Unique data files this attempt staged. Used to clean up orphans.
             let staged_data_files = fragments
                 .iter()
                 .flat_map(|fragment| fragment.files.iter())
@@ -2387,6 +2408,7 @@ impl ManifestNamespace {
                 None
             };
             let staged_index_uuids: &[Uuid] = if build_indices { &index_uuids } else { &[] };
+            let transaction_uuid = transaction.uuid.clone();
 
             let commit_result = self
                 .commit_manifest_overwrite(
@@ -2407,12 +2429,29 @@ impl ManifestNamespace {
                     // The put may have landed even though the client saw an error (lost
                     // ack). Verify before deleting anything so we never orphan files that a
                     // committed manifest still references.
-                    if self
-                        .manifest_commit_landed(&dataset, target_version, &staged_data_files)
+                    match self
+                        .manifest_commit_outcome(&dataset, target_version, &transaction_uuid)
                         .await
                     {
-                        let _ = self.manifest_dataset.get_refreshed().await;
-                        return Ok(mutation.result);
+                        ManifestCommitOutcome::Landed => {
+                            let _ = self.manifest_dataset.get_refreshed().await;
+                            return Ok(mutation.result);
+                        }
+                        ManifestCommitOutcome::NotLanded => {}
+                        ManifestCommitOutcome::Unknown => {
+                            let source = match err {
+                                CommitError::OtherError(err) => box_error(err),
+                                CommitError::CommitConflict => {
+                                    "manifest commit reported a conflict but the target version \
+                                     could not be read back for verification"
+                                        .into()
+                                }
+                            };
+                            return Err(Error::commit_status_unknown_source(
+                                target_version,
+                                source,
+                            ));
+                        }
                     }
                     self.cleanup_staged_manifest_files(
                         &object_store,
@@ -4537,10 +4576,10 @@ mod tests {
     use super::{
         BASE_OBJECTS_INDEX_NAME, ConflictResolution, CopyOnWriteMutation,
         DatasetConsistencyWrapper, DeleteObjectMutation, FLAG_ESCAPED_OBJECT_IDS, LANCE_DATA_DIR,
-        LANCE_INDICES_DIR, MANIFEST_TABLE_NAME, ManifestBatchBuilder, ManifestEntry,
-        ManifestIndexAccumulator, ManifestNamespace, ManifestOutputRow, ManifestRowValue,
-        ManifestStreamMutation, OBJECT_ID_INDEX_NAME, OBJECT_TYPE_INDEX_NAME, ObjectType,
-        has_auto_cleanup_config,
+        LANCE_INDICES_DIR, MANIFEST_TABLE_NAME, ManifestBatchBuilder, ManifestCommitOutcome,
+        ManifestEntry, ManifestIndexAccumulator, ManifestNamespace, ManifestOutputRow,
+        ManifestRowValue, ManifestStreamMutation, OBJECT_ID_INDEX_NAME, OBJECT_TYPE_INDEX_NAME,
+        ObjectType, has_auto_cleanup_config,
     };
     use crate::{DirectoryNamespace, DirectoryNamespaceBuilder};
     use arrow::array::record_batch;
@@ -4561,8 +4600,8 @@ mod tests {
     use lance_namespace::error::NamespaceError;
     use lance_namespace::models::{
         CreateNamespaceRequest, CreateTableRequest, DeclareTableRequest, DeregisterTableRequest,
-        DescribeTableRequest, DropTableRequest, ListTablesRequest, RegisterTableRequest,
-        TableExistsRequest,
+        DescribeTableRequest, DropNamespaceRequest, DropTableRequest, ListTablesRequest,
+        RegisterTableRequest, TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
     use lance_table::format::{
@@ -4575,6 +4614,7 @@ mod tests {
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -6179,7 +6219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manifest_commit_landed_attributes_data_file() {
+    async fn test_manifest_commit_outcome_attributes_transaction() {
         let temp_dir = TempStdDir::default();
         let temp_path = temp_dir.to_str().unwrap();
         let manifest_ns = create_manifest_namespace(temp_path, false).await;
@@ -6199,35 +6239,237 @@ mod tests {
 
         let dataset = Arc::new(manifest_ns.manifest_dataset.get().await.unwrap().clone());
         let version = dataset.manifest().version;
-        let our_files = dataset
+        let transaction = dataset.read_transaction().await.unwrap().unwrap();
+
+        for (version, transaction_uuid, expected) in [
+            (
+                version,
+                transaction.uuid.as_str(),
+                ManifestCommitOutcome::Landed,
+            ),
+            (
+                version,
+                "another-transaction",
+                ManifestCommitOutcome::NotLanded,
+            ),
+            // The PUT for a missing version may still be in flight.
+            (
+                version + 100,
+                transaction.uuid.as_str(),
+                ManifestCommitOutcome::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                manifest_ns
+                    .manifest_commit_outcome(&dataset, version, transaction_uuid)
+                    .await,
+                expected
+            );
+        }
+    }
+
+    /// What storage does with the next manifest commit before its reply is lost.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum LostReply {
+        /// The commit landed and can be read back.
+        Landed,
+        /// The commit landed but reading it back fails too.
+        LandedUnreadable,
+        /// The PUT is still running when the client gives up on it.
+        InFlight,
+    }
+
+    type InFlightCommit = (
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
+    );
+
+    #[derive(Debug, Default)]
+    struct LostReplyCommitHandler {
+        next_commit: std::sync::Mutex<Option<LostReply>>,
+        is_readback_down: AtomicBool,
+        in_flight: std::sync::Mutex<Option<InFlightCommit>>,
+    }
+
+    impl LostReplyCommitHandler {
+        /// Let storage recover: reads work again and an in-flight PUT completes.
+        async fn recover(&self) {
+            self.is_readback_down.store(false, Ordering::SeqCst);
+            let in_flight = self.in_flight.lock().unwrap().take();
+            if let Some((release, commit)) = in_flight {
+                release.send(()).unwrap();
+                commit.await.unwrap().unwrap();
+            }
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for LostReplyCommitHandler {
+        async fn resolve_version_location(
+            &self,
+            base_path: &Path,
+            version: u64,
+            object_store: &ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            if self.is_readback_down.load(Ordering::SeqCst) {
+                return Err(lance_core::Error::io("simulated readback failure"));
+            }
+            RenameCommitHandler
+                .resolve_version_location(base_path, version, object_store)
+                .await
+        }
+
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            object_store: &ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<ManifestTransaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let lost_reply = self.next_commit.lock().unwrap().take();
+            let Some(lost_reply) = lost_reply else {
+                return RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await;
+            };
+
+            let mut manifest = manifest.clone();
+            let base_path = base_path.clone();
+            let object_store = object_store.clone();
+            let (release, released) = oneshot::channel();
+            let commit = tokio::spawn(async move {
+                released.await.unwrap();
+                RenameCommitHandler
+                    .commit(
+                        &mut manifest,
+                        indices,
+                        &base_path,
+                        &object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            });
+            if lost_reply == LostReply::InFlight {
+                *self.in_flight.lock().unwrap() = Some((release, commit));
+            } else {
+                release.send(()).unwrap();
+                commit.await.unwrap()?;
+            }
+            self.is_readback_down
+                .store(lost_reply == LostReply::LandedUnreadable, Ordering::SeqCst);
+            Err(CommitError::OtherError(lance_core::Error::io(
+                "simulated lost commit reply",
+            )))
+        }
+    }
+
+    async fn create_lost_reply_namespace(
+        root: &str,
+    ) -> (ManifestNamespace, Arc<LostReplyCommitHandler>) {
+        let mut manifest_ns = create_manifest_namespace(root, true).await;
+        let handler = Arc::new(LostReplyCommitHandler::default());
+        let manifest_dataset = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_commit_handler(handler.clone())
+            .load()
+            .await
+            .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+        (manifest_ns, handler)
+    }
+
+    async fn assert_latest_manifest_files_exist(manifest_ns: &ManifestNamespace) {
+        let dataset = manifest_ns.manifest_dataset.get().await.unwrap().clone();
+        let data_paths = manifest_data_paths(manifest_ns).await;
+        for file in dataset
             .manifest()
             .fragments
             .iter()
             .flat_map(|fragment| fragment.files.iter())
-            .map(|file| file.path.clone())
-            .collect::<HashSet<_>>();
-        assert!(!our_files.is_empty());
+        {
+            assert!(
+                data_paths
+                    .iter()
+                    .any(|path| path.ends_with(file.path.as_str())),
+                "version {} references deleted data file {}",
+                dataset.version().version,
+                file.path
+            );
+        }
+        let index_paths = manifest_index_paths(manifest_ns).await;
+        for index in dataset.load_indices().await.unwrap().iter() {
+            let index_uuid = index.uuid.to_string();
+            assert!(
+                index_paths.iter().any(|path| path.contains(&index_uuid)),
+                "version {} references deleted index {} ({index_uuid})",
+                dataset.version().version,
+                index.name
+            );
+        }
+    }
 
-        // The committed version references our data file => attributed to us (a lost-ack
-        // commit must be treated as success, not cleaned up).
+    #[rstest]
+    #[case::readback_fails(LostReply::LandedUnreadable)]
+    #[case::put_still_in_flight(LostReply::InFlight)]
+    #[tokio::test]
+    async fn test_manifest_commit_with_unknown_outcome_keeps_staged_files(
+        #[case] lost_reply: LostReply,
+    ) {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+
+        *handler.next_commit.lock().unwrap() = Some(lost_reply);
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.create_namespace(request).await;
+        handler.recover().await;
+
+        // The commit is now visible, so a new reader must find every file it references.
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(reopened.manifest_contains_object("child").await.unwrap());
+
+        let error = result.unwrap_err();
+        assert!(error.is_commit_status_unknown(), "{error:?}");
         assert!(
-            manifest_ns
-                .manifest_commit_landed(&dataset, version, &our_files)
-                .await
+            error.to_string().contains("simulated lost commit reply"),
+            "{error}"
         );
-        // A different file set is not attributed to us.
-        let other = HashSet::from(["missing.lance".to_string()]);
-        assert!(
-            !manifest_ns
-                .manifest_commit_landed(&dataset, version, &other)
-                .await
-        );
-        // A version that does not exist did not land.
-        assert!(
-            !manifest_ns
-                .manifest_commit_landed(&dataset, version + 100, &our_files)
-                .await
-        );
+    }
+
+    /// Dropping the last entry stages no data file, so the landed commit can only be
+    /// recognized by its transaction.
+    #[tokio::test]
+    async fn test_manifest_lost_reply_when_dropping_last_entry_succeeds() {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        manifest_ns.create_namespace(request).await.unwrap();
+
+        *handler.next_commit.lock().unwrap() = Some(LostReply::Landed);
+        let mut request = DropNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.drop_namespace(request).await;
+
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(!reopened.manifest_contains_object("child").await.unwrap());
+        result.unwrap();
     }
 
     #[tokio::test]
