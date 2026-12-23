@@ -46,6 +46,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::allocation_extent::{ExtentRegistration, MAX_READ_PADDING, register_extent};
 use lance_core::{Error, Result};
 use tokio::sync::OnceCell;
 use tracing::instrument;
@@ -60,6 +61,9 @@ use crate::utils::tracking_store::IOTracker;
 /// addresses are multiples of this. 4 KiB satisfies devices with 512-byte and
 /// 4 KiB logical blocks.
 pub const DIRECT_IO_ALIGN: usize = 4096;
+
+// `MAX_READ_PADDING` is the padding of a read widened to the fallback alignment.
+const _: () = assert!(MAX_READ_PADDING == 2 * DIRECT_IO_ALIGN);
 
 /// Minimum alignment of the buffer allocated for a direct read.
 ///
@@ -206,6 +210,9 @@ struct AlignedBuf {
     /// Set when the memory came from the pool installed through
     /// [`crate::buffer_pool`]; called instead of freeing with `layout`.
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// Set by [`Self::record_extent`] for reads whose padding is within
+    /// [`MAX_READ_PADDING`]. Dropped before the memory is released, in [`Drop`].
+    extent: Option<ExtentRegistration>,
 }
 
 // SAFETY: `AlignedBuf` exclusively owns its allocation; nothing else aliases
@@ -232,6 +239,7 @@ impl AlignedBuf {
                 layout,
                 filled: 0,
                 release: Some(pooled.release),
+                extent: None,
             });
         }
         // SAFETY: `layout` has a non-zero size.
@@ -247,7 +255,14 @@ impl AlignedBuf {
             layout,
             filled: 0,
             release: None,
+            extent: None,
         })
+    }
+
+    /// Records the extent of this allocation until the buffer is dropped, so a
+    /// consumer that keeps a slice of it can see how much memory it retains.
+    fn record_extent(&mut self) {
+        self.extent = Some(register_extent(self.ptr.as_ptr(), self.layout.size()));
     }
 
     /// Reads from `file` at `offset` into the not-yet-filled tail of the buffer
@@ -287,6 +302,8 @@ impl AsRef<[u8]> for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        // Unregister first: the address can be reused as soon as the memory is released.
+        drop(self.extent.take());
         if let Some(release) = self.release.take() {
             release();
             return;
@@ -311,6 +328,12 @@ fn read_direct(file: &File, range: Range<u64>, align: DioAlign) -> std::io::Resu
         )
     })?;
     let mut buf = AlignedBuf::new(aligned_len, align.mem_align)?;
+    // The padding of the widened read is under one alignment unit at each end. Register
+    // the buffer only if that fits the limit consumers rely on; a device that needs
+    // coarser alignment keeps its buffers unregistered, and consumers copy them.
+    if align.offset_align.saturating_mul(2) <= MAX_READ_PADDING {
+        buf.record_extent();
+    }
     while buf.filled < aligned_len {
         let offset = aligned.start + buf.filled as u64;
         match buf.pread_tail(file, offset) {
@@ -698,6 +721,51 @@ mod tests {
         let bytes =
             read_direct(&file, range.start as u64..range.end as u64, DEFAULT_ALIGN).unwrap();
         assert_eq!(bytes.as_ref(), &data[range]);
+    }
+
+    // The extent of a direct read buffer is visible through any view of it, and
+    // is gone once the last view is dropped.
+    #[test]
+    fn test_read_direct_registers_its_allocation_extent() {
+        use lance_core::utils::allocation_extent::extent_containing;
+
+        let (_dir, path, data) = create_test_file(TEST_FILE_SIZE);
+        let Some(file) = open_direct(&path) else {
+            return;
+        };
+        let bytes = read_direct(&file, 5000..5100, DEFAULT_ALIGN).unwrap();
+        assert_eq!(bytes.as_ref(), &data[5000..5100]);
+
+        // The read is widened to the enclosing 4096-byte block.
+        let extent = extent_containing(bytes.as_ptr()).expect("registered");
+        assert_eq!(extent.len, DIRECT_IO_ALIGN);
+        assert_eq!(bytes.as_ptr() as usize - extent.start, 5000 - 4096);
+        let view = bytes.slice(10..20);
+        assert_eq!(extent_containing(view.as_ptr()), Some(extent));
+
+        drop(bytes);
+        assert_eq!(extent_containing(view.as_ptr()), Some(extent));
+        drop(view);
+        assert_eq!(extent_containing(extent.start as *const u8), None);
+    }
+
+    // A device that needs coarser alignment than the registered padding limit allows
+    // keeps its buffers unregistered, so consumers copy them.
+    #[test]
+    fn test_read_direct_does_not_register_coarse_alignment() {
+        use lance_core::utils::allocation_extent::extent_containing;
+
+        let (_dir, path, data) = create_test_file(TEST_FILE_SIZE);
+        let Some(file) = open_direct(&path) else {
+            return;
+        };
+        let coarse = DioAlign {
+            mem_align: DIRECT_IO_ALIGN,
+            offset_align: 2 * DIRECT_IO_ALIGN,
+        };
+        let bytes = read_direct(&file, 100..200, coarse).unwrap();
+        assert_eq!(bytes.as_ref(), &data[100..200]);
+        assert_eq!(extent_containing(bytes.as_ptr()), None);
     }
 
     #[test]
