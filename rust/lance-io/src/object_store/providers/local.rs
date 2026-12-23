@@ -229,8 +229,9 @@ impl ObjectStoreProvider for FileStoreProvider {
         #[cfg(windows)]
         let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
             Some(unc_path) => {
-                let inner =
-                    LocalFileSystem::new_with_prefix(unc_path.root)?.with_fsync(local_fsync);
+                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
+                    .map_err(crate::storage::backend::object_store::from_error)?
+                    .with_fsync(local_fsync);
                 let operations = FileSystemDirOperations {
                     local_file_system: inner.clone(),
                 };

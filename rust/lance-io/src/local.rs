@@ -113,7 +113,7 @@ pub(crate) fn create_dir_all_durable(parent: &std::path::Path) -> std::io::Resul
     Ok(())
 }
 
-/// Recursively remove a directory, specified by [`object_store::path::Path`].
+/// Recursively remove the directory at the given storage [`Path`].
 pub fn remove_dir_all(path: &Path) -> Result<()> {
     std::fs::remove_dir_all(to_local_path(path)).map_err(|err| match err.kind() {
         ErrorKind::NotFound => Error::not_found(path.to_string()),
