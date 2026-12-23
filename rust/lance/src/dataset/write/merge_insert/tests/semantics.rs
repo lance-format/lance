@@ -1979,3 +1979,63 @@ async fn test_delete_by_source_drops_source_columns_not_in_dataset(
         matched_deleted + unmatched_deleted
     );
 }
+
+/// A condition that combines two `IN` lists on one column selects the same rows
+/// with and without an index on the key: it is NULL where the column is, and
+/// list items that are columns are compared by value.
+#[rstest::rstest]
+#[case::not_in("S.x NOT IN (1, 2) OR S.x NOT IN (3, 4)", &[1, 2])]
+#[case::negated("NOT (S.x IN (1, 2) AND S.x IN (3, 4))", &[1, 2])]
+#[case::wrapped("(S.x IN (1, 2) AND S.x IN (3, 4)) = FALSE", &[1, 2])]
+#[case::clock_item("(S.x IN (date_part('year', now()), 2, 5) AND S.x IN (3, 4)) = FALSE", &[1, 2])]
+#[case::column_items("S.x IN (S.y, 100) AND S.x IN (S.z, 200)", &[1])]
+#[tokio::test]
+async fn test_update_if_two_in_lists(
+    #[case] condition: &str,
+    #[case] updated: &[i32],
+    #[values("source", "target")] side: &str,
+    #[values(false, true)] is_indexed: bool,
+) {
+    let rows = |value: i32| {
+        record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("x", Int32, [Some(1), Some(9), None]),
+            ("y", Int32, [1, 0, 0]),
+            ("z", Int32, [1, 0, 0]),
+            ("value", Int32, [value, value, value])
+        )
+        .unwrap()
+    };
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![rows(0)])
+        .await
+        .unwrap();
+    if is_indexed {
+        let params = ScalarIndexParams::default();
+        ds.create_index(&["id"], IndexType::Scalar, None, &params, false)
+            .await
+            .unwrap();
+    }
+    let ds = Arc::new(ds);
+
+    let condition = condition.replace("S.", &format!("{side}."));
+    let (ds, _) = MergeInsertBuilder::try_new(ds.clone(), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, &condition).unwrap())
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![rows(1)])
+        .await
+        .unwrap();
+
+    let batch = ds
+        .scan()
+        .filter("value = 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, updated);
+}

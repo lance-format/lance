@@ -58,6 +58,7 @@ use datafusion::{
         session_state::SessionStateBuilder,
     },
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
+    optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
         coalesce_partitions::CoalescePartitionsExec, display::DisplayableExecutionPlan,
@@ -86,6 +87,7 @@ use lance_datafusion::{
         OneShotExec, analyze_plan_report_with_error, analyze_plan_with_context,
         new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
     },
+    membership::protect_memberships,
     spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
 };
@@ -1305,10 +1307,34 @@ impl MergeInsertJob {
             // The deletion writer needs only its physical address, even with stable row IDs.
             df.select_columns(&[ROW_ADDR])?
         } else {
-            df.with_column(
-                MERGE_ACTION_COLUMN,
-                merge_insert_action(&self.params, update_condition, delete_condition)?,
-            )?
+            // The session optimizer below simplifies the conditions folded into
+            // the action. It folds `now()` to this session's start time, so the
+            // lists have to be combined with that value in place too.
+            let (state, plan) = df.into_parts();
+            let schema = plan.schema().clone();
+            let simplifier = ExprSimplifier::new(
+                SimplifyContext::builder()
+                    .with_schema(schema.clone())
+                    .with_config_options(state.config_options().clone())
+                    .with_query_execution_start_time(
+                        state.execution_props().query_execution_start_time,
+                    )
+                    .build(),
+            );
+            let protect = |condition: Option<Expr>| {
+                condition
+                    .map(|condition| {
+                        let condition = simplifier.coerce(condition, &schema)?;
+                        protect_memberships(condition, &schema, &|part| simplifier.simplify(part))
+                    })
+                    .transpose()
+            };
+            let action = merge_insert_action(
+                &self.params,
+                protect(update_condition)?,
+                protect(delete_condition)?,
+            )?;
+            DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
         };
 
         // Partial-schema upsert: fill the dataset columns the source does not
