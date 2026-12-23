@@ -446,6 +446,10 @@ impl LazyBloomFilterData {
         self.num_zones
     }
 
+    pub(super) fn io_parallelism(&self) -> usize {
+        self.store.io_parallelism()
+    }
+
     /// Read through `store` from now on. The scope and guard stay those of the
     /// store that loaded the index: they identify the cached filters, which
     /// every request for this index shares.
