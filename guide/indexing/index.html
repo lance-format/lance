@@ -449,7 +449,7 @@
 </table>
 <p>Vector and MinHash searches remain approximate. Full-text search scores need not match a freshly rebuilt index on every query path.</p>
 <h3 id="compaction-and-rebuilding">Compaction and Rebuilding<a class="headerlink" href="#compaction-and-rebuilding" title="Permanent link">&para;</a></h3>
-<p>Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance.</p>
+<p>Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance: scalar and full-text indexes still store row addresses, while vector indexes store stable row IDs by default. See <a href="../row_ids/#relationship-to-indexes-and-compaction">Relationship to Indexes and Compaction</a>.</p>
 <p>See <a href="../read_and_write/#table-maintenance">Table Maintenance</a>, <a href="../compaction/">Compaction Algorithm</a>, and <a href="../performance/">Performance Guide</a> for compaction, remapping, memory, and cache details.</p>
 <h3 id="drop-or-replace-an-index">Drop or Replace an Index<a class="headerlink" href="#drop-or-replace-an-index" title="Permanent link">&para;</a></h3>
 <p>Drop an index by name:</p>
