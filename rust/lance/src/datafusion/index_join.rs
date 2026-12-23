@@ -55,29 +55,21 @@ struct Uncovered {
     rows: u64,
 }
 
-/// Whether an index join can serve a join on `key`, whose type is
-/// `key_type`, against `dataset` within `max_uncovered_map_bytes`. Merge
+/// Whether an index join can serve `key` on its original snapshot
+/// within `max_uncovered_map_bytes`. Merge
 /// routing asks this before choosing a plan, so a merge the rule would
 /// decline keeps the legacy indexed path rather than scanning the whole
 /// table.
-pub fn serves_key(
-    dataset: &Dataset,
-    key: &LookupIndex,
-    key_type: &DataType,
-    max_uncovered_map_bytes: u64,
-) -> bool {
-    uncovered_within(dataset, key, key_type, max_uncovered_map_bytes).is_some()
+pub fn serves_key(key: &LookupIndex, max_uncovered_map_bytes: u64) -> bool {
+    uncovered_within(key, max_uncovered_map_bytes).is_some()
 }
 
 /// The rows an index join on `key` must hold in memory, or `None` when it
 /// cannot serve the key on this table. Stable row IDs, floating-point and
 /// dictionary keys, and maps over `max_uncovered_map_bytes` are ineligible.
-fn uncovered_within(
-    dataset: &Dataset,
-    key: &LookupIndex,
-    key_type: &DataType,
-    max_uncovered_map_bytes: u64,
-) -> Option<Uncovered> {
+fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<Uncovered> {
+    let dataset = key.dataset();
+    let key_type = &dataset.schema().field(&key.column)?.data_type();
     // The index treats -0.0 and 0.0 as one key, but the map of uncovered rows
     // compares encoded bits, so the two would match differently.
     // A valid dictionary index may point to a null. Row encoding also
@@ -88,7 +80,7 @@ fn uncovered_within(
     {
         return None;
     }
-    let fragments = uncovered_fragments(dataset, key);
+    let fragments = uncovered_fragments(key);
     let uncovered_rows = uncovered_row_count(&fragments, key);
     let value_bytes = key
         .measured_key_bytes
@@ -129,8 +121,8 @@ fn uncovered_row_count(uncovered_fragments: &[Fragment], key: &LookupIndex) -> u
 }
 
 /// The live fragments `key`'s index does not cover.
-fn uncovered_fragments(dataset: &Dataset, key: &LookupIndex) -> Vec<Fragment> {
-    dataset
+fn uncovered_fragments(key: &LookupIndex) -> Vec<Fragment> {
+    key.dataset()
         .fragments()
         .iter()
         .filter(|fragment| !key.coverage.contains(fragment.id as u32))
@@ -161,17 +153,14 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
 /// `_rowid` and `_rowaddr`. Run it after projection pushdown has pruned the scan.
 #[derive(Debug)]
 pub struct IndexJoinRule {
-    dataset: Arc<Dataset>,
     key: Arc<LookupIndex>,
     max_uncovered_map_bytes: u64,
 }
 
 impl IndexJoinRule {
-    /// A rule joining `dataset` through `key`, while the map of the rows
-    /// `key` does not cover is estimated within `max_uncovered_map_bytes`.
-    pub fn new(dataset: Arc<Dataset>, key: Arc<LookupIndex>, max_uncovered_map_bytes: u64) -> Self {
+    /// Join only scans of the snapshot bound to `key`, subject to the uncovered map limit.
+    pub fn new(key: Arc<LookupIndex>, max_uncovered_map_bytes: u64) -> Self {
         Self {
-            dataset,
             key,
             max_uncovered_map_bytes,
         }
@@ -214,8 +203,7 @@ impl IndexJoinRule {
         if target_key.name != self.key.column {
             return None;
         }
-        let dataset = provider.dataset();
-        if !same_dataset(&dataset, &self.dataset) {
+        if !same_dataset(&provider.dataset(), self.key.dataset()) {
             return None;
         }
 
@@ -241,12 +229,7 @@ impl IndexJoinRule {
             })
             .collect::<Option<Vec<_>>>()?;
 
-        let uncovered = uncovered_within(
-            &dataset,
-            &key,
-            target_field.data_type(),
-            self.max_uncovered_map_bytes,
-        )?;
+        let uncovered = uncovered_within(&key, self.max_uncovered_map_bytes)?;
 
         let spec = IndexJoinSpec {
             provider,
@@ -436,7 +419,7 @@ mod tests {
     /// An index join rule for `dataset`'s index on `column`.
     async fn index_join_rule(dataset: &Arc<Dataset>, column: &str, limit: u64) -> IndexJoinRule {
         let key = load_lookup_index(dataset, column).await.unwrap().unwrap();
-        IndexJoinRule::new(dataset.clone(), Arc::new(key), limit)
+        IndexJoinRule::new(Arc::new(key), limit)
     }
 
     #[tokio::test]
@@ -526,10 +509,7 @@ mod tests {
             .into_parts();
 
         let rule = index_join_rule(&dataset, "id", limit).await;
-        assert_eq!(
-            serves_key(&dataset, &rule.key, &DataType::Int64, limit),
-            index_join
-        );
+        assert_eq!(serves_key(&rule.key, limit), index_join);
         let state = SessionStateBuilder::new_from_existing(state)
             .with_optimizer_rule(Arc::new(rule))
             .build();

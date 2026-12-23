@@ -29,6 +29,8 @@ use crate::io::exec::column_width;
 /// one column.
 #[derive(Debug)]
 pub struct LookupIndex {
+    // Coverage and stale rows are valid only for the snapshot used during discovery.
+    dataset: Arc<Dataset>,
     pub column: String,
     pub index_name: String,
     pub index: Arc<dyn ScalarIndex>,
@@ -43,6 +45,13 @@ pub struct LookupIndex {
     /// The key's Arrow bytes per row, when an earlier scan of this version
     /// measured it.
     pub measured_key_bytes: Option<f64>,
+}
+
+impl LookupIndex {
+    /// The snapshot whose index segments and overlay metadata were loaded together.
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
 }
 
 pub async fn load_lookup_index(
@@ -116,6 +125,7 @@ pub async fn load_lookup_index(
     .get(&key_field);
 
     Ok(Some(LookupIndex {
+        dataset: dataset.clone(),
         column: column.to_string(),
         index_name: metadata.name,
         index,
