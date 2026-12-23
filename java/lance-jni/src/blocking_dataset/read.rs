@@ -498,6 +498,42 @@ fn inner_list_versions_with_options<'local>(
     versions_to_java_list(env, versions)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeListVersionsBefore<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    before_version: jlong,
+    limit: jlong,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_list_versions_before(&mut env, java_dataset, before_version, limit)
+    )
+}
+
+fn inner_list_versions_before<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    before_version: jlong,
+    limit: jlong,
+) -> Result<JObject<'local>> {
+    let before_version = u64::try_from(before_version).map_err(|_| {
+        Error::input_error(format!(
+            "beforeVersion must be non-negative, got {before_version}"
+        ))
+    })?;
+    let limit = match limit {
+        -1 => None,
+        _ => Some(
+            usize::try_from(limit)
+                .map_err(|_| Error::input_error(format!("invalid limit: {limit}")))?,
+        ),
+    };
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let versions = block_on(dataset.inner.versions_before(before_version, limit))?;
+    versions_to_java_list(env, versions)
+}
+
 fn versions_to_java_list<'local>(
     env: &mut JNIEnv<'local>,
     versions: Vec<Version>,
