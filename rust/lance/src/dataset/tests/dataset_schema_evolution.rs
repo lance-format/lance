@@ -11,8 +11,9 @@ use crate::dataset::{
 };
 use crate::session::Session;
 use arrow_array::{
-    Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeListArray, Int32Array, Int64Array,
-    ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, Decimal32Array, Decimal64Array, FixedSizeBinaryArray,
+    FixedSizeListArray, Int32Array, Int64Array, ListArray, NullArray, RecordBatch,
+    RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_array::{cast::AsArray, types::Int32Type};
 use arrow_schema::{
@@ -2636,5 +2637,97 @@ async fn add_columns_aborts_without_launching_doomed_fragments() -> crate::Resul
         mapper_calls.load(Ordering::SeqCst)
     );
     assert_eq!(files(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_variable_width_output_stays_serial() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 8).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let mut dataset = open_dataset(&uri, 8, reads.clone()).await;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "payload",
+        DataType::Binary,
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let values = vec![7_u8; 16];
+            let output = BinaryArray::from_iter_values((0..batch.num_rows()).map(|_| &values));
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(output)],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await?;
+    assert_eq!(
+        reads.peak(),
+        1,
+        "variable-width output must stay serial to bound updater buffering"
+    );
+    assert_eq!(dataset.count_rows(None).await?, 24);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_wide_fixed_width_output_bounds_concurrency_below_io_parallelism()
+-> crate::Result<()> {
+    const PAYLOAD_BYTES: i32 = 3 * 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 8).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let mut dataset = open_dataset(&uri, 8, reads.clone()).await;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "payload",
+        DataType::FixedSizeBinary(PAYLOAD_BYTES),
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let output = FixedSizeBinaryArray::try_new(
+                PAYLOAD_BYTES,
+                arrow_buffer::Buffer::from_vec(vec![
+                    42_u8;
+                    batch.num_rows() * PAYLOAD_BYTES as usize
+                ]),
+                None,
+            )?;
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(output)],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await?;
+    assert!(
+        reads.peak() <= 2,
+        "wide fixed-width output peak {} must stay bounded below io_parallelism=8",
+        reads.peak()
+    );
+    let batch = dataset
+        .scan()
+        .project(&["payload"])?
+        .try_into_batch()
+        .await?;
+    assert_eq!(batch.num_rows(), 24);
+    let payloads = batch["payload"].as_fixed_size_binary();
+    assert!(
+        (0..payloads.len()).all(|i| payloads.value(i).len() == PAYLOAD_BYTES as usize),
+        "expected every row to hold a 3 MiB payload"
+    );
     Ok(())
 }
