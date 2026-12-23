@@ -1464,7 +1464,7 @@ impl InvertedIndexBuilder {
                     (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
                 let scratch_overhead_bytes = known_posting_file_bytes
                     .map_or(base_scratch_overhead_bytes, |sz| {
-                        base_scratch_overhead_bytes.min(sz.max(512 << 10))
+                        base_scratch_overhead_bytes.min((sz / 2).max(512 << 10))
                     });
 
                 let base_chunk_bytes =
@@ -1510,7 +1510,7 @@ impl InvertedIndexBuilder {
                         let raw = chunk_b.saturating_mul(2);
                         match known_posting_file_bytes {
                             Some(sz) => raw.min(
-                                sz.saturating_mul(3)
+                                sz.saturating_mul(2)
                                     .max(posting_rows.saturating_mul(32))
                                     .max(128 << 10),
                             ),
@@ -1524,15 +1524,15 @@ impl InvertedIndexBuilder {
                         let raw = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
                         match known_posting_file_bytes {
                             Some(sz) => {
-                                // Total compressed posting output across all batches
-                                // emitted for a partition of stored size `sz` is bounded
-                                // by ~2x `sz` (times 2x for Arrow 59.3.3 Vec retained
-                                // capacity), so single-batch partitions cannot hold
-                                // `q_sz + 2` full `posting_batch_bytes` buffers at once.
+                                // A partition whose compressed source posting file is
+                                // `sz` bytes emits <= ~1x `sz` compressed payload
+                                // bytes across all batches (times 2x for Arrow 59.3.3
+                                // Vec retained capacity), so single-batch partitions
+                                // cannot hold `q_sz + 2` full `posting_batch_bytes`
+                                // buffers simultaneously.
                                 let partition_output_cap = sz
                                     .saturating_mul(2)
-                                    .saturating_add(posting_rows.min(batch_r).saturating_mul(64))
-                                    .saturating_mul(2)
+                                    .saturating_add(posting_rows.min(batch_r).saturating_mul(128))
                                     .max(128 << 10);
                                 raw.min(partition_output_cap)
                             }
