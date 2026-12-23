@@ -16,7 +16,7 @@ use lance_io::utils::{
 };
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::{IndexMetadata, MAGIC, Manifest, pb};
-use lance_table::io::commit::ManifestLocation;
+use lance_table::io::commit::{ManifestLocation, ManifestSuffixRead, read_manifest_suffix};
 use lance_table::transaction::Transaction;
 use prost::Message;
 
@@ -109,6 +109,45 @@ pub(super) async fn read_version_record(
     Ok(record)
 }
 
+async fn read_record_tail(
+    store: &ObjectStore,
+    location: &ManifestLocation,
+    offset: Option<u64>,
+) -> Result<(Range<u64>, Bytes)> {
+    let read_error = |err| match err {
+        StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
+        other => Error::from(other),
+    };
+    // A listing normally gives us the size. An offset works even on stores
+    // that reject suffix reads (Azure), without another metadata request.
+    let tail_start = |size: u64| size.saturating_sub(store.block_size().max(20) as u64);
+    let start = match (offset, location.size) {
+        (Some(start), _) => start,
+        (None, Some(size)) => tail_start(size),
+        (None, None) => match read_manifest_suffix(store, &location.path).await? {
+            ManifestSuffixRead::Ok { meta, bytes } => {
+                return Ok((meta.size - bytes.len() as u64..meta.size, bytes));
+            }
+            ManifestSuffixRead::NotFound { path, source } => {
+                return Err(Error::dataset_not_found(path, source));
+            }
+            ManifestSuffixRead::Fallback => {
+                tail_start(store.stat(&location.path).await.map_err(read_error)?.size)
+            }
+        },
+    };
+    let options = GetOptions {
+        range: Some(start..u64::MAX),
+        ..Default::default()
+    };
+    let (_, observed, body) = store
+        .read_object_stream(&location.path, options)
+        .await
+        .map_err(read_error)?;
+    let tail = collect_stream_bytes(body, Some(observed.end - observed.start)).await?;
+    Ok((observed, tail))
+}
+
 /// Read an inline transaction and its manifest from the same object response.
 /// Check the selected identity before following any sidecar reference.
 pub async fn read_record_at(
@@ -117,22 +156,12 @@ pub async fn read_record_at(
     validate: impl Fn(&Manifest, u64) -> Result<()>,
 ) -> Result<VersionTransaction> {
     let store = &state.object_store;
-    let mut options = GetOptions {
-        suffix: Some(store.block_size().max(20) as u64),
-        ..Default::default()
-    };
+    let mut start = None;
     // A small tail can require widening first to the manifest, then to its
     // inline transaction. Reparse the footer on each read: offsets alone do
     // not identify an object after its version has been republished.
     for _ in 0..3 {
-        let (_, observed, body) = store
-            .read_object_stream(&location.path, options.clone())
-            .await
-            .map_err(|err| match err {
-                StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
-                other => Error::from(other),
-            })?;
-        let tail = collect_stream_bytes(body, Some(observed.end - observed.start)).await?;
+        let (observed, tail) = read_record_tail(store, location, start).await?;
         if tail.len() < 16 || !tail.ends_with(MAGIC) {
             return Err(Error::corrupt_file(
                 location.path.clone(),
@@ -147,10 +176,7 @@ pub async fn read_record_at(
             ));
         }
         if header < observed.start {
-            options = GetOptions {
-                range: Some(header..u64::MAX),
-                ..Default::default()
-            };
+            start = Some(header);
             continue;
         }
         let pos = (header - observed.start) as usize;
@@ -165,10 +191,7 @@ pub async fn read_record_at(
                 ));
             }
             if offset < observed.start {
-                options = GetOptions {
-                    range: Some(offset..u64::MAX),
-                    ..Default::default()
-                };
+                start = Some(offset);
                 continue;
             }
             let frame = tail.slice((offset - observed.start) as usize..pos);
