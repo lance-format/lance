@@ -76,13 +76,6 @@ enum Step {
 
 type Script = Vec<Step>;
 
-#[derive(Debug)]
-struct PlannedStep {
-    /// Names what the step creates, such as `pending.0`.
-    label: String,
-    step: Step,
-}
-
 fn origin(field: &Field) -> &str {
     &field.metadata[ORIGIN]
 }
@@ -203,11 +196,9 @@ fn update(filter: &str, set: &str, from: Ref, all: bool) -> Step {
 }
 
 impl Step {
-    /// Turn names into origins, once. `None` if a column or fragment that the
-    /// step names does not exist.
-    fn resolve(&self, changes: &mut StagedChanges) -> Option<Self> {
-        let fragments = live_fragments(changes);
-        let schema = changes.working_manifest().schema();
+    /// Turn names into origins, once. `None` if the step names a column that
+    /// does not exist.
+    fn resolve(&self, schema: &Schema) -> Option<Self> {
         let resolve = |name: &mut String| {
             *name = origin(schema.field(name)?).to_string();
             Some(())
@@ -230,10 +221,7 @@ impl Step {
             | Self::MakeNullable(column) => resolve(column)?,
             Self::AddNull(_) => {}
         }
-        let target = step.target();
-        target
-            .is_none_or(|target| fragments.iter().any(|(id, _)| *id == target))
-            .then_some(step)
+        Some(step)
     }
 
     /// The fragment a delete or update takes rows from.
@@ -243,13 +231,10 @@ impl Step {
             _ => None,
         }
     }
-}
 
-impl PlannedStep {
-    /// Plan the step on the version `changes` started from and stage it, with
-    /// the same made-up files each time.
-    fn stage(&self, changes: &mut StagedChanges) -> Result<()> {
-        let label = self.label.as_str();
+    /// Plan the step on the version `changes` started from and stage it. The
+    /// same `label` gives the same made-up files.
+    fn stage(&self, label: &str, changes: &mut StagedChanges) -> Result<()> {
         let fragments = live_fragments(changes);
         let schema = changes.working_manifest().schema().clone();
         let path = |origin: &str| {
@@ -263,7 +248,7 @@ impl PlannedStep {
                 .map(|(_, fragment)| fragment)
                 .ok_or_else(|| Error::invalid_input(format!("the rows in {target:?} are gone")))
         };
-        match &self.step {
+        match self {
             Step::Append(columns) => {
                 // An append leaves out the columns that were dropped.
                 let ids: Vec<_> = columns
@@ -331,20 +316,19 @@ fn staged_on(read: &Arc<Manifest>) -> StagedChanges {
 }
 
 /// Plan `script` on `read`, leaving out the steps that cannot be planned there.
-fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Vec<PlannedStep> {
+fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Script {
     let mut changes = staged_on(read);
     let mut planned = Vec::new();
-    for (index, step) in script.iter().enumerate() {
-        let Some(step) = step.resolve(&mut changes) else {
+    for step in script {
+        let Some(step) = step.resolve(changes.working_manifest().schema()) else {
             continue;
         };
-        let label = format!("{writer}.{index}");
-        let step = PlannedStep { label, step };
+        let label = format!("{writer}.{}", planned.len());
         let staged_before = changes.steps().len();
         // NOT COVERED: a step that changes nothing, such as relaxing a column
         // that is already nullable. It stages no action, so no commit conflicts
         // with it, even one that drops the column it named.
-        match step.stage(&mut changes) {
+        match step.stage(&label, &mut changes) {
             Ok(()) if changes.steps().len() > staged_before => planned.push(step),
             Ok(()) => {}
             Err(error) => {
@@ -352,6 +336,7 @@ fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Vec<PlannedStep>
                     "Duplicate field name",
                     "unique among siblings",
                     "Cannot drop all columns",
+                    "the rows in",
                 ];
                 let error = error.to_string();
                 assert!(
@@ -364,11 +349,11 @@ fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Vec<PlannedStep>
     planned
 }
 
-/// Stage steps that are already planned on `read`.
-fn stage_all(steps: &[PlannedStep], read: &Arc<Manifest>) -> Result<StagedChanges> {
+/// Stage on `read` the steps that `writer` planned, on whatever version.
+fn stage_all(steps: &[Step], writer: &str, read: &Arc<Manifest>) -> Result<StagedChanges> {
     let mut changes = staged_on(read);
-    for step in steps {
-        step.stage(&mut changes)?;
+    for (index, step) in steps.iter().enumerate() {
+        step.stage(&format!("{writer}.{index}"), &mut changes)?;
     }
     Ok(changes)
 }
@@ -386,60 +371,39 @@ fn decisions(changes: &StagedChanges, read: &Manifest) -> Vec<BTreeSet<String>> 
             let named = step.named.iter().map(|((role, _), field)| {
                 format!("{role:?} {}", field.as_ref().map_or("?".into(), &show))
             });
-            named.chain(step.unnamed.iter().map(show)).collect()
+            // An update also copies columns added since, which are null.
+            let unnamed = step.unnamed.iter().map(show);
+            named
+                .chain(unnamed.filter(|field| !field.starts_with("commit")))
+                .collect()
         })
         .collect()
 }
 
 /// Whether planning again chose the same fields. An append may lose columns
-/// that were dropped, and an update may copy ones added since, which are null.
-/// Copying fewer columns counts as different, though today such an update
-/// conflicts only if the dropped column was not in a struct.
-fn same_decisions(
-    steps: &[PlannedStep],
-    before: &[BTreeSet<String>],
-    after: &[BTreeSet<String>],
-) -> bool {
-    let known = |after: &BTreeSet<String>| -> BTreeSet<String> {
-        let added_since = |field: &&String| field.starts_with("commit");
-        after.iter().filter(|f| !added_since(f)).cloned().collect()
-    };
-    steps
-        .iter()
-        .zip(before.iter().zip(after))
-        .all(|(step, (before, after))| match step.step {
-            Step::Append(_) => after.is_subset(before),
-            _ => known(after) == *before,
-        })
+/// that were dropped. An update that copies fewer columns chose differently,
+/// though it conflicts today only if the dropped column was not in a struct.
+fn same_decisions(steps: &[Step], before: &[BTreeSet<String>], after: &[BTreeSet<String>]) -> bool {
+    let mut pairs = steps.iter().zip(before.iter().zip(after));
+    pairs.all(|(step, (before, after))| match step {
+        Step::Append(_) => after.is_subset(before),
+        _ => after == before,
+    })
 }
 
-/// What a reader sees, without the ids.
-#[derive(Debug, PartialEq)]
-struct Contents {
-    /// Path, nullability and origin.
-    columns: Vec<(String, bool, String)>,
-    fragments: Vec<Rows>,
-}
-
-#[derive(Debug, PartialEq)]
-struct Rows {
-    count: Option<usize>,
-    deleted: Option<DeletionFile>,
-    /// Which step wrote each column that has data.
-    written_by: BTreeMap<String, String>,
-}
-
-/// Read `manifest` and check what must hold for every table: a column shows
-/// only data written for it, and a required column has data everywhere.
-fn contents(manifest: &Manifest) -> Contents {
+/// What a reader sees, without the ids: a line for each column, then for each
+/// fragment. Checks what must hold for every table: a column shows only data
+/// written for it, and a required column has data everywhere.
+fn contents(manifest: &Manifest) -> Vec<String> {
     let schema = &manifest.schema;
-    let columns = schema
-        .fields_pre_order()
-        .map(|field| {
-            let path = schema.field_path(field.id).unwrap();
-            (path, field.nullable, origin(field).to_string())
-        })
-        .collect();
+    let columns = schema.fields_pre_order().map(|field| {
+        let path = schema.field_path(field.id).unwrap();
+        format!(
+            "{path}: nullable {}, origin {}",
+            field.nullable,
+            origin(field)
+        )
+    });
     let leaf = |id: &i32| {
         let field = schema.field_by_id(*id)?;
         field.children.is_empty().then_some(field)
@@ -462,16 +426,11 @@ fn contents(manifest: &Manifest) -> Contents {
             let has_data = written_by.contains_key(origin(field));
             assert!(has_data, "null in required {}", field.name);
         }
-        Rows {
-            count: fragment.physical_rows,
-            deleted: fragment.deletion_file.clone(),
-            written_by,
-        }
+        let (rows, deleted) = (fragment.physical_rows, &fragment.deletion_file);
+        format!("{rows:?} rows, deleted {deleted:?}, written by {written_by:?}")
     };
-    Contents {
-        columns,
-        fragments: manifest.fragments.iter().map(read_fragment).collect(),
-    }
+    let fragments = manifest.fragments.iter().map(read_fragment);
+    columns.chain(fragments).collect()
 }
 
 /// Why the pending transaction did not land.
@@ -525,17 +484,9 @@ enum Outcome {
     Empty,
     Lands,
     TrueConflict,
-    /// Both sides deleted rows of one fragment. Whether they were the same rows
-    /// is not modeled until such deletes can merge (#10479).
-    NotCovered,
-    KnownFalseConflict(KnownFalseConflict),
-    SuspectedBug(SuspectedBug),
-}
 
-/// EXCLUDED until settled: wrong landings that look like production bugs. Each
-/// matches one shape, so any other wrong landing fails the test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SuspectedBug {
+    // EXCLUDED until settled: wrong landings that look like production bugs.
+    // Each matches one shape, so any other wrong landing fails the test.
     /// An update whose WHERE or SET names an ordinary struct, or a field in
     /// one, lands over a drop of it. The guards leave ordinary structs out.
     UpdateNamesDroppedStruct,
@@ -544,12 +495,12 @@ enum SuspectedBug {
     OwnRowsNameDroppedColumn,
     /// Two transactions that each drop some of the columns drop all of them.
     NoColumnsLeft,
-}
 
-/// Conflicts that planning again shows were not needed. Each entry matches one
-/// cause, so any other false conflict fails the test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum KnownFalseConflict {
+    // Conflicts that planning again shows were not needed. Each matches one
+    // cause, so any other false conflict fails the test.
+    /// Both sides deleted rows of one fragment. Whether they were the same rows
+    /// is not modeled until such deletes can merge (#10479).
+    DeletesInOneFragment,
     /// A cell guard cannot name a field in a struct, so a delete that reads one
     /// pins the base version and conflicts with every commit.
     PinnedByStructPredicate,
@@ -571,63 +522,74 @@ enum KnownFalseConflict {
 
 fn known_false_conflict(
     blocked: &Blocked,
-    pending: &[PlannedStep],
-    window: &[Vec<PlannedStep>],
-    base: &Schema,
+    pending: &[Step],
+    window: &[Script],
+    base: &Manifest,
     latest: &Manifest,
-) -> Option<KnownFalseConflict> {
-    use KnownFalseConflict::*;
+) -> Option<Outcome> {
+    use Outcome::*;
     // Dropping a struct drops its fields, and dropping its last field drops it.
     let covers = |column: &String, id: i32| {
         let is_column = |field: &Field| origin(field) == column;
-        let ancestry = base.field_ancestry_by_id(id).unwrap_or_default();
+        let ancestry = base.schema.field_ancestry_by_id(id).unwrap_or_default();
         ancestry.iter().any(|field| is_column(field))
             || ancestry
                 .last()
                 .is_some_and(|field| field.children.iter().any(is_column))
     };
-    let drops_and_adds = |steps: &[PlannedStep], id: i32| {
-        let adds = |step: &PlannedStep| matches!(step.step, Step::AddNull(_));
-        let drops =
-            |step: &PlannedStep| matches!(&step.step, Step::Drop(column) if covers(column, id));
+    let drops_and_adds = |steps: &[Step], id: i32| {
+        let adds = |step: &Step| matches!(step, Step::AddNull(_));
+        let drops = |step: &Step| matches!(step, Step::Drop(column) if covers(column, id));
         steps.iter().any(adds) && steps.iter().any(drops)
     };
     match blocked {
         Blocked::Pinned => pending
             .iter()
             .any(|step| {
-                matches!(&step.step, Step::Delete { filter, from: Ref::Committed(_), .. }
+                matches!(step, Step::Delete { filter, from: Ref::Committed(_), .. }
                     if filter.starts_with('s'))
             })
             .then_some(PinnedByStructPredicate),
         Blocked::Footprint(ConflictCause::Changed(Part::FieldDefinition(id))) => {
-            let was = base.field_by_id(*id)?;
+            let was = base.schema.field_by_id(*id)?;
             let now = find_origin(&latest.schema, origin(was))?;
             if (&was.name, was.nullable, leaves(was)) == (&now.name, now.nullable, leaves(now)) {
                 return None;
             }
-            let alters = pending.iter().any(|step| match &step.step {
-                Step::Drop(column) => covers(column, *id),
-                Step::Rename(column, _) | Step::MakeNullable(column) => column == origin(was),
-                _ => false,
-            });
-            let guards = pending.iter().any(|step| match &step.step {
-                Step::Delete { filter, from, .. } => {
-                    from.committed().is_some() && filter == origin(was)
-                }
-                // An update guards every top-level column that is not nested.
-                Step::Update { from, .. } => {
-                    from.committed().is_some() && was.children.is_empty() && was.parent_id < 0
-                }
-                _ => false,
-            });
-            if alters {
-                Some(AlteredColumnAltered)
-            } else {
-                guards.then_some(GuardedColumnAltered)
-            }
+            pending.iter().find_map(|step| {
+                let (blocked, known) = match step {
+                    Step::Drop(column) => (covers(column, *id), AlteredColumnAltered),
+                    Step::Rename(column, _) | Step::MakeNullable(column) => {
+                        (column == origin(was), AlteredColumnAltered)
+                    }
+                    Step::Delete {
+                        filter,
+                        from: Ref::Committed(_),
+                        ..
+                    } => (filter == origin(was), GuardedColumnAltered),
+                    // An update guards every top-level column but structs.
+                    Step::Update {
+                        from: Ref::Committed(_),
+                        ..
+                    } => (
+                        was.children.is_empty() && was.parent_id < 0,
+                        GuardedColumnAltered,
+                    ),
+                    _ => return None,
+                };
+                blocked.then_some(known)
+            })
+        }
+        Blocked::Footprint(ConflictCause::Changed(Part::Deletions(id))) => {
+            let deletions =
+                |manifest: &Manifest| manifest.fragment_by_id(*id)?.deletion_file.clone();
+            let target = Some(Ref::Committed(*id));
+            let both_deleted = deletions(base) != deletions(latest)
+                && pending.iter().any(|step| step.target() == target);
+            both_deleted.then_some(DeletesInOneFragment)
         }
         Blocked::Footprint(ConflictCause::Changed(Part::DataFiles(_))) => base
+            .schema
             .fields_pre_order()
             .any(|was| {
                 let now = latest.schema.field_by_id(was.id);
@@ -638,7 +600,7 @@ fn known_false_conflict(
             let inserted = window
                 .iter()
                 .flatten()
-                .any(|step| matches!(step.step, Step::Append(_) | Step::Update { .. }));
+                .any(|step| matches!(step, Step::Append(_) | Step::Update { .. }));
             (inserted && drops_and_adds(pending, *id)).then_some(PendingDropAndAdd)
         }
         Blocked::Footprint(ConflictCause::Collision(Collision::FieldReplaced(id))) => window
@@ -657,8 +619,9 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
     let (mut committed, mut committed_steps) = (Vec::new(), Vec::new());
     for (index, script) in window.iter().enumerate() {
         let latest = &versions[versions.len() - 1];
-        let steps = plan(script, &format!("commit{index}"), latest);
-        let changes = stage_all(&steps, latest).unwrap();
+        let writer = format!("commit{index}");
+        let steps = plan(script, &writer, latest);
+        let changes = stage_all(&steps, &writer, latest).unwrap();
         if let Some(tx) = changes.into_transaction("commit", None, None) {
             let config = ManifestBuildConfig::default();
             let built = tx.build_manifest(Some(latest), Vec::new(), "tx", &config);
@@ -669,7 +632,7 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
     }
 
     let steps = plan(pending, "pending", &base);
-    let changes = stage_all(&steps, &base).unwrap();
+    let changes = stage_all(&steps, "pending", &base).unwrap();
     let planned = decisions(&changes, &base);
     let pinned = changes.requires_original_version();
     let Some(tx) = changes.into_transaction("pending", None, None) else {
@@ -682,7 +645,7 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
     let latest = &versions[committed.len()];
     let landed = rebase(pinned, tx.clone(), &versions, &committed, committed.len());
     let retried = rebase(pinned, tx, &versions, &committed, 1);
-    let replanned = stage_all(&steps, latest).and_then(|mut changes| {
+    let replanned = stage_all(&steps, "pending", latest).and_then(|mut changes| {
         let same = same_decisions(&steps, &planned, &decisions(&changes, latest));
         Ok((contents(&changes.built_manifest()?.0), same))
     });
@@ -692,7 +655,6 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
             Outcome::Lands
         }
         Err(error) => suspected_bug(&steps, latest, landed)
-            .map(Outcome::SuspectedBug)
             .unwrap_or_else(|| panic!("wrong landing, planning again fails: {error}")),
     };
     // Retrying may conflict where one attempt lands, or the reverse, because
@@ -704,60 +666,33 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
         (Ok(landed), _) => judge_landing(&landed),
         (Err(_), Err(_)) | (Err(_), Ok((_, false))) => Outcome::TrueConflict,
         (Err(blocked), Ok(_)) => {
-            if deletes_same_fragment(&blocked, &steps, &base, latest) {
-                return Outcome::NotCovered;
-            }
-            known_false_conflict(&blocked, &steps, &committed_steps, &base.schema, latest)
-                .map(Outcome::KnownFalseConflict)
+            known_false_conflict(&blocked, &steps, &committed_steps, &base, latest)
                 .unwrap_or_else(|| panic!("false conflict: {blocked:?}"))
         }
     }
 }
 
-fn suspected_bug(
-    pending: &[PlannedStep],
-    latest: &Manifest,
-    landed: &Manifest,
-) -> Option<SuspectedBug> {
+fn suspected_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<Outcome> {
     if landed.schema.fields.is_empty() {
-        return Some(SuspectedBug::NoColumnsLeft);
+        return Some(Outcome::NoColumnsLeft);
     }
     let gone = |column: &String| {
         !column.starts_with("pending") && find_origin(&latest.schema, column).is_none()
     };
     pending.iter().find_map(|step| {
-        let (named, updates) = match &step.step {
+        let (named, updates) = match step {
             Step::Delete { filter, .. } => (vec![filter], false),
             Step::Update { filter, set, .. } => (vec![filter, set], true),
             _ => return None,
         };
         let mut gone = named.into_iter().filter(|column| gone(column));
-        if step.step.target()?.committed().is_none() {
-            gone.next().map(|_| SuspectedBug::OwnRowsNameDroppedColumn)
+        if step.target()?.committed().is_none() {
+            gone.next().map(|_| Outcome::OwnRowsNameDroppedColumn)
         } else {
             gone.find(|column| updates && column.starts_with('s'))
-                .map(|_| SuspectedBug::UpdateNamesDroppedStruct)
+                .map(|_| Outcome::UpdateNamesDroppedStruct)
         }
     })
-}
-
-/// Whether `pending` was refused because a committed script also deleted rows
-/// from a fragment it deletes from.
-fn deletes_same_fragment(
-    blocked: &Blocked,
-    pending: &[PlannedStep],
-    base: &Manifest,
-    latest: &Manifest,
-) -> bool {
-    let Blocked::Footprint(ConflictCause::Changed(Part::Deletions(blamed))) = blocked else {
-        return false;
-    };
-    let deletions = |manifest: &Manifest| {
-        let fragment = manifest.fragment_by_id(*blamed)?;
-        fragment.deletion_file.clone()
-    };
-    let target = Some(Ref::Committed(*blamed));
-    deletions(base) != deletions(latest) && pending.iter().any(|step| step.step.target() == target)
 }
 
 fn script() -> impl Strategy<Value = Script> {
@@ -822,57 +757,57 @@ proptest! {
 #[case::pinned(
     vec![delete("s.x", Ref::Committed(0), false)],
     vec![vec![Step::AddNull("e")]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::PinnedByStructPredicate)
+    Outcome::PinnedByStructPredicate
 )]
 #[case::guarded_column_renamed(
     vec![update("a", "a", Ref::Committed(0), false)],
     vec![vec![Step::Rename("b".into(), "e")]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::GuardedColumnAltered)
+    Outcome::GuardedColumnAltered
 )]
 #[case::dropped_column_renamed(
     vec![Step::Drop("b".into())],
     vec![vec![Step::Rename("b".into(), "e")]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::AlteredColumnAltered)
+    Outcome::AlteredColumnAltered
 )]
 #[case::field_id_reused(
     vec![delete("b", Ref::Committed(0), true)],
     vec![vec![Step::Drop("c".into())], vec![Step::AddNull("e")]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::FieldIdReused)
+    Outcome::FieldIdReused
 )]
 #[case::pending_drop_and_add(
     vec![Step::Drop("b".into()), Step::AddNull("e")],
     vec![vec![Step::Append(vec![])]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::PendingDropAndAdd)
+    Outcome::PendingDropAndAdd
 )]
 #[case::committed_drop_and_add(
     vec![Step::Append(vec!["b".into()])],
     vec![vec![Step::Drop("b".into()), Step::AddNull("e")]],
-    Outcome::KnownFalseConflict(KnownFalseConflict::CommittedDropAndAdd)
+    Outcome::CommittedDropAndAdd
 )]
 #[case::deletes_in_one_fragment(
     vec![delete("a", Ref::Committed(0), false)],
     vec![vec![delete("a", Ref::Committed(0), false)]],
-    Outcome::NotCovered
+    Outcome::DeletesInOneFragment
 )]
 #[case::update_moves_a_deleted_row(
     vec![update("a", "a", Ref::Committed(0), true)],
     vec![vec![delete("a", Ref::Committed(0), false)]],
-    Outcome::NotCovered
+    Outcome::DeletesInOneFragment
 )]
 #[case::update_names_dropped_struct(
     vec![update("a", "s.x", Ref::Committed(0), false)],
     vec![vec![Step::Drop("s".into())]],
-    Outcome::SuspectedBug(SuspectedBug::UpdateNamesDroppedStruct)
+    Outcome::UpdateNamesDroppedStruct
 )]
 #[case::own_rows_name_dropped_column(
     vec![Step::Append(vec!["b".into()]), delete("b", Ref::Local(0), false)],
     vec![vec![Step::Drop("b".into())]],
-    Outcome::SuspectedBug(SuspectedBug::OwnRowsNameDroppedColumn)
+    Outcome::OwnRowsNameDroppedColumn
 )]
 #[case::no_columns_left(
     vec![Step::Drop("a".into()), Step::Drop("b".into())],
     vec![vec![Step::Drop("c".into()), Step::Drop("s".into())]],
-    Outcome::SuspectedBug(SuspectedBug::NoColumnsLeft)
+    Outcome::NoColumnsLeft
 )]
 fn test_minimal_example_of_each_outcome(
     #[case] pending: Script,
@@ -895,5 +830,5 @@ fn test_most_scripts_are_judged() {
     let count = |outcome| counts.get(&outcome).copied().unwrap_or(0);
     assert!(count(Outcome::Lands) > 150, "{counts:?}");
     assert!(count(Outcome::TrueConflict) > 75, "{counts:?}");
-    assert!(count(Outcome::NotCovered) < 50, "{counts:?}");
+    assert!(count(Outcome::DeletesInOneFragment) < 50, "{counts:?}");
 }
