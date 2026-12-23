@@ -141,7 +141,11 @@ def test_bf16_pandas_nullable_input(dtype):
 
 
 def test_bf16_pandas_nullable_iterator():
-    array = pd.array(iter([1, pd.NA, -2]), dtype="lance.bfloat16")
+    # pandas accepts iterators here, but its annotation does not list them.
+    array = pd.array(
+        iter([1, pd.NA, -2]),  # ty: ignore[invalid-argument-type]
+        dtype="lance.bfloat16",
+    )
     assert pa.array(array) == bfloat16_array([1, None, -2])
 
 
