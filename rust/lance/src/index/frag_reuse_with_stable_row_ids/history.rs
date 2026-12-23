@@ -168,7 +168,7 @@ pub mod tests {
         manifest.transaction_file = None;
         manifest.transaction_section = None;
         let indices = vec![entry];
-        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, &indices);
+        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, &indices).unwrap();
         let location = dataset
             .table_state
             .commit_handler
@@ -1765,9 +1765,12 @@ pub mod tests {
     }
 
     fn has_frag_reuse_flag(dataset: &Dataset) -> bool {
-        let flag = lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        let in_reader = dataset.manifest.reader_feature_flags & flag != 0;
-        assert_eq!(in_reader, dataset.manifest.writer_feature_flags & flag != 0);
+        let flag = lance_table::feature_flags::Feature::FragReuseWithStableRowIds.test_mask();
+        let in_reader = dataset.manifest.reader_feature_word() & flag != 0;
+        assert_eq!(
+            in_reader,
+            dataset.manifest.writer_feature_word() & flag != 0
+        );
         in_reader
     }
 
@@ -2500,8 +2503,8 @@ pub mod tests {
 
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
-        manifest.reader_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        manifest.writer_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() &= !Feature::FragReuseWithStableRowIds.test_mask();
+        *manifest.writer_feature_word_mut() &= !Feature::FragReuseWithStableRowIds.test_mask();
         crate::dataset::write_manifest_file(
             &dataset.table_state.object_store,
             dataset.table_state.commit_handler.as_ref(),
@@ -2518,9 +2521,9 @@ pub mod tests {
 
         let reopened = Dataset::open(dir.as_str()).await.unwrap();
         assert_eq!(reopened.version_id(), manifest.version);
-        let flag = FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        assert_ne!(reopened.manifest.reader_feature_flags & flag, 0);
-        assert_ne!(reopened.manifest.writer_feature_flags & flag, 0);
+        let flag = Feature::FragReuseWithStableRowIds.test_mask();
+        assert_ne!(reopened.manifest.reader_feature_word() & flag, 0);
+        assert_ne!(reopened.manifest.writer_feature_word() & flag, 0);
         assert!(reopened.manifest.uses_stable_row_ids());
         assert!(history(&reopened).await.is_empty());
     }

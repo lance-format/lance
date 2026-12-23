@@ -1921,7 +1921,7 @@ async fn test_write_manifest(
     )]
     data_storage_version: LanceFileVersion,
 ) {
-    use lance_table::feature_flags::FLAG_UNKNOWN;
+    use lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
 
     let test_uri = TempStrDir::default();
 
@@ -1977,9 +1977,9 @@ async fn test_write_manifest(
         manifest.data_storage_format.version.to_manifest_string(),
         "stable" | "next"
     ));
-    assert_eq!(manifest.reader_feature_flags, 0);
+    assert_eq!(manifest.reader_feature_word(), 0);
     assert_eq!(manifest.table_uuid, None);
-    assert_eq!(manifest.writer_feature_flags, 0);
+    assert_eq!(manifest.writer_feature_word(), 0);
 
     // Create one with deletions
     dataset.delete("i < 10").await.unwrap();
@@ -2003,17 +2003,17 @@ async fn test_write_manifest(
     .await
     .unwrap();
     assert_eq!(
-        manifest.writer_feature_flags,
-        feature_flags::FLAG_DELETION_FILES
+        manifest.writer_feature_word(),
+        feature_flags::Feature::DeletionFiles.test_mask()
     );
     assert_eq!(
-        manifest.reader_feature_flags,
-        feature_flags::FLAG_DELETION_FILES
+        manifest.reader_feature_word(),
+        feature_flags::Feature::DeletionFiles.test_mask()
     );
 
     // Write with custom manifest
-    manifest.writer_feature_flags |= FLAG_UNKNOWN; // Set another flag
-    manifest.reader_feature_flags |= FLAG_UNKNOWN;
+    *manifest.writer_feature_word_mut() |= UNKNOWN_FEATURE_MASK; // Set another flag
+    *manifest.reader_feature_word_mut() |= UNKNOWN_FEATURE_MASK;
     manifest.version += 1;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
@@ -2079,7 +2079,7 @@ async fn test_clone_rejects_unknown_writer_requirements() {
 
     let mut unknown_writer = dataset.manifest.as_ref().clone();
     unknown_writer.version += 1;
-    unknown_writer.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    *unknown_writer.writer_feature_word_mut() |= feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
@@ -2196,8 +2196,10 @@ async fn mixed_v2_snapshot_supports_scan_filter_and_take() {
         clustering_id: None,
         metadata: Default::default(),
     });
-    manifest.reader_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-    manifest.writer_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    *manifest.reader_feature_word_mut() |=
+        feature_flags::Feature::MixedDataFileVersions.test_mask();
+    *manifest.writer_feature_word_mut() |=
+        feature_flags::Feature::MixedDataFileVersions.test_mask();
     manifest.version += 1;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
@@ -2304,8 +2306,10 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
 
     let mut manifest = dataset.manifest.as_ref().clone();
     Arc::make_mut(&mut manifest.fragments)[0].files = data_files;
-    manifest.reader_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-    manifest.writer_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    *manifest.reader_feature_word_mut() |=
+        feature_flags::Feature::MixedDataFileVersions.test_mask();
+    *manifest.writer_feature_word_mut() |=
+        feature_flags::Feature::MixedDataFileVersions.test_mask();
     manifest.version += 1;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
@@ -2336,9 +2340,9 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
 }
 
 #[rstest]
-#[case::unknown_flags(false, None, feature_flags::FLAG_UNKNOWN)]
-#[case::different_table_uuid(true, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
-#[case::current_without_uuid(false, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::unknown_flags(false, None, feature_flags::test_util::UNKNOWN_FEATURE_MASK)]
+#[case::different_table_uuid(true, Some(uuid::Uuid::new_v4()), feature_flags::Feature::TableUuid.test_mask())]
+#[case::current_without_uuid(false, Some(uuid::Uuid::new_v4()), feature_flags::Feature::TableUuid.test_mask())]
 #[case::target_without_uuid(true, None, 0)]
 #[tokio::test]
 async fn test_restore_target_manifest(
@@ -2360,8 +2364,9 @@ async fn test_restore_target_manifest(
     let mut target = dataset.manifest.as_ref().clone();
     target.version = 2;
     target.table_uuid = target_uuid;
-    target.writer_feature_flags = target_flags;
-    target.reader_feature_flags = target_flags & feature_flags::FLAG_UNKNOWN;
+    *target.writer_feature_word_mut() = target_flags;
+    *target.reader_feature_word_mut() =
+        target_flags & feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
@@ -2405,7 +2410,7 @@ async fn test_restore_target_manifest(
     )
     .await;
 
-    if target_flags == feature_flags::FLAG_UNKNOWN {
+    if target_flags == feature_flags::test_util::UNKNOWN_FEATURE_MASK {
         let error = result.unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     } else if target_uuid.is_some() {
@@ -2428,8 +2433,10 @@ async fn test_checkout_latest_rejects_unsupported_reader_before_caching() {
 
     let mut unsupported_manifest = dataset.manifest.as_ref().clone();
     unsupported_manifest.version += 1;
-    unsupported_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
-    unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    *unsupported_manifest.reader_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK;
+    *unsupported_manifest.writer_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     let location = write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
@@ -2471,8 +2478,10 @@ async fn test_serialized_manifest_rejects_unsupported_reader() {
     let dataset = Dataset::write(data, &test_uri, None).await.unwrap();
 
     let mut unsupported_manifest = dataset.manifest.as_ref().clone();
-    unsupported_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
-    unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    *unsupported_manifest.reader_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK;
+    *unsupported_manifest.writer_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     let serialized_manifest = pb::Manifest::from(&unsupported_manifest).encode_to_vec();
 
     let error = DatasetBuilder::from_uri(&test_uri)
@@ -3263,7 +3272,8 @@ async fn test_deep_clone_rejects_unsupported_writer_before_copying() {
 
     let mut unsupported_manifest = source.manifest.as_ref().clone();
     unsupported_manifest.version += 1;
-    unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN << 1;
+    *unsupported_manifest.writer_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK << 1;
     write_manifest_file(
         source.table_state.object_store.as_ref(),
         source.table_state.commit_handler.as_ref(),
@@ -3308,7 +3318,8 @@ async fn test_shallow_clone_rejects_unsupported_writer_before_writing_target() {
 
     let mut unsupported_manifest = source.manifest.as_ref().clone();
     unsupported_manifest.version += 1;
-    unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN << 1;
+    *unsupported_manifest.writer_feature_word_mut() |=
+        feature_flags::test_util::UNKNOWN_FEATURE_MASK << 1;
     write_manifest_file(
         source.table_state.object_store.as_ref(),
         source.table_state.commit_handler.as_ref(),
@@ -5463,8 +5474,10 @@ async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
     .unwrap();
 
     let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.reader_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
-    manifest.writer_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    *manifest.reader_feature_word_mut() &=
+        !feature_flags::Feature::Decimal32AndDecimal64.test_mask();
+    *manifest.writer_feature_word_mut() &=
+        !feature_flags::Feature::Decimal32AndDecimal64.test_mask();
     manifest.version += 1;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
@@ -5498,10 +5511,13 @@ async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
     .unwrap();
     assert_eq!(published.version, manifest.version);
     for flags in [
-        published.reader_feature_flags,
-        published.writer_feature_flags,
+        published.reader_feature_word(),
+        published.writer_feature_word(),
     ] {
-        assert_ne!(flags & feature_flags::FLAG_DECIMAL32_AND_DECIMAL64, 0);
+        assert_ne!(
+            flags & feature_flags::Feature::Decimal32AndDecimal64.test_mask(),
+            0
+        );
     }
     Dataset::open(&test_uri).await.unwrap();
 }

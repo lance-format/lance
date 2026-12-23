@@ -220,9 +220,10 @@ pub(super) fn plan_eligible_vector_byte_width(
     // into the same destination fragment (`with_index_segments([A])` without `with_fragments`
     // must exclude unselected contributors). Decline O6A whenever the table uses tagged FRI
     // (and `ANNIvfSubIndexExec` also declines on any active `FRAG_REUSE_INDEX_NAME` entry).
-    if dataset.manifest().reader_feature_flags
-        & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX
-        != 0
+    if dataset
+        .manifest()
+        .feature_set()
+        .contains(lance_table::feature_flags::Feature::FragmentReuseIndex)
     {
         return None;
     }

@@ -3293,7 +3293,7 @@ fn test_zone_map_seed_writer_v0_format_and_nan_marker() {
     let mut writer = ZoneMapSeedWriter::new("f", 4, DataType::Float64)
         .unwrap()
         .with_version(ZoneMapSeedVersion::V0);
-    assert_eq!(writer.required_feature_flags(), 0);
+    assert!(writer.required_features().is_empty());
 
     // Zone 0: finite + negative NaN + null -> V0 keeps ordinary min, writes max = +NaN.
     // Zone 1: all positive NaNs -> V0 has null min, max = +NaN.

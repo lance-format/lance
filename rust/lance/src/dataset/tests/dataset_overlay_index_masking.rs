@@ -35,7 +35,7 @@ use lance_index::scalar::{AnyQuery, LabelListQuery, SargableQuery};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
 use lance_select::RowSetOps;
-use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+use lance_table::feature_flags::Feature;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataFile, IndexMetadata, RowIdMeta};
 use lance_table_runtime::rowids::{
@@ -2916,8 +2916,8 @@ async fn test_remapping_merge_rescans_overlay_on_tagged_compaction_destination(
         .unwrap();
     {
         let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
     }
     persist_fixture(&mut dataset, indices.as_ref().clone()).await;
     compact_files(

@@ -47,8 +47,10 @@ async fn distributed_deferred_compaction_merges_with_a_disjoint_concurrent_rewri
         .clone();
     {
         let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
     }
     crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
 
@@ -590,8 +592,10 @@ async fn test_commit_refuses_recording_mismatch_before_reserving_fragments(
     if is_tagged {
         let indices = load_all_indices(&dataset).await.unwrap().as_ref().clone();
         let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
         crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
         let error = plan_compaction(&dataset, &deferred).await.unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
@@ -2302,8 +2306,10 @@ async fn install_external_tagged_history(dataset: &mut Dataset) {
     let mut indices = load_all_indices(dataset).await.unwrap().as_ref().clone();
     indices.push(tagged);
     let manifest = Arc::make_mut(&mut dataset.manifest);
-    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-    manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    *manifest.reader_feature_word_mut() |=
+        lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+    *manifest.writer_feature_word_mut() |=
+        lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
     crate::index::frag_reuse_reader::tests::persist_fixture(dataset, indices).await;
 }
 

@@ -81,7 +81,7 @@ use lance_index::{Index, IndexType};
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_linalg::distance::{DistanceType, MetricType};
-use lance_table::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_SPILLED_ROW_LINEAGE};
+use lance_table::feature_flags::Feature;
 use lance_table::format::Manifest;
 use lance_table::format::RowIdMeta;
 use lance_table::format::pb::transaction::Operation as PbOperation;
@@ -414,8 +414,8 @@ async fn assert_moves_keep_row_identity(before: &HashMap<u64, (u64, i32)>, datas
 
 fn flag_words(dataset: &Dataset, flag: u64) -> (bool, bool) {
     (
-        dataset.manifest.reader_feature_flags & flag != 0,
-        dataset.manifest.writer_feature_flags & flag != 0,
+        dataset.manifest.reader_feature_word() & flag != 0,
+        dataset.manifest.writer_feature_word() & flag != 0,
     )
 }
 

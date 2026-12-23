@@ -34,7 +34,7 @@ use lance_io::storage::{BackendConfig, StorageBackend};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
 use lance_io::utils::testing::memory_backend;
-use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
+use lance_table::feature_flags::Feature;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lance_table::format::index_seed::IndexSeedWriter;
@@ -150,7 +150,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         .execute(vec![batch.clone()])
         .await?;
     let mut manifest = table.manifest().clone();
-    manifest.writer_feature_flags |= (1 << 61) | (1 << 63);
+    *manifest.writer_feature_word_mut() |= (1 << 61) | (1 << 63);
 
     // Writer-only requirements must not prevent opening the snapshot.
     let readable = TableBuilder::from_uri(uri)
@@ -171,7 +171,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         "{error}"
     );
 
-    manifest.reader_feature_flags |= 1 << 62;
+    *manifest.reader_feature_word_mut() |= 1 << 62;
     let error = TableBuilder::from_uri(uri)
         .with_serialized_manifest(&manifest.serialized())?
         .load()
@@ -816,6 +816,7 @@ impl IndexSeedWriter for TestSeed {
         buf_index.to_string()
     }
 
+    // Covers writers that only implement the deprecated method.
     fn required_feature_flags(&self) -> u64 {
         self.flags
     }
@@ -839,7 +840,7 @@ impl WriteSeedHook for TestSeedHook {
         Ok([
             ("test.seed", 0, 0),
             ("test.seed.biased", 100, 0),
-            ("test.seed.flagged", 0, FLAG_ZONE_WRITE_SEEDS),
+            ("test.seed.flagged", 0, Feature::ZoneWriteSeeds.test_mask()),
         ]
         .map(|(key, bias, flags)| {
             Box::new(TestSeed {

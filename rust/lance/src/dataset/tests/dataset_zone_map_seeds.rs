@@ -37,7 +37,7 @@ use lance_io::ReadBatchParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::{
-    FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY, write_v1_zone_write_seeds,
+    Feature, ZONE_WRITE_SEEDS_VERSION_KEY, write_v1_zone_write_seeds,
 };
 use lance_table::format::{DataFile, Fragment};
 
@@ -1539,12 +1539,12 @@ use crate::dataset::optimize::{
 
 fn assert_seed_flags_set(dataset: &Dataset) {
     assert_ne!(
-        dataset.manifest.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS,
+        dataset.manifest.reader_feature_word() & Feature::ZoneWriteSeeds.test_mask(),
         0,
         "reader flag"
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS,
+        dataset.manifest.writer_feature_word() & Feature::ZoneWriteSeeds.test_mask(),
         0,
         "writer flag"
     );
@@ -2153,8 +2153,8 @@ async fn test_binary_copy_carries_seed_across_rename() {
 // emit version 1 seeds unless explicitly pinned back to `"0"`.
 
 fn seed_flags_set(dataset: &Dataset) -> bool {
-    dataset.manifest.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS != 0
-        && dataset.manifest.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS != 0
+    dataset.manifest.reader_feature_word() & Feature::ZoneWriteSeeds.test_mask() != 0
+        && dataset.manifest.writer_feature_word() & Feature::ZoneWriteSeeds.test_mask() != 0
 }
 
 async fn last_fragment_seed(dataset: &Dataset) -> Option<Bytes> {

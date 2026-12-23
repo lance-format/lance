@@ -46,7 +46,7 @@ use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider
 use lance_io::utils::testing::{
     ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestObjectStoreProvider,
 };
-use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+use lance_table::feature_flags::Feature;
 use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
 use lance_table::io::commit::write_manifest_file_to_path;
 use mock_instant::thread_local::MockClock;
@@ -1361,13 +1361,13 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
     assert!(
         copied.manifest.uses_stable_row_ids(),
         "the copy lost stable row ids: reader flags {}",
-        copied.manifest.reader_feature_flags
+        copied.manifest.reader_feature_word()
     );
     assert_ne!(
-        copied.manifest.writer_feature_flags & FLAG_STABLE_ROW_IDS,
+        copied.manifest.writer_feature_word() & Feature::StableRowIds.test_mask(),
         0,
         "the copy lost stable row ids: writer flags {}",
-        copied.manifest.writer_feature_flags
+        copied.manifest.writer_feature_word()
     );
     assert_eq!(copied.manifest.next_row_id, next_row_id);
 
@@ -2973,7 +2973,8 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
 
     let mut future = root.manifest().clone();
     future.version += 1;
-    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    *future.reader_feature_word_mut() |=
+        lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     let path = root
         .manifest_location()
         .naming_scheme
@@ -3048,7 +3049,8 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
 
     let target = exact.manifest_location().path.clone();
     let mut unreadable = exact.manifest().clone();
-    unreadable.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    *unreadable.reader_feature_word_mut() |=
+        lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     lance_table::io::commit::write_manifest_file_to_path(
         &branch.table_state.object_store,
         &mut unreadable,

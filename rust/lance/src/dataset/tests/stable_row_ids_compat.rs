@@ -6,7 +6,7 @@ use std::fs::File;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, UInt64Type};
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
-use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+use lance_table::feature_flags::Feature;
 use lance_table::format::pb;
 use lance_table::format::{Fragment, RowDatasetVersionMeta, RowIdMeta};
 use prost::Message;
@@ -165,12 +165,12 @@ async fn stable_row_id_compat_fixtures() {
         let dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
 
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS,
+            dataset.manifest.reader_feature_word() & Feature::StableRowIds.test_mask(),
             0,
             "{name}: reader_feature_flags should have FLAG_STABLE_ROW_IDS"
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_STABLE_ROW_IDS,
+            dataset.manifest.writer_feature_word() & Feature::StableRowIds.test_mask(),
             0,
             "{name}: writer_feature_flags should have FLAG_STABLE_ROW_IDS"
         );

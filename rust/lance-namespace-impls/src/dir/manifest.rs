@@ -4603,7 +4603,7 @@ mod tests {
         DescribeTableRequest, DropNamespaceRequest, DropTableRequest, ListTablesRequest,
         RegisterTableRequest, TableExistsRequest,
     };
-    use lance_table::feature_flags::FLAG_UNKNOWN;
+    use lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     use lance_table::format::{
         Fragment, IndexMetadata, Manifest, Transaction as ManifestTransaction,
     };
@@ -5825,7 +5825,7 @@ mod tests {
         let original_version = {
             let mut dataset = manifest_ns.manifest_dataset.get_mut().await.unwrap();
             let mut manifest = dataset.manifest().clone();
-            manifest.writer_feature_flags |= FLAG_UNKNOWN << 1;
+            *manifest.writer_feature_word_mut() |= UNKNOWN_FEATURE_MASK << 1;
             let version = manifest.version;
             dataset.manifest = Arc::new(manifest);
             version

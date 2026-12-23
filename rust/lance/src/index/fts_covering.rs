@@ -38,6 +38,7 @@ use lance_index::scalar::{
     FullTextSearchQuery,
     lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
 };
+use lance_table::feature_flags::Feature;
 use lance_table::format::IndexMetadata;
 use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use roaring::RoaringBitmap;
@@ -969,9 +970,10 @@ impl FtsCoveringExec {
         index_name: Option<&str>,
         take: impl Fn(Arc<dyn ExecutionPlan>, Projection) -> Result<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if dataset.manifest().reader_feature_flags
-            & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
-            == 0
+        if !dataset
+            .manifest()
+            .feature_set()
+            .contains(Feature::IndependentCoveringFields)
             || input.schema().column_with_name(ROW_ADDR).is_none()
         {
             return Ok(input);

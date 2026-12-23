@@ -3,7 +3,7 @@
 
 use super::*;
 use lance_file::version::ConcreteFileVersion;
-use lance_table::feature_flags::FLAG_OBJECT_METADATA;
+use lance_table::feature_flags::Feature;
 use lance_table::format::Fragment;
 use lance_table::transaction::action::{
     Action, AddClustering, CompositeOperation, FieldRef, UserStep,
@@ -80,7 +80,7 @@ async fn test_append_preserves_object_metadata(
         assert_eq!(fragment.metadata, metadata);
     }
     assert_eq!(
-        reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+        reopened.manifest.writer_feature_word() & Feature::ObjectMetadata.test_mask() != 0,
         has_clustering || has_metadata
     );
 }

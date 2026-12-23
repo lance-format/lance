@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use lance_core::{Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
-use lance_table::format::index_seed::IndexSeedWriter;
+use lance_table::format::{Manifest, index_seed::IndexSeedWriter};
 
 use crate::Table;
 
@@ -71,15 +71,17 @@ impl SeedCollector {
             .await?
             .into_iter()
             .filter(|writer| {
-                let required = writer.required_feature_flags();
-                let activated = manifest.reader_feature_flags & required == required
-                    && manifest.writer_feature_flags & required == required;
+                let required = writer.required_features();
+                let activated = required
+                    .iter()
+                    .all(|feature| manifest.feature_set().contains(*feature))
+                    && has_required_flag_bits(writer.as_ref(), manifest);
                 if !activated {
                     // Never embed a seed whose required feature flags are not
                     // already active on the snapshot.
                     log::debug!(
                         "skipping write seed for column {}: dataset version {} does not \
-                         carry feature flags {:#x}",
+                         have features {:?}",
                         writer.column_name(),
                         manifest.version,
                         required
@@ -125,4 +127,11 @@ impl SeedCollector {
         }
         Ok(())
     }
+}
+
+/// Honor the flags of a seed writer that still declares them as raw bits.
+#[allow(deprecated)]
+fn has_required_flag_bits(writer: &dyn IndexSeedWriter, manifest: &Manifest) -> bool {
+    let required = writer.required_feature_flags();
+    manifest.reader_feature_flags() & manifest.writer_feature_flags() & required == required
 }

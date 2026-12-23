@@ -1314,7 +1314,7 @@ mod tests {
     use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, WILDCARD};
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_io::stream::RecordBatchStream;
-    use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+    use lance_table::feature_flags::Feature;
     use lance_table::io::commit::write_manifest_file_to_path;
     use lance_table::rowids::version::{
         RowDatasetVersionMeta, RowDatasetVersionRun, RowDatasetVersionSequence,
@@ -2897,7 +2897,7 @@ mod tests {
             // Current writers forbid disabling stable ids. Persist the test flag so
             // endpoint checkouts also see it when the commit handler reloads the manifest.
             let manifest = Arc::make_mut(&mut dataset.manifest);
-            manifest.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
+            *manifest.reader_feature_word_mut() &= !Feature::StableRowIds.test_mask();
             write_manifest_file_to_path(
                 dataset.table_state.object_store.as_ref(),
                 manifest,
