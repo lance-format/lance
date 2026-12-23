@@ -14,7 +14,7 @@ use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};
-use tracing::info;
+use tracing::debug;
 
 use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
@@ -132,7 +132,7 @@ pub(super) async fn read_ids_only_pages(
             let page_id = m.page_id();
             metrics.record_part_load();
             metrics.record_index_cache_miss();
-            info!(
+            debug!(
                 target: TRACE_IO_EVENTS,
                 r#type = IO_TYPE_LOAD_SCALAR_PART,
                 index_type = "btree",

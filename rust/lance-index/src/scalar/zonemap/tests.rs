@@ -7983,3 +7983,173 @@ async fn test_zonemap_calculate_included_frags_uses_bounded_batch_remapping() {
         assert!(err.to_string().contains(expected), "{err:?}");
     }
 }
+
+/// Write a real 7-column V0 `zonemap.lance` file (no `negative_nan_count`
+/// column) for any float Arrow array type so tests exercise the actual V0
+/// on-disk decoder path.
+#[allow(clippy::too_many_arguments)]
+async fn write_v0_typed_zonemap(
+    store: &dyn IndexStore,
+    data_type: DataType,
+    min_col: ArrayRef,
+    max_col: ArrayRef,
+    null_counts: &[u32],
+    nan_counts: &[u32],
+    fragment_ids: &[u64],
+    zone_starts: &[u64],
+    zone_lengths: &[u64],
+) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("min", data_type.clone(), true),
+        Field::new("max", data_type, true),
+        Field::new("null_count", DataType::UInt32, false),
+        Field::new("nan_count", DataType::UInt32, false),
+        Field::new("fragment_id", DataType::UInt64, false),
+        Field::new("zone_start", DataType::UInt64, false),
+        Field::new("zone_length", DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            min_col,
+            max_col,
+            Arc::new(UInt32Array::from(null_counts.to_vec())) as _,
+            Arc::new(UInt32Array::from(nan_counts.to_vec())) as _,
+            Arc::new(UInt64Array::from(fragment_ids.to_vec())) as _,
+            Arc::new(UInt64Array::from(zone_starts.to_vec())) as _,
+            Arc::new(UInt64Array::from(zone_lengths.to_vec())) as _,
+        ],
+    )
+    .unwrap();
+    let mut file_schema = schema.as_ref().clone();
+    file_schema
+        .metadata
+        .insert(ZONEMAP_SIZE_META_KEY.to_string(), "2".to_string());
+    let mut writer = store
+        .new_index_file(ZONEMAP_FILENAME, Arc::new(file_schema))
+        .await
+        .unwrap();
+    writer.write_record_batch(batch).await.unwrap();
+    writer.finish().await.unwrap();
+}
+
+/// Legacy V0 `zonemap.lance` files lack `negative_nan_count` and skip V1's
+/// load-time NaN validation, so a `-NaN` persisted in `min` (even with
+/// `nan_count == 0`) decodes into `ZoneMapSoa`. `value_range_over` must still
+/// reject it rather than letting a finite sibling segment supply an unsound
+/// global minimum.
+#[rstest::rstest]
+#[case::f64_nan0(DataType::Float64, 0)]
+#[case::f64_nan1(DataType::Float64, 1)]
+#[case::f32_nan0(DataType::Float32, 0)]
+#[case::f32_nan1(DataType::Float32, 1)]
+#[case::f16_nan0(DataType::Float16, 0)]
+#[case::f16_nan1(DataType::Float16, 1)]
+#[tokio::test]
+async fn test_v0_on_disk_negative_nan_min_rejects_value_range(
+    #[case] data_type: DataType,
+    #[case] nan_count: u32,
+) {
+    let make_cols = |neg_nan: bool| -> (ArrayRef, ArrayRef) {
+        match &data_type {
+            DataType::Float64 => {
+                let min_v = if neg_nan { -f64::NAN } else { 1.0 };
+                let max_v = if neg_nan { 5.0 } else { 2.0 };
+                (
+                    Arc::new(Float64Array::from(vec![Some(min_v)])),
+                    Arc::new(Float64Array::from(vec![Some(max_v)])),
+                )
+            }
+            DataType::Float32 => {
+                let min_v = if neg_nan { -f32::NAN } else { 1.0 };
+                let max_v = if neg_nan { 5.0 } else { 2.0 };
+                (
+                    Arc::new(Float32Array::from(vec![Some(min_v)])),
+                    Arc::new(Float32Array::from(vec![Some(max_v)])),
+                )
+            }
+            DataType::Float16 => {
+                let min_v = if neg_nan {
+                    half::f16::from_bits(0xFE00)
+                } else {
+                    half::f16::from_f32(1.0)
+                };
+                let max_v = if neg_nan {
+                    half::f16::from_f32(5.0)
+                } else {
+                    half::f16::from_f32(2.0)
+                };
+                (
+                    Arc::new(arrow_array::Float16Array::from(vec![Some(min_v)])),
+                    Arc::new(arrow_array::Float16Array::from(vec![Some(max_v)])),
+                )
+            }
+            other => panic!("unexpected float type {other}"),
+        }
+    };
+
+    let dir_nan = TempObjDir::default();
+    let store_nan = local_store(&dir_nan);
+    let (nan_min, nan_max) = make_cols(true);
+    write_v0_typed_zonemap(
+        store_nan.as_ref(),
+        data_type.clone(),
+        nan_min,
+        nan_max,
+        &[0],
+        &[nan_count],
+        &[0],
+        &[0],
+        &[2],
+    )
+    .await;
+    let v0_nan = ZoneMapIndex::load(
+        store_nan.clone(),
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v0_nan.version(), ZoneMapIndexVersion::V0);
+    assert!(ZoneMapIndex::scalar_is_nan(&v0_nan.zones()[0].min));
+
+    let dir_fin = TempObjDir::default();
+    let store_fin = local_store(&dir_fin);
+    let (fin_min, fin_max) = make_cols(false);
+    write_v0_typed_zonemap(
+        store_fin.as_ref(),
+        data_type.clone(),
+        fin_min,
+        fin_max,
+        &[0],
+        &[0],
+        &[1],
+        &[0],
+        &[2],
+    )
+    .await;
+    let v0_finite = ZoneMapIndex::load(
+        store_fin.clone(),
+        None,
+        &LanceCache::no_cache(),
+        false,
+        ZoneMapIndexVersion::V0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v0_finite.version(), ZoneMapIndexVersion::V0);
+    assert!(ZoneMapIndex::value_range_over([v0_finite.as_ref()]).is_some());
+
+    // Solo and paired with a finite sibling in both manifest orders must return None.
+    assert_eq!(ZoneMapIndex::value_range_over([v0_nan.as_ref()]), None);
+    assert_eq!(
+        ZoneMapIndex::value_range_over([v0_nan.as_ref(), v0_finite.as_ref()]),
+        None
+    );
+    assert_eq!(
+        ZoneMapIndex::value_range_over([v0_finite.as_ref(), v0_nan.as_ref()]),
+        None
+    );
+}

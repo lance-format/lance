@@ -684,6 +684,28 @@ impl<'a> TableView<'a> {
         Ok(())
     }
 
+    /// Read one descending page on the branch opened by this handle.
+    pub async fn versions_before(
+        &self,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Version>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        self.ensure_branch_exists().await?;
+        if before_version <= 1 {
+            return Ok(Vec::new());
+        }
+        let page = self
+            .state
+            .versions_before(self.manifest, before_version, limit.unwrap_or(usize::MAX))
+            .await?;
+        // A branch name can be reused while its page is being read.
+        self.ensure_branch_exists().await?;
+        Ok(page)
+    }
+
     /// Get the currently checked-out version details.
     ///
     /// This constructs a full [Version], including summary metadata derived
@@ -1148,6 +1170,126 @@ impl TableState {
                 Ok::<_, Error>(version)
             })
             .buffered(self.object_store.io_parallelism())
+            .try_collect()
+            .await
+    }
+
+    async fn versions_before(
+        &self,
+        expected: &Manifest,
+        mut upper: u64,
+        limit: usize,
+    ) -> Result<Vec<Version>> {
+        enum Entry<'a> {
+            Physical(ManifestLocation),
+            Registered(lance_table::io::commit::RegisteredManifest<'a>),
+        }
+
+        let mut catalog = self
+            .commit_handler
+            .version_tag_resolver()
+            .and_then(|resolver| {
+                resolver
+                    .registered_pages(
+                        &self.base,
+                        &self.uri,
+                        &self.object_store,
+                        self.session.store_registry(),
+                        self.store_params.as_deref(),
+                    )
+                    .map(|pages| pages.try_flatten())
+            });
+        let managed = catalog.is_some();
+        let mut seen_head = false;
+        let mut physical = None;
+        let mut page = Vec::new();
+        while page.len() < limit && upper > 1 {
+            let next = match &mut catalog {
+                Some(records) => records.try_next().await?,
+                None => None,
+            };
+            let lower = next.as_ref().map_or(0, |(version, _)| *version);
+            // The first registration caps the published history. Only fill gaps
+            // below it, or use storage alone if there are no registrations.
+            if (seen_head || next.is_none()) && lower < upper - 1 {
+                let locations = physical.get_or_insert_with(|| {
+                    if managed {
+                        list_canonical_manifests(&self.base, &self.object_store, Some(upper))
+                    } else {
+                        self.commit_handler
+                            .list_history_locations(&self.base, &self.object_store)
+                    }
+                    .peekable()
+                });
+                while page.len() < limit {
+                    if matches!(std::pin::Pin::new(&mut *locations).peek().await, Some(Ok(m)) if m.version <= lower)
+                    {
+                        break;
+                    }
+                    let Some(location) = locations.try_next().await? else {
+                        break;
+                    };
+                    if location.version >= upper
+                        || lance_table::format::is_detached_version(location.version)
+                    {
+                        continue;
+                    }
+                    upper = location.version;
+                    page.push(Entry::Physical(location));
+                }
+            }
+            let Some((version, read)) = next else { break };
+            seen_head = true;
+            if version < upper && page.len() < limit {
+                upper = version;
+                page.push(Entry::Registered(read));
+            }
+        }
+
+        stream::iter(page)
+            .map(|entry| async move {
+                let (location, manifest) = match entry {
+                    Entry::Physical(location) => {
+                        let manifest =
+                            read_manifest(&self.object_store, &location.path, location.size)
+                                .await?;
+                        (location, manifest)
+                    }
+                    Entry::Registered(read) => read.await?,
+                };
+                if manifest.version != location.version {
+                    return Err(Error::corrupt_file(
+                        location.path,
+                        format!(
+                            "expected version {}, found {}",
+                            location.version, manifest.version
+                        ),
+                    ));
+                }
+                if manifest.table_uuid != expected.table_uuid {
+                    return Err(Error::corrupt_file(
+                        location.path,
+                        format!(
+                            "expected table UUID {:?}, found {:?}",
+                            expected.table_uuid, manifest.table_uuid
+                        ),
+                    ));
+                }
+                if manifest.branch != expected.branch {
+                    return Err(Error::corrupt_file(
+                        location.path,
+                        format!(
+                            "expected branch {:?}, found {:?}",
+                            expected.branch, manifest.branch
+                        ),
+                    ));
+                }
+                let mut version = Version::from(&manifest);
+                version.manifest_size = location.size;
+                Ok::<_, Error>(version)
+            })
+            .buffered(self.object_store.io_parallelism())
+            .boxed()
             .try_collect()
             .await
     }
@@ -1675,6 +1817,38 @@ impl Table {
         self.state
             .versions_with_options(offset, limit, descending)
             .await
+    }
+
+    /// Read retained versions strictly below `before_version`, newest first.
+    ///
+    /// Pass the last version of a descending page on the same handle. Newer
+    /// commits do not shift the next page. The boundary need not still exist.
+    /// This is a numeric bound, not a snapshot or a token for another handle.
+    /// Cleanup may remove versions or cause a read error during the call.
+    ///
+    /// To start at the checked-out snapshot, pass its version plus one.
+    /// Registered snapshots take precedence over storage-only history.
+    /// Only returned manifests are read. Each call starts a fresh listing and
+    /// can revisit newer entries. V1 and unordered stores list the full history.
+    /// `None` returns all matches. A zero limit performs no I/O.
+    ///
+    /// ```
+    /// # use lance_table_runtime::Table;
+    /// # async fn example(ds: &Table) -> lance_core::Result<()> {
+    /// let first = ds.versions_before(ds.version().version + 1, Some(10)).await?;
+    /// if let Some(last) = first.last() {
+    ///     let next = ds.versions_before(last.version, Some(10)).await?;
+    ///     assert!(next.iter().all(|v| v.version < last.version));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_before(
+        &self,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Version>> {
+        self.view().versions_before(before_version, limit).await
     }
 
     /// Get the number of versions in the current version history.

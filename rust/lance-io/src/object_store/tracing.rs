@@ -160,6 +160,182 @@ impl<T: object_store::ObjectStore> ObjectStoreTracingExt for Arc<T> {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct TracedBackendMultipartUpload {
+    write_span: Span,
+    target: Box<dyn crate::storage::MultipartUpload>,
+    write_size: usize,
+}
+
+#[lance_derive::async_trait]
+impl crate::storage::MultipartUpload for TracedBackendMultipartUpload {
+    fn put_part(&mut self, data: crate::storage::PutPayload) -> crate::storage::UploadPart {
+        let write_span = self.write_span.clone();
+        self.write_size += data.content_length();
+        let fut = self.target.put_part(data);
+        Box::pin(fut.instrument(write_span))
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn complete(&mut self) -> crate::storage::Result<crate::storage::PutResult> {
+        let res = self.target.complete().await?;
+        self.write_span.record("size", self.write_size);
+        Ok(res)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn abort(&mut self) -> crate::storage::Result<()> {
+        self.target.abort().await
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct TracedBackend {
+    target: Arc<dyn crate::storage::StorageBackend>,
+}
+
+impl std::fmt::Display for TracedBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_fmt(format_args!("TracedBackend({})", self.target))
+    }
+}
+
+#[async_trait::async_trait]
+#[deny(clippy::missing_trait_methods)]
+impl crate::storage::StorageBackend for TracedBackend {
+    #[instrument(level = "debug", skip(self, bytes, location, opts), fields(path = location.as_ref(), size = bytes.content_length()))]
+    async fn put_opts(
+        &self,
+        location: &crate::storage::Path,
+        bytes: crate::storage::PutPayload,
+        opts: crate::storage::PutOptions,
+    ) -> crate::storage::Result<crate::storage::PutResult> {
+        self.target.put_opts(location, bytes, opts).await
+    }
+
+    #[instrument(level = "debug", skip(self, location, opts), fields(path = location.as_ref(), size = tracing::field::Empty))]
+    async fn put_multipart_opts(
+        &self,
+        location: &crate::storage::Path,
+        opts: crate::storage::PutMultipartOptions,
+    ) -> crate::storage::Result<Box<dyn crate::storage::MultipartUpload>> {
+        let upload = self.target.put_multipart_opts(location, opts).await?;
+        Ok(Box::new(TracedBackendMultipartUpload {
+            target: upload,
+            write_span: tracing::Span::current(),
+            write_size: 0,
+        }))
+    }
+
+    #[instrument(level = "debug", skip(self, options, location), fields(path = location.as_ref(), size = tracing::field::Empty))]
+    async fn get_opts(
+        &self,
+        location: &crate::storage::Path,
+        options: crate::storage::GetOptions,
+    ) -> crate::storage::Result<crate::storage::GetResult> {
+        let res = self.target.get_opts(location, options).await?;
+        let span = tracing::Span::current();
+        span.record("size", res.range.end - res.range.start);
+        Ok(res)
+    }
+
+    #[instrument(level = "debug", skip(self, location), fields(path = location.as_ref(), size = ranges.iter().map(|r| r.end - r.start).sum::<u64>()))]
+    async fn get_ranges(
+        &self,
+        location: &crate::storage::Path,
+        ranges: &[Range<u64>],
+    ) -> crate::storage::Result<Vec<Bytes>> {
+        self.target.get_ranges(location, ranges).await
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, crate::storage::Result<crate::storage::Path>>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::Path>> {
+        self.target
+            .delete_stream(locations)
+            .stream_in_current_span()
+            .boxed()
+    }
+
+    #[instrument(level = "debug", skip(self, prefix), fields(prefix = prefix.map(|p| p.as_ref())))]
+    fn list(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        self.target.list(prefix).stream_in_current_span().boxed()
+    }
+
+    #[instrument(level = "debug", skip(self, prefix, offset), fields(prefix = prefix.map(|p| p.as_ref()), offset = offset.as_ref()))]
+    fn list_with_offset(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+        offset: &crate::storage::Path,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        self.target
+            .list_with_offset(prefix, offset)
+            .stream_in_current_span()
+            .boxed()
+    }
+
+    #[instrument(level = "debug", skip(self, prefix), fields(prefix = prefix.map(|p| p.as_ref())))]
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> crate::storage::Result<crate::storage::ListResult> {
+        self.target.list_with_delimiter(prefix).await
+    }
+
+    #[instrument(level = "debug", skip(self, prefix, options), fields(prefix = prefix))]
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: crate::storage::PaginatedListOptions,
+    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
+    #[instrument(level = "debug", skip(self, from, to, opts), fields(from = from.as_ref(), to = to.as_ref()))]
+    async fn copy_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::CopyOptions,
+    ) -> crate::storage::Result<()> {
+        self.target.copy_opts(from, to, opts).await
+    }
+
+    #[instrument(level = "debug", skip(self, from, to, opts), fields(from = from.as_ref(), to = to.as_ref()))]
+    async fn rename_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::RenameOptions,
+    ) -> crate::storage::Result<()> {
+        self.target.rename_opts(from, to, opts).await
+    }
+}
+
+#[allow(dead_code)]
+pub trait StorageBackendTracingExt {
+    fn traced(self) -> Arc<dyn crate::storage::StorageBackend>;
+}
+
+impl StorageBackendTracingExt for Arc<dyn crate::storage::StorageBackend> {
+    fn traced(self) -> Arc<dyn crate::storage::StorageBackend> {
+        Arc::new(TracedBackend { target: self })
+    }
+}
+
+impl<T: crate::storage::StorageBackend> StorageBackendTracingExt for Arc<T> {
+    fn traced(self) -> Arc<dyn crate::storage::StorageBackend> {
+        Arc::new(TracedBackend { target: self })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +572,70 @@ mod tests {
         upload.complete().await.unwrap();
         drop(_guard);
 
+        handle.assert_finished();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_traced_backend_records_put_get_and_list_paginated() {
+        let path = crate::storage::Path::from("a/b.bin");
+        let data = b"hello world";
+        let backend =
+            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()))
+                .traced();
+
+        let put_span = expect::span().named("put_opts");
+        let (sub, handle) = subscriber::mock()
+            .new_span(
+                put_span.clone().with_fields(
+                    expect::field("path")
+                        .with_value(&"a/b.bin")
+                        .and(expect::field("size").with_value(&data.len()))
+                        .only(),
+                ),
+            )
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        backend
+            .put(&path, crate::storage::PutPayload::from_static(data))
+            .await
+            .unwrap();
+        drop(_guard);
+        handle.assert_finished();
+
+        let get_span = expect::span().named("get_opts");
+        let (sub, handle) = subscriber::mock()
+            .new_span(
+                get_span
+                    .clone()
+                    .with_fields(expect::field("path").with_value(&"a/b.bin").only()),
+            )
+            .enter(get_span.clone())
+            .record(
+                get_span.clone(),
+                expect::field("size").with_value(&(data.len() as u64)),
+            )
+            .exit(get_span)
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        let read = backend.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(read.as_ref(), data);
+        drop(_guard);
+        handle.assert_finished();
+
+        let page_span = expect::span().named("list_paginated");
+        let (sub, handle) = subscriber::mock()
+            .new_span(page_span.with_fields(expect::field("prefix").with_value(&"a/").only()))
+            .run_with_handle();
+
+        let _guard = tracing::subscriber::set_default(sub);
+        let err = backend
+            .list_paginated(Some("a/"), crate::storage::PaginatedListOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
+        drop(_guard);
         handle.assert_finished();
     }
 }

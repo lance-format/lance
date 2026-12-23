@@ -1489,6 +1489,132 @@ def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"filter": "id >= 0"},
+        {"shard_granularity": "fragment", "rank": 0, "world_size": 1},
+        {"shard_granularity": "batch", "rank": 0, "world_size": 1},
+        {
+            "shard_granularity": "batch",
+            "rank": 0,
+            "world_size": 1,
+            "filter": "id >= 0",
+        },
+        {"sampler": ShardedBatchSampler(0, 1, materialize_row_ids=True)},
+        {"samples": 12},
+        {"cache": True},
+    ],
+)
+@pytest.mark.filterwarnings("ignore:rank and world_size:DeprecationWarning")
+def test_nested_columns(tmp_path, options):
+    values = np.arange(24, dtype=np.float32).reshape(12, 2)
+    meta = pa.StructArray.from_arrays(
+        [
+            pa.FixedSizeListArray.from_arrays(pa.array(values.reshape(-1)), 2),
+            pa.array(range(100, 112)),
+        ],
+        names=["vec", "Score"],
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "Top Level": range(12), "meta": meta}),
+        tmp_path / "data.lance",
+        max_rows_per_file=5,
+    )
+    columns = ["Top Level", "meta.vec", "meta.Score"]
+    dataset = LanceDataset(ds, batch_size=4, columns=columns, **options)
+    assert dataset.schema.names == columns
+    batches = list(dataset)
+    assert all(list(batch) == columns for batch in batches)
+    order = torch.cat([batch["Top Level"] for batch in batches]).numpy()
+    assert sorted(order) == list(range(12))
+    vectors = torch.cat([batch["meta.vec"] for batch in batches]).numpy()
+    np.testing.assert_array_equal(vectors, values[order])
+    scores = torch.cat([batch["meta.Score"] for batch in batches]).numpy()
+    np.testing.assert_array_equal(scores, order + 100)
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_nested_column_names_with_sql_syntax(tmp_path, granularity):
+    # Read as SQL, `meta.score-1` is `meta.score` minus 1.
+    meta = [
+        {"score": 10, "score-1": 42 + i, "a b": 60 + i, "x.y": 80 + i} for i in range(6)
+    ]
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "meta": meta}),
+        tmp_path / "data.lance",
+        max_rows_per_file=4,
+    )
+    columns = ["id", "meta.score-1", "meta.a b", "meta.`x.y`"]
+    dataset = LanceDataset(
+        ds, batch_size=3, columns=columns, shard_granularity=granularity
+    )
+    batches = list(dataset)
+    for column, start in zip(columns, [0, 42, 60, 80]):
+        values = torch.cat([batch[column] for batch in batches]).tolist()
+        assert values == list(range(start, start + 6)), column
+
+
+def test_nested_partial_sample(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"meta": [{"a": i, "b": -i} for i in range(20)]}),
+        tmp_path / "data.lance",
+    )
+    dataset = LanceDataset(ds, batch_size=4, columns=["meta.a", "meta.b"], samples=6)
+    batches = list(dataset)
+    first = torch.cat([batch["meta.a"] for batch in batches])
+    assert len(set(first.tolist())) == 6
+    assert torch.equal(torch.cat([batch["meta.b"] for batch in batches]), -first)
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_metadata_columns(tmp_path, granularity):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "data.lance", max_rows_per_file=3
+    )
+    expected = ds.to_table(columns=["id", "_rowid", "_rowaddr"]).to_pydict()
+    dataset = LanceDataset(
+        ds,
+        batch_size=4,
+        columns=["id", "_rowid", "_rowaddr"],
+        shard_granularity=granularity,
+    )
+    batches = list(dataset)
+    for name, values in expected.items():
+        assert torch.cat([batch[name] for batch in batches]).tolist() == values
+
+
+def test_nested_columns_with_blobs(tmp_path):
+    payloads = [f"blob-{i}".encode() for i in range(4)]
+    ds = lance.write_dataset(
+        pa.Table.from_arrays(
+            [pa.array([{"x": i} for i in range(4)]), lance.blob_array(payloads)],
+            schema=pa.schema(
+                [
+                    pa.field("meta", pa.struct([pa.field("x", pa.int64())])),
+                    lance.blob_field("val"),
+                ]
+            ),
+        ),
+        tmp_path / "data.lance",
+        data_storage_version="2.2",
+    )
+    dataset = LanceDataset(
+        ds, batch_size=4, columns=["meta.x", "val"], to_tensor_fn=lambda b, **_: b
+    )
+    (batch,) = list(dataset)
+    assert batch["meta.x"].to_pylist() == list(range(4))
+    assert [blob.read() for blob in batch["val"]] == payloads
+
+
+def test_unknown_column_is_rejected_at_construction(tmp_path):
+    ds = lance.write_dataset(pa.table({"meta": [{"x": 1}]}), tmp_path / "data.lance")
+    for column in ("missing", "meta.missing"):
+        with pytest.raises(KeyError, match="missing"):
+            LanceDataset(ds, batch_size=4, columns=[column])
+
+
 @pytest.mark.parametrize("granularity", ["fragment", "batch"])
 def test_loader_shards_only_saved_filter(tmp_path, granularity):
     uri = tmp_path / "data.lance"

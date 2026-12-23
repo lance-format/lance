@@ -417,6 +417,86 @@ impl ObjectStoreProvider for GcsStoreProvider {
             commit_handler_type: None,
         })
     }
+
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
+        let mut storage_options =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
+        storage_options.with_env_gcs();
+
+        let use_opendal = storage_options
+            .0
+            .get("use_opendal")
+            .map(|v| str_is_truthy(v.as_str()))
+            .unwrap_or(false);
+
+        let accessor = params.get_accessor();
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
+
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
+            let store = self
+                .build_opendal_gcs_store(&base_path, &storage_options)
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, dir)
+        } else {
+            let (store, directory_store) = self
+                .build_google_cloud_store(
+                    &base_path,
+                    &storage_options,
+                    accessor,
+                    throttle_state.as_ref(),
+                    Transport::new(params.http_connector.as_ref()),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                store.clone() as Arc<dyn OSObjectStore>,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            let dir = crate::storage::backend::object_store::from_object_store(directory_store);
+            (backend, dir)
+        };
+
+        let directory_backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state.clone(),
+            !use_opendal,
+            directory_backend,
+        );
+        let backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config = super::BackendConfig::new(backend, String::from("gs"));
+        backend_config.directory_backend = Some(directory_backend);
+        backend_config.store_prefix = Some(store_prefix);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.list_is_lexically_ordered = true;
+        backend_config.mutation_backend = (!use_opendal && params.http_connector.is_none())
+            .then_some(crate::object_store::MutationBackend::SinglePutGeneration {
+                use_version_id: true,
+            });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
+        Ok(backend_config)
+    }
 }
 
 impl StorageOptions {

@@ -971,6 +971,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
     #[case] is_dataset_root: bool,
     #[case] blob_scheme: &str,
 ) {
+    clock_past_blob_upload_deadline();
     // `file+direct` is opt-in, so the sessions must register it explicitly.
     let registry = Arc::new(ObjectStoreRegistry::default());
     #[cfg(target_os = "linux")]
@@ -1114,6 +1115,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
+    clock_past_blob_upload_deadline();
     let uri = TempStrDir::default();
     let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
     let mut parent = Dataset::write(

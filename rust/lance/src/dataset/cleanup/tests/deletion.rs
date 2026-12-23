@@ -871,6 +871,7 @@ async fn ordered_payload_cleanup(#[case] outcome: &'static str, #[case] limit: u
     if outcome != "wrapped" {
         store.put(&payload, b"second").await.unwrap();
     }
+    age_past_blob_upload_deadline(&fixture);
     let before = fixture.count_files().await.unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = calls.clone();

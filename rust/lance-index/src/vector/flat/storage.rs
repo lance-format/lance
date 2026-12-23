@@ -40,6 +40,36 @@ fn cosine_norms_cache(
     norm_l2_fsl(vectors).ok().map(Arc::new)
 }
 
+fn zeroed_primitive_values<T: ArrowPrimitiveType>(values: &dyn Array) -> ArrayRef {
+    let values = values.as_primitive::<T>();
+    Arc::new(arrow_array::PrimitiveArray::<T>::from_iter_values(
+        values.iter().map(Option::unwrap_or_default),
+    ))
+}
+
+pub(super) fn zeroed_flat_vectors(vectors: &FixedSizeListArray) -> Option<FixedSizeListArray> {
+    let values = vectors.values();
+    if values.null_count() == 0 {
+        return None;
+    }
+    let DataType::FixedSizeList(item_field, _) = vectors.data_type() else {
+        return None;
+    };
+    let zeroed_values = match vectors.value_type() {
+        DataType::Float16 => zeroed_primitive_values::<Float16Type>(values.as_ref()),
+        DataType::Float32 => zeroed_primitive_values::<Float32Type>(values.as_ref()),
+        DataType::Float64 => zeroed_primitive_values::<Float64Type>(values.as_ref()),
+        DataType::UInt8 => zeroed_primitive_values::<UInt8Type>(values.as_ref()),
+        _ => return None,
+    };
+    Some(FixedSizeListArray::new(
+        item_field.clone(),
+        vectors.value_length(),
+        zeroed_values,
+        vectors.nulls().cloned(),
+    ))
+}
+
 /// All data are stored in memory
 #[derive(Debug, Clone)]
 pub struct FlatFloatStorage {
@@ -52,6 +82,9 @@ pub struct FlatFloatStorage {
     // helper fields
     pub(super) row_ids: Arc<UInt64Array>,
     vectors: Arc<FixedSizeListArray>,
+    /// Null-free vectors with null elements replaced by zero when
+    /// `vectors.values()` contains nulls. Matches `norm_l2_fsl` zero-fill.
+    dense_vectors: Option<Arc<FixedSizeListArray>>,
     /// Per-vector L2 norms for Cosine. `None` for other metrics.
     norms: Option<Arc<Float32Array>>,
 }
@@ -59,6 +92,9 @@ pub struct FlatFloatStorage {
 impl DeepSizeOf for FlatFloatStorage {
     fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
         let mut size = self.batch.get_array_memory_size();
+        if let Some(dense_vectors) = &self.dense_vectors {
+            size += dense_vectors.get_array_memory_size();
+        }
         if let Some(norms) = &self.norms {
             size += norms.get_array_memory_size();
         }
@@ -107,6 +143,7 @@ impl QuantizerStorage for FlatFloatStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        let dense_vectors = zeroed_flat_vectors(&vectors).map(Arc::new);
         let norms = cosine_norms_cache(&vectors, distance_type);
         Ok(Self {
             metadata: metadata.clone(),
@@ -115,6 +152,7 @@ impl QuantizerStorage for FlatFloatStorage {
             f32_l2: F32L2Kernel::Standard,
             row_ids,
             vectors,
+            dense_vectors,
             norms,
         })
     }
@@ -146,6 +184,7 @@ impl FlatFloatStorage {
         ])
         .unwrap();
 
+        let dense_vectors = zeroed_flat_vectors(&vectors).map(Arc::new);
         let norms = cosine_norms_cache(&vectors, distance_type);
         Self {
             metadata: FlatMetadata {
@@ -156,8 +195,19 @@ impl FlatFloatStorage {
             f32_l2: F32L2Kernel::Standard,
             row_ids,
             vectors,
+            dense_vectors,
             norms,
         }
+    }
+
+    fn scoring_vectors(&self) -> &FixedSizeListArray {
+        self.dense_vectors
+            .as_deref()
+            .unwrap_or(self.vectors.as_ref())
+    }
+
+    fn calc_values(&self) -> &dyn Array {
+        self.scoring_vectors().values().as_ref()
     }
 
     pub fn vector(&self, id: u32) -> ArrayRef {
@@ -169,7 +219,7 @@ impl VectorStore for FlatFloatStorage {
     type DistanceCalculator<'a> = FlatFloatDistanceCalc<'a>;
 
     fn canonical_flat_vectors(&self) -> Option<&FixedSizeListArray> {
-        Some(self.vectors.as_ref())
+        Some(self.scoring_vectors())
     }
 
     fn with_f32_l2(mut self, kernel: F32L2Kernel) -> Self {
@@ -201,6 +251,7 @@ impl VectorStore for FlatFloatStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        storage.dense_vectors = zeroed_flat_vectors(&storage.vectors).map(Arc::new);
         storage.norms = cosine_norms_cache(&storage.vectors, storage.distance_type);
         storage.batch = new_batch;
         Ok(storage)
@@ -236,14 +287,26 @@ impl VectorStore for FlatFloatStorage {
 
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
         let norms = self.norms.as_ref().map(|n| n.values().as_ref());
-        Self::DistanceCalculator::new(self.vectors.as_ref(), query, self.distance_type, norms)
-            .with_f32_l2(self.f32_l2)
+        Self::DistanceCalculator::new(
+            self.calc_values(),
+            self.vectors.value_length() as usize,
+            query,
+            self.distance_type,
+            norms,
+        )
+        .with_f32_l2(self.f32_l2)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         let norms = self.norms.as_ref().map(|n| n.values().as_ref());
-        Self::DistanceCalculator::new_from_id(self.vectors.as_ref(), id, self.distance_type, norms)
-            .with_f32_l2(self.f32_l2)
+        Self::DistanceCalculator::new_from_id(
+            self.calc_values(),
+            self.vectors.value_length() as usize,
+            id,
+            self.distance_type,
+            norms,
+        )
+        .with_f32_l2(self.f32_l2)
     }
 }
 
@@ -257,11 +320,18 @@ pub struct FlatBinStorage {
     // helper fields
     pub(super) row_ids: Arc<UInt64Array>,
     vectors: Arc<FixedSizeListArray>,
+    /// Null-free vectors with null elements replaced by zero when
+    /// `vectors.values()` contains nulls.
+    dense_vectors: Option<Arc<FixedSizeListArray>>,
 }
 
 impl DeepSizeOf for FlatBinStorage {
     fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
-        self.batch.get_array_memory_size()
+        let mut size = self.batch.get_array_memory_size();
+        if let Some(dense_vectors) = &self.dense_vectors {
+            size += dense_vectors.get_array_memory_size();
+        }
+        size
     }
 }
 
@@ -306,12 +376,14 @@ impl QuantizerStorage for FlatBinStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        let dense_vectors = zeroed_flat_vectors(&vectors).map(Arc::new);
         Ok(Self {
             metadata: metadata.clone(),
             batch,
             distance_type,
             row_ids,
             vectors,
+            dense_vectors,
         })
     }
 
@@ -342,6 +414,7 @@ impl FlatBinStorage {
         ])
         .unwrap();
 
+        let dense_vectors = zeroed_flat_vectors(&vectors).map(Arc::new);
         Self {
             metadata: FlatMetadata {
                 dim: vectors.value_length() as usize,
@@ -350,7 +423,16 @@ impl FlatBinStorage {
             distance_type,
             row_ids,
             vectors,
+            dense_vectors,
         }
+    }
+
+    fn calc_values(&self) -> &dyn Array {
+        self.dense_vectors
+            .as_deref()
+            .unwrap_or(self.vectors.as_ref())
+            .values()
+            .as_ref()
     }
 
     pub fn vector(&self, id: u32) -> ArrayRef {
@@ -383,6 +465,7 @@ impl VectorStore for FlatBinStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        storage.dense_vectors = zeroed_flat_vectors(&storage.vectors).map(Arc::new);
         storage.batch = new_batch;
         Ok(storage)
     }
@@ -416,11 +499,21 @@ impl VectorStore for FlatBinStorage {
     }
 
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
-        Self::DistanceCalculator::new_binary(self.vectors.as_ref(), query, self.distance_type)
+        Self::DistanceCalculator::new_binary(
+            self.calc_values(),
+            self.vectors.value_length() as usize,
+            query,
+            self.distance_type,
+        )
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
-        Self::DistanceCalculator::new_binary_from_id(self.vectors.as_ref(), id, self.distance_type)
+        Self::DistanceCalculator::new_binary_from_id(
+            self.calc_values(),
+            self.vectors.value_length() as usize,
+            id,
+            self.distance_type,
+        )
     }
 }
 
@@ -462,18 +555,18 @@ where
 {
     #[allow(deprecated)] // The DistCalculator interface is infallible.
     fn new(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         query: ArrayRef,
         distance_type: DistanceType,
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
         debug_assert!(
-            vector_norms.is_none_or(|norms| norms.len() == vectors.len()),
+            vector_norms.is_none_or(|norms| norms.len() * dimension == values.len()),
             "expected one cached norm per vector"
         );
         // Gained significant performance improvement by using strong typed primitive slice.
-        let flat_array = vectors.values().as_primitive::<T>();
-        let dimension = vectors.value_length() as usize;
+        let flat_array = values.as_primitive::<T>();
         let query: Cow<'a, [T::Native]> = Cow::Owned(query.as_primitive::<T>().values().to_vec());
         // Only cache the query norm alongside the stored norms.
         let query_norm = (distance_type == DistanceType::Cosine && vector_norms.is_some())
@@ -491,17 +584,17 @@ where
 
     #[allow(deprecated)] // The DistCalculator interface is infallible.
     fn new_from_id(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         id: u32,
         distance_type: DistanceType,
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
         debug_assert!(
-            vector_norms.is_none_or(|norms| norms.len() == vectors.len()),
+            vector_norms.is_none_or(|norms| norms.len() * dimension == values.len()),
             "expected one cached norm per vector"
         );
-        let flat_array = vectors.values().as_primitive::<T>();
-        let dimension = vectors.value_length() as usize;
+        let flat_array = values.as_primitive::<T>();
         let vectors = flat_array.values();
         let id = id as usize;
         let query: Cow<'a, [T::Native]> =
@@ -525,14 +618,14 @@ where
 
 impl<'a> FlatDistanceCal<'a, UInt8Type> {
     fn new_binary(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         query: ArrayRef,
         _distance_type: DistanceType,
     ) -> Self {
         // Gained significant performance improvement by using strong typed primitive slice.
         // TODO: to support other data types other than `f32`, make FlatDistanceCal a generic struct.
-        let flat_array = vectors.values().as_primitive::<UInt8Type>();
-        let dimension = vectors.value_length() as usize;
+        let flat_array = values.as_primitive::<UInt8Type>();
         Self {
             vectors: flat_array.values(),
             query: Cow::Owned(query.as_primitive::<UInt8Type>().values().to_vec()),
@@ -545,12 +638,12 @@ impl<'a> FlatDistanceCal<'a, UInt8Type> {
     }
 
     fn new_binary_from_id(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         id: u32,
         _distance_type: DistanceType,
     ) -> Self {
-        let flat_array = vectors.values().as_primitive::<UInt8Type>();
-        let dimension = vectors.value_length() as usize;
+        let flat_array = values.as_primitive::<UInt8Type>();
         let vectors = flat_array.values();
         let id = id as usize;
         Self {
@@ -669,26 +762,30 @@ impl<'a> FlatFloatDistanceCalc<'a> {
     }
 
     fn new(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         query: ArrayRef,
         distance_type: DistanceType,
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
-        match vectors.value_type() {
+        match values.data_type() {
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new(
-                vectors,
+                values,
+                dimension,
                 query,
                 distance_type,
                 vector_norms,
             )),
             DataType::Float32 => Self::Float32(FlatDistanceCal::<Float32Type>::new(
-                vectors,
+                values,
+                dimension,
                 query,
                 distance_type,
                 vector_norms,
             )),
             DataType::Float64 => Self::Float64(FlatDistanceCal::<Float64Type>::new(
-                vectors,
+                values,
+                dimension,
                 query,
                 distance_type,
                 vector_norms,
@@ -698,26 +795,30 @@ impl<'a> FlatFloatDistanceCalc<'a> {
     }
 
     fn new_from_id(
-        vectors: &'a FixedSizeListArray,
+        values: &'a dyn Array,
+        dimension: usize,
         id: u32,
         distance_type: DistanceType,
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
-        match vectors.value_type() {
+        match values.data_type() {
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new_from_id(
-                vectors,
+                values,
+                dimension,
                 id,
                 distance_type,
                 vector_norms,
             )),
             DataType::Float32 => Self::Float32(FlatDistanceCal::<Float32Type>::new_from_id(
-                vectors,
+                values,
+                dimension,
                 id,
                 distance_type,
                 vector_norms,
             )),
             DataType::Float64 => Self::Float64(FlatDistanceCal::<Float64Type>::new_from_id(
-                vectors,
+                values,
+                dimension,
                 id,
                 distance_type,
                 vector_norms,
@@ -1085,5 +1186,248 @@ mod tests {
             cosine.deep_size_of(),
             l2.deep_size_of()
         );
+    }
+
+    fn float_child_null_vectors(dtype: &DataType, masked_value: f64) -> FixedSizeListArray {
+        let nulls = Some(arrow::buffer::NullBuffer::from(vec![
+            true, true, true, false,
+        ]));
+        let values: ArrayRef = match dtype {
+            DataType::Float16 => Arc::new(Float16Array::new(
+                vec![
+                    f16::from_f32(0.0),
+                    f16::from_f32(1.0),
+                    f16::from_f32(1.0),
+                    f16::from_f64(masked_value),
+                ]
+                .into(),
+                nulls,
+            )),
+            DataType::Float32 => Arc::new(Float32Array::new(
+                vec![0.0_f32, 1.0, 1.0, masked_value as f32].into(),
+                nulls,
+            )),
+            DataType::Float64 => Arc::new(Float64Array::new(
+                vec![0.0_f64, 1.0, 1.0, masked_value].into(),
+                nulls,
+            )),
+            other => panic!("unexpected dtype {other}"),
+        };
+        FixedSizeListArray::try_new_from_values(values, 2).unwrap()
+    }
+
+    fn check_cosine_pair(storage: &FlatFloatStorage, query: ArrayRef) {
+        let eps = 1e-5;
+        let from0 = storage.dist_calculator_from_id(0).distance(1);
+        let from1 = storage.dist_calculator_from_id(1).distance(0);
+        let calc = storage.dist_calculator(query, 0.0);
+        let single = calc.distance(1);
+        let all = calc.distance_all(2);
+        let mut visited = Vec::new();
+        assert!(
+            calc.try_visit_selected_distances(&[0, 1], &mut Vec::new(), |id, d| {
+                visited.push((id, d));
+            })
+        );
+        for (label, got) in [
+            ("from_id(0)->1", from0),
+            ("from_id(1)->0", from1),
+            ("query->1", single),
+            ("distance_all[1]", all[1]),
+            ("visit[1]", visited[1].1),
+        ] {
+            assert!((got - 1.0).abs() < eps, "{label}: expected 1.0, got {got}");
+        }
+        let persisted = storage.to_batches().unwrap().next().unwrap();
+        let persisted_fsl = persisted
+            .column_by_name(FLAT_COLUMN)
+            .unwrap()
+            .as_fixed_size_list();
+        assert_eq!(persisted_fsl.values().null_count(), 1);
+
+        let canonical_fsl = storage.canonical_flat_vectors().unwrap();
+        let canonical_dist = if canonical_fsl.value_type() == DataType::Float64 {
+            crate::vector::canonical::canonical_score_fsl_row_f64(
+                lance_linalg::distance::MetricType::Cosine,
+                &[0.0, 1.0],
+                canonical_fsl,
+                1,
+            )
+            .unwrap()
+            .unwrap()
+        } else {
+            crate::vector::canonical::canonical_score_fsl_row(
+                lance_linalg::distance::MetricType::Cosine,
+                &[0.0, 1.0],
+                canonical_fsl,
+                1,
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert!(
+            (canonical_dist - 1.0).abs() < eps,
+            "canonical_flat_vectors cosine: expected 1.0, got {canonical_dist}"
+        );
+    }
+
+    #[rstest]
+    #[case::f16(DataType::Float16)]
+    #[case::f32(DataType::Float32)]
+    #[case::f64(DataType::Float64)]
+    fn flat_float_storage_cosine_with_child_nulls_matches_zero_filled_norms(
+        #[case] dtype: DataType,
+    ) {
+        let vectors = float_child_null_vectors(&dtype, 2.0);
+        let query = vectors.value(0);
+        let built = FlatFloatStorage::new(vectors.clone(), DistanceType::Cosine);
+        check_cosine_pair(&built, query.clone());
+
+        let loaded = FlatFloatStorage::try_from_batch(
+            make_flat_test_batch(vectors.clone(), 0),
+            &FlatMetadata { dim: 2 },
+            DistanceType::Cosine,
+            None,
+        )
+        .unwrap();
+        check_cosine_pair(&loaded, query.clone());
+
+        let head = FlatFloatStorage::new(vectors.slice(0, 1), DistanceType::Cosine);
+        let appended = head
+            .append_batch(make_flat_test_batch(vectors.slice(1, 1), 1), FLAT_COLUMN)
+            .unwrap();
+        check_cosine_pair(&appended, query.clone());
+
+        let l2_store =
+            FlatFloatStorage::new(float_child_null_vectors(&dtype, -50.0), DistanceType::L2);
+        let l2_calc = l2_store.dist_calculator(query.clone(), 0.0);
+        assert!((l2_store.dist_calculator_from_id(0).distance(1) - 2.0).abs() < 1e-4);
+        assert!((l2_calc.distance(1) - 2.0).abs() < 1e-4);
+        assert!((l2_calc.distance_all(2)[1] - 2.0).abs() < 1e-4);
+        let mut l2_visited = Vec::new();
+        assert!(
+            l2_calc.try_visit_selected_distances(&[0, 1], &mut Vec::new(), |id, d| {
+                l2_visited.push((id, d));
+            })
+        );
+        assert!((l2_visited[1].1 - 2.0).abs() < 1e-4);
+
+        let dot_store = FlatFloatStorage::new(vectors, DistanceType::Dot);
+        let dot_calc = dot_store.dist_calculator(query, 0.0);
+        assert!((dot_store.dist_calculator_from_id(0).distance(1) - 1.0).abs() < 1e-5);
+        assert!((dot_calc.distance(1) - 1.0).abs() < 1e-5);
+        assert!((dot_calc.distance_all(2)[1] - 1.0).abs() < 1e-5);
+        let mut dot_visited = Vec::new();
+        assert!(
+            dot_calc.try_visit_selected_distances(&[0, 1], &mut Vec::new(), |id, d| {
+                dot_visited.push((id, d));
+            })
+        );
+        assert!((dot_visited[1].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn flat_bin_storage_hamming_with_child_nulls() {
+        let values = arrow_array::UInt8Array::new(
+            vec![1_u8, 0, 1, 0xFF].into(),
+            Some(arrow::buffer::NullBuffer::from(vec![
+                true, true, true, false,
+            ])),
+        );
+        let vectors = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        let query = vectors.value(0);
+
+        let built = FlatBinStorage::new(vectors.clone(), DistanceType::Hamming);
+        let loaded = FlatBinStorage::try_from_batch(
+            make_flat_test_batch(vectors.clone(), 0),
+            &FlatMetadata { dim: 2 },
+            DistanceType::Hamming,
+            None,
+        )
+        .unwrap();
+        let head = FlatBinStorage::new(vectors.slice(0, 1), DistanceType::Hamming);
+        let appended = head
+            .append_batch(make_flat_test_batch(vectors.slice(1, 1), 1), FLAT_COLUMN)
+            .unwrap();
+
+        for store in [&built, &loaded, &appended] {
+            let calc = store.dist_calculator(query.clone(), 0.0);
+            assert_eq!(store.dist_calculator_from_id(0).distance(1), 0.0);
+            assert_eq!(calc.distance(1), 0.0);
+            assert_eq!(calc.distance_all(2), vec![0.0, 0.0]);
+            let mut visited = Vec::new();
+            assert!(
+                calc.try_visit_selected_distances(&[0, 1], &mut Vec::new(), |id, d| {
+                    visited.push((id, d));
+                })
+            );
+            assert_eq!(visited, vec![(0, 0.0), (1, 0.0)]);
+            let persisted = store.to_batches().unwrap().next().unwrap();
+            let persisted_fsl = persisted
+                .column_by_name(FLAT_COLUMN)
+                .unwrap()
+                .as_fixed_size_list();
+            assert_eq!(persisted_fsl.values().null_count(), 1);
+        }
+    }
+
+    #[test]
+    fn flat_storage_sliced_odd_offset_child_nulls() {
+        // dim = 3, slice(1, 2) starts at non-byte-aligned bit offset 3.
+        // Sliced rows are [3.0, null(NaN), 4.0] and [3.0, 4.0, null(Inf)].
+        let values = Float32Array::new(
+            vec![
+                99.0_f32,
+                99.0,
+                99.0,
+                3.0,
+                f32::NAN,
+                4.0,
+                3.0,
+                4.0,
+                f32::INFINITY,
+            ]
+            .into(),
+            Some(arrow::buffer::NullBuffer::from(vec![
+                true, true, true, true, false, true, true, true, false,
+            ])),
+        );
+        let vectors = FixedSizeListArray::try_new_from_values(values, 3)
+            .unwrap()
+            .slice(1, 2);
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![3.0_f32, 0.0, 4.0]));
+
+        let cosine = FlatFloatStorage::new(vectors.clone(), DistanceType::Cosine);
+        assert!((cosine.dist_calculator_from_id(0).distance(1) - 0.64).abs() < 1e-5);
+        assert!((cosine.dist_calculator(query.clone(), 0.0).distance(1) - 0.64).abs() < 1e-5);
+        let canonical = crate::vector::canonical::canonical_score_fsl_row(
+            lance_linalg::distance::MetricType::Cosine,
+            &[3.0, 0.0, 4.0],
+            cosine.canonical_flat_vectors().unwrap(),
+            1,
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!((canonical - 0.64).abs() < 1e-5);
+
+        let l2 = FlatFloatStorage::new(vectors.clone(), DistanceType::L2);
+        assert!((l2.dist_calculator(query.clone(), 0.0).distance(1) - 32.0).abs() < 1e-4);
+
+        let dot = FlatFloatStorage::new(vectors, DistanceType::Dot);
+        assert!((dot.dist_calculator(query, 0.0).distance(1) + 8.0).abs() < 1e-5);
+
+        let bin_values = arrow_array::UInt8Array::new(
+            vec![99_u8, 99, 99, 1, 0xFF, 0, 1, 0, 0xFF].into(),
+            Some(arrow::buffer::NullBuffer::from(vec![
+                true, true, true, true, false, true, true, true, false,
+            ])),
+        );
+        let bin_vectors = FixedSizeListArray::try_new_from_values(bin_values, 3)
+            .unwrap()
+            .slice(1, 2);
+        let bin_store = FlatBinStorage::new(bin_vectors, DistanceType::Hamming);
+        assert_eq!(bin_store.dist_calculator_from_id(0).distance(1), 0.0);
     }
 }
