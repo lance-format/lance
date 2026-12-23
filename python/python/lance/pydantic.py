@@ -697,23 +697,40 @@ def _has_custom_serialization(model) -> bool:
     return False
 
 
-def _fields_by_dump_name(model):
+def _dump_names(model, keys):
+    # An overridden model_dump can select a different mode from model_config.
+    # Resolve against the keys actually emitted before consulting the default.
     fields = model.model_fields
-    if not model.model_config.get("serialize_by_alias"):
-        return fields
-
-    # Aliases can exchange two declared names. Only the active dump names
-    # identify the annotations of the serialized values.
-    result = {}
+    if not any(field.serialization_alias is not None for field in fields.values()):
+        return {}
+    declared = set()
+    aliases = {}
+    duplicates = set()
     for name, field in fields.items():
         if field.exclude:
             continue
+        declared.add(name)
         alias = field.serialization_alias
         key = name if alias is None else alias
-        if key in result:
-            raise ValueError(f"Duplicate serialized Pydantic field {key!r}")
-        result[key] = field
-    return result
+        if key in aliases:
+            duplicates.add(key)
+        aliases[key] = name
+    alias_only = keys & (aliases.keys() - declared)
+    name_only = keys & (declared - aliases.keys())
+    if alias_only and name_only:
+        raise ValueError("Mixed declared and aliased Pydantic fields")
+    if name_only:
+        return {}
+    if not alias_only:
+        if model.model_dump is not pydantic.BaseModel.model_dump and any(
+            key in keys and key != name for key, name in aliases.items()
+        ):
+            raise ValueError("Ambiguous aliases in overridden Pydantic model_dump")
+        if not model.model_config.get("serialize_by_alias"):
+            return {}
+    if duplicates:
+        raise ValueError(f"Duplicate serialized Pydantic field {min(duplicates)!r}")
+    return aliases
 
 
 def _serialized_value(value, annotation=None, dtype=None):
@@ -769,8 +786,9 @@ def _serialized_value(value, annotation=None, dtype=None):
         return None
     annotation = _unwrap_optional_annotation(annotation) or annotation
     fields = {}
+    positional = False
     if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
-        fields = _fields_by_dump_name(annotation)
+        fields = annotation.model_fields
         if isinstance(value, tuple):
             # A model serializer may return positional values or name/value pairs.
             if all(
@@ -784,8 +802,8 @@ def _serialized_value(value, annotation=None, dtype=None):
                     raise ValueError("Duplicate names in serialized Pydantic record")
                 value = pairs
             else:
-                fields = annotation.model_fields
                 value = dict(zip(fields, value, strict=True))
+                positional = True
     if isinstance(value, tuple) and isinstance(dtype, pa.StructType):
         # Arrow interprets tuples positionally and lists as key/value pairs.
         if len(set(dtype.names)) != len(dtype):
@@ -799,25 +817,21 @@ def _serialized_value(value, annotation=None, dtype=None):
         )
         # Prefer dump keys when they fit. A declared-name schema can require
         # renaming a whole cycle of aliases, including keys already in the schema.
-        targets = {}
-        if types and fields and annotation.model_config.get("serialize_by_alias"):
-            declared = annotation.model_fields
-            use_names = (
-                declared.keys() <= types.keys() and not fields.keys() <= types.keys()
-            )
-            targets = {
-                field.serialization_alias: name
-                for name, field in declared.items()
-                if field.serialization_alias is not None
-                and name in types
-                and (use_names or field.serialization_alias not in types)
-            }
+        aliases = (
+            _dump_names(annotation, value.keys()) if fields and not positional else {}
+        )
+        use_names = (
+            types
+            and set(aliases.values()) <= types.keys()
+            and not aliases.keys() <= types.keys()
+        )
         result = {}
         for key, item in value.items():
-            target = targets.get(key, key)
+            name = aliases.get(key, key)
+            target = name if use_names or (key not in types and name in types) else key
             if target in result:
                 raise ValueError(f"Duplicate serialized Pydantic field {target!r}")
-            field = fields.get(key)
+            field = fields.get(name)
             result[target] = _serialized_value(
                 item, field.annotation if field is not None else None, types.get(target)
             )
@@ -878,10 +892,11 @@ def _matches_dump(value, stored):
 
 
 def _dump_fields(model, rows):
-    fields = _fields_by_dump_name(model)
+    fields = model.model_fields
     names = dict.fromkeys(key for row in rows for key in row)
-    for name in names if rows else fields:
-        yield name, fields.get(name)
+    aliases = _dump_names(model, names.keys())
+    for name in names if rows else (aliases or fields):
+        yield name, fields.get(aliases.get(name, name))
 
 
 def _declared_dump_type(annotation, field, values):

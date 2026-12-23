@@ -996,6 +996,67 @@ def test_pydantic_aliased_model_tuple(tmp_path, write, schema_mode, nested, by_a
     assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
 
 
+def test_pydantic_overridden_dump_alias(tmp_path):
+    from pydantic import Field, model_serializer
+
+    class Point(BaseModel):
+        latitude: float
+        longitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.latitude, self.longitude
+
+    class Row(BaseModel):
+        point: Point = Field(serialization_alias="location")
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(by_alias=True, **kwargs)
+
+    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
+    schema = pa.schema([("location", dtype)])
+    row = Row(point=Point(latitude=48.85, longitude=2.35))
+    lance.write_dataset([row], tmp_path, schema=schema)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        {"location": {"latitude": 48.85, "longitude": 2.35}}
+    ]
+
+
+def test_pydantic_ambiguous_overridden_dump(tmp_path):
+    from pydantic import Field
+
+    class Row(BaseModel):
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(by_alias=True, **kwargs)
+
+    with pytest.raises(ValueError, match="Ambiguous aliases"):
+        lance.write_dataset([Row(left=1, right=2)], tmp_path)
+    assert not any(tmp_path.iterdir())
+
+
+def test_pydantic_excluded_alias(tmp_path):
+    from lance.pydantic import pydantic_to_schema
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        first: int | None = Field(serialization_alias="x")
+        hidden: int | None = Field(serialization_alias="x", exclude=True)
+
+        @field_serializer("first")
+        def increment(self, value):
+            return value + 1
+
+    row = Row(first=7, hidden=22)
+    lance.write_dataset([row], tmp_path, schema=pydantic_to_schema(Row))
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        {"first": 8, "hidden": None}
+    ]
+
+
 def test_pydantic_duplicate_dump_name(tmp_path):
     from pydantic import ConfigDict, Field, field_serializer
 
