@@ -1111,12 +1111,42 @@ impl<'a> TransactionRebase<'a> {
                 self.check_action_txn(other_transaction, other_version)
             }
             // See the MemWAL exception in check_create_index_txn.
+            // A merge that removes a field a concurrently created index
+            // depends on (such as an `alter_columns` cast minting a new field
+            // id) would otherwise drop that index during manifest build,
+            // bypassing the cast-on-indexed-column guard. One that retypes the
+            // field in place would leave the index describing the old type.
             Operation::CreateIndex { new_indices, .. } => {
+                let Operation::Merge { schema, .. } = &self.transaction.operation else {
+                    return Err(wrong_operation_err(&self.transaction.operation));
+                };
                 if new_indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
+                    return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
+                if let Some(read_schema) = self.read_schema.as_ref() {
+                    let field_invalidated = |field_id: i32| {
+                        if field_id < 0 {
+                            return false;
+                        }
+                        let Some(after) = schema.field_by_id(field_id) else {
+                            return true;
+                        };
+                        read_schema
+                            .field_by_id(field_id)
+                            .is_some_and(|before| after.logical_type != before.logical_type)
+                    };
+                    if new_indices.iter().any(|index| {
+                        !is_system_index(index)
+                            && index
+                                .dependency_fields()
+                                .iter()
+                                .copied()
+                                .any(field_invalidated)
+                    }) {
+                        return Err(self.retryable_conflict_err(other_transaction, other_version));
+                    }
+                }
+                Ok(())
             }
             Operation::ReserveFragments { .. }
             | Operation::Clone { .. }

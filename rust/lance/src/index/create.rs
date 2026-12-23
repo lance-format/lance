@@ -2681,6 +2681,92 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::cast_indexed("value", true)]
+    #[case::cast_unrelated("other", false)]
+    #[tokio::test]
+    async fn test_alter_columns_cast_after_concurrent_create_index(
+        #[case] column: &str,
+        #[case] expect_conflict: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("value", Int32, [Some(10), None, Some(20)]),
+            ("other", Int32, [Some(100), None, Some(200)])
+        )
+        .unwrap();
+        let reader =
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch.clone())], batch.schema());
+        let mut handle1 = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handle1.get_fragments().len(), 2);
+        let mut handle2 = handle1.clone();
+
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        handle1
+            .create_index(
+                &["value"],
+                IndexType::BTree,
+                Some("value_idx".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let index_version = handle1.manifest.version;
+
+        let alteration = ColumnAlteration::new(column.to_string()).cast_to(DataType::Int64);
+        let result = handle2.alter_columns(&[alteration]).await;
+        if expect_conflict {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { .. }),
+                "{error}"
+            );
+            let message = error.to_string();
+            let expected = "Merge transaction was preempted by concurrent transaction CreateIndex";
+            assert!(message.contains(expected), "{message}");
+        } else {
+            result.unwrap();
+        }
+
+        handle1.checkout_latest().await.unwrap();
+        assert_eq!(
+            handle1.manifest.version,
+            index_version + u64::from(!expect_conflict)
+        );
+        let expected_type = if expect_conflict {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        assert_eq!(
+            handle1.schema().field(column).unwrap().data_type(),
+            expected_type
+        );
+        let indices = handle1.load_indices_by_name("value_idx").await.unwrap();
+        assert_eq!(indices.len(), 1);
+
+        let mut indexed_scan = handle1.scan();
+        indexed_scan.filter("value = 10").unwrap();
+        let plan = indexed_scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let indexed = indexed_scan.try_into_batch().await.unwrap();
+        let mut scanner = handle1.scan();
+        scanner.use_scalar_index(false);
+        scanner.filter("value = 10").unwrap();
+        assert_eq!(indexed, scanner.try_into_batch().await.unwrap());
+        assert_eq!(indexed.num_rows(), 2);
+    }
+
     #[tokio::test]
     async fn test_concurrent_replace_index_same_name_returns_retryable_conflict() {
         let tmpdir = TempStrDir::default();
