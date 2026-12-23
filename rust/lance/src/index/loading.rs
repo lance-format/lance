@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
+use datafusion::common::Column;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache};
@@ -602,6 +603,25 @@ pub(crate) async fn find_frag_reuse_index_meta(dataset: &Dataset) -> Result<Opti
         .cloned())
 }
 
+/// Open the legacy remapper from already resolved metadata without restarting index discovery.
+pub(super) async fn open_v0_fri(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<CompactFragReuseIndex>> {
+    let identity = frag_reuse::v0_cache_identity(dataset, fri);
+    dataset
+        .index_cache
+        .get_or_insert_with_key(FragReuseIndexKey { uuid: &identity }, || async {
+            let details = load_frag_reuse_index_details(dataset, fri).await?;
+            let index = open_frag_reuse_index(fri.uuid, details.as_ref()).await?;
+            info!(target: TRACE_IO_EVENTS, index_uuid=%fri.uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
+            metrics.record_index_load();
+            Ok(index)
+        })
+        .await
+}
+
 /// A trait for internal dataset utilities
 ///
 /// Internal use only. No API stability guarantees.
@@ -1023,6 +1043,22 @@ pub(crate) enum ScalarIndexPlanning<'a> {
 }
 
 impl Dataset {
+    pub(super) fn index_key_referenced(
+        &self,
+        index: &IndexMetadata,
+        columns: &HashSet<&Column>,
+    ) -> bool {
+        index.keyed_fields().iter().any(|field| {
+            let root = self.schema().field_ancestry_by_id(*field);
+            let path = self.schema().field_path(*field).ok();
+            columns.iter().any(|column| {
+                root.as_ref()
+                    .is_some_and(|ancestry| column.name == ancestry[0].name)
+                    || path.as_ref() == Some(&column.name)
+            })
+        })
+    }
+
     pub(crate) async fn scalar_index_info_for_filter(
         &self,
         expr: &Expr,
@@ -1090,16 +1126,7 @@ impl Dataset {
         let referenced_names = indices
             .iter()
             .filter(|index| {
-                scoped_names.contains(&index.name)
-                    && index.keyed_fields().iter().any(|field| {
-                        let root = self.schema().field_ancestry_by_id(*field);
-                        let path = self.schema().field_path(*field).ok();
-                        columns.iter().any(|column| {
-                            root.as_ref()
-                                .is_some_and(|ancestry| column.name == ancestry[0].name)
-                                || path.as_ref() == Some(&column.name)
-                        })
-                    })
+                scoped_names.contains(&index.name) && self.index_key_referenced(index, &columns)
             })
             .map(|index| &index.name)
             .collect();
@@ -2984,27 +3011,9 @@ impl DatasetIndexInternalExt for Dataset {
                     ))),
                 };
             }
-            let frag_reuse_uuid = frag_reuse_index_meta.uuid;
-            let identity = frag_reuse::v0_cache_identity(self, &frag_reuse_index_meta);
-            let frag_reuse_key = FragReuseIndexKey { uuid: &identity };
-
-            let index = self
-                .index_cache
-                .get_or_insert_with_key(frag_reuse_key, || async move {
-                    let index_details =
-                        load_frag_reuse_index_details(self, &frag_reuse_index_meta).await?;
-                    let index =
-                        open_frag_reuse_index(frag_reuse_index_meta.uuid, index_details.as_ref())
-                            .await?;
-
-                    info!(target: TRACE_IO_EVENTS, index_uuid=%frag_reuse_uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
-                    metrics.record_index_load();
-
-                    Ok(index)
-                })
-                .await?;
-
-            Ok(Some(index))
+            Ok(Some(
+                open_v0_fri(self, &frag_reuse_index_meta, metrics).await?,
+            ))
         } else {
             Ok(None)
         }
