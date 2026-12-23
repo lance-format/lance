@@ -3,17 +3,18 @@
 
 //! Bounded-memory implementation of fragment column updates.
 
+mod budgeted_pool;
 pub(super) mod late_materialize;
 pub(super) mod skip_null;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, LargeListArray, ListArray, RecordBatch, RecordBatchIterator,
     RecordBatchReader, StructArray, UInt32Array, UInt64Array, new_null_array,
 };
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use arrow_schema::{
     ArrowError, DataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef,
@@ -22,8 +23,13 @@ use arrow_schema::{
 use arrow_select::filter::filter_record_batch;
 use datafusion::common::{JoinType, NullEquality, config::ConfigNonZeroUsize};
 use datafusion::error::DataFusionError;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryReservation,
+};
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -32,8 +38,9 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::joins::SortMergeJoinExec;
-use futures::{StreamExt, stream};
-use lance_arrow::memory::MemoryAccumulator;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_arrow::deepcopy::deep_copy_batch;
+use lance_arrow::memory::{RetainedBatchMemory, batch_reference_bytes};
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
 use lance_core::datatypes::{
     BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
@@ -43,9 +50,11 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
     ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
-    OneShotExec, collect_execution_metrics, new_session_context,
+    OneShotExec, collect_execution_metrics, new_session_context, new_session_context_with_runtime,
 };
-use lance_datafusion::spill::materialize_stream;
+use lance_datafusion::spill::{
+    materialize_stream, materialize_stream_with_reservation, reserved_batch_stream,
+};
 use lance_datafusion::utils::reader_to_stream;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -64,14 +73,15 @@ use super::merge_join::{
 use super::updater::Updater;
 use super::utils::SchemaAdapter;
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
+use budgeted_pool::BudgetedMemoryPool;
 use late_materialize::{materialize_payloads_allowing_oversized_row, unique_column_name};
-use skip_null::{interleave_skipping_nulls, null_mask};
+use skip_null::{interleave_skipping_nulls, null_mask, null_mask_allocation_bytes};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.
 const EXECUTION_BATCH_SIZE: usize = 256;
-/// Upper bound for each sort's spill-merge reservation.
+/// Upper bound for the default merge reservation before adjusting for wide payloads.
 const MAX_SORT_MERGE_RESERVATION: usize = 10 * 1024 * 1024;
-/// Upper bound for a batch entering an external sort.
+/// Target byte limit for sort inputs. A single oversized row can exceed it.
 const MAX_INPUT_BATCH_BYTES: usize = 25 * 1024 * 1024;
 /// Fraction of the external pool available to one input batch.
 const INPUT_BATCH_POOL_FRACTION: usize = 8;
@@ -86,6 +96,10 @@ const EXTERNAL_UPDATE_PARTITIONS: usize = 1;
 const RHS_ROW_ID_BASE: &str = "__lance_update_rhs_row_id";
 /// Base name for the canonical `RowConverter`-encoded join key column.
 const KEY_ROW_BASE: &str = "__lance_update_key_row";
+/// Tracks the estimated hash build size and any prefetched batches replayed after fallback.
+const HASH_UPDATE_MEMORY_CONSUMER: &str = "UpdateJoinHashTable";
+/// Charges buffered stages and the join's upfront reservation to the caller's pool.
+const MATERIALIZATION_MEMORY_CONSUMER: &str = "UpdateJoinMaterialization";
 
 #[derive(Clone)]
 pub(super) struct UpdateColumnsOptions {
@@ -96,6 +110,8 @@ pub(super) struct UpdateColumnsOptions {
     pub(super) execution_batch_size: usize,
     pub(super) sort_spill_reservation_bytes: Option<usize>,
     pub(super) skip_null: bool,
+    /// With no caller runtime, only the external plan creates a pool from `execution_options`.
+    pub(super) runtime_env: Option<Arc<RuntimeEnv>>,
     #[cfg(test)]
     pub(super) session_context: Option<SessionContext>,
 }
@@ -123,16 +139,28 @@ impl UpdateColumnsOptions {
             batch_size: Some(EXECUTION_BATCH_SIZE),
             ..Default::default()
         };
+        let runtime_env = options.runtime_env().map(|runtime| {
+            let Some(budget) = options.external_memory_pool_bytes() else {
+                return Arc::clone(runtime);
+            };
+            let mut budgeted = runtime.as_ref().clone();
+            budgeted.memory_pool = Arc::new(BudgetedMemoryPool::new(
+                Arc::clone(&runtime.memory_pool),
+                usize::try_from(budget).unwrap_or(usize::MAX),
+            ));
+            Arc::new(budgeted)
+        });
+        if let Some(runtime) = &runtime_env {
+            execution_options.use_spilling = runtime.disk_manager.tmp_files_enabled();
+            if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+                execution_options.mem_pool_size = Some(limit as u64);
+            }
+        }
         let default_per_partition = cgroup_default_pool_size(cgroup_limit);
         let resolved_pool_size =
             execution_options.mem_pool_size_with_default(default_per_partition);
         execution_options.mem_pool_size = Some(resolved_pool_size);
 
-        // Under finite cgroup memory limits, automatically scale the default hash
-        // byte threshold down to `limit / 4` so Auto switches to external SortMerge
-        // before exhausting the container, while still honoring explicit user
-        // `with_hash_thresholds(...)` overrides and preserving full 1 GiB Hash fast
-        // path on ample-memory hosts.
         let max_hash_bytes = if options.has_explicit_hash_thresholds() {
             options.max_hash_bytes()
         } else if let Some(limit) = cgroup_limit {
@@ -151,6 +179,7 @@ impl UpdateColumnsOptions {
             execution_batch_size: EXECUTION_BATCH_SIZE,
             sort_spill_reservation_bytes: None,
             skip_null: options.skip_null(),
+            runtime_env,
             #[cfg(test)]
             session_context: None,
         }
@@ -193,7 +222,12 @@ impl From<UpdateJoinOptions> for UpdateColumnsOptions {
 
 enum PreparedRhs {
     Empty(RhsPreparationStats),
-    InMemory(Vec<RecordBatch>, RhsPreparationStats),
+    /// A caller runtime reserves the estimated size of the batches and hash table.
+    InMemory(
+        Vec<RecordBatch>,
+        RhsPreparationStats,
+        Option<MemoryReservation>,
+    ),
     External(SendableRecordBatchStream, RhsPreparationStats),
 }
 
@@ -209,6 +243,8 @@ struct ExternalUpdateOptions {
     sort_spill_reservation_bytes: Option<usize>,
     skip_null: bool,
     session_context: Option<SessionContext>,
+    /// Buffered stages and the join share this consumer when the caller supplies a pool.
+    materialization_reservation: Option<MemoryReservation>,
     preparation_stats: RhsPreparationStats,
 }
 
@@ -549,23 +585,41 @@ async fn prepare_rhs(
 
     let mut unread = reader_to_stream(reader);
     let mut prefetched = Vec::new();
-    let mut all_buffers = MemoryAccumulator::default();
+    let mut prefetched_memory = RetainedBatchMemory::default();
+    let mut projection_bytes = 0usize;
     let mut expanded_key_total = 0usize;
     let mut row_count = 0usize;
+    let hash_reservation = options
+        .runtime_env
+        .as_ref()
+        .filter(|_| options.strategy != UpdateJoinStrategy::SortMerge)
+        .map(|runtime| {
+            MemoryConsumer::new(HASH_UPDATE_MEMORY_CONSUMER).register(&runtime.memory_pool)
+        });
 
     while let Some(batch) = unread.next().await {
         let batch = batch?;
         if batch.num_rows() == 0 {
             continue;
         }
-        all_buffers.record_batch(&batch);
+        prefetched_memory.record_batch(&batch);
+        // Estimate the joiner's projection and optional null masks using the full column count.
+        projection_bytes += batch_reference_bytes(&batch);
+        if options.skip_null {
+            projection_bytes += batch.num_columns() * size_of::<Option<NullBuffer>>();
+            projection_bytes += batch
+                .columns()
+                .iter()
+                .map(|column| null_mask_allocation_bytes(column.as_ref()))
+                .sum::<usize>();
+        }
         expanded_key_total =
             expanded_key_total.saturating_add(expanded_key_bytes(batch.column(key_index).as_ref()));
         let next_row_count = row_count.checked_add(batch.num_rows());
         let estimated_bytes = next_row_count.and_then(|rows| {
             expanded_key_total
                 .checked_mul(2)
-                .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
+                .and_then(|key_bytes| prefetched_memory.buffer_bytes().checked_add(key_bytes))
                 .and_then(|buffer_bytes| {
                     rows.checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
                         .and_then(|row_bytes| buffer_bytes.checked_add(row_bytes))
@@ -573,7 +627,7 @@ async fn prepare_rhs(
         });
         prefetched.push(batch);
 
-        let is_within_limits = match options.strategy {
+        let mut is_within_limits = match options.strategy {
             UpdateJoinStrategy::Auto => next_row_count
                 .zip(estimated_bytes)
                 .map(|(rows, bytes)| rows <= options.max_hash_rows && bytes <= hash_byte_budget)
@@ -581,6 +635,19 @@ async fn prepare_rhs(
             UpdateJoinStrategy::Hash => true,
             UpdateJoinStrategy::SortMerge => false,
         };
+        if is_within_limits && let Some(reservation) = &hash_reservation {
+            let structure_bytes = prefetched_memory.total() - prefetched_memory.buffer_bytes();
+            let hash_bytes = estimated_bytes
+                .unwrap_or(usize::MAX)
+                .saturating_add(structure_bytes)
+                .saturating_add(projection_bytes);
+            if let Err(error) = reservation.try_resize(hash_bytes) {
+                if options.strategy == UpdateJoinStrategy::Hash {
+                    return Err(error.into());
+                }
+                is_within_limits = false;
+            }
+        }
         row_count = next_row_count.unwrap_or(usize::MAX);
 
         if !is_within_limits {
@@ -592,8 +659,18 @@ async fn prepare_rhs(
                 resolved_pool_size,
                 "selected update-columns join strategy"
             );
-            let replay =
-                stream::iter(prefetched.into_iter().map(Ok::<_, DataFusionError>)).chain(unread);
+            let prefetched: SendableRecordBatchStream = match hash_reservation {
+                Some(reservation) => {
+                    // Replay keeps the previous grant if the full batch reservation fails.
+                    let _ = reservation.try_resize(prefetched_memory.total());
+                    reserved_batch_stream(schema.clone(), prefetched, reservation)
+                }
+                None => Box::pin(RecordBatchStreamAdapter::new(
+                    schema.clone(),
+                    stream::iter(prefetched.into_iter().map(Ok)),
+                )),
+            };
+            let replay = prefetched.chain(unread);
             return Ok(PreparedRhs::External(
                 Box::pin(RecordBatchStreamAdapter::new(schema, replay)),
                 RhsPreparationStats {
@@ -614,7 +691,7 @@ async fn prepare_rhs(
 
     let estimated_bytes = expanded_key_total
         .checked_mul(2)
-        .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
+        .and_then(|key_bytes| prefetched_memory.buffer_bytes().checked_add(key_bytes))
         .and_then(|buffer_bytes| {
             row_count
                 .checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
@@ -635,6 +712,7 @@ async fn prepare_rhs(
             rows_at_selection: row_count,
             estimated_bytes_at_selection: estimated_bytes,
         },
+        hash_reservation,
     ))
 }
 
@@ -729,7 +807,7 @@ pub(super) async fn update_columns_with_options(
                 matched_offsets: RoaringBitmap::new(),
             })
         }
-        PreparedRhs::InMemory(batches, stats) => {
+        PreparedRhs::InMemory(batches, stats, hash_reservation) => {
             let pool_size =
                 usize::try_from(options.execution_options.mem_pool_size()).unwrap_or(usize::MAX);
             let result = run_hash_update(
@@ -741,6 +819,7 @@ pub(super) async fn update_columns_with_options(
                 write_schema,
                 options.skip_null,
                 pool_size,
+                hash_reservation.map(Arc::new),
             )
             .await;
             if result.is_ok() {
@@ -763,6 +842,14 @@ pub(super) async fn update_columns_with_options(
             let session_context = options.session_context;
             #[cfg(not(test))]
             let session_context = None;
+            let materialization_reservation = options.runtime_env.as_ref().map(|runtime| {
+                MemoryConsumer::new(MATERIALIZATION_MEMORY_CONSUMER).register(&runtime.memory_pool)
+            });
+            let session_context = session_context.or_else(|| {
+                options.runtime_env.map(|runtime| {
+                    new_session_context_with_runtime(&options.execution_options, runtime)
+                })
+            });
             run_external_update(
                 fragment,
                 stream,
@@ -775,6 +862,7 @@ pub(super) async fn update_columns_with_options(
                     sort_spill_reservation_bytes: options.sort_spill_reservation_bytes,
                     skip_null: options.skip_null,
                     session_context,
+                    materialization_reservation,
                     preparation_stats: stats,
                 },
             )
@@ -834,13 +922,14 @@ async fn run_hash_update(
     write_schema: Schema,
     skip_null: bool,
     pool_size: usize,
+    reservation: Option<Arc<MemoryReservation>>,
 ) -> Result<FragmentUpdateColumnsResult> {
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
         batches.into_iter().map(Ok),
         right_schema,
     ));
     let joiner = Arc::new(
-        HashJoiner::try_new_allow_duplicates(reader, right_on)
+        HashJoiner::try_new_allow_duplicates(reader, right_on, reservation)
             .await?
             .with_skip_null(skip_null),
     );
@@ -1178,8 +1267,7 @@ async fn run_external_update(
     let pool_size =
         usize::try_from(options.execution_options.mem_pool_size()).unwrap_or(usize::MAX);
     if !should_sync_dirty_page_cache(Some(pool_size)) {
-        // Under ample memory (>= 2 GiB cgroup and >= 256 MiB pool), execute directly on the
-        // caller's multi-threaded Tokio runtime to keep full parallel spill & object-store throughput.
+        // Keep the caller's Tokio runtime for parallel spill and object-store I/O.
         return run_external_update_inner(
             fragment,
             right_stream,
@@ -1191,14 +1279,32 @@ async fn run_external_update(
         .await;
     }
 
-    // Under constrained memory (< 2 GiB cgroup or < 256 MiB pool), run the single-partition
-    // external sort-merge pipeline on an isolated `current_thread` Tokio runtime (max 2 blocking
-    // threads) so DataFusion/Arrow allocations stay concentrated in 1-2 glibc arenas rather than
-    // scattering across every host worker thread.
     let owned_fragment = fragment.clone();
     let left_on = left_on.to_string();
     let right_on = right_on.to_string();
-    tokio::task::spawn_blocking(move || {
+    run_isolated(async move {
+        run_external_update_inner(
+            &owned_fragment,
+            right_stream,
+            &left_on,
+            &right_on,
+            write_schema,
+            options,
+        )
+        .await
+    })
+    .await
+}
+
+/// Keeps the single-partition pipeline on one Tokio worker under memory pressure.
+///
+/// Dropping a blocking task's handle detaches it. The oneshot lets the worker cancel
+/// the update even while a background reader is blocked.
+async fn run_isolated<T: Send + 'static>(
+    update: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let (cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(2)
             .enable_all()
@@ -1208,17 +1314,22 @@ async fn run_external_update(
                     "Failed to build single-thread external update runtime: {err}"
                 ))
             })?;
-        rt.block_on(run_external_update_inner(
-            &owned_fragment,
-            right_stream,
-            &left_on,
-            &right_on,
-            write_schema,
-            options,
-        ))
+        let mut update = Box::pin(update);
+        let result = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled => Err(Error::internal("External update was cancelled".to_string())),
+                result = &mut update => result,
+            }
+        });
+        // Drop outside `block_on` so multipart aborts use the caller's runtime.
+        drop(update);
+        result
     })
     .await
-    .map_err(|err| Error::internal(format!("External update runtime task failed: {err}")))?
+    .map_err(|err| Error::internal(format!("External update runtime task failed: {err}")))?;
+    drop(cancel_on_drop);
+    result
 }
 
 async fn run_external_update_inner(
@@ -1235,6 +1346,7 @@ async fn run_external_update_inner(
         sort_spill_reservation_bytes,
         skip_null,
         session_context,
+        materialization_reservation,
         preparation_stats,
     } = options;
     execution_options.batch_size = Some(execution_batch_size);
@@ -1253,8 +1365,8 @@ async fn run_external_update_inner(
     let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
     let (output_batch_budget, lhs_read_budget) = update_batch_budgets(pool_size, sync_dirty);
 
-    // Fail fast on oversized legacy V1 row groups before reading/spilling any RHS
-    // data or scanning any LHS payload bytes (16 bytes of V1 offset metadata only).
+    // Strategy selection has already prefetched update batches. Reject oversized V1
+    // row groups before materializing the update stream or scanning fragment payloads.
     let mut v1_check_cols = write_schema
         .fields
         .iter()
@@ -1311,25 +1423,33 @@ async fn run_external_update_inner(
         input_batch_cap,
         materialization_memory_limit,
         sync_dirty,
+        materialization_reservation.as_ref(),
     )
     .await?;
 
     let narrow_right = narrow_keys.into_stream()?;
-    let narrow_right_schema = narrow_right.schema();
 
     // Stage 3: Sort narrow RHS encoded keys & deduplicate.
     let right_source = Arc::new(OneShotExec::new(narrow_right)) as Arc<dyn ExecutionPlan>;
     let sorted_right = sort_by_column(right_source, &key_row_name, input_batch_cap)?;
     let sorted_right_stream = sorted_right.execute(0, task_context.clone())?;
     let deduplicated_right = deduplicate_sorted_stream(sorted_right_stream, &key_row_name)?;
-    let (deduplicated_right, right_materialization_metrics) = materialize_stream(
+    // The join can hold a batch and its lookahead even after deduplication.
+    let deduplicated_right = HardCapBatchSizeExec::new(
+        Arc::new(OneShotExec::new(deduplicated_right)),
+        (input_batch_cap / 4).max(1),
+    )
+    .execute(0, task_context.clone())?;
+    let (deduplicated_right, largest_buffered_bytes) =
+        track_largest_buffered_bytes(deduplicated_right, &key_row_name)?;
+    let (deduplicated_right, right_materialization_metrics) = materialize_stage(
         deduplicated_right,
         task_context.runtime_env(),
         materialization_memory_limit,
         "materializing sorted update RHS",
+        materialization_reservation.as_ref(),
     )
     .await?;
-    let deduplicated_right = Arc::new(OneShotExec::new(deduplicated_right));
 
     // Stage 4/5: Narrow LHS key scan + canonical key encoding + SortMergeJoin.
     let left_stream = scan_left_encoded_keys(
@@ -1344,11 +1464,45 @@ async fn run_external_update_inner(
     let left_source = Arc::new(OneShotExec::new(left_stream)) as Arc<dyn ExecutionPlan>;
     let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap)?;
 
-    let left_key_index = sorted_left.schema().index_of(&key_row_name)?;
-    let right_key_index = narrow_right_schema.index_of(&key_row_name)?;
+    let (join_left, join_right, join_context, join_reservation) = match &materialization_reservation
+    {
+        Some(reservation) => {
+            let is_right_spilled = right_materialization_metrics
+                .clone_inner()
+                .spill_count()
+                .is_some_and(|count| count > 0);
+            let reserved = reserve_join(
+                reservation.new_empty(),
+                *largest_buffered_bytes.lock().unwrap(),
+                deduplicated_right,
+                is_right_spilled,
+                &state,
+            )?;
+            // The left sort keeps using the caller's pool.
+            let left = sorted_left.execute(0, task_context.clone())?;
+            let left = Arc::new(OneShotExec::new(left)) as Arc<dyn ExecutionPlan>;
+            (
+                left,
+                reserved.right,
+                reserved.context,
+                Some(reserved.reservation),
+            )
+        }
+        None => (
+            sorted_left.clone(),
+            deduplicated_right,
+            task_context.clone(),
+            None,
+        ),
+    };
+    let left_key_index = join_left.schema().index_of(&key_row_name)?;
+    let right_key_index = join_right.schema().index_of(&key_row_name)?;
+    let left_column_count = join_left.schema().fields().len();
+    let left_address_index = join_left.schema().index_of(ROW_ADDR)?;
+    let right_row_id_index = join_right.schema().index_of(&rhs_row_id_name)?;
     let join = Arc::new(SortMergeJoinExec::try_new(
-        sorted_left.clone(),
-        deduplicated_right,
+        join_left,
+        Arc::new(OneShotExec::new(join_right)),
         vec![(
             Arc::new(Column::new(&key_row_name, left_key_index)) as Arc<dyn PhysicalExpr>,
             Arc::new(Column::new(&key_row_name, right_key_index)) as Arc<dyn PhysicalExpr>,
@@ -1361,10 +1515,6 @@ async fn run_external_update_inner(
         }],
         NullEquality::NullEqualsNull,
     )?);
-
-    let left_column_count = sorted_left.schema().fields().len();
-    let left_address_index = sorted_left.schema().index_of(ROW_ADDR)?;
-    let right_row_id_index = narrow_right_schema.index_of(&rhs_row_id_name)?;
     let patch_mapping_projection = vec![
         (
             Arc::new(Column::new(ROW_ADDR, left_address_index)) as Arc<dyn PhysicalExpr>,
@@ -1378,31 +1528,40 @@ async fn run_external_update_inner(
             rhs_row_id_name.clone(),
         ),
     ];
-    let projected_patch_mappings =
-        Arc::new(ProjectionExec::try_new(patch_mapping_projection, join)?)
-            as Arc<dyn ExecutionPlan>;
-    let capped_patch_mappings = Arc::new(HardCapBatchSizeExec::new(
-        projected_patch_mappings,
-        input_batch_cap,
-    )) as Arc<dyn ExecutionPlan>;
-    let unsorted_patch_mappings = capped_patch_mappings.execute(0, task_context.clone())?;
-    let (unsorted_patch_mappings, patch_materialization_metrics) = materialize_stream(
+    let projected_patch_mappings = Arc::new(ProjectionExec::try_new(
+        patch_mapping_projection,
+        join.clone(),
+    )?) as Arc<dyn ExecutionPlan>;
+    let capped_patch_mappings =
+        HardCapBatchSizeExec::new(projected_patch_mappings, input_batch_cap);
+    let unsorted_patch_mappings = capped_patch_mappings.execute(0, join_context)?;
+    let (unsorted_patch_mappings, patch_materialization_metrics) = materialize_stage(
         unsorted_patch_mappings,
         task_context.runtime_env(),
         materialization_memory_limit,
         "materializing unsorted update patch mappings",
+        materialization_reservation.as_ref(),
     )
     .await?;
+    if join_reservation.is_some() {
+        debug_assert_eq!(
+            join.metrics().and_then(|metrics| metrics.spill_count()),
+            Some(0),
+            "the join outgrew its reservation"
+        );
+    }
+    drop(join_reservation);
     let unsorted_patch_mappings =
         Arc::new(OneShotExec::new(unsorted_patch_mappings)) as Arc<dyn ExecutionPlan>;
     let sorted_patch_mappings =
         sort_by_column(unsorted_patch_mappings, &rhs_row_id_name, input_batch_cap)?;
     let sorted_patch_mapping_stream = sorted_patch_mappings.execute(0, task_context.clone())?;
-    let (sorted_patch_mapping_stream, patch_mapping_materialization_metrics) = materialize_stream(
+    let (sorted_patch_mapping_stream, patch_mapping_materialization_metrics) = materialize_stage(
         sorted_patch_mapping_stream,
         task_context.runtime_env(),
         materialization_memory_limit,
         "materializing RHS-row-ordered update patch mappings",
+        materialization_reservation.as_ref(),
     )
     .await?;
 
@@ -1414,14 +1573,18 @@ async fn run_external_update_inner(
         &rhs_row_id_name,
         payload_schema,
         materialization_memory_limit,
+        materialization_reservation
+            .as_ref()
+            .map(MemoryReservation::new_empty),
     )?;
 
     let wide_sort_output_budget = (materialization_memory_limit / 2).max(1);
     let wide_sort_batch_size =
         (wide_sort_output_budget / max_payload_row_bytes.max(1)).clamp(1, execution_batch_size);
     let mut wide_sort_state = session.state();
-    let wide_sort_reservation =
-        sort_spill_reservation_bytes.max(if max_payload_row_bytes >= 64 * 1024 {
+    // A larger upfront request for wide rows can exceed a sort's share of a caller's pool.
+    let wide_sort_reservation = sort_spill_reservation_bytes.max(
+        if max_payload_row_bytes >= 64 * 1024 && materialization_reservation.is_none() {
             (pool_size / 2)
                 .min(
                     pool_size
@@ -1431,7 +1594,8 @@ async fn run_external_update_inner(
                 .max(1)
         } else {
             sort_spill_reservation_bytes
-        });
+        },
+    );
     wide_sort_state
         .config_mut()
         .options_mut()
@@ -1496,7 +1660,7 @@ async fn run_external_update_inner(
             blob_context.blob_handling.clone(),
             write_version,
             Some(lhs_read_budget as u64),
-            // Legacy V1 row-group input budget was already verified up front before reading RHS.
+            // The V1 row-group budget was checked before materialization.
             None,
             Some(pool_size as u64),
         )
@@ -1578,9 +1742,7 @@ async fn run_external_update_inner(
     if let Some(callback) = execution_options.execution_stats_callback.as_ref() {
         let mut counts = ExecutionSummaryCounts::default();
         record_strategy_selection(&mut counts, "sort_merge", preparation_stats);
-        // Fold both Stage-2 narrow-key and payload materialization spills under
-        // `rhs_payload_materialization` so `spilled_bytes` stays equal to the sum
-        // of the 8 documented update_join stage buckets.
+        // Report both halves of the RHS split under the same materialization stage.
         collect_metric_set(&narrow_metrics, &mut counts, "rhs_payload_materialization");
         collect_metric_set(&payload_metrics, &mut counts, "rhs_payload_materialization");
         collect_execution_metrics(sorted_right.as_ref(), &mut counts);
@@ -1590,8 +1752,13 @@ async fn run_external_update_inner(
             &mut counts,
             "rhs_materialization",
         );
-        collect_execution_metrics(capped_patch_mappings.as_ref(), &mut counts);
-        collect_spill_metrics(capped_patch_mappings.as_ref(), &mut counts, "join_pipeline");
+        collect_execution_metrics(&capped_patch_mappings, &mut counts);
+        collect_spill_metrics(&capped_patch_mappings, &mut counts, "join_pipeline");
+        if materialization_reservation.is_some() {
+            // The reserved join reads the left sort as a stream, so its plan omits the sort.
+            collect_execution_metrics(sorted_left.as_ref(), &mut counts);
+            collect_spill_metrics(sorted_left.as_ref(), &mut counts, "join_pipeline");
+        }
         collect_metric_set(
             &patch_materialization_metrics,
             &mut counts,
@@ -1614,6 +1781,109 @@ async fn run_external_update_inner(
     }
 
     finalize_update(updated_fragment, matched_offsets, &write_schema)
+}
+
+/// Two largest RHS batch charges, including space for the join's lookahead.
+type LargestBufferedBytes = [usize; 2];
+
+struct ReservedJoin {
+    right: SendableRecordBatchStream,
+    context: Arc<TaskContext>,
+    /// Must outlive the join's execution.
+    reservation: MemoryReservation,
+}
+
+/// Reserves the estimated buffering cost in the caller's pool before starting the join.
+///
+/// After a refused allocation, `SortMergeJoinExec` can spill the batch and still
+/// charge its keys with infallible `grow`. Isolate those charges in a private pool.
+fn reserve_join(
+    reservation: MemoryReservation,
+    largest_buffered_bytes: LargestBufferedBytes,
+    right: SendableRecordBatchStream,
+    is_right_spilled: bool,
+    state: &SessionState,
+) -> Result<ReservedJoin> {
+    // Two buffers for the key, counted twice, and one for the ordinal, each rounded up to 64 bytes.
+    const MAX_COPY_PADDING: usize = 5 * 64;
+    let (right, padding) = if is_right_spilled {
+        // IPC buffers can share an allocation that the join counts once per buffer.
+        let schema = right.schema();
+        let copied = right.map(|batch| Ok(deep_copy_batch(&batch?)?));
+        (
+            Box::pin(RecordBatchStreamAdapter::new(schema, copied)) as SendableRecordBatchStream,
+            MAX_COPY_PADDING,
+        )
+    } else {
+        (right, 0)
+    };
+    let bytes = largest_buffered_bytes
+        .iter()
+        .filter(|bytes| **bytes > 0)
+        .map(|bytes| bytes + padding)
+        .sum();
+    reservation.try_resize(bytes)?;
+    // Rebuilding the runtime can overwrite concurrent changes to shared cache limits.
+    let mut runtime = RuntimeEnv::clone(state.runtime_env());
+    runtime.memory_pool = Arc::new(GreedyMemoryPool::new(bytes));
+    let context = Arc::new(TaskContext::from(state).with_runtime(Arc::new(runtime)));
+    Ok(ReservedJoin {
+        right,
+        context,
+        reservation,
+    })
+}
+
+/// Tracks the two largest estimated batch charges as materialization consumes the stream.
+fn track_largest_buffered_bytes(
+    input: SendableRecordBatchStream,
+    key_name: &str,
+) -> Result<(SendableRecordBatchStream, Arc<Mutex<LargestBufferedBytes>>)> {
+    let largest = Arc::new(Mutex::new(LargestBufferedBytes::default()));
+    let schema = input.schema();
+    let key_index = schema.index_of(key_name)?;
+    let tracked = input.inspect_ok({
+        let largest = largest.clone();
+        move |batch| {
+            // DataFusion's BufferedBatch charges the batch, its keys again and per-row state.
+            let bytes = batch.get_array_memory_size()
+                + batch.column(key_index).get_array_memory_size()
+                + batch.num_rows().next_power_of_two() * size_of::<usize>()
+                + size_of::<std::ops::Range<usize>>()
+                + size_of::<usize>();
+            let mut largest = largest.lock().unwrap();
+            let [first, second] = *largest;
+            *largest = [first.max(bytes), second.max(bytes.min(first))];
+        }
+    });
+    Ok((
+        Box::pin(RecordBatchStreamAdapter::new(schema, tracked)),
+        largest,
+    ))
+}
+
+/// Materializes one stage, reserving its in-memory batches when `reservation` is present.
+async fn materialize_stage(
+    source: SendableRecordBatchStream,
+    runtime: Arc<RuntimeEnv>,
+    memory_limit: usize,
+    description: &str,
+    reservation: Option<&MemoryReservation>,
+) -> Result<(SendableRecordBatchStream, ExecutionPlanMetricsSet)> {
+    let materialized = match reservation {
+        Some(reservation) => {
+            materialize_stream_with_reservation(
+                source,
+                runtime,
+                memory_limit,
+                description,
+                reservation.new_empty(),
+            )
+            .await?
+        }
+        None => materialize_stream(source, runtime, memory_limit, description).await?,
+    };
+    Ok(materialized)
 }
 
 async fn scan_left_encoded_keys(

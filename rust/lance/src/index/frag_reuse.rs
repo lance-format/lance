@@ -29,9 +29,9 @@ use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since
 pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content};
 
 #[cfg(test)]
-use lance_table::transaction::RewriteGroup;
+use lance_io::storage::Path;
 #[cfg(test)]
-use object_store::path::Path;
+use lance_table::transaction::RewriteGroup;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -394,6 +394,9 @@ async fn fri_query_plan(
     {
         return Ok(cached);
     }
+    #[cfg(test)]
+    let _ = FRI_QUERY_PLAN_BUILDS
+        .try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     // The listing's own `unverifiable` set, not a guess from the plan's
     // contents: a segment the reader dropped for an unreadable marker is
     // simply absent here, and `missing_coverage_reason` below may then probe
@@ -1103,6 +1106,74 @@ pub(crate) async fn open_row_id_remapping(
     open_row_id_remapping_with_plan(dataset, index, None, OpenPurpose::Query, metrics).await
 }
 
+/// Per-decision shared FRI lookup cache used by vector compatibility checks
+/// (both Tier 1 lightweight probing and Tier 2 sequential fallback) so retained
+/// segments reuse a single snapshot `stored` listing and at most one
+/// `FriQueryPlan` without admitting entries into `dataset.index_cache`.
+#[derive(Default)]
+pub(crate) struct CompatibilityFriSession {
+    stored: tokio::sync::OnceCell<Arc<Vec<IndexMetadata>>>,
+    snapshot_plan: tokio::sync::OnceCell<Arc<FriQueryPlan>>,
+}
+
+impl CompatibilityFriSession {
+    async fn stored(&self, dataset: &Dataset) -> lance_core::Result<&[IndexMetadata]> {
+        let stored = self
+            .stored
+            .get_or_try_init(|| async { super::loading::load_all_indices(dataset).await })
+            .await?;
+        Ok(stored.as_slice())
+    }
+
+    async fn snapshot_plan(
+        &self,
+        dataset: &Dataset,
+        fri: &IndexMetadata,
+        stored: &[IndexMetadata],
+        mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
+        index: &IndexMetadata,
+    ) -> lance_core::Result<Arc<FriQueryPlan>> {
+        let plan = self
+            .snapshot_plan
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                let _ = COMPAT_FRI_PLAN_BUILDS
+                    .try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                fri_query_plan(dataset, fri, stored, mapping, &[index]).await
+            })
+            .await?;
+        Ok(plan.clone())
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static COMPAT_FRI_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
+    static FRI_QUERY_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_compatibility_fri_plan_builds<F, T>(fut: F) -> (T, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output = COMPAT_FRI_PLAN_BUILDS.scope(builds.clone(), fut).await;
+    (output, builds.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts every uncached `fri_query_plan` construction (both via
+/// [`CompatibilityFriSession`] and direct unshared calls) within `fut`.
+#[cfg(test)]
+pub(crate) async fn with_fri_query_plan_builds<F, T>(fut: F) -> (T, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output = FRI_QUERY_PLAN_BUILDS.scope(builds.clone(), fut).await;
+    (output, builds.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// [`open_row_id_remapping`] for a segment whose plan the caller supplies
 /// (a staged segment planned by its merge); `None` looks the segment
 /// up in the snapshot plan, which only knows committed segments.
@@ -1117,7 +1188,40 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
-    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+    open_row_id_remapping_from_metadata_with_session(
+        dataset, index, &stored, staged, purpose, metrics, None,
+    )
+    .await
+}
+
+/// [`open_row_id_remapping_with_plan`] backed by a per-decision
+/// [`CompatibilityFriSession`] so compatibility checks across many retained
+/// segments reuse one snapshot listing and one [`FriQueryPlan`] across both
+/// Tier 1 and Tier 2 without polluting `dataset.index_cache`.
+pub(crate) async fn open_row_id_remapping_with_session(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+    session: Option<&CompatibilityFriSession>,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    match session {
+        Some(session) => {
+            let stored = session.stored(dataset).await?;
+            open_row_id_remapping_from_metadata_with_session(
+                dataset,
+                index,
+                stored,
+                staged,
+                purpose,
+                metrics,
+                Some(session),
+            )
+            .await
+        }
+        None => open_row_id_remapping_with_plan(dataset, index, staged, purpose, metrics).await,
+    }
 }
 
 /// Resolve the remapper using the unfiltered index listing for this snapshot.
@@ -1128,6 +1232,21 @@ pub(super) async fn open_row_id_remapping_from_metadata(
     staged: Option<&SegmentRemappingPlan>,
     purpose: OpenPurpose,
     metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
+    open_row_id_remapping_from_metadata_with_session(
+        dataset, index, stored, staged, purpose, metrics, None,
+    )
+    .await
+}
+
+async fn open_row_id_remapping_from_metadata_with_session(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+    session: Option<&CompatibilityFriSession>,
 ) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
@@ -1183,7 +1302,14 @@ pub(super) async fn open_row_id_remapping_from_metadata(
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping, &[index]).await?;
+            snapshot_plan = match session {
+                Some(session) => {
+                    session
+                        .snapshot_plan(dataset, fri, stored, &mapping, index)
+                        .await?
+                }
+                None => fri_query_plan(dataset, fri, stored, &mapping, &[index]).await?,
+            };
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it

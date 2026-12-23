@@ -10,7 +10,7 @@
 //! delete an unproven file that may belong to an in-progress write) lives in a
 //! single place.
 
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::{CleanupFileKind as Kind, ReferencedFiles, staging_manifest_version};
 use crate::dataset::TRANSACTIONS_DIR;

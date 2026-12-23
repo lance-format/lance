@@ -23,6 +23,7 @@ async fn managed_directory_symlink_preserves_live_target(
     #[case] directory: &str,
     #[case] link_target: Option<&str>,
 ) -> Result<()> {
+    clock_past_blob_upload_deadline();
     let root = TempStrDir::default();
     let uri = format!("file-object-store://{}", root.as_str());
     let archive = TempStrDir::default();
@@ -231,6 +232,7 @@ async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
                 size_bytes: 1,
             },
             false,
+            false,
         )
         .await?;
     let (_, mut files) = merge.candidates().await?;
@@ -307,6 +309,7 @@ async fn payload_join_respects_storage_encoding(
                     unverified: true,
                     size_bytes: 1,
                 },
+                false,
                 false,
             )
             .await?;
@@ -443,7 +446,7 @@ async fn fast_summary_cleanup(#[values(false, true)] corrupt: bool) -> Result<()
         .fast_path(true);
     let task = CleanupTask::new(&operation, CleanupAction::Execute)?;
     let state = task
-        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .process_manifests(&legacy_expiry(&task), None, CleanupInspection::default())
         .await?;
     assert_eq!(
         (state.summary_hits, state.summary_fallbacks),
@@ -628,21 +631,10 @@ async fn fast_path_reads_footer_without_manifest_file_size() -> Result<()> {
 #[tokio::test]
 async fn fast_path_matches_encoded_sidecar_to_live_producer() -> Result<()> {
     #[derive(Debug)]
-    struct Backend(Arc<dyn object_store::ObjectStore>);
-    impl WrappingObjectStore for Backend {
-        fn wrap(
-            &self,
-            _: &str,
-            _: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+    struct Backend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for Backend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
             self.0.clone()
-        }
-        fn wrap_paginated(
-            &self,
-            _: &str,
-            _: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
         }
     }
     let fixture = MockDatasetFixture::try_new()?;
@@ -689,7 +681,14 @@ async fn fast_path_matches_encoded_sidecar_to_live_producer() -> Result<()> {
     )
     .await?;
     let mut adapter = adapter.as_ref().clone();
-    adapter.apply_wrapper(&Backend(dataset.table_state.object_store.inner.clone()));
+    let local_backend = lance_io::object_store::ObjectStoreProvider::new_backend(
+        &lance_io::object_store::providers::local::FileStoreProvider,
+        lance_io::object_store::uri_to_url(uri)?,
+        &fixture.os_params(),
+    )
+    .await?
+    .backend;
+    adapter.apply_wrapper(&Backend(local_backend));
     let raw = Path::parse(format!("{}/{alias}", dataset.table_state.base))?;
     let physical = Path::parse(adapter.object_key(&raw))?;
     assert_eq!(
@@ -1579,10 +1578,7 @@ async fn managed_cleanup_ignores_legacy_metadata_from_another_store() {
     )
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(
-        &store.inner,
-        &dataset.table_state.object_store.inner
-    ));
+    assert!(!store.same_backend(&dataset.table_state.object_store));
     let legacy = dataset.with_object_store(store, None);
     let file = &dataset.fragments()[0].files[0];
     let path = legacy.data_dir().join(file.path.as_str());
@@ -1660,10 +1656,7 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
         store.store_prefix,
         snapshot.table_state.object_store.store_prefix
     );
-    assert!(!Arc::ptr_eq(
-        &store.inner,
-        &snapshot.table_state.object_store.inner
-    ));
+    assert!(!store.same_backend(&snapshot.table_state.object_store));
     let owner = snapshot.with_object_store(store, None);
     let task = CleanupTask::new(
         &owner.cleanup(CleanupPolicy::default()),
@@ -1899,7 +1892,13 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         "memory://",
-        None,
+        Some(WriteParams {
+            store_params: Some(ObjectStoreParams {
+                io_parallelism: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
     )
     .await
     .unwrap();
@@ -1917,22 +1916,17 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     assert_eq!(dataset.get_fragments().len(), 3);
     // Pause real descriptor reads so polling exposes exactly which scans own
     // permits, without timing assumptions or a production-only test hook.
-    dataset.table_state.object_store = Arc::new(ObjectStore::new(
-        Arc::new(ThrottledStore::new(
-            dataset.table_state.object_store.inner.clone(),
-            ThrottleConfig {
-                wait_get_per_call: Duration::from_secs(3600),
-                ..Default::default()
-            },
-        )),
-        url::Url::parse("memory://").unwrap(),
-        None,
-        None,
-        false,
-        true,
-        2,
-        0,
-        None,
+    let delayed = Arc::make_mut(&mut dataset.table_state.object_store);
+    delayed.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        |inner| {
+            Arc::new(DelayedBackend::new(
+                inner,
+                DelayConfig {
+                    wait_get_per_call: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+            ))
+        },
     ));
     old.table_state.object_store = dataset.table_state.object_store.clone();
     let operation = dataset.cleanup(CleanupPolicy::default());
@@ -2359,7 +2353,6 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     dataset
         .table_state
         .object_store
-        .inner
         .delete(&file)
         .await
         .unwrap();

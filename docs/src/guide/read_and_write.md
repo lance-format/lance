@@ -715,8 +715,55 @@ filter and columns. Bind values such as `now()` as literals first.
     ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
     ```
 
-Searches, limits, offsets, pagination, ordering, aggregates, row
-allowlists and blocklists, existing fragment slices and legacy storage are
+Use `row_addr_allowlist` and `row_addr_blocklist` in Python,
+`with_row_id_prefilter` in Rust, or `rowIdAllowlist` and `rowIdBlocklist`
+in Java to filter by `_rowid` values from the same dataset version. With
+stable row IDs enabled, these values can differ from physical addresses
+(`_rowaddr`). An empty allowlist selects no rows. An empty blocklist excludes
+no rows. If a row appears in both lists, the blocklist wins.
+
+In Python, `to_table()`, `to_batches()` and `to_pandas()` accept the same
+row ID lists as `scanner()`. This example keeps IDs 2 and 7 if they exist
+in the snapshot.
+
+```python
+import lance
+
+mask = {
+    "row_addr_allowlist": lance.serialize_row_addrs([2, 5, 7]),
+    "row_addr_blocklist": lance.serialize_row_addrs([5]),
+}
+table = ds.to_table(**mask)
+for split in ds.scanner(**mask).plan_splits(max_rows=100_000):
+    part = ds.to_table(fragment_slices=split, **mask)
+```
+
+For a [Substrait aggregate](#aggregate-scan-splits-in-python), use
+`ds.to_table(substrait_aggregate=aggregate_bytes, **mask)` for a single
+read. For distributed aggregation, pass the same arguments to
+`ds.scanner()` on the coordinator and every worker.
+
+In Java, serialize the IDs once and reuse the bytes for ordinary reads,
+split scans and aggregates. This example keeps IDs 2 and 7 from a candidate
+set of 2, 5 and 7.
+
+```java
+byte[] allowed = LanceScanner.serializeRowIds(new long[] {2, 5, 7});
+byte[] blocked = LanceScanner.serializeRowIds(new long[] {5});
+ScanOptions masked = new ScanOptions.Builder(scan)
+    .rowIdAllowlist(allowed)
+    .rowIdBlocklist(blocked)
+    .build();
+```
+
+Give every worker the same mask, including for aggregate splits. The
+slices carry only physical ranges. Workers intersect those ranges with
+the mask and apply the scan filter before aggregating. Split caps do not
+limit the size of the mask. Each worker processes the full mask, including
+resolving stable row IDs to physical addresses when needed.
+
+Searches, limits, offsets, pagination, ordering, aggregates, existing
+physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
@@ -759,6 +806,30 @@ the remaining workers smaller tasks.
     let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
     ```
 
+=== "Java"
+
+    Both planners accept the same `SplitOptions`. For the aggregate scan,
+    pass a [serialized Substrait aggregate](#aggregate-scan-splits-in-java)
+    in a direct `ByteBuffer` named `aggregate`.
+
+    ```java
+    ScanOptions scan = new ScanOptions.Builder().filter("id LIKE 'abc%'").build();
+    SplitOptions limits = SplitOptions.builder()
+        .indexedMaxFragments(3_000)
+        .unindexedMaxFragments(100)
+        .build();
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        List<List<FragmentSlice>> splits = planner.planSplits(limits);
+    }
+
+    ScanOptions aggregateScan = new ScanOptions.Builder(scan).substraitAggregate(aggregate).build();
+    try (LanceScanner planner = dataset.newScan(aggregateScan);
+         AggregateSplitPlan plan = planner.planAggregateSplits(limits)) {
+        List<List<FragmentSlice>> splits = plan.getSplits();
+        // Keep the plan open until the workers' results have been merged.
+    }
+    ```
+
 For 9,000 consecutive fragments covered by a BTree on `id`, followed by
 1,000 uncovered fragments, this produces 3 indexed splits and 10
 unindexed splits. A change in coverage starts a new split in manifest
@@ -768,20 +839,56 @@ fit in one.
 The planner uses the indices selected for the scan filter. A fragment
 needs known coverage by every selected search to qualify, including for
 `OR`. Fragments with overlays, missing coverage or no applicable search
-use the unindexed limits. A filter on an individual aggregate has no
+use the unindexed limits. Scans with a row ID mask also use these limits
+because workers apply the filter to masked rows without searching the
+scalar index. A filter on an individual aggregate has no
 effect on coverage. Workers still apply the same scan filter at the same
 dataset version.
 
-The general `max_rows` and `max_bytes` limits apply to both groups.
-Use `unindexed_max_rows` and `unindexed_max_bytes` in Python, or
-`with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust, to
-limit unindexed splits further. All limits must be positive. Unindexed
-row and byte limits cannot exceed the corresponding general limits.
+The general row and byte limits apply to both groups. To limit unindexed
+splits further, use `unindexed_max_rows` and `unindexed_max_bytes` in
+Python, `with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust,
+or `unindexedMaxRows` and `unindexedMaxBytes` in Java. All limits must be
+positive. Unindexed row and byte limits cannot exceed the corresponding
+general limits.
 A single row can exceed the byte limit, which does not bound aggregate
 state.
 
 A group with no limits gets one split per nonempty fragment. Omitting
 all four index-specific limits preserves the original split boundaries.
+
+### Scan splits from a partial table state in Rust
+
+A worker that opens the dataset reads the full manifest, which grows with
+the number of fragments. The experimental
+`Dataset::serialize_partial_state` encodes only the fragments a split
+names. A worker passes the bytes to `scan_partial_state` with a
+`DatasetBuilder` for the URI and storage options and gets a stream.
+
+```rust
+use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::scanner::scan_partial_state;
+
+// On the coordinator:
+let state: Vec<u8> = ds.serialize_partial_state(&split)?;
+
+// On a worker:
+let stream = scan_partial_state(
+    DatasetBuilder::from_uri(uri).with_storage_options(options),
+    &state,
+    &["image"],
+    Some("label = 2"),
+)
+.await?;
+```
+
+The worker sends one request to locate the manifest version but does not
+download the manifest. Any version, branch or tag on the builder is
+replaced by the encoded snapshot. Filters use no scalar indices, the
+session caches are neither read nor filled, and `_rowoffset` is rejected.
+The bytes are not a stable format: use them only with the same Lance
+version and the table they came from. Unpublished datasets and legacy
+storage are rejected, and the fragment slice restrictions above apply.
 
 ### Aggregate scan splits in Rust
 
@@ -795,6 +902,14 @@ These functions accept `ORDER BY` inside the aggregate, including with
 both include a non-null price even when `ts` is null. As in a single scan,
 Lance validates the sort keys but does not sort the inputs. Floating-point
 sums and means can still round differently across splits.
+
+For variability across workers, use `VAR_SAMP` or `STDDEV_SAMP` for a sample
+and `VAR_POP` or `STDDEV_POP` for a population. Workers exchange a count,
+mean and sum of squared deviations per group, not their input rows or
+final variances. Nulls do not count: all four return null for no values;
+one value gives zero for population measures and null for sample measures.
+These split measures do not accept `DISTINCT` or aggregate `ORDER BY`.
+Floating-point rounding can differ from a single scan.
 
 `FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
 For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
@@ -947,6 +1062,11 @@ If there are no splits, call `plan.merge([])` to get the empty-input result.
 
 ### Aggregate results across languages
 
+A Substrait scanner aggregate can group by any number of keys in a single
+grouping set. Plans with multiple grouping sets, such as a regional subtotal
+and a grand total from `ROLLUP(region)`, are rejected rather than returning only
+the subtotals. This applies to both single scans and distributed scans.
+
 Single-stage scans in Python, Java and Rust share the following rules
 with distributed scans in Python and Rust. These rules apply with or without
 an aggregate `ORDER BY`. Result schemas are unchanged.
@@ -1006,7 +1126,9 @@ in the Substrait plan. An embedded input filter causes
 `UnsupportedOperationException` when you call `dataset.newScan(scan)`.
 
 Pin the dataset version and send each worker its assignment, the dataset
-URI and version, and the same scan options.
+URI and version, and the same scan options, including any serialized row
+ID allowlist and blocklist. The worker applies both before computing partial
+aggregates.
 Keep the plan on the coordinator and use the same Lance build throughout.
 
 ```java
@@ -1079,6 +1201,21 @@ Keep the same scanner, or reopen the original dataset version and recreate
 the scan with the same options. A token from a different snapshot or query
 is rejected. A `None` token marks the final page. Do not combine pagination
 with `limit`, `offset`, or search.
+
+### Count matches while reading a page in Python
+
+Use `to_table_with_total_hits()` on a limited scanner when you need both the
+result rows and the number of matches in the same dataset snapshot. The total is
+independent of the offset and limit: even a page past the end can have matches.
+
+```python
+scan = ds.scanner(filter="label = 2", offset=100, limit=20)
+page, hits = scan.to_table_with_total_hits(up_to=10_000)
+```
+
+Omit `up_to` for an exact count. With a cap, `hits.relation == "eq"` means
+`hits.value` is exact, and `"gte"` means at least that many rows matched.
+This also works for simple row-level text searches, but not vector search.
 
 ### Count matches while reading a page in Rust
 
@@ -2046,3 +2183,98 @@ Contexts cannot be pickled or retargeted by later Dataset checkout. Workers
 reconstruct them from trusted bytes/context. Arrow results own their buffers and
 outlive the context. The default 64 MiB import budget limits encoded bytes and
 native reconstruction checks, not total heap, candidate batches or tie replay.
+## Assigned scalar index evaluation
+
+External engines can evaluate a SQL predicate over explicitly assigned segments
+of one logical scalar index without executing a complete scan. The initial
+supported family is B-tree. Segment assignment and output fragment scope are
+separate: disjoint UUID lists do not establish disjoint row ownership, and every
+contributor to an evaluated fragment may be required.
+
+```python
+import tempfile
+import lance
+import pyarrow as pa
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "value": [1, 2, None, 3]}), uri,
+        max_rows_per_file=2, enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("value", "BTREE", name="value_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    identity = pinned.snapshot_identity
+    assert identity is not None
+    description = next(d for d in pinned.describe_indices() if d.name == "value_idx")
+    result = pinned.evaluate_assigned_scalar_filter(
+        "value >= 2", index_name="value_idx", expected_snapshot_identity=identity,
+        scope_fragments=pinned.fragment_ids(),
+        assigned_segments=[s.uuid for s in description.segments],
+    )
+    assert result.bounds_are_exact and not result.requires_residual
+    assert result.evaluated_fragments == result.scope_fragments
+    bounds = result.to_arrow()
+    assert bounds.num_rows == 2  # Control records, not two matching rows.
+    for addresses in result.iter_row_addresses(batch_size=1024):
+        rows = pinned.take_row_addrs(
+            addresses, columns=["id", "value"], missing_row_policy="error"
+        )
+        assert rows["value"].to_pylist() == [2, 3]
+```
+
+Keep the original deterministic SQL, URI, version, immutable snapshot identity,
+scope and assignments together. Numeric version alone is not immutable identity.
+Snapshots without an immutable identity are rejected. Resolve query-local values
+such as `now()` to literals on the coordinator before distributing work; stable
+and volatile functions are rejected before constant folding.
+
+`ScalarIndexEvaluation` retains native lower/upper membership bounds and index
+evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW
+handles. Exact empty membership with complete coverage means no matches. Unknown
+membership with empty evaluation coverage means the scope was not safely
+evaluated. Incomplete contributors, partial index coverage or a full predicate
+needing residual evaluation can make the entire requested scope unknown. Empty
+assignments with a nonempty scope never mean exact-empty.
+
+`to_arrow()` uses the existing tagged TwoMask layout: two control rows with
+`mask_domain`, `lower`, `upper`, and `fragments_covered` columns. It preserves
+allow/block polarity, compact Full markers and exact-upper omission. Request
+metadata uses the `lance.scalar.` prefix for `contract`, `snapshot_identity`,
+`dataset_version`, `index_name`, `filter`, `assigned_segments` (JSON UUID array),
+and `scope_fragments` (`roaring-hex:` followed by the hex-encoded existing Roaring
+payload). Use compatible native readers; this is not producer authentication or
+an arbitrary cross-release wire-compatibility guarantee. Arrow IPC retains the
+owned bounds and metadata after the producing handle is destroyed.
+
+The exact address iterator is available only with exact bounds and complete
+evaluation coverage. It yields ascending, non-null UInt64 arrays bounded by the
+requested batch size and the pinned fragments' physical row counts. It does not
+materialize data or expand an entire unknown universe. Even when stable row IDs
+are enabled, these are **physical `_rowaddr`**, not logical `_rowid`. Materialize
+against the same immutable snapshot with `take_row_addrs`; do not pass them to
+`take_row_ids`, `get_row_addresses`, or the Scanner's logical row-ID mask path.
+
+The caller owns fragment/output ownership, contributor-complete assignments,
+accepted attempts, global composition and residual completion. For the initial
+unknown B-tree result, apply the full original predicate to the unresolved scope
+using existing fragment reads, without rediscovering unassigned index payloads:
+
+```python
+# Given a pinned dataset and a result requiring residual evaluation:
+if result.requires_residual:
+    for fragment in pinned.get_fragments():
+        if fragment.fragment_id in result.scope_fragments:
+            for batch in fragment.to_batches(
+                columns=["id", "value"], filter="value >= 2",
+                use_scalar_index=False, with_row_address=True,
+            ):
+                # The external engine accepts and combines each owned scope once.
+                assert batch["_rowaddr"].null_count == 0
+```
+
+Evaluation coverage is not a distributed task completion ledger. Do not compute
+SQL `NOT` by complementing post-WHERE TRUE rows: NULL information has already
+been removed. Keep full predicate semantics in Lance. Metadata discovery can
+inspect unassigned segments; assigned execution is not a universal zero-metadata-
+I/O promise. No scheduling, task serialization or generic residual executor is
+provided by this index API.

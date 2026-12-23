@@ -13,9 +13,9 @@ use lance::dataset::{WriteMode, WriteParams};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, DescribeNamespaceRequest, DescribeNamespaceResponse,
-    DescribeTableRequest, DescribeTableResponse, ListNamespacesRequest, ListNamespacesResponse,
-    ListTablesRequest, ListTablesResponse, NamespaceExistsRequest, RegisterTableRequest,
-    TableExistsRequest,
+    DescribeTableRequest, DescribeTableResponse, DropTableRequest, ListNamespacesRequest,
+    ListNamespacesResponse, ListTablesRequest, ListTablesResponse, NamespaceExistsRequest,
+    RegisterTableRequest, TableExistsRequest,
 };
 use lance_namespace_datafusion::{NamespaceLevel, SessionBuilder};
 use lance_namespace_impls::{
@@ -497,6 +497,82 @@ async fn stale_table_is_reloaded_without_deadlocking() -> DFResult<()> {
     assert!(version_of(&reloaded) > first_version);
     lookup.join().unwrap();
     Ok(())
+}
+
+/// A session that already queried a table must follow its name when the table is
+/// dropped and recreated, even though the new table has the old version number.
+async fn check_recreated_table(schema_id: Vec<String>) -> DFResult<()> {
+    use lance_namespace_datafusion::LanceSchemaProvider;
+
+    let dir = TempDir::new()?;
+    let namespace: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(dir.path().to_string_lossy().to_string())
+            .build()
+            .await?,
+    );
+    if !schema_id.is_empty() {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(schema_id.clone());
+        namespace.create_namespace(request).await?;
+    }
+    let mut table_id = schema_id.clone();
+    table_id.push("customers".to_string());
+    let create = async |batch: RecordBatch| {
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        Dataset::write_into_namespace(reader, namespace.clone(), table_id.clone(), None).await
+    };
+    let drop_table = async || {
+        let mut request = DropTableRequest::new();
+        request.id = Some(table_id.clone());
+        namespace.drop_table(request).await
+    };
+
+    let old = create(record_batch!(("a", Int32, vec![1, 2, 3])).unwrap()).await?;
+    let level = NamespaceLevel::from_namespace(namespace.clone(), schema_id);
+    let provider = LanceSchemaProvider::try_new(level).await?;
+    let ctx = SessionContext::new();
+    ctx.catalog("datafusion")
+        .unwrap()
+        .register_schema("lance", Arc::new(provider))?;
+    let count = async || -> DFResult<i64> {
+        let query = ctx.sql("SELECT count(*) FROM lance.customers").await?;
+        let batches = query.collect().await?;
+        Ok(col::<Int64Array>(&batches[0], 0).value(0))
+    };
+    assert_eq!(count().await?, 3);
+
+    drop_table().await?;
+    let new = create(record_batch!(("a", Int32, vec![7, 8])).unwrap()).await?;
+    assert_eq!(new.version().version, old.version().version);
+    assert_eq!(count().await?, 2);
+    let batches = ctx
+        .sql("SELECT a FROM lance.customers ORDER BY a")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(col::<Int32Array>(&batches[0], 0).values(), &[7, 8]);
+
+    // A dropped table is a missing table.
+    drop_table().await?;
+    let error = count().await.unwrap_err().to_string();
+    assert!(
+        error.contains("customers") && error.contains("not found"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The new table is at the location of the old one.
+#[tokio::test]
+async fn recreated_root_table_is_read_again() -> DFResult<()> {
+    check_recreated_table(vec![]).await
+}
+
+/// The new table is at another location.
+#[tokio::test]
+async fn recreated_child_table_is_read_again() -> DFResult<()> {
+    check_recreated_table(vec!["sales".to_string()]).await
 }
 
 /// A name with no table in the default Lance schema resolves to no table

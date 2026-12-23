@@ -400,10 +400,10 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
         uri.as_str(),
         Some(WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: Duration::ZERO,
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()
@@ -752,10 +752,10 @@ pub(super) async fn deletion_fixture(
         .with_params(&WriteParams {
             commit_handler,
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations,
                     latency: Duration::ZERO,
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()
@@ -803,19 +803,28 @@ async fn payload_http_error_aborts(#[values(404, 408, 504)] status: u16) -> Resu
         .expect(1)
         .mount(&server)
         .await;
-    let s3 = object_store::aws::AmazonS3Builder::new()
-        .with_bucket_name("{{BUCKET_mlkwwpij}}")
-        .with_region("us-east-1")
-        .with_endpoint(server.uri())
-        .with_allow_http(true)
-        .with_skip_signature(true)
-        .with_retry(object_store::RetryConfig {
-            max_retries: 0,
-            ..Default::default()
-        })
-        .build()?;
+    use lance_io::object_store::ObjectStoreProvider;
+    let s3_params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([
+                ("aws_region".to_string(), "us-east-1".to_string()),
+                ("aws_endpoint".to_string(), server.uri()),
+                ("aws_allow_http".to_string(), "true".to_string()),
+                ("aws_skip_signature".to_string(), "true".to_string()),
+                ("client_max_retries".to_string(), "0".to_string()),
+            ]),
+        ))),
+        ..Default::default()
+    };
+    let s3 = lance_io::object_store::providers::aws::AwsStoreProvider
+        .new_backend(
+            url::Url::parse("s3://bucket-mlkwwpij/table").unwrap(),
+            &s3_params,
+        )
+        .await?
+        .backend;
     let observations = Arc::new(BulkDeleteObservations {
-        request_store: Some(Arc::new(s3)),
+        request_store: Some(s3),
         ..BulkDeleteObservations::new()
     });
     let mut dataset = deletion_fixture(observations.clone(), None).await?;
@@ -871,6 +880,7 @@ async fn ordered_payload_cleanup(#[case] outcome: &'static str, #[case] limit: u
     if outcome != "wrapped" {
         store.put(&payload, b"second").await.unwrap();
     }
+    age_past_blob_upload_deadline(&fixture);
     let before = fixture.count_files().await.unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = calls.clone();

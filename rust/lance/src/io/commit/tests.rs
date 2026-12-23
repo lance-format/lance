@@ -893,7 +893,7 @@ async fn test_rename_commit_handler_reports_published_e_tag() {
         .resolve_version_location(
             &dataset.table_state.base,
             dataset.manifest.version,
-            &dataset.table_state.object_store.inner,
+            &dataset.table_state.object_store,
         )
         .await
         .unwrap();
@@ -3897,4 +3897,131 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
         latest.scan().try_into_batch().await.unwrap(),
         simple_batch(&simple_schema(), vec![0, 1]),
     );
+}
+
+/// Fragments staged in append mode carry the table's field IDs. Matching them
+/// to a raw Arrow overwrite schema by name must not commit a layout the files
+/// cannot be read with; restaging in overwrite mode is the supported path.
+#[rstest::rstest]
+#[case::legacy_id_gap(lance_file::version::LanceFileVersion::Legacy, false)]
+#[case::packed_struct(lance_file::version::LanceFileVersion::V2_0, true)]
+#[tokio::test]
+async fn overwrite_rejects_append_staged_files_it_cannot_renumber(
+    #[case] version: lance_file::version::LanceFileVersion,
+    #[case] packed: bool,
+) {
+    use arrow_array::{ArrayRef, StructArray};
+    use arrow_schema::Fields;
+
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let int = |name: &str| ArrowField::new(name, DataType::Int64, true);
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let children = Fields::from(vec![int("x"), int("y")]);
+    let struct_field = |metadata: HashMap<String, String>| {
+        ArrowField::new("s", DataType::Struct(children.clone()), true).with_metadata(metadata)
+    };
+    let struct_values = |x: Vec<i64>, y: Vec<i64>| {
+        Arc::new(StructArray::new(
+            children.clone(),
+            vec![ints(x), ints(y)],
+            None,
+        )) as ArrayRef
+    };
+
+    // The last column is kept; the ones before it are dropped, leaving an ID gap
+    // (legacy) or table IDs that differ from the new schema's (packed).
+    let (initial, dropped, data) = if packed {
+        let packed_meta =
+            HashMap::from([("lance-encoding:packed".to_string(), "true".to_string())]);
+        let initial = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                int("a"),
+                int("b"),
+                int("c"),
+                struct_field(packed_meta),
+            ])),
+            vec![
+                ints(vec![1]),
+                ints(vec![2]),
+                ints(vec![3]),
+                struct_values(vec![1], vec![10]),
+            ],
+        )
+        .unwrap();
+        let data = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![struct_field(HashMap::new())])),
+            vec![struct_values(vec![7, 8], vec![70, 80])],
+        )
+        .unwrap();
+        (initial, vec!["a", "b", "c"], data)
+    } else {
+        let initial = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![int("a"), int("b"), int("c")])),
+            vec![ints(vec![1, 2]), ints(vec![3, 4]), ints(vec![5, 6])],
+        )
+        .unwrap();
+        let data = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![int("a"), int("c")])),
+            vec![ints(vec![7, 8]), ints(vec![70, 80])],
+        )
+        .unwrap();
+        (initial, vec!["b"], data)
+    };
+
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        enable_non_reusable_field_ids: true,
+        ..Default::default()
+    };
+    let mut dataset = InsertBuilder::new(uri)
+        .with_params(&params)
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    dataset.drop_columns(&dropped).await.unwrap();
+    let dataset = Arc::new(dataset);
+
+    let stage = |mode| {
+        let dataset = dataset.clone();
+        let data = data.clone();
+        async move {
+            let params = WriteParams {
+                mode,
+                ..Default::default()
+            };
+            let transaction = InsertBuilder::new(dataset)
+                .with_params(&params)
+                .execute_uncommitted(vec![data])
+                .await
+                .unwrap();
+            match transaction.operation {
+                Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
+                    fragments
+                }
+                other => panic!("unexpected operation {other:?}"),
+            }
+        }
+    };
+    let raw_overwrite = |fragments| Operation::Overwrite {
+        fragments,
+        schema: Schema::try_from(data.schema().as_ref()).unwrap(),
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+
+    let mut operation = raw_overwrite(stage(WriteMode::Append).await);
+    let err = resolve_arrow_field_ids(Some(&dataset.manifest), &mut operation).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    assert!(err.to_string().contains("mode=\"overwrite\""), "{err}");
+
+    // The same data restaged in overwrite mode commits and reads back.
+    let mut operation = raw_overwrite(stage(WriteMode::Overwrite).await);
+    resolve_arrow_field_ids(Some(&dataset.manifest), &mut operation).unwrap();
+    let committed = CommitBuilder::new(dataset.clone())
+        .execute(Transaction::new(dataset.version().version, operation, None))
+        .await
+        .unwrap();
+    let read = committed.scan().try_into_batch().await.unwrap();
+    assert_eq!(read.columns(), data.columns());
 }

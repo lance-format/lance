@@ -17,9 +17,8 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::strong_etag;
+use lance_io::storage::{GetOptions, Path};
 use lance_io::traits::ByteStream;
-use object_store::GetOptions;
-use object_store::path::Path;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -35,15 +34,11 @@ const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WIDTH);
 
 enum PrefetchedEntry {
-    Complete {
-        bytes: Bytes,
-        last_modified_millis: i64,
-    },
+    Complete(Bytes),
     Oversized {
         prefix: Bytes,
         total_size: u64,
         etag: String,
-        last_modified_millis: i64,
     },
     Error(Error),
     Defer,
@@ -283,13 +278,10 @@ impl<'a> WalReplayReader<'a> {
                 return self.tailer.read_entry(position).await;
             };
             match prefetched {
-                PrefetchedEntry::Complete {
-                    bytes,
-                    last_modified_millis,
-                } => {
+                PrefetchedEntry::Complete(bytes) => {
                     return self
                         .tailer
-                        .decode_entry(position, last_modified_millis, Cursor::new(bytes))
+                        .decode_entry(position, Cursor::new(bytes))
                         .map(Some)
                         .inspect_err(|_| self.disable_prefetch());
                 }
@@ -297,7 +289,6 @@ impl<'a> WalReplayReader<'a> {
                     prefix,
                     total_size,
                     etag,
-                    last_modified_millis,
                 } => {
                     let is_giant = total_size > self.max_retained_window_entry_bytes();
                     if is_giant {
@@ -324,7 +315,6 @@ impl<'a> WalReplayReader<'a> {
                                 .tailer
                                 .decode_entry(
                                     position,
-                                    last_modified_millis,
                                     Cursor::new(prefix).chain(Cursor::new(tail)),
                                 )
                                 .map(Some)
@@ -389,7 +379,10 @@ async fn prefetch_entry(
 ) -> PrefetchedEntry {
     let store = &tailer.object_store;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new().with_range(Some(0..max_entry_bytes));
+    let options = GetOptions {
+        range: Some(0..max_entry_bytes),
+        ..Default::default()
+    };
     used_prefetch.store(true, Ordering::Relaxed);
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return PrefetchedEntry::Defer;
@@ -409,17 +402,12 @@ async fn prefetch_entry(
         return PrefetchedEntry::Defer;
     }
 
-    let last_modified_millis = metadata.last_modified.timestamp_millis();
     match collect_entry(body, expected_len, &path, tailer.shard_id).await {
-        Ok(bytes) if size <= max_entry_bytes => PrefetchedEntry::Complete {
-            bytes,
-            last_modified_millis,
-        },
+        Ok(bytes) if size <= max_entry_bytes => PrefetchedEntry::Complete(bytes),
         Ok(prefix) => PrefetchedEntry::Oversized {
             prefix,
             total_size: size,
             etag,
-            last_modified_millis,
         },
         Err(error) => PrefetchedEntry::Error(error),
     }
@@ -442,9 +430,11 @@ async fn read_oversized_tail(
 
     let store = &tailer.object_store;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new()
-        .with_if_match(Some(etag.to_string()))
-        .with_range(Some(prefix_end..total_size));
+    let options = GetOptions {
+        if_match: Some(etag.to_string()),
+        range: Some(prefix_end..total_size),
+        ..Default::default()
+    };
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return TailOutcome::Defer;
     };

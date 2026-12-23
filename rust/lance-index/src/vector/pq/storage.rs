@@ -31,6 +31,7 @@ use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
+use lance_io::storage::Path;
 use lance_io::{object_store::ObjectStore, utils::read_message};
 use lance_linalg::distance::{
     Cosine, DistanceType, Dot, L2, dot::DotPrepared, dot_distance_batch_into, l2::L2Prepared,
@@ -42,7 +43,6 @@ use lance_linalg::simd::dist_table::{
 use lance_select::RowAddrMask;
 use lance_table::utils::LanceIteratorExtension;
 use lance_table::{format::SelfDescribingFileReader, io::manifest::ManifestDescribing};
-use object_store::path::Path;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 

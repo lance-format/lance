@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 from lance_namespace import LanceNamespace
@@ -36,7 +37,15 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.refs import (
+    Branch,
+    BranchDeletionBlockers,
+    Tag,
+    TransactionHistoryPage,
+    Version,
+    VersionRef,
+)
+from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
@@ -75,6 +84,7 @@ from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
+from .indices import ScalarIndexEvaluation as ScalarIndexEvaluation
 from .optimize import (
     Compaction as Compaction,
 )
@@ -603,6 +613,15 @@ class _Dataset:
     def fts_global_statistics(
         self, query: PyFullTextQuery, *, index_name: Optional[str] = None
     ) -> bytes: ...
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation: ...
     def index_statistics(self, index_name: str) -> str: ...
     def checked_indexed_bm25(
         self,
@@ -803,14 +822,24 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def versions_before(
+        self, before_version: int, limit: Optional[int] = None
+    ) -> List[Version]: ...
     def _version_as_of(
         self, matches_timestamp: Callable[[int], bool]
     ) -> int | None: ...
     def count_versions(self) -> int: ...
+    def transaction_history(
+        self,
+        limit: int,
+        before_version: Optional[int] = None,
+        property_keys: Optional[List[str]] = None,
+    ) -> TransactionHistoryPage: ...
     def version_refs(self) -> List[VersionRef]: ...
     def uuid(self) -> Optional[str]: ...
     def manifest_info(self) -> ManifestInfo: ...
     def version(self) -> int: ...
+    def read_snapshot(self) -> ReadSnapshot: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
     def checkout_version(
@@ -822,6 +851,14 @@ class _Dataset:
         target_path: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
+    ) -> _Dataset: ...
+    def deep_clone(
+        self,
+        target_path: str,
+        reference: Optional[int | str | Tuple[Optional[str], Optional[int]]],
+        storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
     ) -> _Dataset: ...
     def restore(self, *, commit_message: Optional[str] = None) -> None: ...
     def restore_from(
@@ -879,6 +916,8 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     # Branch operations
+    def get_branch(self, branch: str) -> Branch: ...
+    def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
     def branches(self) -> Dict[str, Branch]: ...
     def branches_ordered(self, order: Optional[str]) -> List[Tuple[str, Branch]]: ...
     def create_branch(
@@ -899,6 +938,9 @@ class _Dataset:
     def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(
         self, *, commit_message: Optional[str] = None
+    ) -> None: ...
+    def validate_vector_index(
+        self, column: str, index_type: str, metric: str
     ) -> None: ...
     def create_index(
         self,
@@ -960,6 +1002,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -979,6 +1022,7 @@ class _Dataset:
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -1147,6 +1191,9 @@ class _Scanner:
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_with_total_hits(
+        self, up_to: int | None = None
+    ) -> tuple[pa.RecordBatchReader, int, Literal["eq", "gte"]]: ...
     def _read_page(
         self, page_size: int, page_token: str | None = None
     ) -> tuple[pa.RecordBatchReader, str | None]: ...
@@ -1367,6 +1414,7 @@ class _LsmScanner:
     def latest(dataset: _Dataset) -> _LsmScanner: ...
     def project(self, columns: List[str]) -> Self: ...
     def filter(self, expr: str) -> Self: ...
+    def order_by(self, orderings: Optional[list[ColumnOrdering]]) -> Self: ...
     def full_text_search(self, query: PyFullTextQuery) -> Self: ...
     def limit(self, n: Optional[int] = None, offset: Optional[int] = None) -> Self: ...
     def with_row_address(self) -> Self: ...
@@ -1590,6 +1638,17 @@ class ManifestWriterVersion:
     def prerelease(self) -> Optional[str]: ...
     @property
     def build_metadata(self) -> Optional[str]: ...
+
+class ReadSnapshot:
+    @property
+    def version(self) -> int: ...
+    @property
+    def branch(self) -> Optional[str]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    @staticmethod
+    def _from_json(json: str) -> ReadSnapshot: ...
+    def __reduce__(self) -> Tuple[Callable[[str], ReadSnapshot], Tuple[str]]: ...
 
 class ManifestInfo:
     @property

@@ -62,7 +62,7 @@ impl FileFragment {
             };
             let cache = storage
                 .metadata_cache
-                .file_metadata_cache(&file.path_in(directory, &store));
+                .data_file_metadata_cache(&store.store_prefix, &file.path_in(directory, &store));
             for key in projected {
                 if let Some(width) = cache.try_get_immediate_with_key(key) {
                     widths.insert_projection(key.0.clone(), width.0);

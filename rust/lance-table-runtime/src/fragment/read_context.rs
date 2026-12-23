@@ -25,9 +25,9 @@ use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_table::format::{BasePath, Fragment, Manifest};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use crate::base::TableStorage;

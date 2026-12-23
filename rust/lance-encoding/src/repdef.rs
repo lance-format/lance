@@ -130,7 +130,10 @@ pub type LevelBuffer = Vec<u16>;
 pub(crate) struct MiniBlockRepDefSplit {
     /// Top-level row offset, relative to the original unsplit page.
     pub(crate) row_start: u64,
-    /// Number of top-level rows in this split.
+    /// Number of rows in this split, in the unit of the page's own row count.
+    ///
+    /// Fixed-size-list layers multiply that count by their dimension, so this can be
+    /// larger than the number of top-level rows.
     pub(crate) num_rows: u64,
     /// Rep/def level range, relative to the original unsplit page.
     pub(crate) level_range: Range<usize>,
@@ -532,6 +535,20 @@ impl NormalizedStructuralPlan {
         })
     }
 
+    /// Number of page rows for each top-level row.
+    ///
+    /// Every fixed-size-list layer repeats the rows and levels around it once per item,
+    /// so this is the product of the dimensions of those layers.
+    pub(crate) fn page_rows_per_row(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                RawRepDef::Fsl(fsl) => fsl.dimension as u64,
+                _ => 1,
+            })
+            .product()
+    }
+
     /// Returns the structure of the given top-level rows, as if they were the whole page.
     pub(crate) fn slice_rows(&self, rows: Range<usize>) -> Self {
         let mut slots = rows;
@@ -723,6 +740,7 @@ impl NormalizedStructuralPlan {
         let (context, bits_per_level) = self.to_serializer();
         context.build_with_miniblock_repdef_budget(
             bits_per_level.map(max_levels_for_bits),
+            self.page_rows_per_row(),
             num_rows,
             num_values,
         )
@@ -1378,6 +1396,7 @@ impl SerializerContext {
         &mut self,
         def_meaning: &[DefinitionInterpretation],
         max_levels_per_page: Option<u64>,
+        page_rows_per_row: u64,
         num_rows: u64,
         num_values: u64,
     ) -> Result<MiniBlockRepDefBudget> {
@@ -1416,7 +1435,7 @@ impl SerializerContext {
 
         let max_schema_rep = def_meaning.iter().filter(|level| level.is_list()).count() as u16;
         let max_visible_level = SerializedRepDefs::max_visible_level(def_meaning);
-        let should_plan = !self.has_fsl && max_schema_rep > 0 && max_visible_level.is_some();
+        let should_plan = max_schema_rep > 0 && max_visible_level.is_some();
 
         if !should_plan {
             self.normalize_specials();
@@ -1430,6 +1449,7 @@ impl SerializerContext {
         let mut saw_structural_overhead = false;
         let mut single_row_over_budget_levels = None;
 
+        let mut row_starts_remaining = 0u64;
         let mut current_row_level_start = None;
         let mut current_row_num_values = 0u64;
 
@@ -1458,7 +1478,7 @@ impl SerializerContext {
                 {
                     splits.push(MiniBlockRepDefSplit {
                         row_start: current_page_row_start,
-                        num_rows: current_page_num_rows,
+                        num_rows: current_page_num_rows * page_rows_per_row,
                         level_range: current_page_level_start..current_page_level_end,
                         value_start: current_page_value_start,
                         num_values: current_page_num_values,
@@ -1496,7 +1516,11 @@ impl SerializerContext {
                 *def_level -= SPECIAL_THRESHOLD;
             }
 
-            if rep_level == max_schema_rep {
+            if rep_level == max_schema_rep && row_starts_remaining > 0 {
+                // Another fixed-size-list copy of the level that started this row
+                row_starts_remaining -= 1;
+            } else if rep_level == max_schema_rep {
+                row_starts_remaining = page_rows_per_row.saturating_sub(1);
                 if let Some(level_start) = current_row_level_start {
                     finish_row(level_start, idx, current_row_num_values)?;
                     current_row_num_values = 0;
@@ -1526,10 +1550,11 @@ impl SerializerContext {
         };
         finish_row(level_start, self.rep_levels.len(), current_row_num_values)?;
 
-        if counted_rows != num_rows {
+        if counted_rows * page_rows_per_row != num_rows {
             return Err(Error::internal(format!(
-                "Cannot plan structural page splits: expected {} top-level row starts, found {}",
-                num_rows, counted_rows
+                "Cannot plan structural page splits: expected {} page rows, found {}",
+                num_rows,
+                counted_rows * page_rows_per_row
             )));
         }
         if counted_values != num_values {
@@ -1541,14 +1566,19 @@ impl SerializerContext {
         if !saw_structural_overhead {
             return Ok(MiniBlockRepDefBudget::WithinBudget);
         }
-        if let Some(row_num_levels) = single_row_over_budget_levels {
+        // Rows with fixed-size-list layers stay in mini-block pages of their own, where only
+        // a chunk that really holds too many levels is an error. Older readers misalign
+        // these rows in full-zip pages.
+        if let Some(row_num_levels) = single_row_over_budget_levels
+            && !self.has_fsl
+        {
             return Ok(MiniBlockRepDefBudget::SingleRowOverBudget(row_num_levels));
         }
 
         if current_page_num_rows > 0 {
             splits.push(MiniBlockRepDefSplit {
                 row_start: current_page_row_start,
-                num_rows: current_page_num_rows,
+                num_rows: current_page_num_rows * page_rows_per_row,
                 level_range: current_page_level_start..current_page_level_end,
                 value_start: current_page_value_start,
                 num_values: current_page_num_values,
@@ -1599,6 +1629,7 @@ impl SerializerContext {
     fn build_with_miniblock_repdef_budget(
         mut self,
         max_levels_per_page: Option<u64>,
+        page_rows_per_row: u64,
         num_rows: u64,
         num_values: u64,
     ) -> Result<(SerializedRepDefs, MiniBlockRepDefBudget)> {
@@ -1622,6 +1653,7 @@ impl SerializerContext {
         let budget = self.normalize_specials_and_plan_splits(
             &def_meaning,
             max_levels_per_page,
+            page_rows_per_row,
             num_rows,
             num_values,
         )?;
@@ -2161,8 +2193,13 @@ impl RepDefUnraveler {
         levels_to_rep.push(0);
         for meaning in def_meaning.as_ref() {
             match meaning {
-                DefinitionInterpretation::AllValidItem | DefinitionInterpretation::AllValidList => {
+                DefinitionInterpretation::AllValidItem => {
                     // There is no corresponding level, so nothing to put in levels_to_rep
+                }
+                DefinitionInterpretation::AllValidList => {
+                    // No level of its own, but it is still a list layer.  `unravel_offsets`
+                    // counts it in `current_rep_cmp`, so the layers above must count it too.
+                    rep_counter += 1;
                 }
                 DefinitionInterpretation::NullableItem => {
                     // Some null structs are not visible at inner rep levels in cases like LIST<STRUCT<LIST<...>>>
@@ -4247,6 +4284,55 @@ mod tests {
         let (off, val) = unraveler.unravel_offsets::<i32>().unwrap();
         assert_eq!(off.inner(), offsets_32(&[0, 4]).inner());
         assert_eq!(val, None);
+    }
+
+    #[test]
+    fn test_repdef_all_valid_list_below_nullable_struct() {
+        // List<Struct<List<List<i32>>>> with the rows [{[[10, 11]]}], NULL, [NULL-STRUCT].
+        // The inner list layer has no level of its own.  It must still count as a list
+        // layer, or the null outer list shows up as a third struct.
+        let mut builder = RepDefBuilder::default();
+        builder.add_offsets(
+            offsets_32(&[0, 1, 1, 2]),
+            Some(validity(&[true, false, true])),
+        );
+        builder.add_validity_bitmap(validity(&[true, false]));
+        builder.add_offsets(offsets_32(&[0, 1, 1]), Some(validity(&[true, false])));
+        builder.add_offsets(offsets_32(&[0, 2]), None);
+        builder.add_no_null(2);
+
+        let repdefs = RepDefBuilder::serialize(vec![builder]);
+        assert_eq!(
+            repdefs.def_meaning,
+            vec![
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+                DefinitionInterpretation::NullableList,
+                DefinitionInterpretation::NullableItem,
+                DefinitionInterpretation::NullableList,
+            ]
+        );
+        let mut unraveler = CompositeRepDefUnraveler::new(vec![RepDefUnraveler::new(
+            repdefs.repetition_levels.map(|levels| levels.to_vec()),
+            repdefs.definition_levels.map(|levels| levels.to_vec()),
+            repdefs.def_meaning.into(),
+            2,
+        )]);
+
+        assert_eq!(unraveler.unravel_validity(2).unwrap(), None);
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 2]).inner());
+        assert_eq!(nulls, None);
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 1, 1]).inner());
+        assert_eq!(nulls, Some(validity(&[true, false])));
+        assert_eq!(
+            unraveler.unravel_validity(2).unwrap(),
+            Some(validity(&[true, false]))
+        );
+        let (offsets, nulls) = unraveler.unravel_offsets::<i32>().unwrap();
+        assert_eq!(offsets.inner(), offsets_32(&[0, 1, 1, 2]).inner());
+        assert_eq!(nulls, Some(validity(&[true, false, true])));
     }
 
     #[test]

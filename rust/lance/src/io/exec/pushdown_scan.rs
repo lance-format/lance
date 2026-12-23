@@ -13,7 +13,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::col;
 use datafusion::logical_expr::interval_arithmetic::{Interval, NullableInterval};
-use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion::optimizer::simplify_expressions::SimplifyContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -32,6 +32,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID_FIELD};
+use lance_datafusion::cast_preservation::CastPreservingSimplifier;
 use lance_file::reader::FileReaderOptions;
 use lance_io::ReadBatchParams;
 use lance_table::format::Fragment;
@@ -667,8 +668,14 @@ impl FragmentScanner {
                         }
                     };
 
-                    let values = Interval::try_new(min_value, max_value).unwrap();
                     let batch_size = batch_sizes[batch_id];
+                    let has_some_nulls = null_count > 0 && null_count < batch_size as i64;
+                    if has_some_nulls && min_value == max_value {
+                        // DataFusion replaces a column whose bounds are equal with that
+                        // value, although the interval says that some rows are null.
+                        continue;
+                    }
+                    let values = Interval::try_new(min_value, max_value).unwrap();
                     let interval = match (null_count, batch_size) {
                         (0, _) => NullableInterval::NotNull { values },
                         (null_count, batch_size) if null_count == batch_size as i64 => NullableInterval::Null { datatype: field.data_type() },
@@ -701,7 +708,7 @@ impl FragmentScanner {
             let schema =
                 Arc::new(ArrowSchema::from(self.predicate_projection.as_ref()).try_into()?);
             let context = SimplifyContext::builder().with_schema(schema).build();
-            let mut simplifier = ExprSimplifier::new(context);
+            let mut simplifier = CastPreservingSimplifier::new(context);
 
             let mut predicates = Vec::with_capacity(num_batches);
             for guarantees in
@@ -749,12 +756,11 @@ mod test {
     use lance_datagen::{array, gen_batch};
     use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::WrappingObjectStore;
-    use object_store::list::PaginatedListStore;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as ObjectStoreResult, path::Path,
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as ObjectStoreResult,
+        StorageBackend,
     };
     use pretty_assertions::assert_eq;
     use tokio::sync::{Semaphore, mpsc};
@@ -796,27 +802,18 @@ mod test {
         reads: Arc<BlockingDataFileReads>,
     }
 
-    impl WrappingObjectStore for BlockingDataFileStoreWrapper {
-        fn wrap(&self, _prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    impl BackendWrapper for BlockingDataFileStoreWrapper {
+        fn wrap(&self, _prefix: &str, target: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
             Arc::new(BlockingDataFileStore {
                 target,
                 reads: self.reads.clone(),
             })
         }
-
-        // Only data file reads are blocked, so a listing can keep the pushdown.
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn PaginatedListStore>,
-        ) -> Option<Arc<dyn PaginatedListStore>> {
-            Some(original)
-        }
     }
 
     #[derive(Debug)]
     struct BlockingDataFileStore {
-        target: Arc<dyn ObjectStore>,
+        target: Arc<dyn StorageBackend>,
         reads: Arc<BlockingDataFileReads>,
     }
 
@@ -827,7 +824,7 @@ mod test {
     }
 
     #[async_trait]
-    impl ObjectStore for BlockingDataFileStore {
+    impl StorageBackend for BlockingDataFileStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -858,6 +855,14 @@ mod test {
             result
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> ObjectStoreResult<Vec<bytes::Bytes>> {
+            self.target.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
             locations: BoxStream<'static, ObjectStoreResult<Path>>,
@@ -869,11 +874,27 @@ mod test {
             self.target.list(prefix)
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.target.list_with_offset(prefix, offset)
+        }
+
         async fn list_with_delimiter(
             &self,
             prefix: Option<&Path>,
         ) -> ObjectStoreResult<ListResult> {
             self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> ObjectStoreResult<PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
@@ -940,7 +961,7 @@ mod test {
                 reads: reads.clone(),
             },
         )
-            as Arc<dyn WrappingObjectStore>]));
+            as Arc<dyn BackendWrapper>]));
         let fragments = dataset.fragments().clone();
         let projection = Arc::new(dataset.schema().clone());
 
@@ -1123,6 +1144,53 @@ mod test {
         assert_eq!(results.schema(), exec.schema());
         let results = results.try_collect::<Vec<_>>().await.unwrap();
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_filter_page_with_one_value_and_nulls() {
+        // In the first page of `s` every value that is not null is the same.
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5]),
+            (
+                "s",
+                Utf8,
+                [Some("b"), None, Some("b"), Some("a"), None, Some("c")]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_group: 3,
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut failures = Vec::new();
+        for (filter, expected) in [
+            ("s IS NULL", vec![1, 4]),
+            ("s IS NOT NULL", vec![0, 2, 3, 5]),
+            ("s = 'b'", vec![0, 2]),
+            ("s != 'z'", vec![0, 2, 3, 5]),
+            ("s NOT IN ('y', 'z')", vec![0, 2, 3, 5]),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(filter).unwrap();
+            let result = scan.try_into_batch().await.unwrap();
+            let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+            if ids != expected {
+                failures.push((filter, ids, expected));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+
+        dataset.delete("s IS NOT NULL").await.unwrap();
+        let kept = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(kept["id"].as_primitive::<Int32Type>().values(), &[1, 4]);
     }
 
     #[tokio::test]

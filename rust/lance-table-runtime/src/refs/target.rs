@@ -113,7 +113,7 @@ impl Refs {
         };
         let current = self
             .commit_handler
-            .resolve_version_location(&location.path, manifest.version, &store.inner)
+            .resolve_version_location(&location.path, manifest.version, store)
             .await
             .map_err(missing)?;
         if current.path != target.manifest_location().path || current.version != manifest.version {
@@ -189,7 +189,7 @@ impl Refs {
         let location = self.base_location.find_branch(branch.as_deref())?;
         let manifest = if let Some(version) = version {
             self.commit_handler
-                .resolve_version_location(&location.path, version, &self.object_store.inner)
+                .resolve_version_location(&location.path, version, &self.object_store)
                 .await?
         } else {
             self.commit_handler

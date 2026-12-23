@@ -42,7 +42,7 @@ from ..lance import (
     _Scanner,
     _serialize_row_addrs,
 )
-from ..query import FullTextQuery, MinHashQuery
+from ..query import FullTextQuery, MinHashQuery, TotalHits
 from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
@@ -384,6 +384,31 @@ class ColumnOrdering:
     nulls_first: bool = False
 
 
+def _normalize_orderings(
+    orderings: Optional[Iterable[ColumnOrdering | str]],
+) -> Optional[list[ColumnOrdering]]:
+    if orderings is None:
+        return None
+    if isinstance(orderings, str):
+        raise TypeError("orderings must be a list of column names or ColumnOrdering")
+    normalized = []
+    for order in orderings:
+        if isinstance(order, str):
+            order = ColumnOrdering(order)
+        if not isinstance(order, ColumnOrdering):
+            raise TypeError(
+                f"orderings must contain column names or ColumnOrdering. "
+                f"Got {type(order)} instead."
+            )
+        normalized.append(order)
+    return normalized
+
+
+# Lance decodes the user-defined types PyArrow 16 and later use for these
+# Arrow types, including inside lists, structs and maps.
+_PYARROW_WRITES_ACERO_TYPES = int(pa.__version__.split(".")[0]) >= 16
+
+
 def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     """Return True if *t* contains a type that PyArrow's substrait serializer
     or Lance's substrait decoder cannot handle.
@@ -401,10 +426,10 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     * ``time64("us")`` — PyArrow writes it as substrait ``time``, which Lance
       cannot decode.
 
-    Unsigned integers, ``large_string``, ``large_binary``, ``date64``,
-    ``time32`` and ``time64`` need one only inside a list, struct or map.
-    PyArrow 16 and later write them as user-defined types; Lance drops those
-    from the top level of the schema but cannot decode them when nested.  It
+    PyArrow 16 and later write unsigned integers, ``large_string``,
+    ``large_binary``, ``date64``, ``time32`` and ``time64("ns")`` as Arrow's
+    user-defined types, which Lance decodes at any depth. With older PyArrow,
+    these types and ``time64`` need one inside a list, struct or map. PyArrow
     writes a dictionary as its value type, so the value type decides.
     """
     if (
@@ -417,13 +442,17 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
         return True
     if isinstance(t, pa.lib.BaseExtensionType):
         return True
-    if nested and (
-        pa.types.is_unsigned_integer(t)
-        or pa.types.is_large_string(t)
-        or pa.types.is_large_binary(t)
-        or pa.types.is_date64(t)
-        or pa.types.is_time32(t)
-        or pa.types.is_time64(t)
+    if (
+        nested
+        and not _PYARROW_WRITES_ACERO_TYPES
+        and (
+            pa.types.is_unsigned_integer(t)
+            or pa.types.is_large_string(t)
+            or pa.types.is_large_binary(t)
+            or pa.types.is_date64(t)
+            or pa.types.is_time32(t)
+            or pa.types.is_time64(t)
+        )
     ):
         return True
     if pa.types.is_dictionary(t):
@@ -445,6 +474,132 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``timestamp("ns")`` in *t* with ``timestamp("us")``, also inside
+    structs."""
+    if pa.types.is_timestamp(t) and t.unit == "ns":
+        return pa.timestamp("us", t.tz)
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_nanoseconds_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
+def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+    """Return the type to bind a column of type *t* as when PyArrow would
+    otherwise cast the column to compare it with a literal.
+
+    The result holds every value of *t*, except for ``uint64`` values above the
+    ``int64`` range. That only limits which literals PyArrow accepts, because
+    Lance evaluates the filter with the stored column types.
+    """
+    if pa.types.is_integer(t):
+        return pa.int64()
+    if pa.types.is_float32(t):
+        return pa.float64()
+    if pa.types.is_fixed_size_binary(t):
+        return pa.binary()
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+    return t
+
+
+# Substrait functions that return the same result when a column operand is bound
+# as a wider type that holds the same values.
+_WIDENING_SAFE_FUNCTIONS = frozenset(
+    {
+        "and",
+        "equal",
+        "gt",
+        "gte",
+        "is_nan",
+        "is_not_null",
+        "is_null",
+        "lt",
+        "lte",
+        "not",
+        "not_equal",
+        "or",
+    }
+)
+
+
+def _substrait_functions(message: bytes) -> set[str]:
+    """Return the names of the functions a Substrait ``ExtendedExpression`` uses.
+
+    PyArrow does not expose the functions of an expression, and Lance does not
+    depend on the Substrait protobuf classes, so read the declarations directly.
+    """
+    # ExtendedExpression.extensions -> SimpleExtensionDeclaration
+    # .extension_function -> ExtensionFunction.name
+    messages = [message]
+    for field_number in (2, 3, 3):
+        messages = [
+            value
+            for message in messages
+            for number, value in _protobuf_bytes_fields(message)
+            if number == field_number
+        ]
+    # A name may carry a signature, as in "add:fp32_fp32".
+    return {name.decode().split(":")[0] for name in messages}
+
+
+def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
+    """Yield the number and content of each length-delimited protobuf field."""
+    position = 0
+
+    def varint() -> int:
+        nonlocal position
+        value = shift = 0
+        while True:
+            byte = message[position]
+            position += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    while position < len(message):
+        tag = varint()
+        wire_type = tag & 7
+        if wire_type == 0:
+            varint()
+        elif wire_type == 2:
+            size = varint()
+            yield tag >> 3, message[position : position + size]
+            position += size
+        else:
+            position += 8 if wire_type == 1 else 4
+
+
+def _substrait_bindable_field(
+    field: pa.Field, index: int, nested: bool = False
+) -> pa.Field:
+    """Return *field*, or a placeholder in its position, for binding a filter.
+
+    Inside a struct, only the fields that need a placeholder are replaced, so
+    filters can still name the other fields of the struct. *nested* is True
+    for a field inside a struct.
+    """
+    if not _needs_substrait_placeholder(field.type, nested):
+        return field
+    if pa.types.is_struct(field.type):
+        # Field metadata does not affect a filter, and Substrait rejects it.
+        children = [
+            _substrait_bindable_field(
+                field.type.field(i).remove_metadata(), i, nested=True
+            )
+            for i in range(field.type.num_fields)
+        ]
+        struct_type = pa.struct(children)
+        if not _needs_substrait_placeholder(struct_type, nested):
+            return field.with_type(struct_type)
+    return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -453,16 +608,49 @@ def _serialize_expression(
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(
-        [
-            (
-                pa.field(f"__unlikely_name_placeholder_{i}", pa.int8())
-                if _needs_substrait_placeholder(field.type)
-                else field
-            )
-            for i, field in enumerate(schema)
-        ]
+        [_substrait_bindable_field(field, i) for i, field in enumerate(schema)]
     )
-    serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    try:
+        serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as err:
+        # PyArrow converts a literal compared with a timestamp("ns") column to
+        # nanoseconds, which it cannot write to Substrait. Bind these columns in
+        # microseconds so the literal stays in microseconds. Lance evaluates the
+        # filter with the stored column types, so no column value is rounded, and
+        # PyArrow still rejects a literal that microseconds cannot hold.
+        us_schema = pa.schema(
+            [
+                field.with_type(_bind_nanoseconds_as_microseconds(field.type))
+                for field in scalar_schema
+            ]
+        )
+        # Comparing a column with a literal of a wider type, such as a uint8
+        # column with a Python int, makes PyArrow cast the column, and its
+        # Substrait serializer rejects that cast. Bind such columns as the wider
+        # type so no cast is needed.
+        wide_schema = pa.schema(
+            [field.with_type(_widen_for_substrait(field.type)) for field in us_schema]
+        )
+        serialized = None
+        if us_schema != scalar_schema:
+            try:
+                serialized = serialize_expressions(
+                    [expression], ["my_filter"], us_schema
+                )
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                pass
+        if serialized is None:
+            try:
+                serialized = serialize_expressions(
+                    [expression], ["my_filter"], wide_schema
+                )
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                raise err
+            # Wider columns do not change what a comparison returns, but they do
+            # change the result of arithmetic: PyArrow would widen the other
+            # operand of `float32 + float32` as well.
+            if not _substrait_functions(bytes(serialized)) <= _WIDENING_SAFE_FUNCTIONS:
+                raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:
@@ -474,13 +662,21 @@ def _serialize_expression(
 
 
 def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
-    """Encode row addresses for ``row_addr_allowlist`` / ``row_addr_blocklist``.
+    """Encode logical row IDs for ``row_addr_allowlist`` or ``row_addr_blocklist``.
 
-    Those parameters take a serialized roaring treemap over ``_rowid``; this is
-    the way to produce one from Python.
+    Use ``_rowid`` values from the dataset version being scanned. With stable
+    row IDs enabled, these can differ from physical addresses (``_rowaddr``).
+    An empty allowlist selects no rows. An empty blocklist excludes no rows.
 
-    >>> blob = serialize_row_addrs([0, 2, 4])                    # doctest: +SKIP
-    >>> ds.scanner(row_addr_allowlist=blob).to_table()           # doctest: +SKIP
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as uri:
+    ...     ds = lance.write_dataset(pa.table({"id": [10, 20, 30]}), uri)
+    ...     ids = ds.to_table(with_row_id=True)["_rowid"].to_pylist()
+    ...     allowed = lance.serialize_row_addrs(ids[::2])
+    ...     ds.to_table(row_addr_allowlist=allowed)["id"].to_pylist()
+    [10, 30]
     """
     return _serialize_row_addrs(list(addrs))
 
@@ -571,15 +767,19 @@ def _coerce_query_vector(
             and type(query) is np.ndarray
             and query.ndim == 2
             and (
-                query.dtype in (np.float16, np.float32)
+                query.dtype == np.int8
+                if is_int8_target
+                else query.dtype in (np.float16, np.float32)
                 or (query.dtype == np.float64 and query.flags.c_contiguous)
             )
-            and not is_int8_target
             and dim > 0
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
         ):
-            if query.dtype == np.float64 and not is_float64_target:
+            if is_int8_target:
+                # Already exact. Flatten in row order and own the query data.
+                values = pa.array(query.flatten())
+            elif query.dtype == np.float64 and not is_float64_target:
                 # Narrow in Arrow like a single query. A NumPy cast can raise
                 # under strict error settings. Only flatten doubles without a copy.
                 values = pa.array(
@@ -593,7 +793,7 @@ def _coerce_query_vector(
                     query.astype(dtype, order="C").reshape(-1), from_pandas=True
                 )
             vectors = pa.FixedSizeListArray.from_arrays(values, dim)
-            return vectors.cast(pa.list_(query_float_type)), dim
+            return vectors.cast(pa.list_(values.type)), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -647,6 +847,26 @@ def _coerce_query_vector(
         query = query.cast(target_element_type)
 
     return (query, len(query))
+
+
+def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> pa.Array:
+    """Cast a single query vector to the exact element type of a vector column.
+
+    ``ScannerBuilder.nearest`` queries get this cast in Rust. Vector search filters
+    reach the distance kernels as they are, and those reject any other type.
+    """
+    if query.type == element_type or pa.types.is_nested(query.type):
+        return query
+    if pa.types.is_float16(element_type):
+        # Older PyArrow versions cannot cast to float16.
+        values = query.to_numpy(zero_copy_only=False).astype(np.float16)
+        return pa.array(values, type=element_type)
+    if pa.types.is_uint8(element_type):
+        # ``nearest`` drops the fraction of a query on a UInt8 column.
+        return pc.trunc(query).cast(element_type)
+    if pa.types.is_floating(element_type):
+        return query.cast(element_type)
+    return query
 
 
 def _build_vector_search_query(
@@ -1150,7 +1370,7 @@ class ScannerBuilder:
             )
         elif isinstance(filter, VectorSearchQuery):
             self._search_filter = PySearchFilter.from_vector_search_query(
-                filter.inner()
+                filter._inner_for_dataset(self.ds)
             )
         elif isinstance(filter, str):
             self._filter = filter
@@ -1684,23 +1904,7 @@ class ScannerBuilder:
     def order_by(
         self, orderings: Optional[Iterable[ColumnOrdering | str]]
     ) -> ScannerBuilder:
-        if isinstance(orderings, str):
-            raise TypeError(
-                "orderings must be a list of column names or ColumnOrdering"
-            )
-        normalized_orderings = None
-        if orderings is not None:
-            normalized_orderings = []
-            for order in orderings:
-                if isinstance(order, str):
-                    order = ColumnOrdering(order)
-                if not isinstance(order, ColumnOrdering):
-                    raise TypeError(
-                        f"orderings must contain column names or ColumnOrdering. "
-                        f"Got {type(order)} instead."
-                    )
-                normalized_orderings.append(order)
-        self._orderings = normalized_orderings
+        self._orderings = _normalize_orderings(orderings)
         return self
 
     def ordered_results(self, ordered: bool) -> ScannerBuilder:
@@ -1893,6 +2097,40 @@ class LanceScanner(pa.dataset.Scanner):
 
     def to_reader(self) -> pa.RecordBatchReader:
         return self._scanner.to_pyarrow()
+
+    def to_table_with_total_hits(
+        self, *, up_to: int | None = None
+    ) -> tuple[pa.Table, TotalHits]:
+        """Read the table and the number of matches from the same scan snapshot.
+
+        The total counts visible rows before offset and limit, even when the
+        returned table is empty. With no cap the total is exact. For a positive
+        ``up_to``, reaching the cap returns its value and relation ``"gte"``;
+        smaller totals have relation ``"eq"``.
+
+        Supports scalar scans and simple row-level term or positive OR text
+        searches. Unsupported queries, including vector search, raise
+        ``NotImplementedError``. Like ``to_table()``, this materializes the
+        result rows in memory.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1, 2, 3]}), "memory://")
+        >>> scan = ds.scanner(filter="id >= 2", limit=1)
+        >>> page, hits = scan.to_table_with_total_hits()
+        >>> page.num_rows, hits.value, hits.relation
+        (1, 2, 'eq')
+        """
+        if up_to is not None:
+            if isinstance(up_to, bool):
+                raise TypeError("up_to must be a positive integer, not bool")
+            up_to = operator.index(up_to)
+            if not 0 < up_to < 2**64:
+                raise ValueError("up_to must be between 1 and 2**64 - 1")
+        reader, value, relation = self._scanner._read_with_total_hits(up_to)
+        return reader.read_all(), TotalHits(value, relation)
 
     def to_page(
         self, page_size: int, *, page_token: str | None = None
@@ -2168,6 +2406,18 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
+        inverse = None
+        ordered_unique = (
+            isinstance(indices, range) and indices.step > 0 and indices.start >= 0
+        )
+        if (
+            isinstance(indices, (pa.Array, pa.ChunkedArray))
+            and pa.types.is_integer(indices.type)
+            and not indices.null_count
+            and getattr(sys.modules.get("numpy"), "ndarray", None) is not None
+        ):
+            # Order Arrow positions in NumPy below, before boxing them.
+            indices = indices.to_numpy(zero_copy_only=False)
         if isinstance(indices, int):
             indices = [indices]
         elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
@@ -2178,15 +2428,23 @@ class LanceScanner(pa.dataset.Scanner):
             and indices.ndim == 1
             and indices.dtype.kind in "iu"
         ):
-            # Iterating the array would box every position as a NumPy scalar.
+            # Keep the inverse permutation in NumPy instead of building a
+            # Python set, row lookup and gather list for shuffled positions.
+            if indices.size and indices.min() < 0:
+                raise ValueError(
+                    f"indices must be non-negative integers, got {indices.tolist()}"
+                )
+            if not np.all(indices[1:] > indices[:-1]):
+                indices, inverse = np.unique(indices, return_inverse=True)
             indices = indices.tolist()
+            ordered_unique = True
         elif isinstance(indices, getattr(sys.modules.get("numpy"), "integer", ())):
             indices = [operator.index(indices)]
         else:
             indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if any(
+        if not ordered_unique and any(
             not (
                 isinstance(i, int)
                 or (_check_for_numpy(i) and isinstance(i, np.integer))
@@ -2199,7 +2457,9 @@ class LanceScanner(pa.dataset.Scanner):
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
-        sorted_unique = sorted({operator.index(i) for i in indices})
+        sorted_unique = (
+            indices if ordered_unique else sorted({operator.index(i) for i in indices})
+        )
         max_index = sorted_unique[-1]
         # An index beyond the native integer range still needs the scan's row
         # count for the bounds error. An empty native selection only counts rows.
@@ -2218,8 +2478,14 @@ class LanceScanner(pa.dataset.Scanner):
             # Arrow take loses the row count without columns. After bounds
             # checking, only the requested multiplicity and metadata matter.
             return pa.table(
-                {"_": pa.nulls(len(indices))}, metadata=table.schema.metadata
+                {"_": pa.nulls(len(inverse) if inverse is not None else len(indices))},
+                metadata=table.schema.metadata,
             ).select([])
+        if inverse is not None:
+            return table.take(inverse)
+        # The native scan already gathered these rows in order, one batch at a time.
+        if indices == sorted_unique:
+            return table
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
         take_order = [row_lookup[i] for i in indices]
@@ -2276,12 +2542,17 @@ class LanceScanner(pa.dataset.Scanner):
         they fit the caps, and a larger fragment is cut into ranges of physical
         rows. A worker scans a split with ``fragment_slices=split``, at the same
         dataset version and with the same filter and columns as this scanner.
+        If the scan uses ``row_addr_allowlist`` or ``row_addr_blocklist``, pass
+        the same lists to :meth:`LanceDataset.scanner` or :meth:`LanceDataset.to_table`
+        on each worker. The splits do not contain the row ID mask.
 
         Set any keyword-only cap to group fragments by scalar index coverage.
         A fragment counts as indexed if all indices selected for the scan
         filter cover it. Fragments with overlays, unknown coverage or no
-        applicable index use the unindexed caps. Each change in coverage
-        starts a new split in manifest order.
+        applicable index use the unindexed caps. Scans with a row ID mask
+        also use the unindexed caps because workers filter the masked rows
+        without searching the index. Each change in coverage starts a new
+        split in manifest order.
 
         The general caps ``max_rows`` and ``max_bytes`` apply to both groups.
         All caps must be positive integers that fit in an unsigned 64-bit
@@ -2363,9 +2634,11 @@ class LanceScanner(pa.dataset.Scanner):
         """Plan a distributed aggregate with the caps of :meth:`plan_splits`.
 
         Configure ``substrait_aggregate`` on :meth:`LanceDataset.scanner`.
-        Only the scan filter determines index coverage. Filters on individual
-        aggregates still contribute to the byte estimate, along with grouping,
-        argument and sort columns. The byte cap does not bound aggregate state.
+        As in :meth:`plan_splits`, give each worker the same row ID mask
+        if one is set. Masked scans use the unindexed caps. Filters on
+        individual aggregates contribute to the byte estimate but do not
+        affect index coverage. The estimate also includes grouping, argument
+        and sort columns. The byte cap does not bound aggregate state.
 
         For example, group indexed fragments and cap unindexed rows per split::
 
@@ -2472,9 +2745,16 @@ class VectorSearchQuery:
         search_effort: Optional[float] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
     ):
-        self._inner = _build_vector_search_query(
-            column,
-            q,
+        if isinstance(q, Iterator):
+            # The coordinates are read more than once below.
+            q = list(q)
+        # The column's element type is only known once the query is used with a
+        # dataset. Until then also keep the coordinates in float64, which holds
+        # every value of the supported element types exactly.
+        exact_q, _ = _coerce_query_vector(q, target_element_type=pa.float64())
+        self._params: Dict[str, Any] = dict(
+            column=column,
+            q=exact_q,
             k=k,
             metric=metric,
             nprobes=nprobes,
@@ -2488,9 +2768,39 @@ class VectorSearchQuery:
             search_effort=search_effort,
             rq_graph_scoring=rq_graph_scoring,
         )
+        self._inner = _build_vector_search_query(**{**self._params, "q": q})
 
     def inner(self):
         return self._inner
+
+    def _inner_for_dataset(self, dataset: LanceDataset) -> dict:
+        """Return the query with its vector in the column's element type."""
+        column = self._params["column"]
+        lance_field = dataset._ds.lance_schema.field_case_insensitive(column)
+        vector_type = lance_field.to_arrow().type if lance_field is not None else None
+        if hasattr(vector_type, "storage_type"):
+            vector_type = vector_type.storage_type
+        is_multivector = (
+            vector_type is not None
+            and pa.types.is_list(vector_type)
+            and pa.types.is_fixed_size_list(vector_type.value_type)
+        )
+        # A flat multivector query may hold several vectors, so the single-vector
+        # width check that comes with the dataset only applies to single-vector columns.
+        inner = _build_vector_search_query(
+            dataset=None if is_multivector else dataset, **self._params
+        )
+        if is_multivector:
+            vector_type = vector_type.value_type
+            dim = vector_type.list_size
+            q = inner["q"]
+            if not pa.types.is_nested(q.type) and (len(q) == 0 or len(q) % dim != 0):
+                raise ValueError(
+                    f"Query vector size {len(q)} is not a positive multiple of "
+                    f"the multivector column size {dim}"
+                )
+        inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
+        return inner
 
 
 @_coerce_source.register(LanceScanner)

@@ -294,6 +294,19 @@ impl InvertedIndex {
         text: &str,
         memory: &FtsSearchMemory,
     ) -> Result<(Tokens, datafusion_execution::memory_pool::MemoryReservation)> {
+        let (mut tokenizer, lease) = self.admitted_tokenizer(text, memory)?;
+        let tokens = try_collect_query_tokens(text, &mut tokenizer)?;
+        Ok((tokens, lease))
+    }
+
+    pub(super) fn admitted_tokenizer(
+        &self,
+        text: &str,
+        memory: &FtsSearchMemory,
+    ) -> Result<(
+        Box<dyn LanceTokenizer>,
+        datafusion_execution::memory_pool::MemoryReservation,
+    )> {
         self.validate_admitted_row_documents(memory)?;
         if self._admitted_settings.is_none() {
             return Err(Error::backpressure(
@@ -310,8 +323,7 @@ impl InvertedIndex {
             .ok_or_else(|| Error::backpressure("FTS tokenizer workspace exceeds its size bound"))?;
         let lease = memory.reservation();
         reserve_bytes(Some(&lease), bytes)?;
-        let tokens = try_collect_query_tokens(text, &mut self.tokenizer())?;
-        Ok((tokens, lease))
+        Ok((self.tokenizer(), lease))
     }
 
     /// Get the configured tokenizer with the query syntax for the requested fuzziness.

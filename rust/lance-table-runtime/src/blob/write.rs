@@ -21,7 +21,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::BlobWriteSources;
 use super::external::{
@@ -564,21 +564,21 @@ impl BlobPreprocessor {
         self
     }
 
-    /// Create a preprocessor using a MemWAL generation's shared blob IDs.
+    /// Create a preprocessor that writes a MemWAL generation's Blob v2 payloads
+    /// as managed objects under `{managed_root}/_blobs/` referencing `managed_base_id`.
     #[doc(hidden)]
     pub fn for_mem_wal(
         object_store: ObjectStore,
-        data_dir: Path,
-        data_file_key: String,
+        managed_base_id: u32,
+        managed_root: Path,
         schema: &lance_core::datatypes::Schema,
         source_store_registry: Arc<ObjectStoreRegistry>,
         source_store_params: ObjectStoreParams,
-        blob_id_allocator: BlobIdAllocator,
     ) -> Result<Self> {
         let mut preprocessor = Self::new(
             object_store,
-            data_dir,
-            data_file_key,
+            managed_root.clone(),
+            String::new(),
             schema,
             None,
             true,
@@ -588,8 +588,7 @@ impl BlobPreprocessor {
             None,
         )?;
         preprocessor.summary = None;
-        preprocessor.blob_id_allocator = blob_id_allocator;
-        Ok(preprocessor)
+        Ok(preprocessor.with_managed_base(Some(managed_base_id), managed_root))
     }
 
     fn blob_writer_with_metadata(
@@ -1822,19 +1821,16 @@ mod tests {
             Bytes::new(),
             gate.clone(),
         ));
-        let store = ObjectStore::new(
-            backend.clone(),
+        let mut config = lance_io::storage::BackendConfig::new(backend.clone(), "memory");
+        config.io_parallelism = 2;
+        config.is_remote = true;
+        let store = lance_io::utils::testing::TestObjectStoreProvider(config).build(
             url::Url::parse("memory://").unwrap(),
-            None,
-            None,
-            false,
-            true,
-            2,
-            0,
-            None,
-        )
-        .with_io_parallelism(2)
-        .unwrap();
+            &ObjectStoreParams {
+                io_parallelism: Some(2),
+                ..Default::default()
+            },
+        );
         let inventory = BlobPayloadInventory::for_write_failure_cleanup();
         for name in ["first", "second", "third"] {
             inventory.record(&store, &Path::from(name));
@@ -2012,16 +2008,15 @@ mod tests {
         let root = Path::from("table");
         let relative_path = Path::from("_blobs/ingest/attempt/value.payload");
         let cloud = Arc::new(RecordingRangeObjectStore::new(body.clone()));
-        let store = ObjectStore::new(
-            cloud.clone(),
+        let mut config = lance_io::storage::BackendConfig::new(cloud.clone(), "s3");
+        config.io_parallelism = 1;
+        config.is_remote = true;
+        let store = lance_io::utils::testing::TestObjectStoreProvider(config).build(
             url::Url::parse(concat!("s3", "://", "fixture")).unwrap(),
-            Some(1024),
-            None,
-            false,
-            true,
-            1,
-            0,
-            None,
+            &ObjectStoreParams {
+                block_size: Some(1024),
+                ..Default::default()
+            },
         );
         let schema =
             lance_core::datatypes::Schema::try_from(&Schema::new(vec![blob_field("blob", true)]))

@@ -505,10 +505,14 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
-        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
+        let coverage_withdrawn = if all_vector
+            || frag_reuse::TaggedHistory::find(self).await?.is_some()
+        {
             normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
-                .await?;
-        }
+                .await?
+        } else {
+            false
+        };
         let staged = if all_vector {
             None
         } else {
@@ -623,7 +627,8 @@ impl Dataset {
             built_from_rows = rebuilt;
             segment
         } else if all_vector {
-            crate::index::vector::ivf::merge_segments(self, source_segments).await?
+            crate::index::vector::ivf::merge_segments(self, source_segments, coverage_withdrawn)
+                .await?
         } else if all_inverted {
             crate::index::scalar::inverted::merge_segments(
                 self,
@@ -1457,12 +1462,26 @@ fn dropped_vector_sources(
 /// derived from it, which the commit loop's rebase does not derive again.
 /// Every check runs on this snapshot, starting from the segments as their
 /// builds produced them.
+#[cfg(test)]
 pub(in crate::index) async fn decide_segment_commit(
     dataset: &Dataset,
     index_name: &str,
     column: &str,
     segments: Vec<IndexSegment>,
 ) -> Result<(Transaction, bool)> {
+    decide_segment_commit_with_contracts(dataset, index_name, column, segments, None).await
+}
+
+async fn decide_segment_commit_with_contracts(
+    dataset: &Dataset,
+    index_name: &str,
+    column: &str,
+    segments: Vec<IndexSegment>,
+    prevalidated_contracts: Option<&vector::ivf::PrevalidatedVectorContracts>,
+) -> Result<(Transaction, bool)> {
+    if let Some(cache) = prevalidated_contracts {
+        cache.clear();
+    }
     let Some(field) = dataset.schema().field(column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column}' does not exist"
@@ -1558,7 +1577,7 @@ pub(in crate::index) async fn decide_segment_commit(
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
             let mut bitmap = fragment_bitmap.clone();
             if let Some(reuse) = &recovered_v0 {
-                reuse.remap_fragment_bitmap(&mut bitmap)?;
+                reuse.remap_fragment_bitmap_for_index(&mut bitmap, index_name)?;
                 bitmap &= &dataset_fragments;
                 if !incoming_fragments.is_disjoint(&bitmap) {
                     let overlap = &incoming_fragments & &bitmap;
@@ -1779,29 +1798,86 @@ pub(in crate::index) async fn decide_segment_commit(
         .count();
     if vector_segment_count > 1 {
         // Only the query contract is compared, never a row: a staged
-        // segment is not in the manifest, so it opens on an identity plan,
-        // and a retained one opens for maintenance so that a segment the
-        // tagged reader excludes from the listing still takes part.
-        let mut vector_indices = Vec::with_capacity(vector_segment_count);
-        for segment in coexisting_indices {
-            let staged_plan = new_indices
-                .iter()
-                .any(|staged| staged.uuid == segment.uuid)
-                .then_some(&frag_reuse::SegmentRemappingPlan::Identity);
-            let opened = dataset
-                .open_vector_index_from_metadata_with_plan(
-                    column,
-                    segment,
-                    staged_plan,
-                    frag_reuse::OpenPurpose::Maintenance,
-                    &NoOpMetricsCollector,
-                )
-                .await;
+        // segment is not in the manifest, so it probes/opens on an identity
+        // plan, and a retained one checks for maintenance so that a segment
+        // the tagged reader excludes from the listing still takes part.
+        //
+        // Tier 1 probes built-in current-format headers and auxiliary storage
+        // metadata concurrently without downloading IVF centroids (`full_opens == 0`).
+        // Tier 2 falls back strictly sequentially (`max_live <= 1`, non-admitting,
+        // resident-columns disabled) only when lightweight equivalence cannot be
+        // guaranteed. Open errors preserve exact `0..N` precedence over the first
+        // compatibility mismatch.
+        let operation = format!("CreateIndex: index '{index_name}'");
+        let fri_session = frag_reuse::CompatibilityFriSession::default();
+        let concurrency = dataset
+            .table_state
+            .object_store
+            .io_parallelism()
+            .clamp(1, 8);
+        let segments: Vec<(&IndexMetadata, bool)> = coexisting_indices
+            .map(|segment| {
+                let is_staged = new_indices.iter().any(|staged| staged.uuid == segment.uuid);
+                (segment, is_staged)
+            })
+            .collect();
+        let probe_futures = segments
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (segment, is_staged))| {
+                let fri_session = &fri_session;
+                async move {
+                    let staged_plan =
+                        is_staged.then_some(&frag_reuse::SegmentRemappingPlan::Identity);
+                    let outcome = vector::ivf::compatibility::probe_vector_segment_compatibility(
+                        dataset,
+                        column,
+                        segment,
+                        staged_plan,
+                        fri_session,
+                    )
+                    .await;
+                    (idx, segment, is_staged, outcome)
+                }
+                .boxed()
+            })
+            .collect::<Vec<_>>();
+        let mut probes = futures::stream::iter(probe_futures).buffered(concurrency);
+
+        let mut reference: Option<vector::ivf::compatibility::VectorQueryCompatibility> = None;
+        let mut first_mismatch: Option<Error> = None;
+
+        while let Some((idx, segment, is_staged, outcome)) = probes.next().await {
+            let staged_plan = is_staged.then_some(&frag_reuse::SegmentRemappingPlan::Identity);
+            let resolved = match outcome {
+                Ok(vector::ivf::compatibility::CompatProbe::Resolved(compat, contract)) => {
+                    Ok((compat, contract))
+                }
+                Ok(vector::ivf::compatibility::CompatProbe::NeedsFullOpen) => {
+                    vector::ivf::compatibility::open_compatibility_index_bounded(
+                        dataset,
+                        column,
+                        segment,
+                        staged_plan,
+                        Some(&fri_session),
+                        |index| {
+                            (
+                                vector::ivf::compatibility::VectorQueryCompatibility::from_index(
+                                    index,
+                                ),
+                                vector::ivf::VectorQueryContract::of_index(index),
+                            )
+                        },
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             // A retained segment that cannot be checked is neither skipped
             // nor removed: the commit is refused.
-            let index = match opened {
-                Ok(index) => index,
-                Err(error) if staged_plan.is_none() => {
+            let (compat, contract) = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) if !is_staged => {
                     let read_error = history
                         .as_mut()
                         .and_then(|history| history.take_read_error(&segment.uuid));
@@ -1814,13 +1890,22 @@ pub(in crate::index) async fn decide_segment_commit(
                 }
                 Err(error) => return Err(error),
             };
-            vector_indices.push(index);
+            if let Some(cache) = prevalidated_contracts {
+                cache.insert(segment.clone(), contract);
+            }
+            match &reference {
+                None => reference = Some(compat),
+                Some(expected) if first_mismatch.is_none() => {
+                    if let Err(error) = expected.validate_segment(idx, &compat, &operation) {
+                        first_mismatch = Some(Error::invalid_input(error.to_string()));
+                    }
+                }
+                Some(_) => {}
+            }
         }
-        vector::ivf::validate_vector_query_compatibility(
-            &vector_indices,
-            &format!("CreateIndex: index '{index_name}'"),
-        )
-        .map_err(|error| Error::invalid_input(error.to_string()))?;
+        if let Some(error) = first_mismatch {
+            return Err(error);
+        }
     }
 
     if lost_sources > 0 {
@@ -2219,10 +2304,12 @@ impl DatasetIndexExt for Dataset {
         let budget = commit_attempt_budget(&commit_config);
         let attempts = std::sync::atomic::AtomicU32::new(0);
         let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
+        let prevalidated_contracts = vector::ivf::PrevalidatedVectorContracts::default();
         let committed = Box::pin(
             CommitBuilder::new(Arc::new(self.clone()))
                 .with_max_retries(commit_config.num_retries)
                 .with_experimental_composite_operations(true)
+                .with_prevalidated_vector_contracts(prevalidated_contracts.clone())
                 .execute_with_decision(|dataset| {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     last_read_version.store(
@@ -2231,9 +2318,17 @@ impl DatasetIndexExt for Dataset {
                     );
                     let segments = segments.clone();
                     let transaction_properties = transaction_properties.clone();
+                    let prevalidated_contracts = prevalidated_contracts.clone();
                     async move {
                         let (mut transaction, requires_unchanged_version) =
-                            decide_segment_commit(&dataset, index_name, column, segments).await?;
+                            decide_segment_commit_with_contracts(
+                                &dataset,
+                                index_name,
+                                column,
+                                segments,
+                                Some(&prevalidated_contracts),
+                            )
+                            .await?;
                         transaction.transaction_properties = transaction_properties;
                         let prepared = PreparedCommit::new(transaction);
                         if requires_unchanged_version {

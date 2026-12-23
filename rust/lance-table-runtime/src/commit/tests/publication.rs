@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::commit::{CommitLifecycleHook, ManifestPublication};
+use crate::commit::{CommitDecision, CommitLifecycleHook, ManifestPublication, PreparedCommit};
 use crate::paths::TRANSACTIONS_DIR;
 use crate::{InsertBuilder, WriteParams};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
@@ -203,8 +203,7 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
     ) -> lance_core::Result<()> {
         let transactions = destination_base.clone().join(TRANSACTIONS_DIR);
         let files = destination_store
-            .inner
-            .list(Some(&transactions))
+            .list(Some(transactions))
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(files.len(), 1, "the transaction file must already exist");
@@ -276,20 +275,14 @@ async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let versions = target.clone().join(VERSIONS_DIR);
     assert!(
         store
-            .inner
-            .list(Some(&versions))
+            .list(Some(versions))
             .try_next()
             .await
             .unwrap()
             .is_none()
     );
     let transactions = target.join(TRANSACTIONS_DIR);
-    let leaked = store
-        .inner
-        .list(Some(&transactions))
-        .try_next()
-        .await
-        .unwrap();
+    let leaked = store.list(Some(transactions)).try_next().await.unwrap();
     assert!(leaked.is_none(), "unexpected transaction file: {leaked:?}");
 }
 
@@ -638,4 +631,116 @@ async fn execute_with_decision_final_attempt_overwrite_rebases() {
     assert_eq!(decisions.load(Ordering::SeqCst), 2);
     assert_eq!(committed.version_id(), initial_version + 3);
     assert_eq!(committed.count_fragments(), 0);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FinalPinnedDecision {
+    Append,
+    NoOp,
+    Invalid,
+    Exhausted,
+}
+
+#[rstest::rstest]
+#[case::last_attempt(FinalPinnedDecision::Append, 2)]
+#[case::out_of_retries(FinalPinnedDecision::Exhausted, 1)]
+#[case::already_done(FinalPinnedDecision::NoOp, 3)]
+#[case::decision_error(FinalPinnedDecision::Invalid, 3)]
+#[tokio::test]
+async fn pinned_decision_after_two_winners(
+    #[case] final_decision: FinalPinnedDecision,
+    #[case] retries: u32,
+) {
+    async fn values(table: &Table) -> Vec<i32> {
+        let count = table.count_rows().await.unwrap();
+        let offsets = (0..count as u64).collect::<Vec<_>>();
+        let data = table
+            .take(&offsets, &table.schema().project(&["a"]).unwrap())
+            .await
+            .unwrap();
+        data["a"]
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    let initial = test_commit_table(2, 1).await;
+    let mut decided_at = Vec::new();
+    let result = Box::pin(
+        CommitBuilder::new(Arc::new(initial.clone()))
+            .with_max_retries(retries)
+            .execute_with_decision(|current| {
+                let version = current.version_id();
+                decided_at.push(version);
+                async move {
+                    if version <= 2 {
+                        let name = format!("winner-{version}.lance");
+                        let winner =
+                            append_transaction(&current, &name, &[10 * version as i32]).await;
+                        CommitBuilder::new(Arc::new(current.clone()))
+                            .execute(winner)
+                            .await?;
+                    } else {
+                        match final_decision {
+                            FinalPinnedDecision::NoOp => return Ok(CommitDecision::NoOp),
+                            FinalPinnedDecision::Invalid => {
+                                return Err(Error::invalid_input("decision rejected at v3"));
+                            }
+                            FinalPinnedDecision::Exhausted => {
+                                panic!("a third decision exceeds one retry")
+                            }
+                            FinalPinnedDecision::Append => {}
+                        }
+                    }
+                    let name = format!("candidate-{version}.lance");
+                    let candidate = append_transaction(&current, &name, &[-(version as i32)]).await;
+                    Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                        candidate,
+                    )))
+                }
+            }),
+    )
+    .await;
+
+    let mut expected = vec![0, 1, 10, 20];
+    match final_decision {
+        FinalPinnedDecision::Append => {
+            expected.push(-3);
+            let committed = result.unwrap();
+            assert_eq!(committed.version_id(), 4);
+            assert_eq!(values(&committed).await, expected);
+        }
+        FinalPinnedDecision::NoOp => {
+            let current = result.unwrap();
+            assert_eq!(current.version_id(), 3);
+            assert_eq!(values(&current).await, expected);
+        }
+        FinalPinnedDecision::Invalid => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("decision rejected at v3"));
+        }
+        FinalPinnedDecision::Exhausted => assert!(crate::commit::ConcurrentVersion::caused(
+            &result.unwrap_err()
+        )),
+    }
+    let expected_decisions: &[u64] = if retries == 1 { &[1, 2] } else { &[1, 2, 3] };
+    assert_eq!(decided_at, expected_decisions);
+    let head = crate::TableBuilder::from_uri(initial.uri())
+        .with_session(initial.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        head.version_id(),
+        if matches!(final_decision, FinalPinnedDecision::Append) {
+            4
+        } else {
+            3
+        }
+    );
+    assert_eq!(values(&head).await, expected);
+    assert_eq!(values(&initial).await, [0, 1]);
 }

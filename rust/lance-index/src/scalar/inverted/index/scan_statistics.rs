@@ -184,15 +184,49 @@ pub async fn read_inverted_term_frequencies(
         let path = posting_file_path(id);
         let posting = store.open_index_file(&path).await?;
         let has_lengths = supports_stored_posting_lengths(posting.as_ref());
+        if !has_lengths {
+            for (frequency, id) in frequencies.iter_mut().zip(token_ids) {
+                if id.is_some() {
+                    *frequency = None;
+                }
+            }
+            return Ok(frequencies);
+        }
+        let mut unique_ids: Vec<u32> = token_ids.iter().copied().flatten().collect();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let num_rows = posting.num_rows();
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(unique_ids.len());
+        for &token_id in &unique_ids {
+            let row = token_id as usize;
+            if row >= num_rows {
+                return Err(Error::index(format!(
+                    "FTS token ID {token_id} exceeds the posting table"
+                )));
+            }
+            if let Some(last) = ranges.last_mut()
+                && last.end == row
+            {
+                last.end = row + 1;
+            } else {
+                ranges.push(row..row + 1);
+            }
+        }
+        let batch = posting.read_ranges(&ranges, Some(&[LENGTH_COL])).await?;
+        if batch.num_rows() != unique_ids.len() {
+            return Err(Error::index(format!(
+                "expected {} FTS metadata rows, got {}",
+                unique_ids.len(),
+                batch.num_rows()
+            )));
+        }
+        let lengths = stored_posting_lengths(&batch)?;
         for (frequency, id) in frequencies.iter_mut().zip(token_ids) {
             if let Some(id) = id {
-                *frequency = if has_lengths {
-                    let (_, length) =
-                        read_posting_metadata_row(posting.as_ref(), id, false).await?;
-                    Some(u64::from(length))
-                } else {
-                    None
-                };
+                let idx = unique_ids
+                    .binary_search(&id)
+                    .expect("present token ID must exist in sorted unique list");
+                *frequency = Some(u64::from(lengths.value(idx)));
             }
         }
         Ok(frequencies)

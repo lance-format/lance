@@ -121,15 +121,19 @@ impl OwnedPk {
     }
 
     /// Index `batch`, reporting whether any key was already held when
-    /// `report_existing`.
+    /// `report_existing`, and recording superseded pairs into `superseded` when
+    /// provided.
     pub(super) fn insert(
         &self,
         batch: &RecordBatch,
         row_offset: RowPosition,
         report_existing: bool,
+        superseded: Option<&super::SupersededLog>,
     ) -> Result<bool> {
         let insert = |index: &BTreeMemIndex, batch: &RecordBatch| {
-            if report_existing {
+            if let Some(log) = superseded {
+                index.insert_and_record_superseded(batch, row_offset, log)
+            } else if report_existing {
                 index.insert_and_report_existing(batch, row_offset)
             } else {
                 index.insert(batch, row_offset).map(|()| false)
@@ -256,11 +260,25 @@ impl IndexStore {
         self.pk_has_overrides.load(Ordering::Acquire)
     }
 
-    /// Whether inserts must report rewrites. Any index may push a search's
-    /// top-k down, which a rewrite makes unsafe, so every keyed table tracks
-    /// them.
+    /// Snapshot-exact log of superseded row positions recorded during PK
+    /// indexing. Allocates `0` bytes while the memtable is append-only.
+    #[doc(hidden)]
+    pub fn superseded_log(&self) -> &super::SupersededLog {
+        &self.superseded_log
+    }
+
+    /// Whether [`Self::superseded_log`] has recorded every PK override in this
+    /// memtable without gaps. Flips to `false` if a non-built-in primary-key
+    /// plugin reports a rewrite without supplying superseded row positions.
+    #[doc(hidden)]
+    pub fn superseded_log_is_complete(&self) -> bool {
+        !self.superseded_log_incomplete.load(Ordering::Acquire)
+    }
+
+    /// Whether inserts must report rewrites (and record superseded positions
+    /// while the superseded log remains complete).
     pub(super) fn should_track_pk_overrides(&self) -> bool {
-        self.pk_index.is_some() && !self.pk_has_overrides()
+        self.pk_index.is_some() && (!self.pk_has_overrides() || self.superseded_log_is_complete())
     }
 
     /// The shared key index, if it is the entry named `name`.
@@ -271,7 +289,11 @@ impl IndexStore {
         }
     }
 
-    pub(super) fn mark_pk_overrides(&self, had_existing: bool) {
+    pub(super) fn mark_pk_overrides(&self, had_existing: bool, exact_recorded: bool) {
+        if !exact_recorded {
+            self.superseded_log_incomplete
+                .store(true, Ordering::Release);
+        }
         if had_existing {
             self.pk_has_overrides.store(true, Ordering::Release);
         }

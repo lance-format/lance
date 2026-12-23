@@ -958,6 +958,9 @@ pub(super) struct MaterializedScorer {
     block_bounds: Box<[ScoreBounds]>,
     global_score_upper_bound: f32,
     index: Option<usize>,
+    /// Keeps `index == None` after the last row distinct from the initial state,
+    /// so later calls cannot restart from the first row.
+    exhausted: bool,
     shallow: Option<ShallowRange>,
     min_competitive_score: f32,
     scores_non_negative: bool,
@@ -991,6 +994,7 @@ impl MaterializedScorer {
             block_bounds,
             global_score_upper_bound,
             index: None,
+            exhausted: false,
             shallow: None,
             min_competitive_score: f32::NEG_INFINITY,
             scores_non_negative,
@@ -1083,6 +1087,7 @@ impl MaterializedScorer {
             return Ok(Some(self.rows[index].row_id));
         }
         self.index = None;
+        self.exhausted = true;
         self.shallow = None;
         Ok(None)
     }
@@ -1094,10 +1099,16 @@ impl ComposableScorer for MaterializedScorer {
     }
 
     fn next(&mut self) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         self.position_at(self.index.map_or(0, |index| index + 1))
     }
 
     fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         if self.doc().is_some_and(|doc| doc >= target) {
             return Ok(self.doc());
         }
@@ -4314,6 +4325,25 @@ impl PreparedFtsGlobalStatistics {
     }
 }
 
+#[doc(hidden)]
+pub use leaf_prepare::{
+    FtsGlobalStatisticsAccumulator, FtsGlobalStatisticsSegmentPlan, SegmentStatsDelta,
+};
+
+/// Validate that a query can be prepared for global FTS statistics before
+/// opening any physical index segments.
+#[doc(hidden)]
+pub fn validate_fts_global_statistics_query(query: &FtsQuery) -> Result<()> {
+    let mut leaf_queries = Vec::new();
+    collect_leaf_queries(query, &mut leaf_queries)?;
+    if leaf_queries.is_empty() {
+        return Err(Error::invalid_input(
+            "FTS query must contain at least one scoring leaf",
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare every scoring leaf and one corpus-wide BM25 scorer for a
 /// one-column FTS query.
 ///
@@ -4656,7 +4686,7 @@ struct OverflowedCompoundPartition {
 }
 
 fn collect_partition_with_documents<D, K>(
-    bulk_required_cost: Option<usize>,
+    bulk_plan: Option<(reqopt_bulk::Eligible, usize)>,
     documents: &D,
     leaves: Vec<LoadedLeaf>,
     plan: &CompoundScorerPlan,
@@ -4668,15 +4698,8 @@ where
     D: WandDocuments + Sync,
     K: Copy + Ord,
 {
-    if let Some(required_cost) = bulk_required_cost {
-        return reqopt_bulk::collect(
-            documents,
-            leaves,
-            required_cost,
-            metrics,
-            collector,
-            map_document,
-        );
+    if let Some(plan) = bulk_plan {
+        return reqopt_bulk::collect(documents, leaves, plan, metrics, collector, map_document);
     }
     let mut leaf_scorers = leaves
         .into_iter()
@@ -4755,14 +4778,14 @@ fn collect_single_partition(
             projection,
         } => {
             let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
-            let bulk_required_cost = bulk
+            let bulk_plan = bulk
                 .filter(|_| visibility.is_all())
-                .and_then(|_| reqopt_bulk::eligible_required_cost(&leaves));
+                .and_then(|plan| plan.partition(&leaves));
             if let Some(projection) = projection {
                 let mut local_collector =
                     TopKCollector::with_competitive_score(limit, competitive_score);
                 let status = collect_partition_with_documents(
-                    bulk_required_cost,
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4792,7 +4815,7 @@ fn collect_single_partition(
                 let mut local_collector =
                     TopKCollector::retaining_score_floor(limit, competitive_score, max_buffered);
                 let status = collect_partition_with_documents(
-                    bulk_required_cost,
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -6694,6 +6717,35 @@ mod tests {
         .unwrap();
         let results = TopKCollector::new(2).collect(&mut dismax).unwrap();
         assert_eq!(results, rows(&[(1, 4.0), (2, 4.0)]));
+    }
+
+    #[test]
+    fn exhausted_nested_must_not_does_not_exclude_later_rows() {
+        // The nested MUST_NOT cancels every nested match, so the nested clause
+        // excludes nothing. It runs out while the outer scorer is on row 1.
+        let values = [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)];
+        let nested = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![materialized(&values)],
+        )
+        .unwrap();
+        let mut boolean = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![Box::new(nested)],
+        )
+        .unwrap();
+        let results = TopKCollector::new(10).collect(&mut boolean).unwrap();
+        assert_eq!(results, rows(&values));
+    }
+
+    #[test]
+    fn materialized_scorer_stays_exhausted() {
+        let mut scorer = materialized(&[(1, 1.0), (2, 1.0)]);
+        assert_eq!(scorer.advance(3).unwrap(), None);
+        assert_eq!(scorer.next().unwrap(), None);
+        assert_eq!(scorer.advance(1).unwrap(), None);
     }
 
     #[test]

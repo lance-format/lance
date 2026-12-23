@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -14,18 +15,25 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::{TryStreamExt, stream};
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::BlobHandling;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema,
     utils::address::RowAddress,
 };
+use lance_derive::async_trait;
 use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
+    StorageOptionsAccessor,
+};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{BackendConfig, StorageBackend};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
+use lance_io::utils::testing::memory_backend;
 use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
@@ -39,9 +47,11 @@ use lance_table_runtime::blob::{
 use lance_table_runtime::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
 use lance_table_runtime::write::open_update_writer;
 use lance_table_runtime::{
-    CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams, WriteSeedHook,
+    CommitBuilder, InsertBuilder, Table, TableBuilder, TableSession, WriteMode, WriteParams,
+    WriteSeedHook,
 };
 use rstest::rstest;
+use url::Url;
 
 fn values(batch: &RecordBatch) -> &[i32] {
     batch["value"].as_primitive::<Int32Type>().values()
@@ -1219,4 +1229,262 @@ async fn fragment_create_builder_write_resolves_existing_external_blob_bases() {
         handles[0].as_ref().unwrap().read().await.unwrap().as_ref(),
         b"external-payload"
     );
+}
+
+const TENANT_TABLE: &str = "tenant://bucket/table";
+const TENANT_BASE: &str = "tenant://bucket/cold/base1";
+
+/// Keeps a separate store per `tenant` option, the way credentials or endpoints
+/// select an account. A file written with the wrong options cannot be read back.
+#[derive(Debug, Default)]
+struct TenantProvider(Mutex<HashMap<String, Arc<dyn StorageBackend>>>);
+
+impl TenantProvider {
+    fn tenant(options: Option<&HashMap<String, String>>) -> String {
+        options
+            .and_then(|options| options.get("tenant").cloned())
+            .unwrap_or_else(|| "ambient".to_string())
+    }
+
+    fn backend(&self, tenant: &str) -> Arc<dyn StorageBackend> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_insert_with(memory_backend)
+            .clone()
+    }
+
+    async fn base_files(&self, tenant: &str) -> usize {
+        let prefix = "cold/base1".into();
+        let files = self.backend(tenant).list(Some(&prefix));
+        files.try_collect::<Vec<_>>().await.unwrap().len()
+    }
+}
+
+#[async_trait]
+impl ObjectStoreProvider for TenantProvider {
+    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+        let tenant = Self::tenant(params.storage_options());
+        let mut config = BackendConfig::new(self.backend(&tenant), url.scheme());
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 4;
+        Ok(config)
+    }
+
+    fn calculate_object_store_prefix(
+        &self,
+        url: &Url,
+        options: Option<&HashMap<String, String>>,
+    ) -> Result<String> {
+        Ok(format!(
+            "tenant${}@{}",
+            url.authority(),
+            Self::tenant(options)
+        ))
+    }
+
+    fn commit_handler(&self) -> Option<CommitHandlerType> {
+        Some(CommitHandlerType::ConditionalPut)
+    }
+}
+
+fn tenant_session() -> (Arc<TenantProvider>, Arc<TableSession>) {
+    let provider = Arc::new(TenantProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("tenant", provider.clone());
+    let session =
+        TableSession::with_caches(LanceCache::no_cache(), LanceCache::no_cache(), registry);
+    (provider, Arc::new(session))
+}
+
+fn tenant_params(options: &[(&str, &str)]) -> ObjectStoreParams {
+    let options = options
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            options,
+        ))),
+        ..Default::default()
+    }
+}
+
+/// Writing onto an open table must put the files where that table reads them.
+#[rstest]
+#[case::table_options(&[("tenant", "hot")], None, "hot")]
+#[case::base_scoped_options(&[("tenant", "hot"), ("base_1.tenant", "cold")], None, "cold")]
+#[case::base_params(&[("tenant", "hot")], Some(TENANT_BASE), "cold")]
+#[case::base_params_prefix(&[("tenant", "hot")], Some("tenant://bucket/cold"), "cold")]
+#[tokio::test]
+async fn target_base_write_uses_open_table_bindings(
+    #[case] options: &[(&str, &str)],
+    #[case] base_params_uri: Option<&str>,
+    #[case] expected_tenant: &str,
+    #[values(WriteMode::Append, WriteMode::Overwrite)] mode: WriteMode,
+    #[values(true, false)] pass_session: bool,
+) {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    InsertBuilder::new(TENANT_TABLE)
+        .with_params(&WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(tenant_params(options)),
+            initial_bases: Some(vec![BasePath::new(1, TENANT_BASE.to_string(), None, false)]),
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+
+    let mut builder = TableBuilder::from_uri(TENANT_TABLE)
+        .with_session(session.clone())
+        .with_store_params(tenant_params(options));
+    if let Some(uri) = base_params_uri {
+        builder = builder.with_base_store_params(uri, tenant_params(&[("tenant", "cold")]));
+    }
+    let table = builder.clone().load().await.unwrap();
+    let write_params = WriteParams {
+        mode,
+        session: pass_session.then_some(session),
+        target_bases: Some(vec![1]),
+        ..Default::default()
+    };
+    InsertBuilder::new(&table)
+        .with_params(&write_params)
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files(expected_tenant).await, 1);
+    let table = builder.load().await.unwrap();
+    let last = table.get_fragments().pop().unwrap();
+    let rows = last.take(&[0, 1], table.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
+}
+
+/// A write by URI matches `base_store_params` prefixes as the reader does.
+#[rstest]
+#[case::bucket("tenant://bucket")]
+#[case::parent("tenant://bucket/cold")]
+#[case::trailing_slash("tenant://bucket/cold/base1/")]
+#[tokio::test]
+async fn target_base_write_matches_base_params_prefix(#[case] prefix: &str) {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    let params = WriteParams {
+        session: Some(session),
+        store_params: Some(tenant_params(&[("tenant", "hot")])),
+        initial_bases: Some(vec![BasePath::new(1, TENANT_BASE.to_string(), None, false)]),
+        target_bases: Some(vec![1]),
+        ..Default::default()
+    }
+    .with_base_store_params(prefix, tenant_params(&[("tenant", "cold")]));
+    let table = InsertBuilder::new(TENANT_TABLE)
+        .with_params(&params)
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files("cold").await, 1);
+    let fragment = table.get_fragments().pop().unwrap();
+    let rows = fragment.take(&[0, 1], table.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
+}
+
+/// A child base nested under another base keeps its own binding, whichever
+/// base the table lists first.
+#[rstest]
+#[tokio::test]
+async fn target_base_write_keeps_nested_base_binding(#[values(1, 2)] first_base: u32) {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    let options = tenant_params(&[("tenant", "ambient"), ("base_1.tenant", "parent")]);
+    InsertBuilder::new(TENANT_TABLE)
+        .with_params(&WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(options.clone()),
+            initial_bases: Some(vec![
+                BasePath::new(1, "tenant://bucket/cold".to_string(), None, false),
+                BasePath::new(2, TENANT_BASE.to_string(), None, false),
+            ]),
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+
+    let builder = TableBuilder::from_uri(TENANT_TABLE)
+        .with_session(session.clone())
+        .with_store_params(options);
+    let mut table = None;
+    for _ in 0..256 {
+        let loaded = builder.clone().load().await.unwrap();
+        if loaded.manifest.base_paths.values().next().unwrap().id == first_base {
+            table = Some(loaded);
+            break;
+        }
+    }
+    let table = table.expect("table listing the requested base first");
+    let written = InsertBuilder::new(&table)
+        .with_params(&WriteParams {
+            mode: WriteMode::Overwrite,
+            session: Some(session),
+            target_bases: Some(vec![2]),
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files("ambient").await, 1);
+    assert_eq!(provider.base_files("parent").await, 0);
+    let last = written.get_fragments().pop().unwrap();
+    let rows = last.take(&[0, 1], written.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
+}
+
+/// A write-level prefix binding does not override the table's more specific
+/// exact binding, since the committed table keeps reading with the exact one.
+#[tokio::test]
+async fn target_base_write_prefers_table_exact_binding_over_write_prefix() {
+    let (provider, session) = tenant_session();
+    let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
+    InsertBuilder::new(TENANT_TABLE)
+        .with_params(&WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(tenant_params(&[("tenant", "hot")])),
+            initial_bases: Some(vec![BasePath::new(1, TENANT_BASE.to_string(), None, false)]),
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+    let table = TableBuilder::from_uri(TENANT_TABLE)
+        .with_session(session.clone())
+        .with_store_params(tenant_params(&[("tenant", "hot")]))
+        .with_base_store_params(TENANT_BASE, tenant_params(&[("tenant", "old")]))
+        .load()
+        .await
+        .unwrap();
+    let write_params = WriteParams {
+        mode: WriteMode::Overwrite,
+        session: Some(session),
+        store_params: Some(tenant_params(&[("tenant", "old")])),
+        target_bases: Some(vec![1]),
+        ..Default::default()
+    }
+    .with_base_store_params("tenant://bucket/cold", tenant_params(&[("tenant", "new")]));
+    let written = InsertBuilder::new(&table)
+        .with_params(&write_params)
+        .execute(vec![batch])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.base_files("old").await, 1);
+    assert_eq!(provider.base_files("new").await, 0);
+    let last = written.get_fragments().pop().unwrap();
+    let rows = last.take(&[0, 1], written.schema()).await.unwrap();
+    assert_eq!(values(&rows), &[1, 2]);
 }

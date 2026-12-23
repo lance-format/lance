@@ -1079,38 +1079,9 @@ impl LsmScanner {
             .map_err(|e| Error::invalid_input(e.to_string()))?;
         // One key per row, in the index key space (typed value, or encoded
         // `Binary` tuple for a composite PK).
-        let keys: Vec<ScalarValue> = (0..pks.num_rows())
-            .map(|row| {
-                let values: Vec<ScalarValue> = pk_indices
-                    .iter()
-                    .map(|&col| ScalarValue::try_from_array(pks.column(col), row))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| Error::invalid_input(e.to_string()))?;
-                super::block_list::on_disk_pk_key(&values)
-            })
-            .collect::<Result<_>>()?;
+        let keys = super::block_list::on_disk_pk_keys(pks, &pk_indices)?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
-        }
-        Ok(contained)
+        super::exec::probe_blocked_keys(&keys, &memberships).await
     }
 
     fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {

@@ -73,7 +73,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
               dataset,
               options.getFragmentIds(),
               options.getFragmentSlices(),
-              options.getPhysicalRowAddresses(),
+              options.getRowFilters(),
               options.getIndexSegments(),
               options.getColumns(),
               options.getSubstraitFilter(),
@@ -115,7 +115,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       Dataset dataset,
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
-      Optional<byte[]> physicalRowAddresses,
+      ScanOptions.RowFilters rowFilters,
       Optional<List<UUID>> indexSegments,
       Optional<List<String>> columns,
       Optional<ByteBuffer> substraitFilter,
@@ -307,12 +307,13 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    * row count the manifest cannot vouch for.
    *
    * <p>Each worker scans a split with {@link ScanOptions.Builder#fragmentSlices} on a scanner with
-   * the same dataset version, filter and columns. Searches, limits, offsets, orderings, aggregates,
-   * fragment slices, filters or projections calling functions such as {@code now()} that can change
-   * between planning and the scans, and legacy (v1) storage are refused with {@link
-   * UnsupportedOperationException}. Candidate fragments that share an ID, a data file without a
-   * recorded size under {@link SplitOptions.Builder#maxBytes}, and a plan of more than 100,000
-   * splits are refused with {@link IllegalArgumentException}.
+   * the same dataset version, filter, columns and row ID mask. The splits contain only physical
+   * ranges. Searches, limits, offsets, orderings, aggregates, fragment slices, filters or
+   * projections calling functions such as {@code now()} that can change between planning and the
+   * scans, and legacy (v1) storage are refused with {@link UnsupportedOperationException}.
+   * Candidate fragments that share an ID, a data file without a recorded size when a byte cap
+   * applies, and a plan of more than 100,000 splits are refused with {@link
+   * IllegalArgumentException}.
    *
    * <pre>{@code
    * ScanOptions scan = new ScanOptions.Builder()
@@ -330,15 +331,16 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    *
    * @param options caps on the size of each split
    * @return the splits, each a list of fragment slices
-   * @throws IllegalArgumentException if the scanner is closed, a cap is not positive, or the plan
-   *     is refused as described above
+   * @throws IllegalArgumentException if the scanner is closed, the caps are invalid, or the plan is
+   *     refused as described above
    * @throws UnsupportedOperationException if the scan sets an option refused above
    */
   public List<List<FragmentSlice>> planSplits(SplitOptions options) {
     long[] plan;
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
-      plan = nativePlanSplits(options.getMaxRows(), options.getMaxBytes());
+      Preconditions.checkNotNull(options, "options");
+      plan = nativePlanSplitsWithOptions(options);
     }
     return decodeSplits(plan);
   }
@@ -367,8 +369,9 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    * required. The byte estimate includes grouping, argument, sort and filter columns.
    *
    * <p>Use COUNT, SUM, MIN, MAX and AVG with or without DISTINCT, or FIRST_VALUE and LAST_VALUE
-   * with ORDER BY. A cap bounds the scan input per task. Distinct states and the final merge can
-   * require more memory as the number of distinct values grows.
+   * with ORDER BY. VAR_SAMP, VAR_POP, STDDEV_SAMP and STDDEV_POP accept neither DISTINCT nor ORDER
+   * BY in split scans. A cap bounds the scan input per task. Distinct states and the final merge
+   * can require more memory as the number of distinct values grows.
    *
    * <p>The plan can outlive this scanner. Keep the dataset's allocator open until the plan and all
    * readers have closed. See {@link AggregateSplitPlan} for a complete example.
@@ -381,7 +384,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     Preconditions.checkNotNull(options, "options");
     try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
-      return nativePlanAggregateSplits(allocator, options.getMaxRows(), options.getMaxBytes());
+      return nativePlanAggregateSplitsWithOptions(allocator, options);
     } catch (IOException e) {
       throw new LanceException("Failed to plan aggregate splits", e);
     }
@@ -389,9 +392,10 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
 
   /**
    * Opens the intermediate batches for one assignment from {@link AggregateSplitPlan#getSplits}.
-   * Use the planner's dataset version and scan options, leaving {@code fragmentSlices} unset. An
-   * empty list selects no rows. The reader can outlive the scanner. When enabled, {@link
-   * #getStats()} reports the worker scan.
+   * Use the planner's dataset version and scan options, including any row ID mask, and leave {@code
+   * fragmentSlices} unset. The mask applies before aggregation. An empty assignment selects no
+   * rows. The reader can outlive the scanner. When enabled, {@link #getStats()} reports the worker
+   * scan.
    *
    * <pre>{@code
    * try (ArrowReader batches = worker.executeAggregateSplit(split)) {
@@ -433,9 +437,8 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     }
   }
 
-  private native AggregateSplitPlan nativePlanAggregateSplits(
-      BufferAllocator allocator, Optional<Long> maxRows, Optional<Long> maxBytes)
-      throws IOException;
+  private native AggregateSplitPlan nativePlanAggregateSplitsWithOptions(
+      BufferAllocator allocator, SplitOptions options) throws IOException;
 
   private native void nativeExecuteAggregateSplit(
       Optional<List<FragmentSlice>> split, long streamAddress) throws IOException;
@@ -453,9 +456,29 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     return nativeSerializeRowAddresses(rowAddresses);
   }
 
+  /**
+   * Serialize logical {@code _rowid} values for a scan or aggregate. Both row IDs and physical
+   * addresses use the same binary encoding, but their values may differ on stable-ID datasets.
+   *
+   * <pre>{@code
+   * ScanOptions options = new ScanOptions.Builder()
+   *     .rowIdAllowlist(LanceScanner.serializeRowIds(new long[] {2, 5, 7}))
+   *     .rowIdBlocklist(LanceScanner.serializeRowIds(new long[] {5}))
+   *     .build();
+   * }</pre>
+   *
+   * @param rowIds logical row IDs from the dataset snapshot being scanned. Each long preserves the
+   *     bit pattern of an unsigned 64-bit ID.
+   * @return serialized {@code RowAddrTreeMap} bytes, including for an empty set
+   */
+  public static byte[] serializeRowIds(long[] rowIds) {
+    Preconditions.checkNotNull(rowIds, "rowIds must not be null");
+    return nativeSerializeRowAddresses(rowIds);
+  }
+
   private static native byte[] nativeSerializeRowAddresses(long[] rowAddresses);
 
-  private native long[] nativePlanSplits(Optional<Long> maxRows, Optional<Long> maxBytes);
+  private native long[] nativePlanSplitsWithOptions(SplitOptions options);
 
   private native ScanStats nativeGetStats();
 

@@ -88,7 +88,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
     ] {
         for (colocate, pipeline_depth) in [(true, 0usize), (true, 2usize), (false, 0usize)] {
             let fname = format!("test_{}_{}_d{}.lance", version, colocate, pipeline_depth);
-            let fpath = object_store::path::Path::from(dir.path().join(&fname).to_str().unwrap());
+            let fpath = lance_io::storage::Path::from(dir.path().join(&fname).to_str().unwrap());
             let mut writer = lance_file::versions::create_writer(
                 version,
                 store.create(&fpath).await.unwrap(),
@@ -407,7 +407,7 @@ async fn test_write_batch_deferred_propagates_errors() {
     let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
     let lance_schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref()).unwrap();
     let fpath =
-        object_store::path::Path::from(dir.path().join("deferred_err.lance").to_str().unwrap());
+        lance_io::storage::Path::from(dir.path().join("deferred_err.lance").to_str().unwrap());
 
     let mut writer = lance_file::versions::create_writer(
         ConcreteFileVersion::V2_2,

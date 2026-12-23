@@ -14,6 +14,7 @@ use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
 use lance_index::is_system_index;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -46,8 +47,6 @@ use lance_namespace::models::{
     UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
     UpdateTableTagResponse,
 };
-use object_store::path::{Path, PathPart};
-use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
@@ -273,7 +272,7 @@ impl LanceNamespace for DirectoryNamespace {
 
     async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
         self.record_op("describe_table");
-        self.describe_table_impl(request).await
+        self.describe_table_impl(request, &self.root).await
     }
 
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
@@ -343,7 +342,28 @@ impl LanceNamespace for DirectoryNamespace {
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
         self.record_op("drop_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.drop_table(request).await;
+            let is_listed_root = self.table_discovery_mode.has_directory_listing()
+                && request.id.as_ref().is_some_and(|id| id.len() == 1);
+            let not_found = match manifest_ns.drop_table(request.clone()).await {
+                Err(e) if is_listed_root && Self::is_manifest_table_absent_error(&e) => e,
+                result => return result,
+            };
+            // Reads also find a root table that only its directory records, such
+            // as one written before the manifest existed. Drop that directory
+            // below, unless a table registered under another ID uses it.
+            let Ok(table_name) = Self::table_name_from_id(&request.id) else {
+                return Err(not_found);
+            };
+            let status = self.check_table_status(&table_name).await?;
+            if !status.exists || status.is_deregistered {
+                return Err(not_found);
+            }
+            // Pass the escaped ID the catalog stores, so a `$` in the name cannot
+            // match the row of a child table such as `team$people`.
+            let object_id = super::manifest::ManifestNamespace::build_object_id(&[], &table_name);
+            manifest_ns
+                .validate_drop_location(&object_id, &format!("{}.lance", table_name))
+                .await?;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
@@ -455,6 +475,33 @@ impl LanceNamespace for DirectoryNamespace {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
             let identity = request.identity.clone();
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                match CreateTableMode::parse(request.mode.as_deref())? {
+                    CreateTableMode::Create => {
+                        return Err(NamespaceError::TableAlreadyExists {
+                            message: table_name,
+                        }
+                        .into());
+                    }
+                    CreateTableMode::ExistOk => {
+                        let table_uri = self.table_full_uri(&table_name);
+                        let storage_options = self
+                            .get_storage_options_for_table(&table_uri, true, identity.as_deref())
+                            .await?;
+                        return Ok(CreateTableResponse {
+                            location: Some(table_uri),
+                            storage_options,
+                            ..Default::default()
+                        });
+                    }
+                    // The write below replaces the data and adds the table to
+                    // the manifest.
+                    CreateTableMode::Overwrite => {}
+                }
+            }
             let mut response = manifest_ns.create_table(request, request_data).await?;
             // The manifest namespace returns its own storage options, which can hold
             // the namespace's static credentials. Hand out what describe_table would.
@@ -473,6 +520,7 @@ impl LanceNamespace for DirectoryNamespace {
         let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
+        let open_uri = self.table_open_uri(&table_name);
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
@@ -521,7 +569,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         let write_result = self
             .write_reader_to_table(
-                &table_uri,
+                &open_uri,
                 None,
                 reader,
                 write_mode,
@@ -532,7 +580,7 @@ impl LanceNamespace for DirectoryNamespace {
             Ok(dataset) => dataset,
             Err(err) => {
                 if matches!(write_mode, WriteMode::Create)
-                    && self.table_uri_has_actual_manifests(&table_uri).await?
+                    && self.table_uri_has_actual_manifests(&open_uri).await?
                 {
                     return Err(NamespaceError::TableAlreadyExists {
                         message: table_name,
@@ -557,6 +605,15 @@ impl LanceNamespace for DirectoryNamespace {
     async fn declare_table(&self, request: DeclareTableRequest) -> Result<DeclareTableResponse> {
         self.record_op("declare_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                return Err(NamespaceError::TableAlreadyExists {
+                    message: table_name,
+                }
+                .into());
+            }
             let mut response = manifest_ns.declare_table(request.clone()).await?;
             if let Some(ref location) = response.location {
                 // For backwards compatibility, only skip vending credentials when explicitly set to false
@@ -733,13 +790,13 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAddColumnsRequest,
     ) -> Result<AlterTableAddColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_add_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_add_columns(request).await;
         }
 
-        // Non-manifest mode: open Dataset directly via table URI and perform the operation
+        // The table is found by directory listing: open it directly via its URI
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -787,12 +844,12 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAlterColumnsRequest,
     ) -> Result<AlterTableAlterColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_alter_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_alter_columns(request).await;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -822,12 +879,10 @@ impl LanceNamespace for DirectoryNamespace {
 
         let alterations = build_column_alterations(&request.alterations)?;
 
-        dataset.alter_columns(&alterations).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to alter columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .alter_columns(&alterations)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "alter_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableAlterColumnsResponse::new(version))
@@ -838,12 +893,12 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableDropColumnsRequest,
     ) -> Result<AlterTableDropColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_drop_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_drop_columns(request).await;
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -872,12 +927,10 @@ impl LanceNamespace for DirectoryNamespace {
             })?;
 
         let columns: Vec<&str> = request.columns.iter().map(|s| s.as_str()).collect();
-        dataset.drop_columns(&columns).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to drop columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .drop_columns(&columns)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "drop_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableDropColumnsResponse::new(version))
@@ -1028,7 +1081,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Delete the staging manifest after successful copy
-        if let Err(e) = self.object_store.inner.delete(&staging_path).await {
+        if let Err(e) = self.object_store.delete(&staging_path).await {
             log::warn!(
                 "Failed to delete staging manifest at '{}': {:?}",
                 staging_path,

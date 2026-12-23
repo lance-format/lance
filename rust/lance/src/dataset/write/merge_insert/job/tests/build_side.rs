@@ -298,7 +298,7 @@ async fn test_fixed_width_target_against_unknown_and_smaller_sources(
         }
     };
     let planned = job
-        .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Auto)
+        .plan_with_source(provider, source_mode, None, BuildSideChoice::Auto)
         .await
         .unwrap();
     let rendered = render(planned.plan.as_ref());
@@ -335,7 +335,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
     let source = record_batch!(("key", UInt32, [1, 2]), ("value", Utf8, ["a", "b"])).unwrap();
 
     let planned = update_job(ds.clone())
-        .create_plan_with_source(
+        .plan_with_source(
             stream_provider(source.clone()),
             SourceProviderMode::RetryReplay,
             None,
@@ -359,7 +359,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
     .unwrap();
 
     let planned = update_job(ds)
-        .create_plan_with_source(
+        .plan_with_source(
             stream_provider(source),
             SourceProviderMode::OneShot,
             None,
@@ -433,7 +433,7 @@ async fn test_measured_one_shot_source_builds_on_unknown_size_target() {
     let source = record_batch!(("key", UInt32, [1, 2]), ("value", Utf8, ["a", "b"])).unwrap();
 
     let planned = update_job(ds)
-        .create_plan_with_source(
+        .plan_with_source(
             stream_provider(source),
             SourceProviderMode::OneShot,
             None,
@@ -492,7 +492,7 @@ async fn test_merge_plans_have_no_repartition(#[values(false, true)] build_targe
     };
     let planned = job
         .clone_for_retry()
-        .create_plan_with_source(
+        .plan_with_source(
             provider.clone(),
             SourceProviderMode::StableSnapshot,
             None,
@@ -605,7 +605,7 @@ async fn test_source_build_exhaustion_retries_with_target() {
 
     let planned = job
         .clone_for_retry()
-        .create_plan_with_source(
+        .plan_with_source(
             provider.clone(),
             SourceProviderMode::StableSnapshot,
             None,
@@ -647,8 +647,13 @@ async fn test_source_build_exhaustion_retries_with_target() {
     assert!(peak < MIB as usize, "{peak}");
     assert_eq!(report.target_rows_read, Some(4));
 
+    let route = job
+        .plan_route(provider.schema().as_ref())
+        .await
+        .unwrap()
+        .unwrap();
     let stats = job
-        .execute_uncommitted_v2(provider, SourceProviderMode::StableSnapshot, None)
+        .execute_uncommitted_v2(route, provider, SourceProviderMode::StableSnapshot, None)
         .await
         .unwrap()
         .stats;
@@ -778,7 +783,7 @@ async fn test_target_build_with_underestimated_source(#[case] within_budget: boo
         inner: Arc::new(MemTable::try_new(source.schema(), vec![vec![source]]).unwrap()),
     });
     let planned = job
-        .create_plan_with_source(
+        .plan_with_source(
             provider,
             SourceProviderMode::Rescannable,
             None,
@@ -861,7 +866,7 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
     // first and runs out of memory.
     let planned = job
         .clone_for_retry()
-        .create_plan_with_source(
+        .plan_with_source(
             provider.clone(),
             SourceProviderMode::StableSnapshot,
             None,
@@ -882,7 +887,7 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
     // The fallback keeps the target on the build side.
     let fallback = job
         .clone_for_retry()
-        .create_plan_with_source(
+        .plan_with_source(
             provider.clone(),
             SourceProviderMode::StableSnapshot,
             None,
@@ -896,8 +901,13 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
         datafusion::physical_plan::displayable(fallback.plan.as_ref()).indent(true)
     );
 
+    let route = job
+        .plan_route(provider.schema().as_ref())
+        .await
+        .unwrap()
+        .unwrap();
     let stats = job
-        .execute_uncommitted_v2(provider, SourceProviderMode::StableSnapshot, None)
+        .execute_uncommitted_v2(route, provider, SourceProviderMode::StableSnapshot, None)
         .await
         .unwrap()
         .stats;
@@ -954,7 +964,7 @@ async fn test_delete_unmatched_targets_in_both_orientations(
         .try_build()
         .unwrap();
     let planned = job
-        .create_plan_with_source(provider, source_mode, None, build_side)
+        .plan_with_source(provider, source_mode, None, build_side)
         .await
         .unwrap();
     assert_eq!(builds_on_target(planned.plan.as_ref()), build_target);
@@ -1022,9 +1032,10 @@ async fn test_indexed_conditional_update_under_a_small_pool() {
     job.spill_execution_options.mem_pool_size = Some(16 * MIB);
     job.spill_session_context = new_session_context(&job.spill_execution_options);
     assert!(
-        !job.can_use_create_plan(source.schema().as_ref())
+        job.plan_route(source.schema().as_ref())
             .await
             .unwrap()
+            .is_none()
     );
     let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
     let (merged, stats) = job.execute_reader(reader).await.unwrap();
@@ -1056,7 +1067,7 @@ async fn test_source_estimate_covers_the_build() {
     let estimate = in_memory_build_bytes(&provider).await.unwrap();
 
     let planned = update_job(Arc::new(ds))
-        .create_plan_with_source(
+        .plan_with_source(
             provider,
             SourceProviderMode::StableSnapshot,
             None,
@@ -1130,7 +1141,7 @@ async fn test_known_target_over_threshold_with_unknown_source(
         SourceProviderMode::OneShot
     };
     let planned = job
-        .create_plan_with_source(source, source_mode, None, BuildSideChoice::Auto)
+        .plan_with_source(source, source_mode, None, BuildSideChoice::Auto)
         .await
         .unwrap();
     assert_eq!(builds_on_target(planned.plan.as_ref()), !replayable);
@@ -1206,7 +1217,7 @@ async fn test_update_condition_keeps_target_columns_out_of_the_build() {
         .into_batch_rows(lance_datagen::RowCount::from(2))
         .unwrap();
     let planned = job
-        .create_plan_with_source(
+        .plan_with_source(
             stream_provider(source),
             SourceProviderMode::RetryReplay,
             None,

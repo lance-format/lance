@@ -29,7 +29,7 @@ use lance_file::{
     version::ConcreteFileVersion, versions::create_writer, writer::FileWriterOptions,
 };
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tokio::runtime::Runtime;
 
 /// Bytes written per measurement. Large enough that the encode dominates the

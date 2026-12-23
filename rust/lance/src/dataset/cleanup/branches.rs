@@ -14,12 +14,12 @@ use futures::TryStreamExt;
 use futures::future::try_join_all;
 use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
+use lance_io::storage::Path;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
@@ -116,11 +116,7 @@ impl<'a> CleanupTask<'a> {
                     async {
                         let location = state
                             .commit_handler
-                            .resolve_version_location(
-                                &state.base,
-                                version,
-                                &state.object_store.inner,
-                            )
+                            .resolve_version_location(&state.base, version, &state.object_store)
                             .await?;
                         super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)
@@ -176,13 +172,19 @@ impl<'a> CleanupTask<'a> {
                         // this cleanup has no reason to inspect the fork version.
                         let inspect_lineage =
                             expiring_source || self.tags.is_tagged(Some(branch), location.version);
-                        self.process_branch_referenced_manifests(
-                            &branch_location.path,
-                            location,
-                            *root_version_number,
-                            inspect_lineage,
-                            &inspection,
-                        )
+                        let branch_path = &branch_location.path;
+                        let inspection = &inspection;
+                        async move {
+                            self.process_branch_referenced_manifests(
+                                branch_path,
+                                location,
+                                *root_version_number,
+                                inspect_lineage,
+                                inspection,
+                            )
+                            .await
+                            .map(|_| ())
+                        }
                     },
                 )
                 .await?;
@@ -264,16 +266,16 @@ impl<'a> CleanupTask<'a> {
         referenced_version: u64,
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
             branch_root,
             inspect_lineage,
-            None,
+            Some(self.manifest_budget.as_ref()),
         )
         .await;
-        let (manifest, indexes, _) = match manifest_and_indexes {
+        let (manifest, indexes, permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
@@ -284,10 +286,11 @@ impl<'a> CleanupTask<'a> {
                     manifest_path = %location.path,
                     "Skipping branch detached manifest removed after it was listed"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => return Err(error),
         };
+        let _permit = permit;
         let manifest = Arc::new(manifest);
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
@@ -430,12 +433,19 @@ impl<'a> CleanupTask<'a> {
                 .insert(map_id);
             is_referenced = true;
         }
-        if inspect_lineage && is_referenced {
+        let marked_referenced = inspect_lineage && is_referenced;
+        if marked_referenced {
             inspection
                 .branch_referenced_versions
                 .insert(referenced_version);
         }
 
-        Ok(())
+        // Release decoded manifest memory before returning its budget permit.
+        drop(inspection);
+        drop(snapshot);
+        drop(manifest);
+        drop(_permit);
+
+        Ok(marked_referenced)
     }
 }

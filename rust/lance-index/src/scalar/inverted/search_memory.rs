@@ -19,7 +19,6 @@ use lance_io::scheduler::PayloadReadBudget;
 
 /// Accounting shared by the physical segments of one native FTS search.
 #[doc(hidden)]
-#[derive(Debug)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
     pool: Arc<dyn MemoryPool>,
@@ -27,6 +26,19 @@ pub struct FtsSearchMemory {
     // separate execution streams. No partition peak is known before loading.
     partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
+    cpu_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for FtsSearchMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FtsSearchMemory")
+            .field("consumer", &self.consumer)
+            .field("pool", &self.pool)
+            .field("partition", &self.partition)
+            .field("backing", &self.backing)
+            .field("has_cpu_step_hook", &self.cpu_step_hook.is_some())
+            .finish()
+    }
 }
 
 impl PayloadReadBudget for FtsSearchMemory {
@@ -40,8 +52,38 @@ impl PayloadReadBudget for FtsSearchMemory {
 }
 
 impl FtsSearchMemory {
+    /// Whether `error` is a memory-pool reservation refusal from [`FtsSearchMemory`].
+    #[doc(hidden)]
+    pub fn is_budget_error(error: &Error) -> bool {
+        matches!(
+            error.find_root(),
+            Error::External { source }
+                if matches!(
+                    source.downcast_ref::<datafusion_common::DataFusionError>(),
+                    Some(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                )
+        )
+    }
+
     /// Use the task's pool for query-owned allocations when it can refuse reservations.
     pub fn for_pool(pool: &Arc<dyn MemoryPool>) -> Option<Arc<Self>> {
+        Self::new_with_hook(pool, None)
+    }
+
+    /// Construct a bounded search memory with a deterministic per-instance hook
+    /// invoked inside CPU residual document work (for in-flight cancellation tests).
+    #[doc(hidden)]
+    pub fn for_pool_with_cpu_hook(
+        pool: &Arc<dyn MemoryPool>,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Arc<Self>> {
+        Self::new_with_hook(pool, Some(hook))
+    }
+
+    fn new_with_hook(
+        pool: &Arc<dyn MemoryPool>,
+        cpu_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<Self>> {
         if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
             return None;
         }
@@ -50,12 +92,26 @@ impl FtsSearchMemory {
             pool: pool.clone(),
             partition: Arc::default(),
             backing: Mutex::default(),
+            cpu_step_hook,
         }))
+    }
+
+    pub(crate) fn run_cpu_step_hook(&self) {
+        if let Some(hook) = &self.cpu_step_hook {
+            hook();
+        }
     }
 
     /// A reservation owned by one scoring stage or result allocation.
     pub fn reservation(&self) -> MemoryReservation {
         self.consumer.new_empty()
+    }
+
+    pub(crate) fn budget_identity(
+        self: &Arc<Self>,
+    ) -> crate::scalar::lance_format::AdmittedBudgetIdentity {
+        let budget: Arc<dyn PayloadReadBudget> = self.clone();
+        crate::scalar::lance_format::AdmittedBudgetIdentity::from_arc(&budget)
     }
 
     pub(super) fn matches_budget(

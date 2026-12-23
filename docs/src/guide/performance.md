@@ -71,6 +71,10 @@ those related to indices. These events are NOT emitted when the index is loaded 
 the in-memory cache. Correct cache utilization is important for performance and these
 events are intended to help you debug cache usage.
 
+BTree indices emit a `load_scalar_part` event for every page they load, so those events are at
+the `debug` level. To see them in `pylance`, set `LANCE_TRACING=debug` and
+`LANCE_LOG="warn,lance::events::io_events=debug"`.
+
 | Event              | Parameter | Description                                                                                          |
 | ------------------ | --------- | ---------------------------------------------------------------------------------------------------- |
 | `lance::io_events` | `type`    | The type of I/O operation (open_scalar_index, open_vector_index, load_vector_part, load_scalar_part) |
@@ -548,6 +552,29 @@ To enable the FRI, set `defer_index_remap=True` when compacting:
 ```python
 dataset.optimize.compact_files(defer_index_remap=True)
 ```
+
+#### Tables with stable row IDs
+
+On a table with [stable row IDs](row_ids.md), the FRI translates row addresses, so every index must
+store row addresses rather than stable row IDs. If any index does not, `compact_files` fails with
+`Cannot compact with defer_index_remap` and lists each index it cannot confirm, with the reason.
+Indices fail this check when they:
+
+- store stable row IDs, which is the default for a vector index built on a table with stable row IDs;
+- were written before index details were recorded, or by a Lance version this build does not know;
+- are JSON indices or another type that does not apply the FRI.
+
+To see which indices store row addresses, read `results_are_row_addrs` for each entry in the
+`segment_formats` list that `dataset.stats.index_stats(name)` returns. Rebuild a scalar index that
+fails with `dataset.create_scalar_index(column, index_type, replace=True)`. There is currently no
+supported way to build a vector index that stores row addresses on a table with stable row IDs, so
+compact such a table without `defer_index_remap`.
+
+Deferred compaction on a table with stable row IDs also changes which readers can open it. The
+first such compaction sets a [feature flag](../format/index/system/frag_reuse.md#stable-row-ids),
+and Lance releases older than 17 cannot open that version or any later one. Rebuilding the indices
+and running `cleanup_frag_reuse_index()` does not lift this: the table keeps its FRI entry, so the
+flag stays set. Upgrade every reader and writer before the first deferred compaction.
 
 Rust callers can open the FRI for the dataset version they have loaded with
 `Dataset::frag_reuse_index()`, which returns `None` when that version has no FRI. The returned

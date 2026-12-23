@@ -18,12 +18,12 @@ use either::Either;
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt};
 use lance_file::version::ConcreteFileVersion;
+use lance_io::storage::Path;
 use lance_table::format::{DataFile, IndexMetadata, Manifest};
 use lance_table::utils::LanceIteratorExtension;
 use lance_table_runtime::blob::locate::data_file_key_from_path;
 use lance_table_runtime::blob::{ColumnBlobReferences, blob_leaf_paths, column_blob_references};
 use lance_table_runtime::{FragmentReadContext, TableStorage};
-use object_store::path::Path;
 use uuid::Uuid;
 
 use crate::Dataset;
@@ -198,7 +198,7 @@ async fn get_index_files(
     uuids: impl IntoIterator<Item = Uuid>,
     base: &Path,
     object_store: &lance_io::object_store::ObjectStore,
-    cache: &mut HashMap<Uuid, Vec<object_store::ObjectMeta>>,
+    cache: &mut HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>>,
 ) -> Result<Vec<Path>> {
     let uuids: Vec<Uuid> = uuids.into_iter().collect();
 
@@ -213,14 +213,14 @@ async fn get_index_files(
         // Clone for use in async move closures (ObjectStore is Arc-backed).
         let base_owned = base.clone();
         let os = object_store.clone();
-        let new_entries: Vec<(Uuid, Vec<object_store::ObjectMeta>)> =
+        let new_entries: Vec<(Uuid, Vec<lance_io::storage::ObjectMeta>)> =
             futures::stream::iter(uncached)
                 .map(|uuid| {
                     let base = base_owned.clone();
                     let os = os.clone();
                     async move {
                         let prefix = base.join(INDICES_DIR).join(uuid.to_string());
-                        let files: Vec<object_store::ObjectMeta> =
+                        let files: Vec<lance_io::storage::ObjectMeta> =
                             os.list(Some(prefix)).try_collect().await?;
                         lance_core::Result::Ok((uuid, files))
                     }
@@ -732,7 +732,7 @@ impl Dataset {
         let os_idx = object_store.clone();
         let base_idx = base;
         lance_core::utils::tokio::spawn(async move {
-            let mut uuid_cache: HashMap<Uuid, Vec<object_store::ObjectMeta>> = HashMap::new();
+            let mut uuid_cache: HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>> = HashMap::new();
             while let Some((version, indexes)) = rx_indexes.recv().await {
                 let uuids: Vec<Uuid> = indexes.iter().map(|idx| idx.uuid).collect();
                 match get_index_files(uuids, &base_idx, &os_idx, &mut uuid_cache).await {
@@ -849,7 +849,7 @@ impl Dataset {
 }
 
 fn build_all_files_batch(
-    chunk: &[object_store::ObjectMeta],
+    chunk: &[lance_io::storage::ObjectMeta],
     base: &Path,
     uri: &str,
 ) -> Result<RecordBatch> {
@@ -2061,7 +2061,7 @@ mod tests {
             })
         }
 
-        async fn on_read(&self, location: &object_store::path::Path) {
+        async fn on_read(&self, location: &lance_io::storage::Path) {
             use std::sync::atomic::Ordering;
 
             let path = location.as_ref().to_string();
@@ -2120,7 +2120,7 @@ mod tests {
 
     #[derive(Debug)]
     struct BlockingFileStore {
-        inner: Arc<dyn object_store::ObjectStore>,
+        inner: Arc<dyn lance_io::storage::StorageBackend>,
         state: Arc<BlockingFileState>,
     }
 
@@ -2131,29 +2131,29 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for BlockingFileStore {
+    impl lance_io::storage::StorageBackend for BlockingFileStore {
         async fn put_opts(
             &self,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            location: &lance_io::storage::Path,
+            payload: lance_io::storage::PutPayload,
+            opts: lance_io::storage::PutOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            location: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            location: &lance_io::storage::Path,
+            opts: lance_io::storage::PutMultipartOptions,
+        ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
             &self,
-            location: &object_store::path::Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+            location: &lance_io::storage::Path,
+            options: lance_io::storage::GetOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
             if !options.head {
                 self.state.on_read(location).await;
             }
@@ -2162,9 +2162,9 @@ mod tests {
 
         async fn get_ranges(
             &self,
-            location: &object_store::path::Path,
+            location: &lance_io::storage::Path,
             ranges: &[std::ops::Range<u64>],
-        ) -> object_store::Result<Vec<bytes::Bytes>> {
+        ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
             self.state.on_read(location).await;
             self.inner.get_ranges(location, ranges).await
         }
@@ -2173,52 +2173,64 @@ mod tests {
             &self,
             locations: futures::stream::BoxStream<
                 'static,
-                object_store::Result<object_store::path::Path>,
+                lance_io::storage::Result<lance_io::storage::Path>,
             >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
         {
             self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
             self.inner.list(prefix)
         }
 
         fn list_with_offset(
             &self,
-            prefix: Option<&object_store::path::Path>,
-            offset: &object_store::path::Path,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+            prefix: Option<&lance_io::storage::Path>,
+            offset: &lance_io::storage::Path,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
             self.inner.list_with_offset(prefix, offset)
         }
 
         async fn list_with_delimiter(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
             self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: lance_io::storage::PaginatedListOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::CopyOptions,
+        ) -> lance_io::storage::Result<()> {
             self.inner.copy_opts(from, to, opts).await
         }
 
         async fn rename_opts(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::RenameOptions,
-        ) -> object_store::Result<()> {
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::RenameOptions,
+        ) -> lance_io::storage::Result<()> {
             self.inner.rename_opts(from, to, opts).await
         }
     }
@@ -2226,24 +2238,16 @@ mod tests {
     #[derive(Debug)]
     struct BlockingFileWrapper(Arc<BlockingFileState>);
 
-    impl lance_io::object_store::WrappingObjectStore for BlockingFileWrapper {
+    impl lance_io::storage::BackendWrapper for BlockingFileWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn lance_io::storage::StorageBackend>,
+        ) -> Arc<dyn lance_io::storage::StorageBackend> {
             Arc::new(BlockingFileStore {
                 inner: original,
                 state: self.0.clone(),
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
         }
     }
 
@@ -2339,7 +2343,7 @@ mod tests {
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
                     io_parallelism: Some(PARALLELISM),
-                    object_store_wrapper: Some(Arc::new(BlockingFileWrapper(block_state.clone()))),
+                    backend_wrappers: vec![Arc::new(BlockingFileWrapper(block_state.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2421,7 +2425,7 @@ mod tests {
         let wrapped = DatasetBuilder::from_uri(dir.as_str())
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(Arc::new(BlockingFileWrapper(block_state.clone()))),
+                    backend_wrappers: vec![Arc::new(BlockingFileWrapper(block_state.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()

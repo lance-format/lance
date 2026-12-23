@@ -471,7 +471,6 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     request.page_token = Some(first.page_token.expect("expected a continuation"));
     for (scheme, version) in [(V2, 5), (V1, 7)] {
         ns.object_store
-            .inner
             .delete(&scheme.manifest_path(&table, version))
             .await
             .unwrap();
@@ -499,142 +498,184 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     assert_eq!(mutation_error_code(err), ErrorCode::Internal);
 }
 
-/// A retained staging blob sorts ahead of the newest committed manifest;
-/// if scheme detection reads it, the `descending, limit=1` hot path falls
-/// back to consuming the whole directory. Asserts the consumption bound.
-#[tokio::test]
-async fn test_list_versions_under_early_stop_bounded_consumption() {
-    use lance_io::object_store::providers::memory::MemoryStoreProvider;
-    use lance_table::io::commit::ManifestNamingScheme;
+#[derive(Debug)]
+struct EntryCountingStore {
+    target: Arc<dyn StorageBackend>,
+    entries_listed: Arc<AtomicUsize>,
+    list_calls: Arc<AtomicUsize>,
+    list_with_offset_calls: Arc<AtomicUsize>,
+}
 
-    #[derive(Debug)]
-    struct EntryCountingStore {
-        target: Arc<dyn OSObjectStore>,
-        entries_listed: Arc<AtomicUsize>,
+impl std::fmt::Display for EntryCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EntryCountingStore({})", self.target)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for EntryCountingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        bytes: PutPayload,
+        opts: PutOptions,
+    ) -> OSResult<PutResult> {
+        self.target.put_opts(location, bytes, opts).await
     }
 
-    impl std::fmt::Display for EntryCountingStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "EntryCountingStore({})", self.target)
-        }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> OSResult<Box<dyn MultipartUpload>> {
+        self.target.put_multipart_opts(location, opts).await
     }
 
-    #[async_trait]
-    impl OSObjectStore for EntryCountingStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> OSResult<PutResult> {
-            self.target.put_opts(location, bytes, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
-            self.target.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            self.target.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
-            self.target.delete_stream(locations)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            let entries_listed = self.entries_listed.clone();
-            self.target
-                .list(prefix)
-                .inspect(move |_| {
-                    entries_listed.fetch_add(1, Ordering::SeqCst);
-                })
-                .boxed()
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            let entries_listed = self.entries_listed.clone();
-            self.target
-                .list_with_offset(prefix, offset)
-                .inspect(move |_| {
-                    entries_listed.fetch_add(1, Ordering::SeqCst);
-                })
-                .boxed()
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-            self.target.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-            self.target.copy_opts(from, to, opts).await
-        }
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+        self.target.get_opts(location, options).await
     }
 
-    #[derive(Debug)]
-    struct EntryCountingMemoryProvider {
-        entries_listed: Arc<AtomicUsize>,
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        self.target.get_ranges(location, ranges).await
     }
 
-    #[async_trait]
-    impl lance_io::object_store::ObjectStoreProvider for EntryCountingMemoryProvider {
-        async fn new_store(
-            &self,
-            base_path: Url,
-            params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
-            let store = MemoryStoreProvider
-                .new_store(base_path.clone(), params)
-                .await?;
-            let inner = Arc::new(EntryCountingStore {
-                target: store.inner,
-                entries_listed: self.entries_listed.clone(),
-            });
-            Ok(ObjectStore::new(
-                inner, base_path, None, None, false, true, 1, 0, None,
-            ))
-        }
-
-        fn extract_path(&self, url: &Url) -> Result<Path> {
-            MemoryStoreProvider.extract_path(url)
-        }
-
-        fn calculate_object_store_prefix(
-            &self,
-            url: &Url,
-            storage_options: Option<&HashMap<String, String>>,
-        ) -> Result<String> {
-            MemoryStoreProvider.calculate_object_store_prefix(url, storage_options)
-        }
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, OSResult<Path>>,
+    ) -> BoxStream<'static, OSResult<Path>> {
+        self.target.delete_stream(locations)
     }
 
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let entries_listed = self.entries_listed.clone();
+        self.target
+            .list(prefix)
+            .inspect(move |_| {
+                entries_listed.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed()
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
+        let entries_listed = self.entries_listed.clone();
+        self.target
+            .list_with_offset(prefix, offset)
+            .inspect(move |_| {
+                entries_listed.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+        self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+        self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.target.rename_opts(from, to, opts).await
+    }
+}
+
+#[derive(Debug)]
+struct EntryCountingMemoryProvider {
+    entries_listed: Arc<AtomicUsize>,
+    list_calls: Arc<AtomicUsize>,
+    list_with_offset_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl lance_io::object_store::ObjectStoreProvider for EntryCountingMemoryProvider {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        _params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let backend = Arc::new(EntryCountingStore {
+            target: lance_io::utils::testing::memory_backend(),
+            entries_listed: self.entries_listed.clone(),
+            list_calls: self.list_calls.clone(),
+            list_with_offset_calls: self.list_with_offset_calls.clone(),
+        });
+        let mut config = BackendConfig::new(backend, base_path.scheme());
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 1;
+        Ok(config)
+    }
+
+    fn extract_path(&self, url: &Url) -> Result<Path> {
+        use lance_io::object_store::providers::memory::MemoryStoreProvider;
+
+        MemoryStoreProvider.extract_path(url)
+    }
+
+    fn calculate_object_store_prefix(
+        &self,
+        url: &Url,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<String> {
+        use lance_io::object_store::providers::memory::MemoryStoreProvider;
+
+        MemoryStoreProvider.calculate_object_store_prefix(url, storage_options)
+    }
+}
+
+/// Build an ordered `s3://` namespace backed by memory storage with counters
+/// for listed entries, full `list` calls, and `list_with_offset` calls.
+async fn entry_counting_s3_namespace(
+    uri: &str,
+) -> (
+    DirectoryNamespace,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
     let entries_listed = Arc::new(AtomicUsize::new(0));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let list_with_offset_calls = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert(
         "s3",
         Arc::new(EntryCountingMemoryProvider {
             entries_listed: entries_listed.clone(),
+            list_calls: list_calls.clone(),
+            list_with_offset_calls: list_with_offset_calls.clone(),
         }),
     );
     let session = Arc::new(Session::new(0, 0, registry));
-    let ns = DirectoryNamespaceBuilder::new("s3://lv-count")
+    let ns = DirectoryNamespaceBuilder::new(uri)
         .manifest_enabled(false)
         .session(session)
         .build()
         .await
         .unwrap();
+    assert_eq!(ns.object_store.scheme(), "s3");
     assert!(ns.object_store.list_is_lexically_ordered);
+    (ns, entries_listed, list_calls, list_with_offset_calls)
+}
+
+/// A retained staging blob sorts ahead of the newest committed manifest;
+/// if scheme detection reads it, the `descending, limit=1` hot path falls
+/// back to consuming the whole directory. Asserts the consumption bound.
+#[tokio::test]
+async fn test_list_versions_under_early_stop_bounded_consumption() {
+    let (ns, entries_listed, _, _) = entry_counting_s3_namespace("s3://lv-count").await;
 
     let table_path = ns.base_path.clone().join("lv_count.lance");
     for v in 1..=100u64 {
@@ -756,10 +797,10 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     );
     assert_eq!(mutation_error_code(err), ErrorCode::Internal);
 
-    ns.object_store.inner.delete(&alias).await.unwrap();
+    ns.object_store.delete(&alias).await.unwrap();
     for v in [35, 36] {
         let key = ManifestNamingScheme::V2.manifest_path(&table_path, v);
-        ns.object_store.inner.delete(&key).await.unwrap();
+        ns.object_store.delete(&key).await.unwrap();
     }
     let page = ns.list_table_versions(request).await.unwrap();
     assert_eq!(
@@ -801,6 +842,652 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     }
 }
 
+/// Descending continuations on ordered S3 seek directly to dense V2 windows
+/// instead of restarting a full directory scan from the newest version.
+#[tokio::test]
+async fn test_descending_dense_continuation_bounded_consumption() {
+    let (ns, entries_listed, list_calls, offset_calls) =
+        entry_counting_s3_namespace("s3://lv-desc-seek").await;
+    let table_path = ns.table_path("events");
+    for v in 1..=200u64 {
+        let p = V2.manifest_path(&table_path, v);
+        ns.object_store.put(&p, b"m".as_slice()).await.unwrap();
+    }
+    // Large V1 versions sort inside the physical V2 run: `...147` sits
+    // between V2(146) and V2(145) inside the queried [133, 149] window, and
+    // `...161` sits between V2(6) and V2(5) outside it.
+    for interleaved in [1_844_674_407_370_955_147, 1_844_674_407_370_955_161] {
+        ns.object_store
+            .put(&V1.manifest_path(&table_path, interleaved), b"m")
+            .await
+            .unwrap();
+    }
+
+    let request = ListTableVersionsRequest {
+        id: Some(vec!["events".into()]),
+        descending: Some(true),
+        limit: Some(16),
+        page_token: Some("150".into()),
+        ..Default::default()
+    };
+    let entries_before = entries_listed.load(Ordering::SeqCst);
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let offset_before = offset_calls.load(Ordering::SeqCst);
+    let page = ns.list_table_versions(request.clone()).await.unwrap();
+    let consumed = entries_listed.load(Ordering::SeqCst) - entries_before;
+    let full_lists = list_calls.load(Ordering::SeqCst) - list_before;
+    let seeks = offset_calls.load(Ordering::SeqCst) - offset_before;
+
+    assert_eq!(
+        page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        (134..=149i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(page.page_token.as_deref(), Some("134"));
+    assert_eq!(
+        full_lists, 0,
+        "dense descending continuation must not restart a full LIST scan"
+    );
+    assert_eq!(
+        seeks, 2,
+        "dense descending continuation must issue only the V1 probe and V2 seek"
+    );
+    assert!(
+        consumed <= 19,
+        "dense descending continuation consumed {consumed} entries"
+    );
+
+    // Deleting a version inside the window triggers fallback to the full scan.
+    ns.object_store
+        .delete(&V2.manifest_path(&table_path, 145))
+        .await
+        .unwrap();
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let offset_before = offset_calls.load(Ordering::SeqCst);
+    let page = ns.list_table_versions(request).await.unwrap();
+    let full_lists = list_calls.load(Ordering::SeqCst) - list_before;
+    let seeks = offset_calls.load(Ordering::SeqCst) - offset_before;
+    let mut expected: Vec<i64> = (133..=149).rev().filter(|v| *v != 145).collect();
+    expected.truncate(16);
+    assert_eq!(
+        page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(page.page_token.as_deref(), Some("133"));
+    assert_eq!(
+        seeks, 2,
+        "sparse window must probe V1 and V2 before falling back"
+    );
+    assert_eq!(full_lists, 1, "sparse window must fall back to full scan");
+}
+
+/// Descending pagination on ordered S3 must match unbounded descending history
+/// across digit-width boundaries, gaps, deleted tokens, mixed V1/V2 layouts,
+/// and boundary page tokens.
+#[tokio::test]
+async fn test_descending_s3_pagination_parity_and_fallbacks() {
+    let (ns, _, list_calls, offset_calls) =
+        entry_counting_s3_namespace("s3://lv-desc-parity").await;
+    let numbers = |rows: &[TableVersion]| rows.iter().map(|row| row.version).collect::<Vec<_>>();
+    let collect_walk = |table_name: &str, limit: i32| {
+        let ns = &ns;
+        let table_name = table_name.to_string();
+        async move {
+            let mut request = ListTableVersionsRequest {
+                id: Some(vec![table_name]),
+                descending: Some(true),
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let mut walked = Vec::new();
+            loop {
+                let page = ns.list_table_versions(request.clone()).await.unwrap();
+                walked.extend(numbers(&page.versions));
+                match page.page_token {
+                    Some(token) => request.page_token = Some(token),
+                    None => break,
+                }
+                assert!(walked.len() <= 2_000, "walk did not terminate");
+            }
+            walked
+        }
+    };
+
+    // Case A: dense V2 history crossing 1000->999, 100->99, and 10->9.
+    let dense = ns.table_path("dense");
+    for v in 1..=1_010u64 {
+        ns.object_store
+            .put(&V2.manifest_path(&dense, v), b"m")
+            .await
+            .unwrap();
+    }
+    let expected_dense: Vec<i64> = (1..=1_010).rev().collect();
+    assert_eq!(collect_walk("dense", 16).await, expected_dense);
+
+    // Digit-width boundary (1004..=988) falls back cleanly.
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let straddle = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("1005".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&straddle.versions),
+        (989..=1_004i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(straddle.page_token.as_deref(), Some("989"));
+    assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 1);
+
+    // Case D: boundary page tokens on the dense table.
+    let at_one = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(at_one.versions.is_empty());
+    assert!(at_one.page_token.is_none());
+
+    let at_zero = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("0".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(at_zero.versions.is_empty());
+    assert!(at_zero.page_token.is_none());
+
+    let exact_bottom = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("17".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&exact_bottom.versions),
+        (1..=16i64).rev().collect::<Vec<_>>()
+    );
+    assert!(exact_bottom.page_token.is_none());
+
+    // Windows whose single-digit `high` (`8`) sorts after V2's `"1844..."`
+    // prefix trigger `dense_version_window`'s conservative V1 overlap probe
+    // and fall back cleanly to `list_versions_below`.
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let offset_before = offset_calls.load(Ordering::SeqCst);
+    let single_digit_bottom = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(7),
+            page_token: Some("9".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&single_digit_bottom.versions),
+        (2..=8i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(single_digit_bottom.page_token.as_deref(), Some("2"));
+    assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 1);
+    assert_eq!(offset_calls.load(Ordering::SeqCst) - offset_before, 1);
+
+    let above_max = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("50000".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&above_max.versions),
+        (995..=1_010i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(above_max.page_token.as_deref(), Some("995"));
+
+    let zero_limit = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(0),
+            page_token: Some("150".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(zero_limit.versions.is_empty());
+    assert!(zero_limit.page_token.is_none());
+
+    // Empty page_token behaves identically to page 0 (no offset seek).
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let offset_before = offset_calls.load(Ordering::SeqCst);
+    let page_zero = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let empty_token = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some(String::new()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(numbers(&empty_token.versions), numbers(&page_zero.versions));
+    assert_eq!(empty_token.page_token, page_zero.page_token);
+    assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 2);
+    assert_eq!(offset_calls.load(Ordering::SeqCst) - offset_before, 0);
+
+    // i64::MAX succeeds without overflow and returns the newest page.
+    let at_i64_max = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some(i64::MAX.to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&at_i64_max.versions),
+        (995..=1_010i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(at_i64_max.page_token.as_deref(), Some("995"));
+
+    // u64::MAX is rejected with InvalidInput.
+    let err = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dense".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some(u64::MAX.to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(mutation_error_code(err), ErrorCode::InvalidInput);
+
+    // Unordered s3:// stores (such as S3 Express One Zone) must skip seeks.
+    let (mut unordered_ns, _, unordered_list_calls, unordered_offset_calls) =
+        entry_counting_s3_namespace("s3://lv-desc-unordered").await;
+    Arc::make_mut(&mut unordered_ns.object_store).list_is_lexically_ordered = false;
+    let unordered_table = unordered_ns.table_path("events");
+    for v in 1..=200u64 {
+        unordered_ns
+            .object_store
+            .put(&V2.manifest_path(&unordered_table, v), b"m")
+            .await
+            .unwrap();
+    }
+    let list_before = unordered_list_calls.load(Ordering::SeqCst);
+    let offset_before = unordered_offset_calls.load(Ordering::SeqCst);
+    let unordered_page = unordered_ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["events".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("150".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers(&unordered_page.versions),
+        (134..=149i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(unordered_page.page_token.as_deref(), Some("134"));
+    assert_eq!(unordered_list_calls.load(Ordering::SeqCst) - list_before, 1);
+    assert_eq!(
+        unordered_offset_calls.load(Ordering::SeqCst) - offset_before,
+        0
+    );
+
+    // V1+V2 duplicate version inside the sought window triggers fallback.
+    let dup = ns.table_path("dup");
+    for v in 1..=200u64 {
+        ns.object_store
+            .put(&V2.manifest_path(&dup, v), b"m")
+            .await
+            .unwrap();
+    }
+    ns.object_store
+        .put(&V1.manifest_path(&dup, 140), b"m")
+        .await
+        .unwrap();
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let offset_before = offset_calls.load(Ordering::SeqCst);
+    let dup_page = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["dup".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("150".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_page
+            .versions
+            .iter()
+            .filter(|v| v.version == 140)
+            .count(),
+        2
+    );
+    assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 1);
+    assert_eq!(offset_calls.load(Ordering::SeqCst) - offset_before, 1);
+
+    // Case B: sparse gap and deleted page-token target.
+    let sparse = ns.table_path("sparse");
+    for v in 1..=200u64 {
+        if v == 145 || v == 150 {
+            continue;
+        }
+        ns.object_store
+            .put(&V2.manifest_path(&sparse, v), b"m")
+            .await
+            .unwrap();
+    }
+    let expected_sparse = numbers(
+        &ns.list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["sparse".into()]),
+            descending: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .versions,
+    );
+    assert_eq!(collect_walk("sparse", 16).await, expected_sparse);
+
+    // A deleted token target still seeks directly when the window below it is dense.
+    let list_before = list_calls.load(Ordering::SeqCst);
+    let after_deleted_token = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["sparse".into()]),
+            descending: Some(true),
+            limit: Some(3),
+            page_token: Some("150".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(numbers(&after_deleted_token.versions), vec![149, 148, 147]);
+    assert_eq!(after_deleted_token.page_token.as_deref(), Some("147"));
+    assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 0);
+
+    // Case C: mixed V1/V2 layout including an interleaved 19-digit V1 key.
+    // V1 `10.manifest` sorts before every V2 name, so page 0 observes V1
+    // immediately and performs a full numeric sort matching unbounded history.
+    let mixed = ns.table_path("mixed");
+    let v1_versions: &[u64] = &[2, 7, 10, 12, 1_844_674_407_370_955_161];
+    for &v in v1_versions {
+        ns.object_store
+            .put(&V1.manifest_path(&mixed, v), b"m")
+            .await
+            .unwrap();
+    }
+    for v in 1..=100u64 {
+        if v1_versions.contains(&v) {
+            continue;
+        }
+        ns.object_store
+            .put(&V2.manifest_path(&mixed, v), b"m")
+            .await
+            .unwrap();
+    }
+    let expected_mixed = numbers(
+        &ns.list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["mixed".into()]),
+            descending: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .versions,
+    );
+    assert_eq!(collect_walk("mixed", 3).await, expected_mixed);
+    assert_eq!(collect_walk("mixed", 16).await, expected_mixed);
+}
+
+#[cfg(feature = "dir-aws")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListV2Call {
+    prefix: String,
+    delimiter: Option<String>,
+    start_after: Option<String>,
+    continuation_token: Option<String>,
+    returned_keys: usize,
+}
+
+#[cfg(feature = "dir-aws")]
+async fn mount_s3_list_v2_mock(
+    server: &wiremock::MockServer,
+    keys: Arc<Vec<String>>,
+) -> Arc<std::sync::Mutex<Vec<ListV2Call>>> {
+    use std::collections::BTreeSet;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, Request, ResponseTemplate};
+
+    let contents_xml: Arc<Vec<String>> = Arc::new(
+        keys.iter()
+            .map(|key| {
+                format!(
+                    "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"test\"</ETag><Size>1</Size></Contents>"
+                )
+            })
+            .collect(),
+    );
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<ListV2Call>::new()));
+    let recorded = Arc::clone(&calls);
+    Mock::given(method("GET"))
+        .and(query_param("list-type", "2"))
+        .respond_with(move |request: &Request| {
+            let query: std::collections::HashMap<_, _> = request.url.query_pairs().collect();
+            let prefix = query.get("prefix").map(|s| s.as_ref()).unwrap_or("");
+            let delimiter = query.get("delimiter").map(|s| s.to_string());
+            let start_after = query.get("start-after").map(|s| s.to_string());
+            let continuation_token = query.get("continuation-token").map(|s| s.to_string());
+            let max_keys = query
+                .get("max-keys")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1_000)
+                .min(1_000);
+            let cursor = continuation_token.as_deref().or(start_after.as_deref());
+            let start_idx = match cursor {
+                Some(c) => keys.partition_point(|k| k.as_str() <= c),
+                None => keys.partition_point(|k| k.as_str() < prefix),
+            };
+            let mut body_items = String::new();
+            let mut common_prefixes = BTreeSet::new();
+            let mut last_key = None;
+            let mut count = 0usize;
+            let mut truncated = false;
+            for (key, xml) in keys[start_idx..].iter().zip(&contents_xml[start_idx..]) {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                if let Some(delim) = delimiter.as_deref()
+                    && let Some(pos) = key[prefix.len()..].find(delim)
+                {
+                    let cp = &key[..prefix.len() + pos + delim.len()];
+                    if common_prefixes.insert(cp.to_string()) {
+                        if count == max_keys {
+                            truncated = true;
+                            break;
+                        }
+                        count += 1;
+                        last_key = Some(cp);
+                    }
+                    continue;
+                }
+                if count == max_keys {
+                    truncated = true;
+                    break;
+                }
+                body_items.push_str(xml);
+                count += 1;
+                last_key = Some(key.as_str());
+            }
+            for cp in &common_prefixes {
+                body_items.push_str("<CommonPrefixes><Prefix>");
+                body_items.push_str(cp);
+                body_items.push_str("</Prefix></CommonPrefixes>");
+            }
+            recorded.lock().unwrap().push(ListV2Call {
+                prefix: prefix.to_string(),
+                delimiter,
+                start_after,
+                continuation_token,
+                returned_keys: count,
+            });
+            let next_token = if truncated {
+                format!(
+                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    last_key.unwrap()
+                )
+            } else {
+                String::new()
+            };
+            let body = format!(
+                "<ListBucketResult><IsTruncated>{truncated}</IsTruncated><KeyCount>{count}</KeyCount><MaxKeys>{max_keys}</MaxKeys>{next_token}{body_items}</ListBucketResult>"
+            );
+            ResponseTemplate::new(200).set_body_raw(body, "application/xml")
+        })
+        .mount(server)
+        .await;
+    calls
+}
+
+/// Verify real S3 `ListObjectsV2` `start-after` wire serialization for both
+/// dense descending seeks and bottom-page fallback.
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_descending_dense_continuation_s3_wire_start_after() {
+    let server = wiremock::MockServer::start().await;
+    let table = Path::from("test/events.lance");
+    let mut keys: Vec<String> = (1..=200u64)
+        .map(|v| V2.manifest_path(&table, v).to_string())
+        .collect();
+    keys.sort();
+    let calls = mount_s3_list_v2_mock(&server, Arc::new(keys)).await;
+
+    let ns = DirectoryNamespaceBuilder::new("s3://version-seek-tests/test")
+        .manifest_enabled(false)
+        .storage_option("aws_endpoint", server.uri())
+        .storage_option("aws_region", "us-east-1")
+        .storage_option("aws_allow_http", "true")
+        .storage_option("aws_access_key_id", "test")
+        .storage_option("aws_secret_access_key", "test")
+        .storage_option("aws_virtual_hosted_style_request", "false")
+        .storage_option("client_max_retries", "0")
+        .build()
+        .await
+        .unwrap();
+
+    let page = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["events".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("150".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        page.versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        (134..=149i64).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(page.page_token.as_deref(), Some("134"));
+    {
+        let recorded = calls.lock().unwrap();
+        let version_calls: Vec<_> = recorded
+            .iter()
+            .filter(|c| c.delimiter.is_none() && c.prefix.ends_with("/_versions/"))
+            .collect();
+        assert_eq!(version_calls.len(), 2, "{recorded:?}");
+        assert_eq!(
+            version_calls[0].start_after.as_deref(),
+            Some("test/events.lance/_versions/133")
+        );
+        assert_eq!(version_calls[0].continuation_token, None);
+        assert_eq!(
+            version_calls[1].start_after.as_deref(),
+            Some("test/events.lance/_versions/18446744073709551466")
+        );
+        assert_eq!(version_calls[1].continuation_token, None);
+        assert!(
+            recorded
+                .iter()
+                .all(|c| c.delimiter.is_some() || c.prefix.ends_with("/_versions/")),
+            "{recorded:?}"
+        );
+    }
+
+    calls.lock().unwrap().clear();
+    let bottom = ns
+        .list_table_versions(ListTableVersionsRequest {
+            id: Some(vec!["events".into()]),
+            descending: Some(true),
+            limit: Some(16),
+            page_token: Some("17".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        bottom
+            .versions
+            .iter()
+            .map(|v| v.version)
+            .collect::<Vec<_>>(),
+        (1..=16i64).rev().collect::<Vec<_>>()
+    );
+    assert!(bottom.page_token.is_none());
+    {
+        let recorded = calls.lock().unwrap();
+        let version_calls: Vec<_> = recorded
+            .iter()
+            .filter(|c| c.delimiter.is_none() && c.prefix.ends_with("/_versions/"))
+            .collect();
+        assert_eq!(version_calls.len(), 1, "{recorded:?}");
+        assert_eq!(version_calls[0].start_after, None);
+        assert_eq!(version_calls[0].continuation_token, None);
+    }
+
+    let http_requests = server.received_requests().await.unwrap();
+    assert!(http_requests.iter().all(|req| req.method == "GET"));
+}
+
 #[derive(Debug)]
 #[allow(dead_code)]
 struct CountingFileStoreProvider {
@@ -809,14 +1496,18 @@ struct CountingFileStoreProvider {
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for CountingFileStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
         let provider = FileStoreProvider;
-        let mut store = provider.new_store(base_path, params).await?;
-        store.inner = Arc::new(CountingObjectStore::new(
-            store.inner.clone(),
+        let mut config = provider.new_backend(base_path, params).await?;
+        config.backend = Arc::new(CountingBackend::new(
+            config.backend,
             self.listing_count.clone(),
         ));
-        Ok(store)
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -856,9 +1547,10 @@ fn build_listing_counting_session(listing_count: Arc<AtomicUsize>) -> Arc<Sessio
 // `list_with_delimiter` (the call `check_table_status` makes) and delegates
 // everything else, so a table can be created before failures are injected.
 use futures::{TryStreamExt, stream::BoxStream};
-use object_store::{
+use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutPayload, PutResult, Result as OSResult,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
+    RenameOptions, Result as OSResult,
 };
 use std::ops::Range;
 
@@ -881,7 +1573,7 @@ enum ListBehavior {
 
 #[derive(Debug)]
 struct FailingListStore {
-    target: Arc<dyn OSObjectStore>,
+    target: Arc<dyn StorageBackend>,
     behavior: Arc<Mutex<Option<ListBehavior>>>,
 }
 
@@ -892,7 +1584,7 @@ impl std::fmt::Display for FailingListStore {
 }
 
 #[async_trait]
-impl OSObjectStore for FailingListStore {
+impl StorageBackend for FailingListStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -1018,6 +1710,14 @@ impl OSObjectStore for FailingListStore {
         }
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.target.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         let behavior = *self.behavior.lock().unwrap();
         match behavior {
@@ -1061,8 +1761,20 @@ impl OSObjectStore for FailingListStore {
         }
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -1073,13 +1785,17 @@ struct FailingListStoreProvider {
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for FailingListStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let mut store = FileStoreProvider.new_store(base_path, params).await?;
-        store.inner = Arc::new(FailingListStore {
-            target: store.inner.clone(),
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let mut config = FileStoreProvider.new_backend(base_path, params).await?;
+        config.backend = Arc::new(FailingListStore {
+            target: config.backend,
             behavior: self.behavior.clone(),
         });
-        Ok(store)
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -1131,9 +1847,8 @@ async fn test_drop_keeps_registration_for_unsupported_path() {
     let temp_dir = TempStdDir::default();
     let root_uri = file_object_store_uri(temp_dir.to_str().unwrap());
     let behavior = Arc::new(Mutex::new(None));
-    let session = build_failing_list_session(behavior.clone());
     let namespace = DirectoryNamespaceBuilder::new(root_uri.clone())
-        .session(session.clone())
+        .session(build_failing_list_session(behavior.clone()))
         .dir_listing_enabled(false)
         .build()
         .await
@@ -1175,15 +1890,15 @@ async fn test_drop_keeps_registration_for_unsupported_path() {
         b"keep this object"
     );
 
+    // Reopen with the real file provider to verify the registration survived
+    // independently of the failing session and retry with local directory removal.
     let reopened = DirectoryNamespaceBuilder::new(root_uri)
-        .session(session)
         .dir_listing_enabled(false)
         .build()
         .await
         .unwrap();
     let described = reopened.describe_table(describe).await.unwrap();
     assert_eq!(described.location, expected_location);
-    *behavior.lock().unwrap() = None;
     reopened
         .drop_table(DropTableRequest {
             id: Some(table_id),
@@ -1238,8 +1953,7 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
         dev.tags().create("release", 2).await.unwrap();
         let meta = reader
             .object_store
-            .inner
-            .head(&dev.manifest_location().path)
+            .stat(&dev.manifest_location().path)
             .await
             .unwrap();
         assert!(meta.e_tag.is_none());

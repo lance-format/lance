@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::assign_action::{bind_struct_columns, struct_target_columns};
+use super::assign_action::{
+    bind_struct_columns, null_fields_of_null_structs, struct_target_columns,
+    struct_target_nested_fields,
+};
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::{
     InsertedKeyTracker, MergeInsertParams, MergeStats, SourceDedupeBehavior, WhenMatched,
-    WhenNotMatchedBySource, create_duplicate_row_error, format_key_values_on_columns,
+    WhenNotMatchedBySource, create_duplicate_row_error, create_matched_row_error,
 };
 use crate::dataset::utils::CapturedRowIds;
 use crate::io::exec::Planner;
@@ -25,6 +28,7 @@ use futures::{
     stream::{self},
 };
 use lance_arrow::SchemaExt;
+use lance_core::datatypes::format_field_path;
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result};
 use lance_datafusion::logical_expr::{coerce_filter_type_to_boolean, resolve_expr};
 use roaring::RoaringTreemap;
@@ -400,10 +404,7 @@ impl Merger {
             WhenMatched::Fail => {
                 // Any matched row aborts the whole operation.
                 if let Some(row_idx) = (0..in_both.len()).find(|&i| in_both.value(i)) {
-                    return Err(DataFusionError::Execution(format!(
-                        "Merge insert failed: found matching row with key values: {}",
-                        format_key_values_on_columns(&batch, row_idx, &self.params.on)
-                    )));
+                    return Err(create_matched_row_error(&batch, row_idx, &self.params.on));
                 }
             }
             WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
@@ -594,9 +595,9 @@ fn target_column_index(joined: &Schema, name: &str, num_source_columns: usize) -
 
 /// The target side of an "update if" condition: each source column's `target_<name>`
 /// field as the join emits it (the indexed take projects nested children to the source's
-/// subset), renamed and in source order, followed by the other target columns the
-/// condition reads. A name the join does not emit is left out, so planning the condition
-/// reports it as unknown.
+/// subset plus the nested fields the condition reads), renamed and in source order,
+/// followed by the other target columns the condition reads. A name the join does not
+/// emit is left out, so planning the condition reports it as unknown.
 fn target_schema_for(
     source: &Schema,
     condition_columns: &[String],
@@ -627,6 +628,20 @@ fn target_schema_for(
     Ok(Schema::new(fields))
 }
 
+/// Whether `fields` carry the field at `path`. A path that continues into a
+/// field that is not a struct, such as a map key, is carried with that field.
+fn carries_path(fields: &Fields, path: &[String]) -> bool {
+    let Some((name, rest)) = path.split_first() else {
+        return true;
+    };
+    fields
+        .find(name)
+        .is_some_and(|(_, field)| match field.data_type() {
+            DataType::Struct(children) => carries_path(children, rest),
+            _ => true,
+        })
+}
+
 /// A "when matched update if" condition in the form the merger evaluates it:
 /// over a `source` struct of the source columns and a `target` struct of the
 /// target columns the join carries (see [`combined_schema`]).
@@ -639,6 +654,12 @@ pub(super) struct MergerCondition {
     /// Dataset columns among `target_columns` that the source does not carry,
     /// which the join must take from the target as well.
     pub(super) target_only_columns: Vec<String>,
+    /// Field paths of the nested fields the condition reads and the source
+    /// omits, inside dataset columns the source carries. The indexed take
+    /// projects such a column to the source's fields, so it must take these as
+    /// well. A nested struct the source carries in part is not listed: the
+    /// condition compares the fields the source has, as for a whole column.
+    pub(super) target_nested_fields: Vec<String>,
 }
 
 impl MergerCondition {
@@ -679,6 +700,14 @@ impl MergerCondition {
             _ => return Ok(None),
         };
         let target_columns = struct_target_columns(&expr)?;
+        let target_nested_fields = struct_target_nested_fields(&expr)?
+            .iter()
+            .filter(|path| {
+                source.column_with_name(&path[0]).is_some() && !carries_path(&source.fields, path)
+            })
+            .map(|path| format_field_path(&path.iter().map(String::as_str).collect::<Vec<_>>()))
+            .collect();
+        let expr = null_fields_of_null_structs(expr)?;
         let target_only_columns = target_columns
             .iter()
             .filter(|name| {
@@ -694,6 +723,7 @@ impl MergerCondition {
             expr,
             target_columns,
             target_only_columns,
+            target_nested_fields,
         }))
     }
 }

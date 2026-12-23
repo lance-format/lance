@@ -73,7 +73,7 @@ use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, warn_if_legacy_storage_version};
 use lance_io::object_store::{ObjectStore, absolute_uri};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -315,7 +315,7 @@ impl Transaction {
             Some("target")
         } else if current_manifest.index_section.is_some() {
             let location = commit_handler
-                .resolve_version_location(base_path, current_manifest.version, &object_store.inner)
+                .resolve_version_location(base_path, current_manifest.version, object_store)
                 .await?;
             let current_indices =
                 read_manifest_indexes(object_store, &location, current_manifest).await?;
@@ -351,7 +351,7 @@ impl Transaction {
             ));
         }
         let location = commit_handler
-            .resolve_version_location(base_path, version, &object_store.inner)
+            .resolve_version_location(base_path, version, object_store)
             .await?;
         let mut manifest = read_manifest(object_store, &location.path, location.size).await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
@@ -8713,8 +8713,8 @@ mod tests {
     async fn write_manifest_message(manifest: &mut Manifest) -> Vec<u8> {
         use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
         use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Path;
         use lance_io::traits::{WriteExt, Writer};
-        use object_store::path::Path;
 
         let store = ObjectStore::memory();
         let path = Path::from("manifest");

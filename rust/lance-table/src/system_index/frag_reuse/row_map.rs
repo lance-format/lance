@@ -31,8 +31,8 @@ use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, Filt
 use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 /// The single column of a row map file.
 pub const LABEL_COLUMN: &str = "label";

@@ -24,6 +24,7 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::FileWriterOptions;
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     object_store::ObjectStore,
@@ -32,7 +33,6 @@ use lance_io::{
     stream::{RecordBatchStream, RecordBatchStreamAdapter},
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 
@@ -840,21 +840,34 @@ fn sort_to_interleave_indices(
     // rows in O(n + num_partitions) passes instead of sorting n key tuples.
     let mut partition_counts = vec![0u64; num_partitions];
     for (batch_idx, col) in part_id_columns.iter().enumerate() {
-        for row_idx in 0..col.len() {
-            if col.is_null(row_idx) {
-                return Err(Error::invalid_input(format!(
-                    "null partition ID at batch {} row {}",
-                    batch_idx, row_idx
-                )));
+        if col.null_count() == 0 {
+            for &part_id in col.values() {
+                let part_id = part_id as usize;
+                if part_id >= num_partitions {
+                    return Err(Error::invalid_input(format!(
+                        "partition ID {} is out of range [0, {})",
+                        part_id, num_partitions
+                    )));
+                }
+                partition_counts[part_id] += 1;
             }
-            let part_id = col.value(row_idx) as usize;
-            if part_id >= num_partitions {
-                return Err(Error::invalid_input(format!(
-                    "partition ID {} is out of range [0, {})",
-                    part_id, num_partitions
-                )));
+        } else {
+            for row_idx in 0..col.len() {
+                if col.is_null(row_idx) {
+                    return Err(Error::invalid_input(format!(
+                        "null partition ID at batch {} row {}",
+                        batch_idx, row_idx
+                    )));
+                }
+                let part_id = col.value(row_idx) as usize;
+                if part_id >= num_partitions {
+                    return Err(Error::invalid_input(format!(
+                        "partition ID {} is out of range [0, {})",
+                        part_id, num_partitions
+                    )));
+                }
+                partition_counts[part_id] += 1;
             }
-            partition_counts[part_id] += 1;
         }
     }
 
@@ -3565,5 +3578,91 @@ mod tests {
             max_batch_rows <= expected_cap as usize,
             "IvfShufflerReader emitted {max_batch_rows} rows, exceeding cap {expected_cap}"
         );
+    }
+
+    #[test]
+    fn test_sort_to_interleave_indices_non_null_sliced_and_all_valid_buffer() {
+        use arrow::buffer::{NullBuffer, ScalarBuffer};
+
+        // Plain non-null array.
+        let col0 = UInt32Array::from(vec![2, 0, 2, 1]);
+        // Sliced array with non-zero offset: elements [1, 3, 0] from backing buffer.
+        let backing = UInt32Array::from(vec![99, 1, 3, 0, 88]);
+        let col1 = backing.slice(1, 3);
+        // Non-null array carrying an explicit all-valid NullBuffer (null_count() == 0).
+        let values = ScalarBuffer::from(vec![3u32, 1, 0]);
+        let all_valid = NullBuffer::new_valid(values.len());
+        let col2 = UInt32Array::new(values, Some(all_valid));
+        assert_eq!(col2.null_count(), 0);
+        assert!(col2.nulls().is_some());
+
+        let (indices, counts) = sort_to_interleave_indices(&[&col0, &col1, &col2], 4).unwrap();
+        assert_eq!(counts, vec![3, 3, 2, 2]);
+        assert_eq!(
+            indices,
+            vec![
+                (0, 1),
+                (1, 2),
+                (2, 2), // partition 0
+                (0, 3),
+                (1, 0),
+                (2, 1), // partition 1
+                (0, 0),
+                (0, 2), // partition 2
+                (1, 1),
+                (2, 0), // partition 3
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sort_to_interleave_indices_null_error() {
+        let col0 = UInt32Array::from(vec![Some(0), Some(1)]);
+        let col1 = UInt32Array::from(vec![Some(1), None, Some(0)]);
+        let err = sort_to_interleave_indices(&[&col0, &col1], 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("null partition ID at batch 1 row 1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_sort_to_interleave_indices_out_of_range_error() {
+        // Non-null fast path.
+        let col = UInt32Array::from(vec![0, 3, 1]);
+        let err = sort_to_interleave_indices(&[&col], 3).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("partition ID 3 is out of range [0, 3)"),
+            "unexpected error: {err}"
+        );
+
+        // Nullable fallback path (out-of-range occurs before null).
+        let col_nullable = UInt32Array::from(vec![Some(0), Some(4), None]);
+        let err = sort_to_interleave_indices(&[&col_nullable], 3).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("partition ID 4 is out of range [0, 3)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_sort_to_interleave_indices_empty_and_single_partition() {
+        let (indices, counts) = sort_to_interleave_indices(&[], 3).unwrap();
+        assert!(indices.is_empty());
+        assert_eq!(counts, vec![0, 0, 0]);
+
+        let empty = UInt32Array::from(Vec::<u32>::new());
+        let (indices, counts) = sort_to_interleave_indices(&[&empty], 2).unwrap();
+        assert!(indices.is_empty());
+        assert_eq!(counts, vec![0, 0]);
+
+        let col0 = UInt32Array::from(vec![0, 0]);
+        let col1 = UInt32Array::from(vec![0]);
+        let (indices, counts) = sort_to_interleave_indices(&[&col0, &col1], 1).unwrap();
+        assert_eq!(counts, vec![3]);
+        assert_eq!(indices, vec![(0, 0), (0, 1), (1, 0)]);
     }
 }

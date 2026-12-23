@@ -11,8 +11,8 @@ use lance_core::{Error, Result};
 use lance_file::reader::{CachedFileMetadata, FOOTER_LEN, FileReader};
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::traits::Reader;
-use object_store::path::Path;
 use tokio::sync::oneshot;
 
 use super::{CountBudget, Reservation, exhausted};
@@ -106,19 +106,25 @@ impl Reader for CountMetadataReader {
         1
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         Box::pin(ready(Ok(self.file_size as usize)))
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         Box::pin(ready(Ok(self.file_size)))
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let store = self.store.clone();
         let path = self.path.clone();
         let reads = self.reads.clone();
@@ -134,14 +140,14 @@ impl Reader for CountMetadataReader {
                 read_exact(&store, &path, range, &reads.budget).await
             }
             .await;
-            result.map_err(|source| object_store::Error::Generic {
+            result.map_err(|source| lance_io::storage::Error::Generic {
                 store: "count metadata",
                 source: Box::new(source),
             })
         })
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.get_range_u64(0..self.file_size)
     }
 }
@@ -181,9 +187,9 @@ impl StagedTail {
         }
     }
 
-    fn get(&self, range: Range<u64>) -> object_store::Result<Bytes> {
+    fn get(&self, range: Range<u64>) -> lance_io::storage::Result<Bytes> {
         if range.end < range.start || range.end > self.file_size {
-            return Err(object_store::Error::Generic {
+            return Err(lance_io::storage::Error::Generic {
                 store: "count metadata",
                 source: "read is outside the admitted file".into(),
             });
@@ -211,27 +217,33 @@ impl Reader for StagedTail {
         1
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         Box::pin(ready(Ok(self.file_size as usize)))
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         Box::pin(ready(Ok(self.file_size)))
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         Box::pin(ready(self.get(range)))
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         Some(self.get(range))
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         Box::pin(ready(self.get(0..self.file_size)))
     }
 }
@@ -239,11 +251,10 @@ impl Reader for StagedTail {
 #[cfg(test)]
 mod tests {
     use datafusion::error::DataFusionError;
-    use object_store::ObjectStoreExt;
     use tokio::sync::watch;
 
     use super::*;
-    use crate::dataset::mem_wal::test_util::failing_memory_store;
+    use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
     use crate::session::Session;
 
     #[tokio::test]
@@ -251,8 +262,7 @@ mod tests {
         let (store, base, controls) = failing_memory_store().await;
         let path = base.join("count.lance");
         store
-            .inner
-            .put(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
+            .put_payload(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
             .await
             .unwrap();
         let session = Session::default().with_read_memory_limit(1024);
@@ -273,12 +283,26 @@ mod tests {
     #[tokio::test]
     async fn native_metadata_read_drains_submitted_chunks_on_error() {
         use arrow_array::{Int32Array, RecordBatch};
+        use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::ConcreteFileVersion;
         use lance_file::versions::v2_0::Writer;
         use lance_file::writer::FileWriterOptions;
+        use lance_io::object_store::ObjectStoreRegistry;
         use std::time::Duration;
 
-        let (store, base, controls) = failing_memory_store().await;
+        // The standard scheduler keeps submitted chunks running after an
+        // error, so the read must drain them. Memory stores use the lite
+        // scheduler, which cancels them on drop, so use a local store.
+        let dir = TempStrDir::default();
+        let (params, controls) = observable_store_params();
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            dir.as_str(),
+            &params,
+        )
+        .await
+        .unwrap();
+        assert!(!store.prefers_lite_scheduler());
         let path = base.join("count-v2-0.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
@@ -345,8 +369,7 @@ mod tests {
         let (store, base, controls) = failing_memory_store().await;
         let path = base.join("count.lance");
         store
-            .inner
-            .put(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
+            .put_payload(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
             .await
             .unwrap();
         let (entered, release) = controls.hold_next_head();

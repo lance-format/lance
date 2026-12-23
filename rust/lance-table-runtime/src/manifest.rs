@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, strong_etag};
+use lance_io::storage::{Error as StorageError, GetOptions, ObjectMeta, Result as StorageResult};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
@@ -23,7 +24,6 @@ use lance_table::io::{
     manifest::read_manifest_with_size,
 };
 use lance_table::transaction::Transaction;
-use object_store::{GetOptions, GetRange, ObjectMeta};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -37,7 +37,7 @@ mod tagged_reader;
 #[doc(hidden)]
 pub use admitted_index_section::AdmittedIndexSection;
 pub use admitted_index_section::read_admitted_manifest;
-pub use tagged_manifest::TaggedManifest;
+pub use tagged_manifest::{TaggedManifest, read_record_at};
 
 pub fn decode_index_metadata(
     section: pb::IndexSection,
@@ -74,15 +74,20 @@ pub struct ManifestSections {
 }
 
 async fn collect_byte_stream(
-    mut stream: lance_io::traits::ByteStream,
-) -> object_store::Result<Bytes> {
+    mut stream: impl futures::Stream<Item = StorageResult<Bytes>> + Unpin,
+    size_hint: Option<u64>,
+) -> StorageResult<Bytes> {
     let Some(first) = stream.try_next().await? else {
         return Ok(Bytes::new());
     };
     let Some(second) = stream.try_next().await? else {
         return Ok(first);
     };
-    let mut buf = BytesMut::with_capacity(first.len() + second.len());
+    let mut buf = BytesMut::with_capacity(
+        size_hint
+            .and_then(|s| usize::try_from(s).ok())
+            .unwrap_or(first.len() + second.len()),
+    );
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
     while let Some(chunk) = stream.try_next().await? {
@@ -92,7 +97,7 @@ async fn collect_byte_stream(
 }
 
 fn check_expected_manifest_size(
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
     expected_size: Option<u64>,
     actual_size: u64,
 ) -> Result<()> {
@@ -114,8 +119,8 @@ fn is_precondition_error(err: &Error) -> bool {
     match err {
         Error::RefConflict { .. } => true,
         Error::IO { source, .. } => source
-            .downcast_ref::<object_store::Error>()
-            .is_some_and(|e| matches!(e, object_store::Error::Precondition { .. })),
+            .downcast_ref::<StorageError>()
+            .is_some_and(|e| matches!(e, StorageError::Precondition { .. })),
         _ => false,
     }
 }
@@ -124,21 +129,15 @@ fn is_not_supported_error(err: &Error) -> bool {
     match err {
         Error::NotSupported { .. } => true,
         Error::IO { source, .. } => source
-            .downcast_ref::<object_store::Error>()
-            .is_some_and(|e| {
-                matches!(
-                    e,
-                    object_store::Error::NotSupported { .. }
-                        | object_store::Error::NotImplemented { .. }
-                )
-            }),
+            .downcast_ref::<StorageError>()
+            .is_some_and(|e| matches!(e, StorageError::NotSupported { .. })),
         _ => false,
     }
 }
 
 async fn read_consistent_manifest_from_offset(
     object_store: &ObjectStore,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
     hint_offset: u64,
     expected_size: Option<u64>,
 ) -> Result<(ObjectMeta, std::ops::Range<u64>, Bytes, usize)> {
@@ -147,24 +146,24 @@ async fn read_consistent_manifest_from_offset(
         .read_object_stream(
             path,
             GetOptions {
-                range: Some(GetRange::Offset(hint_offset)),
+                range: Some(hint_offset..u64::MAX),
                 ..Default::default()
             },
         )
         .await;
     let (meta, range, bytes) = match first_attempt {
         Ok((meta, range, stream)) => {
-            let bytes = collect_byte_stream(stream).await.map_err(|err| match err {
-                object_store::Error::NotFound { path, source } => {
-                    Error::dataset_not_found(path, source)
-                }
-                other => Error::io(format!("failed to read manifest {}: {}", path, other)),
-            })?;
+            let bytes = collect_byte_stream(stream, Some(range.end - range.start))
+                .await
+                .map_err(|err| match err {
+                    StorageError::NotFound { path, source } => {
+                        Error::dataset_not_found(path, source)
+                    }
+                    other => Error::io(format!("failed to read manifest {}: {}", path, other)),
+                })?;
             (meta, range, bytes)
         }
-        Err(
-            object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. },
-        ) => {
+        Err(StorageError::NotSupported { .. }) => {
             try_full = true;
             (
                 ObjectMeta {
@@ -178,7 +177,7 @@ async fn read_consistent_manifest_from_offset(
                 Bytes::new(),
             )
         }
-        Err(object_store::Error::Generic { ref source, .. })
+        Err(StorageError::Generic { ref source, .. })
             if {
                 let msg = source.to_string();
                 msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
@@ -197,7 +196,7 @@ async fn read_consistent_manifest_from_offset(
                 Bytes::new(),
             )
         }
-        Err(object_store::Error::NotFound { path, source }) => {
+        Err(StorageError::NotFound { path, source }) => {
             return Err(Error::dataset_not_found(path, source));
         }
         Err(err) => {
@@ -241,15 +240,15 @@ async fn read_consistent_manifest_from_offset(
         .read_object_stream(path, GetOptions::default())
         .await
         .map_err(|err| match err {
-            object_store::Error::NotFound { path, source } => {
-                Error::dataset_not_found(path, source)
-            }
+            StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
             other => Error::io(format!("failed to read manifest {}: {}", path, other)),
         })?;
-    let bytes = collect_byte_stream(stream).await.map_err(|err| match err {
-        object_store::Error::NotFound { path, source } => Error::dataset_not_found(path, source),
-        other => Error::io(format!("failed to read manifest {}: {}", path, other)),
-    })?;
+    let bytes = collect_byte_stream(stream, Some(range.end - range.start))
+        .await
+        .map_err(|err| match err {
+            StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
+            other => Error::io(format!("failed to read manifest {}: {}", path, other)),
+        })?;
     check_expected_manifest_size(path, expected_size, meta.size)?;
     let size = usize::try_from(meta.size).map_err(|_| {
         Error::invalid_input(format!("manifest size {} exceeds usize::MAX", meta.size))
@@ -412,7 +411,7 @@ impl Table {
         )
         .await;
         if let Err(Error::NotSupported { source, .. }) = &result
-            && source.downcast_ref::<object_store::Error>().is_some()
+            && source.downcast_ref::<StorageError>().is_some()
             && location.e_tag.is_some()
         {
             // Some providers report an ETag but cannot condition their reads on it.
@@ -516,9 +515,7 @@ impl Table {
             };
 
             let manifest_size = object_reader.size_u64().await.map_err(|err| match err {
-                object_store::Error::NotFound { path, source } => {
-                    Error::dataset_not_found(path, source)
-                }
+                StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
                 _ => Error::io(format!(
                     "failed to read manifest {}: {}",
                     manifest_location.path, err
@@ -567,19 +564,18 @@ impl Table {
                 .get_range_u64(tail_start as u64..manifest_size as u64)
                 .await
                 .map_err(|err| match err {
-                    err @ (object_store::Error::NotSupported { .. }
-                    | object_store::Error::NotImplemented { .. })
+                    err @ StorageError::NotSupported { .. }
                         if tagged && manifest_location.e_tag.is_some() =>
                     {
                         Error::not_supported_source(box_error(err))
                     }
-                    object_store::Error::Precondition { .. } if tagged => Error::RefConflict {
+                    StorageError::Precondition { .. } if tagged => Error::RefConflict {
                         message: format!(
                             "manifest {} changed during tag checkout",
                             manifest_location.path
                         ),
                     },
-                    object_store::Error::NotFound { path, source } => {
+                    StorageError::NotFound { path, source } => {
                         Error::dataset_not_found(path, source)
                     }
                     _ => Error::io(format!(
@@ -1282,7 +1278,7 @@ impl TableView<'_> {
         let mut manifest_location = self
             .state
             .commit_handler
-            .resolve_version_location(&self.state.base, version, &self.state.object_store.inner)
+            .resolve_version_location(&self.state.base, version, &self.state.object_store)
             .await?;
 
         let cached_manifest = if manifest_location.size.is_some()
@@ -1556,7 +1552,7 @@ async fn buffer_catch_up_snapshot(
         }
     });
     let reader: Box<dyn Reader> = if size <= block_size.min(isize::MAX as usize) as u64 {
-        let bytes = object_store::collect_bytes(body, Some(size)).await?;
+        let bytes = collect_byte_stream(body, Some(size)).await?;
         Box::new(tagged_reader::TaggedReader::from_tail(location, bytes))
     } else {
         tagged_reader::spill_snapshot(body, session.spill_store()).await?

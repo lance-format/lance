@@ -7,10 +7,10 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance_core::Result;
+use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Path;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTransactionResponse;
-use object_store::Error as ObjectStoreError;
-use object_store::path::Path;
 
 use super::DirectoryNamespace;
 

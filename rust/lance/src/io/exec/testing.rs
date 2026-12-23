@@ -71,7 +71,8 @@ impl ExecutionPlan for TestingExec {
         self: Arc<Self>,
         _children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion::error::Result<std::sync::Arc<dyn ExecutionPlan>> {
-        todo!()
+        // A leaf node has no children to replace.
+        Ok(self)
     }
 
     fn execute(

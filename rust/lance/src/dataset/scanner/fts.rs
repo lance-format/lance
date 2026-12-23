@@ -33,9 +33,8 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::datatypes::OnMissing;
+use lance_core::datatypes::{OnMissing, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ID};
-use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
@@ -43,9 +42,9 @@ use lance_index::scalar::inverted::query::{
     fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
-    CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
-    INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD, fts_schema,
-    prepare_fts_global_statistics,
+    CombinedFieldsBM25Scorer, DocumentGranularity, FtsGlobalStatisticsAccumulator,
+    FtsIdentityDomain, INVERTED_INDEX_VERSION_V2, INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf,
+    SCORE_COL, SCORE_FIELD, fts_schema, validate_fts_global_statistics_query,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_select::{MaskDomain, RowAddrTreeMap};
@@ -55,14 +54,19 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::dataset::index::IndexReadSchedulers;
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::scalar::fetch_index_details;
 use crate::index::scalar::inverted::{
     load_segment_details, normalize_inverted_details, resolve_fts_field,
     resolve_query_document_granularity, validate_combined_fields_target_column,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::fts::segments::open_fts_segments_without_coverage;
+use crate::io::exec::fts::segments::{
+    MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, estimated_fts_stats_segment_bytes,
+    fts_global_statistics_open_concurrency, fts_stats_budget_permits, fts_stats_first_wave_len,
+    fts_stats_open_memory_budget_for_cgroup, open_fts_segment_without_coverage_shared,
+};
 use crate::io::exec::fts::{
     BoolSlot, BooleanQueryExec, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
     CrossColumnCompoundQueryExec, FlatCombinedFieldsExec, FlatMatchFilterExec, FlatMatchQueryExec,
@@ -588,11 +592,14 @@ impl Scanner {
     /// # }
     /// ```
     pub async fn fts_global_statistics(&self) -> Result<Vec<u8>> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
         let query = self.full_text_query.as_ref().ok_or_else(|| {
             Error::invalid_input("fts_global_statistics requires a full-text query")
         })?;
         let query = self.resolve_full_text_search_query(query).await?;
         validate_fts_query_contract(&query.query)?;
+        validate_fts_global_statistics_query(&query.query)?;
 
         let document_granularity = self.fts_document_granularity(&query.query)?;
         let columns = query
@@ -619,16 +626,102 @@ impl Scanner {
                     "No Inverted index found for column {column} and document granularity {document_granularity:?}"
                 ))
             })?;
+        if segments.is_empty() {
+            return Err(Error::invalid_input(
+                "FTS index requires at least one segment",
+            ));
+        }
         load_segment_details(&self.dataset, &column, &segments).await?;
-        let indices = open_fts_segments_without_coverage(
-            &self.dataset,
-            &column,
-            &segments,
-            &NoOpMetricsCollector,
-        )
-        .await?;
+
         let params = query.params();
-        let prepared = prepare_fts_global_statistics(&indices, &query.query, &params, None).await?;
+        let stored = load_all_indices(&self.dataset).await?;
+        let schedulers = IndexReadSchedulers::default();
+        let open_concurrency =
+            fts_global_statistics_open_concurrency(&self.dataset, &segments).await;
+        let budget_bytes = fts_stats_open_memory_budget_bytes(&segments);
+        let wave0_len = fts_stats_first_wave_len(&segments, open_concurrency, budget_bytes);
+
+        // Wave 0: open the leading byte-budgeted batch preserving segment 0 so
+        // its tokenizer builds the shared accumulator. Small/medium tables fit
+        // entirely in Wave 0 (single parallel wave, full pre-DF cutoff pruning);
+        // large multi-segment tables drop Wave 0 handles before streaming the
+        // remaining segments under the same byte budget.
+        let wave0_opened = stream::iter((0..wave0_len).map(|idx| {
+            let segment = &segments[idx];
+            let dataset = &self.dataset;
+            let column = column.as_str();
+            let stored = stored.as_slice();
+            let schedulers = &schedulers;
+            async move {
+                let index = open_fts_segment_without_coverage_shared(
+                    dataset, column, segment, stored, schedulers,
+                )
+                .await?;
+                #[cfg(test)]
+                let guard = TrackedFtsHandleGuard::enter();
+                #[cfg(test)]
+                return Ok::<_, Error>((index, guard));
+                #[cfg(not(test))]
+                Ok::<_, Error>(index)
+            }
+        }))
+        .buffered(wave0_len)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+        #[cfg(test)]
+        let (wave0, wave0_guards): (Vec<_>, Vec<_>) = wave0_opened.into_iter().unzip();
+        #[cfg(not(test))]
+        let wave0 = wave0_opened;
+
+        let mut accumulator =
+            FtsGlobalStatisticsAccumulator::new(&wave0[0], &query.query, &params)?;
+        accumulator.accumulate_wave(&wave0, None, wave0_len).await?;
+        drop(wave0);
+        #[cfg(test)]
+        drop(wave0_guards);
+
+        if wave0_len < segments.len() {
+            let plan = accumulator.segment_plan();
+            let total_permits = fts_stats_budget_permits(budget_bytes);
+            let byte_gate = Arc::new(tokio::sync::Semaphore::new(total_permits as usize));
+            let mut remaining = stream::iter((wave0_len..segments.len()).map(|idx| {
+                let segment = &segments[idx];
+                let plan = Arc::clone(&plan);
+                let byte_gate = Arc::clone(&byte_gate);
+                let dataset = &self.dataset;
+                let column = column.as_str();
+                let stored = stored.as_slice();
+                let schedulers = &schedulers;
+                let needed = fts_stats_budget_permits(estimated_fts_stats_segment_bytes(segment))
+                    .min(total_permits);
+                async move {
+                    let permit = byte_gate
+                        .acquire_many_owned(needed)
+                        .await
+                        .map_err(|_| Error::internal("FTS statistics open byte gate closed"))?;
+                    let index = open_fts_segment_without_coverage_shared(
+                        dataset, column, segment, stored, schedulers,
+                    )
+                    .await?;
+                    #[cfg(test)]
+                    let guard = TrackedFtsHandleGuard::enter();
+                    let delta = plan.collect_segment_delta(index.as_ref(), None).await;
+                    drop(index);
+                    #[cfg(test)]
+                    drop(guard);
+                    drop(permit);
+                    delta
+                }
+            }))
+            .buffer_unordered(open_concurrency);
+
+            while let Some(delta) = remaining.try_next().await? {
+                accumulator.merge_delta(delta)?;
+            }
+        }
+
+        let prepared = accumulator.finish()?;
         let scorer = prepared.scorer();
 
         let num_docs = u64::try_from(scorer.num_docs).map_err(|_| {
@@ -1343,6 +1436,7 @@ impl Scanner {
             .prefilter_source(
                 filter_plan,
                 self.fragments_covered_by_fts_query(raw_query).await?,
+                MaskDomain::RowAddress,
             )
             .await?;
         // Choose corpus-aware scoring only for a resolved root Match or Phrase. Recursive
@@ -2192,6 +2286,7 @@ impl Scanner {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                MaskDomain::RowAddress,
             )
             .await?;
         let (indexed_plan, shared_scorer) = match segments {
@@ -2303,6 +2398,7 @@ impl Scanner {
                             .prefilter_source(
                                 filter_plan,
                                 all_unindexed.iter().map(|f| f.id as u32).collect(),
+                                MaskDomain::RowAddress,
                             )
                             .await?;
                         (all_unindexed, FlatMatchFilter::AtEmission(candidate_filter))
@@ -2355,6 +2451,7 @@ impl Scanner {
                                 .prefilter_source(
                                     filter_plan,
                                     all_frags.iter().map(|f| f.id as u32).collect(),
+                                    MaskDomain::RowAddress,
                                 )
                                 .await?;
                             (all_frags, FlatMatchFilter::AtEmission(candidate_filter))
@@ -2429,6 +2526,7 @@ impl Scanner {
                                     .iter()
                                     .map(|f| f.id as u32)
                                     .collect(),
+                                MaskDomain::RowAddress,
                             )
                             .await?;
                         FlatMatchFilter::AtEmission(candidate_filter)
@@ -2467,6 +2565,7 @@ impl Scanner {
                         .prefilter_source(
                             filter_plan,
                             all_frags.iter().map(|f| f.id as u32).collect(),
+                            MaskDomain::RowAddress,
                         )
                         .await?;
                     (all_frags, FlatMatchFilter::AtEmission(candidate_filter))
@@ -2973,7 +3072,11 @@ impl Scanner {
         // (`build_prefilter_restricted_to_fragments`), never widened. Reusing it would
         // drop every match an unindexed fragment holds.
         let emit_prefilter = self
-            .prefilter_source(filter_plan, scanned_fragments.clone())
+            .prefilter_source(
+                filter_plan,
+                scanned_fragments.clone(),
+                MaskDomain::RowAddress,
+            )
             .await?;
         // Only a plan with both children needs the two to agree on a corpus, and a
         // whole-corpus scan leaves no fragment for an indexed child.
@@ -3171,8 +3274,6 @@ impl Scanner {
 
         match fts_query {
             FtsQuery::Match(match_query) => {
-                let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
-
                 let column = match_query
                     .column
                     .as_ref()
@@ -3185,25 +3286,13 @@ impl Scanner {
                 })?;
                 let resolved =
                     resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-                let scan_column = if resolved.has_lists() {
-                    resolved.root_column.clone()
-                } else {
-                    resolved.canonical_path.clone()
-                };
-                let input = if schema.column_with_name(&scan_column).is_none() {
-                    let projection = self
-                        .dataset
-                        .empty_projection()
-                        .union_column(&scan_column, OnMissing::Error)?;
-                    let input = self.take(input, projection)?;
-                    if resolved.has_lists() {
-                        input
-                    } else {
-                        self.ensure_column_alias(input, &scan_column)?
-                    }
-                } else {
-                    input
-                };
+                // The filter walks from the complete root column to the text, so
+                // take whatever part of it the input does not carry yet.
+                let root_projection = self.dataset.empty_projection().union_column(
+                    format_field_path_minimal(&[&resolved.root_column]),
+                    OnMissing::Error,
+                )?;
+                let input = self.take(input, root_projection)?;
 
                 let mut exec = FlatMatchFilterExec::new_with_resolved_field(
                     input,
@@ -3360,6 +3449,91 @@ impl Scanner {
                 let projection_exec = ProjectionExec::try_new(projection_exprs, Arc::new(join))?;
                 Ok(Arc::new(projection_exec))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub struct FtsStatsHandleTracker {
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    opened: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl FtsStatsHandleTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            live: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            opened: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn opened(&self) -> usize {
+        self.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn on_open(&self) {
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let current = self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.peak
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn on_drop(&self) {
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub static FTS_STATS_LIVE_HANDLE_TRACKER: Arc<FtsStatsHandleTracker>;
+    pub static FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE: usize;
+}
+
+fn fts_stats_open_memory_budget_bytes(segments: &[IndexMetadata]) -> usize {
+    #[cfg(test)]
+    if let Ok(override_bytes) = FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE.try_with(|bytes| *bytes) {
+        return override_bytes;
+    }
+    let estimated_total = segments.iter().fold(0usize, |acc, segment| {
+        acc.saturating_add(estimated_fts_stats_segment_bytes(segment))
+    });
+    if estimated_total <= MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES {
+        return MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES;
+    }
+    fts_stats_open_memory_budget_for_cgroup(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+#[cfg(test)]
+struct TrackedFtsHandleGuard(Option<Arc<FtsStatsHandleTracker>>);
+
+#[cfg(test)]
+impl TrackedFtsHandleGuard {
+    fn enter() -> Self {
+        let tracker = FTS_STATS_LIVE_HANDLE_TRACKER.try_with(Arc::clone).ok();
+        if let Some(tracker) = &tracker {
+            tracker.on_open();
+        }
+        Self(tracker)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TrackedFtsHandleGuard {
+    fn drop(&mut self) {
+        if let Some(tracker) = &self.0 {
+            tracker.on_drop();
         }
     }
 }

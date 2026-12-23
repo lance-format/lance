@@ -1831,7 +1831,7 @@ async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_con
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             object_store: &lance_io::object_store::ObjectStore,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
@@ -1993,4 +1993,51 @@ async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_con
     let remaining = list_blobs();
     assert_eq!(remaining.len(), 2, "leaked _blobs payload: {remaining:?}");
     assert!(initial_blobs_set.is_subset(&remaining));
+}
+
+/// V1 files store only indices into the dataset's one dictionary, so writing
+/// rows that index another dictionary would silently change their values.
+#[rstest::rstest]
+#[case::same_dictionary(["a", "b"])]
+#[case::different_dictionary(["x", "y"])]
+#[tokio::test]
+async fn test_v1_dictionary_upsert_is_rejected(#[case] source_values: [&str; 2]) {
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, true),
+        Field::new("value", dictionary_type.clone(), true),
+    ]));
+    let reader = |keys: [i32; 2], values: [&str; 2]| {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(keys.to_vec())),
+            string_representation(&dictionary_type, &values.map(Some)),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let dataset = Dataset::write(
+        reader([1, 2], ["a", "b"]),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let error = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(reader([2, 3], source_values))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::SchemaMismatch { .. }), "{error}");
+    assert!(
+        error.to_string().contains("dictionary for `value`"),
+        "{error}"
+    );
 }

@@ -30,6 +30,13 @@ class Branch(TypedDict):
     metadata: Dict[str, str]
 
 
+class BranchDeletionBlockers(TypedDict):
+    """References and the versions they pin on the branch under inspection."""
+
+    branches: list[tuple[str, int]]
+    tags: list[tuple[str, int]]
+
+
 class Version(TypedDict):
     version: int
     timestamp: int | datetime
@@ -56,6 +63,22 @@ def _timestamp_from_nanos(ts_nanos: int) -> datetime:
 def _convert_version_timestamp(version: Version) -> Version:
     version["timestamp"] = _timestamp_from_nanos(cast("int", version["timestamp"]))
     return version
+
+
+class TransactionSummary(TypedDict):
+    """A retained version and selected transaction properties."""
+
+    version: int
+    timestamp: int | datetime
+    operation: str | None
+    transaction_properties: dict[str, str]
+
+
+class TransactionHistoryPage(TypedDict):
+    """Descending retained versions and inclusive gaps in the scanned interval."""
+
+    entries: list[TransactionSummary]
+    gaps: list[tuple[int, int]]
 
 
 class VersionRef(TypedDict):
@@ -275,6 +298,41 @@ class Branches:
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
 
+    def get(self, branch: str) -> Branch:
+        """
+        Get metadata for a named branch without listing all branches.
+
+        Parameters
+        ----------
+        branch : str
+            Name of the branch.
+
+        Returns
+        -------
+        Branch
+            Branch metadata with the same fields as the values returned by
+            :meth:`list`. The ``parent_version`` field identifies the version
+            of the parent branch from which this branch was created.
+
+        Raises
+        ------
+        ValueError
+            If the branch does not exist, its name is invalid, or it is
+            ``"main"``, which has no branch metadata file.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1, 2]}), uri)
+        ...     dev = ds.create_branch("dev", metadata={"owner": "analytics"})
+        ...     ds.branches.get("dev")["metadata"]["owner"]
+        'analytics'
+        """
+        return self._ds.get_branch(branch)
+
     def list(self) -> dict[str, Branch]:
         """
         List all dataset branches.
@@ -291,6 +349,35 @@ class Branches:
         List all dataset branches ordered by parent version.
         """
         return self._ds.branches_ordered(order)
+
+    def deletion_blockers(self, branch: str) -> BranchDeletionBlockers:
+        """List descendants and tags that prevent deleting a named branch.
+
+        Both lists contain pairs of a name and a version of ``branch``, including
+        indirect descendants. The two metadata listings can observe different
+        instants. An empty result does not guarantee that deletion will succeed.
+
+        Raises
+        ------
+        ValueError
+            If the branch is missing, invalid, or the default branch.
+        OSError
+            If reference metadata cannot be read or records for the same
+            branch name disagree on its ancestry.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     dev = ds.create_branch("dev")
+        ...     ds.tags.create("release", ("dev", 1))
+        ...     ds.branches.deletion_blockers("dev")
+        {'branches': [], 'tags': [('release', 1)]}
+        """
+        return self._ds.branch_deletion_blockers(branch)
 
     def delete(self, branch: str) -> None:
         """

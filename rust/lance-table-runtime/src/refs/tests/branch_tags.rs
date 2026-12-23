@@ -3,7 +3,7 @@
 
 use super::*;
 
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -19,6 +19,43 @@ async fn publish_branch(table: &crate::Table, name: &str) {
     let mut manifest = table.manifest.as_ref().clone();
     manifest.branch = Some(name.into());
     crate::test_util::publish_manifest(&table.state.object_store, &dev.path, &mut manifest).await;
+}
+
+#[tokio::test]
+async fn delete_rechecks_tags_after_inspection() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let blockers = branches.deletion_blockers("dev").await.unwrap();
+    assert!(blockers.branches.is_empty() && blockers.tags.is_empty());
+
+    let peer = table.checkout_branch("dev").await.unwrap();
+    peer.tags().create("release", ("dev", 1)).await.unwrap();
+    let err = branches.delete("dev", false).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("release"));
+    assert_eq!(
+        table
+            .checkout_version("release")
+            .await
+            .unwrap()
+            .version_id(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn inspection_checks_tags_even_when_a_child_blocks_deletion() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    branches.create("child", 1, Some("dev")).await.unwrap();
+    let path = tag_path(table.refs.base(), "broken");
+    table.refs.object_store.put(&path, &[0xff]).await.unwrap();
+
+    let err = branches.deletion_blockers("dev").await.unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path));
+    let err = branches.delete("dev", false).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("child"));
 }
 
 #[tokio::test]
@@ -223,7 +260,7 @@ fn pause_request(
     let (ready, paused) = tokio::sync::oneshot::channel();
     let (resume, wait) = mpsc::channel();
     let barrier = Mutex::new(Some((ready, wait)));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_before_policy(
         "pause_publication",
         Arc::new(move |method, path| {
@@ -237,10 +274,10 @@ fn pause_request(
         }),
     );
     let mut store = refs.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner,
-        Arc::new(Mutex::new(policy)),
-    ));
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     let peer = Refs::new(
         Arc::new(store),
         refs.commit_handler.clone(),

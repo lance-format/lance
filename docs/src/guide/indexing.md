@@ -110,6 +110,23 @@ stats = dataset.stats.index_stats("text_idx")
 print(stats["num_indexed_rows"], stats["num_unindexed_rows"])
 ```
 
+`index_stats` also returns a `segment_formats` list with one entry per segment, in the same order as `segments`:
+
+| Key                                                | Meaning                                                                                                                                                                                                                                                                                                                                 |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uuid`                                             | The UUID of the segment.                                                                                                                                                                                                                                                                                                                |
+| `results_are_row_addrs`                            | `True` if the segment stores row addresses (`(fragment_id << 32) \| offset`) rather than stable row IDs. It is only meaningful on a dataset with stable row IDs. Without stable row IDs a row ID is a row address, yet the value is `False` for every segment, so do not read `False` there as "stores stable row IDs".                 |
+| `minor_version`, `current_minor_version`, `behind` | The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see `start_tracking_index_minor_versions()`) has segments behind; `optimize_indices(max_rows_to_upgrade=...)` rebuilds them within a row budget. |
+
+On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses. Before running `compact_files(defer_index_remap=True)`, check that every segment of every index does:
+
+```python
+for index in dataset.describe_indices():
+    stats = dataset.stats.index_stats(index.name)
+    if not all(s["results_are_row_addrs"] for s in stats["segment_formats"]):
+        print(f"{index.name} does not store row addresses")
+```
+
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 
 ```python
@@ -139,16 +156,16 @@ Retraining rebuilds the selected indexes and can be expensive. See [Index Mainte
 
 Updates stored in overlay files also affect index visibility. Lance excludes stale index entries in every search mode. The following table describes whether the changed rows are then evaluated using their current values:
 
-| Query | Default search | `fast_search=True` |
-| --- | --- | --- |
-| Scalar filtering | Evaluate changed rows | Evaluate changed rows |
-| Vector search, full-text search, MinHash | Evaluate changed rows | Skip changed rows |
+| Query                                    | Default search        | `fast_search=True`    |
+| ---------------------------------------- | --------------------- | --------------------- |
+| Scalar filtering                         | Evaluate changed rows | Evaluate changed rows |
+| Vector search, full-text search, MinHash | Evaluate changed rows | Skip changed rows     |
 
 Vector and MinHash searches remain approximate. Full-text search scores need not match a freshly rebuilt index on every query path.
 
 ### Compaction and Rebuilding
 
-Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance.
+Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance: scalar and full-text indexes still store row addresses, while vector indexes store stable row IDs by default. See [Relationship to Indexes and Compaction](row_ids.md#relationship-to-indexes-and-compaction).
 
 See [Table Maintenance](read_and_write.md#table-maintenance), [Compaction Algorithm](compaction.md), and [Performance Guide](performance.md) for compaction, remapping, memory, and cache details.
 
