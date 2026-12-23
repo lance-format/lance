@@ -18,6 +18,9 @@
 //! *origin*, a label each field carries in its metadata from the step that
 //! created it, so a reused field id or name cannot pass for the original. Data
 //! files are fake: a file's path lists the origins of the columns in it.
+//!
+//! NOT COVERED: no step changes values in place, so a guard that only such a
+//! write can break is not tested.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -44,7 +47,7 @@ use crate::transaction::{Operation, ReadVersionState, Transaction};
 
 /// Metadata key holding a field's origin.
 const ORIGIN: &str = "origin";
-/// Rows per fragment: more than any test deletes one at a time.
+/// Rows in each fragment that is not written by an update.
 const ROWS: usize = 100;
 
 /// One step of a script. As generated it holds column names, which
@@ -73,6 +76,7 @@ enum Step {
 
 type Script = Vec<Step>;
 
+#[derive(Debug)]
 struct PlannedStep {
     /// Names what the step creates, such as `pending.0`.
     label: String,
@@ -151,12 +155,12 @@ fn lose_rows(label: &str, fragment: &Fragment, all: bool) -> RowChanges {
             ..Default::default()
         };
     }
-    let deleted = |file: &DeletionFile| file.num_deleted_rows.unwrap();
+    let live_after = live_rows(fragment) - 1;
     let deletion_file = DeletionFile {
         read_version: 1,
         id: 0,
         file_type: DeletionFileType::Array,
-        num_deleted_rows: Some(fragment.deletion_file.as_ref().map_or(0, deleted) + 1),
+        num_deleted_rows: Some(fragment.physical_rows.unwrap() - live_after),
         base_id: None,
         path: Some(format!("_deletions/{label}.arrow")),
         inline: None,
@@ -167,11 +171,18 @@ fn lose_rows(label: &str, fragment: &Fragment, all: bool) -> RowChanges {
     }
 }
 
+/// How many rows of `fragment` are not deleted.
+fn live_rows(fragment: &Fragment) -> usize {
+    let deleted = fragment.deletion_file.as_ref();
+    fragment.physical_rows.unwrap() - deleted.map_or(0, |file| file.num_deleted_rows.unwrap())
+}
+
 fn live_fragments(changes: &mut StagedChanges) -> Vec<(Ref, Fragment)> {
     let fragments = changes.working_manifest().live_fragments().unwrap();
     let step = changes.step("look up fragments");
     fragments
         .into_iter()
+        .filter(|fragment| live_rows(fragment) > 0)
         .map(|fragment| (step.fragment_ref(fragment.id), fragment))
         .collect()
 }
@@ -273,7 +284,7 @@ impl PlannedStep {
                     })
                     .map(|field| field.id)
                     .collect();
-                let rows = if *all { ROWS } else { 1 };
+                let rows = if *all { live_rows(source) } else { 1 };
                 let mut change = lose_rows(label, source, *all);
                 change.new_fragments = vec![new_fragment(
                     label,
@@ -321,15 +332,18 @@ fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Vec<PlannedStep>
         match step.stage(&mut changes) {
             Ok(()) if changes.steps().len() > staged_before => planned.push(step),
             Ok(()) => {}
-            // A name that is taken, or a drop of the last column.
-            Err(error) => assert!(
-                matches!(
-                    step.step,
-                    Step::Drop(_) | Step::Rename(..) | Step::AddNull(_)
-                ),
-                "{:?}: {error}",
-                step.step
-            ),
+            Err(error) => {
+                let expected = [
+                    "Duplicate field name",
+                    "unique among siblings",
+                    "Cannot drop all columns",
+                ];
+                let error = error.to_string();
+                assert!(
+                    expected.iter().any(|e| error.contains(e)),
+                    "{step:?}: {error}"
+                );
+            }
         }
     }
     planned
@@ -364,6 +378,8 @@ fn decisions(changes: &StagedChanges, read: &Manifest) -> Vec<BTreeSet<String>> 
 
 /// Whether planning again chose the same fields. An append may lose columns
 /// that were dropped, and an update may copy ones added since, which are null.
+/// Copying fewer columns counts as different, though today such an update
+/// conflicts only if the dropped column was not in a struct.
 fn same_decisions(
     steps: &[PlannedStep],
     before: &[BTreeSet<String>],
@@ -451,26 +467,32 @@ enum Blocked {
     Apply(#[expect(dead_code, reason = "shown when a test fails")] String),
 }
 
-/// Commit `pending` over `window` the way the commit loop does.
+/// Commit `pending`, planned on the first of `versions`, the way the commit loop
+/// does when each attempt finds `per_attempt` more of the commits in `window`.
 fn rebase(
     pinned: bool,
     mut pending: Transaction,
-    base: &Manifest,
-    latest: &Manifest,
+    versions: &[Arc<Manifest>],
     window: &[Transaction],
+    per_attempt: usize,
 ) -> std::result::Result<Manifest, Blocked> {
     if pinned {
         return Err(Blocked::Pinned);
     }
-    let committed = window.iter().map(|tx| Footprint::of(tx, base)).collect();
-    let window = Window::new(base, latest, committed);
-    let dropped = match Footprint::of(&pending, base).check(&window) {
-        Verdict::Compatible(rebase) => rebase.dropped_fields,
-        Verdict::Conflict(conflict) => return Err(Blocked::Footprint(conflict.cause)),
-    };
-    if let Operation::CompositeOperation(operation) = &mut pending.operation {
-        operation.forget_dropped_fields(&dropped);
+    for (attempt, commits) in window.chunks(per_attempt).enumerate() {
+        let first = attempt * per_attempt;
+        let (since, latest) = (&versions[first], &versions[first + commits.len()]);
+        let committed = commits.iter().map(|tx| Footprint::of(tx, since)).collect();
+        let window = Window::new(since, latest, committed);
+        let dropped = match Footprint::of(&pending, since).check(&window) {
+            Verdict::Compatible(rebase) => rebase.dropped_fields,
+            Verdict::Conflict(conflict) => return Err(Blocked::Footprint(conflict.cause)),
+        };
+        if let Operation::CompositeOperation(operation) = &mut pending.operation {
+            operation.forget_dropped_fields(&dropped);
+        }
     }
+    let (base, latest) = (&versions[0], &versions[window.len()]);
     let read = ReadVersionState {
         manifest: base,
         indices: &[],
@@ -570,9 +592,8 @@ fn known_false_conflict(
                 return None;
             }
             let alters = pending.iter().any(|step| match &step.step {
-                Step::Drop(column) | Step::Rename(column, _) | Step::MakeNullable(column) => {
-                    covers(column, *id)
-                }
+                Step::Drop(column) => covers(column, *id),
+                Step::Rename(column, _) | Step::MakeNullable(column) => column == origin(was),
                 _ => false,
             });
             let guards = pending.iter().any(|step| match &step.step {
@@ -617,15 +638,16 @@ fn known_false_conflict(
 /// verdict. Panics on a wrong landing or an unknown false conflict.
 fn judge(pending: &Script, window: &[Script]) -> Outcome {
     let base = base_table();
-    let mut latest = base.clone();
+    let mut versions = vec![base.clone()];
     let (mut committed, mut committed_steps) = (Vec::new(), Vec::new());
     for (index, script) in window.iter().enumerate() {
-        let steps = plan(script, &format!("commit{index}"), &latest);
-        let changes = stage_all(&steps, &latest).unwrap();
+        let latest = &versions[versions.len() - 1];
+        let steps = plan(script, &format!("commit{index}"), latest);
+        let changes = stage_all(&steps, latest).unwrap();
         if let Some(tx) = changes.into_transaction("commit", None, None) {
             let config = ManifestBuildConfig::default();
-            let built = tx.build_manifest(Some(&latest), Vec::new(), "tx", &config);
-            latest = Arc::new(built.unwrap().0);
+            let built = tx.build_manifest(Some(latest), Vec::new(), "tx", &config);
+            versions.push(Arc::new(built.unwrap().0));
             committed.push(tx);
             committed_steps.push(steps);
         }
@@ -642,25 +664,35 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
         return Outcome::Empty;
     }
 
-    let landed = rebase(pinned, tx, &base, &latest, &committed);
-    let replanned = stage_all(&steps, &latest).and_then(|mut changes| {
-        let same = same_decisions(&steps, &planned, &decisions(&changes, &latest));
+    let latest = &versions[committed.len()];
+    let landed = rebase(pinned, tx.clone(), &versions, &committed, committed.len());
+    let retried = rebase(pinned, tx, &versions, &committed, 1);
+    let replanned = stage_all(&steps, latest).and_then(|mut changes| {
+        let same = same_decisions(&steps, &planned, &decisions(&changes, latest));
         Ok((contents(&changes.built_manifest()?.0), same))
     });
-    match (landed, replanned) {
-        (Ok(landed), Ok((expected, _))) => {
-            assert_eq!(contents(&landed), expected, "wrong landing");
+    let judge_landing = |landed: &Manifest| match &replanned {
+        Ok((expected, _)) => {
+            assert_eq!(&contents(landed), expected, "wrong landing");
             Outcome::Lands
         }
-        (Ok(landed), Err(error)) => suspected_bug(&steps, &latest, &landed)
+        Err(error) => suspected_bug(&steps, latest, landed)
             .map(Outcome::SuspectedBug)
             .unwrap_or_else(|| panic!("wrong landing, planning again fails: {error}")),
+    };
+    // Retrying may conflict where one attempt lands, or the reverse, because
+    // one attempt does not see a change that a later commit undid.
+    if let Ok(retried) = &retried {
+        judge_landing(retried);
+    }
+    match (landed, &replanned) {
+        (Ok(landed), _) => judge_landing(&landed),
         (Err(_), Err(_)) | (Err(_), Ok((_, false))) => Outcome::TrueConflict,
         (Err(blocked), Ok(_)) => {
-            if deletes_same_fragment(&blocked, &steps, &base, &latest) {
+            if deletes_same_fragment(&blocked, &steps, &base, latest) {
                 return Outcome::NotCovered;
             }
-            known_false_conflict(&blocked, &steps, &committed_steps, &base.schema, &latest)
+            known_false_conflict(&blocked, &steps, &committed_steps, &base.schema, latest)
                 .map(Outcome::KnownFalseConflict)
                 .unwrap_or_else(|| panic!("false conflict: {blocked:?}"))
         }
@@ -782,6 +814,21 @@ fn update(filter: &str, set: &str) -> Step {
     vec![Step::Drop("c".into())],
     vec![vec![Step::Drop("c".into())], vec![Step::AddNull("c")]],
     Outcome::TrueConflict
+)]
+#[case::copied_column_dropped(
+    vec![update("a", "a")],
+    vec![vec![Step::Drop("c".into())]],
+    Outcome::TrueConflict
+)]
+#[case::copied_struct_field_dropped(
+    vec![update("a", "a")],
+    vec![vec![Step::Drop("s.y".into())]],
+    Outcome::Lands
+)]
+#[case::sibling_field_dropped(
+    vec![Step::Rename("s.x".into(), "e")],
+    vec![vec![Step::Drop("s.y".into())]],
+    Outcome::Lands
 )]
 #[case::pinned(
     vec![delete("s.x", Ref::Committed(0), false)],
