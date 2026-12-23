@@ -494,7 +494,23 @@ def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
     The result holds every value of *t*, except for ``uint64`` values above the
     ``int64`` range. That only limits which literals PyArrow accepts, because
     Lance evaluates the filter with the stored column types.
+
+    A dictionary of strings, binary values or integers is bound as a plain
+    column of those values, so that comparing it with a literal needs no cast.
     """
+    if pa.types.is_dictionary(t):
+        values = t.value_type
+        # Only the value types that Lance filters the same way in a dictionary
+        # as in a plain column. Floats, for one, differ on signed zero.
+        if (
+            pa.types.is_integer(values)
+            or pa.types.is_string(values)
+            or pa.types.is_large_string(values)
+            or pa.types.is_binary(values)
+            or pa.types.is_large_binary(values)
+        ):
+            return _widen_for_substrait(values)
+        return t
     if pa.types.is_integer(t):
         return pa.int64()
     if pa.types.is_float32(t):
