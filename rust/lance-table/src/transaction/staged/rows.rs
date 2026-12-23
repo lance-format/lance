@@ -9,7 +9,9 @@
 use std::collections::HashSet;
 
 use lance_core::datatypes::Schema;
-use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result};
+use lance_core::{
+    Error, ROW_ADDR, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, Result, row_lineage_field_id,
+};
 
 use super::decisions::FieldRole;
 use super::{StagedChanges, StagedStep};
@@ -38,16 +40,16 @@ pub struct RowChangePlan {
     copied_field_ids: Vec<i32>,
     /// Fields whose values must not change in the fragments the step touches.
     guarded_field_ids: Vec<i32>,
-    has_unresolved_predicate: bool,
+    predicate_pins_version: bool,
 }
 
 impl RowChangePlan {
     /// Plan a delete whose WHERE clause reads `predicate_columns`.
     ///
-    /// Predicate columns match case-insensitively. One that does not resolve is
-    /// not an error, but pins the base version if the step touches a committed
-    /// fragment, unless it is a system column whose values cannot change in
-    /// place.
+    /// Predicate columns match case-insensitively. One that is not in `schema`
+    /// is not an error, but pins the base version if the step touches a
+    /// committed fragment, unless it is a system column whose values cannot
+    /// change in place.
     pub fn delete<'a>(
         schema: &Schema,
         predicate_columns: impl IntoIterator<Item = &'a str>,
@@ -57,24 +59,26 @@ impl RowChangePlan {
             named_fields: Vec::new(),
             copied_field_ids: Vec::new(),
             guarded_field_ids: Vec::new(),
-            has_unresolved_predicate: false,
+            predicate_pins_version: false,
         };
         for name in predicate_columns {
-            let field_id = schema
+            let stored_id = schema
                 .resolve_case_insensitive(name)
                 .and_then(|path| path.first().map(|field| field.id));
+            let lineage_id = row_lineage_field_id(&name.to_ascii_lowercase());
             plan.named_fields
-                .push((FieldRole::Predicate, name.to_string(), field_id));
-            // A row in a given fragment keeps its values of the system columns
-            // listed here. `_row_last_updated_at_version` is not one of them: a
-            // concurrent write in place changes it.
-            if let Some(field_id) = field_id {
+                .push((FieldRole::Read, name.to_string(), stored_id.or(lineage_id)));
+            // A row in a given fragment keeps its id, address, and created-at
+            // version. A concurrent write in place changes its last-updated-at
+            // version. The address has no field id, so it is known by name.
+            let is_fixed_system_column = matches!(
+                lineage_id,
+                Some(ROW_ID_FIELD_ID | ROW_CREATED_AT_VERSION_FIELD_ID)
+            ) || name.eq_ignore_ascii_case(ROW_ADDR);
+            if let Some(field_id) = stored_id {
                 plan.guarded_field_ids.push(field_id);
-            } else if ![ROW_ID, ROW_ADDR, ROW_CREATED_AT_VERSION]
-                .iter()
-                .any(|system_column| name.eq_ignore_ascii_case(system_column))
-            {
-                plan.has_unresolved_predicate = true;
+            } else if !is_fixed_system_column {
+                plan.predicate_pins_version = true;
             }
         }
         plan
@@ -98,7 +102,7 @@ impl RowChangePlan {
     ) -> Result<Self> {
         let Self {
             mut named_fields,
-            has_unresolved_predicate,
+            predicate_pins_version,
             ..
         } = Self::delete(schema, predicate_columns);
         let missing = |name: &str| {
@@ -119,7 +123,7 @@ impl RowChangePlan {
                 .iter()
                 .find(|field| field.name == name)
                 .ok_or_else(|| missing(name))?;
-            named_fields.push((FieldRole::SetInput, name.to_string(), Some(column.id)));
+            named_fields.push((FieldRole::Read, name.to_string(), Some(column.id)));
         }
         let mut copied_field_ids = Vec::new();
         // Assigning a field replaces everything nested in it. Parents come first
@@ -148,7 +152,7 @@ impl RowChangePlan {
                 .filter(|field| is_assertable_field(field))
                 .map(|field| field.id)
                 .collect(),
-            has_unresolved_predicate,
+            predicate_pins_version,
         })
     }
 }
@@ -234,9 +238,9 @@ impl StagedChanges {
     ///
     /// In the committed fragments touched, asserts that the fields the plan
     /// guards have not changed. Pins the base version instead for a guarded
-    /// field that an assertion cannot name, or a predicate column that did not
-    /// resolve. With no changes, nothing is staged. On error, `self` is left
-    /// unchanged.
+    /// field that an assertion cannot name, or a predicate column outside the
+    /// schema whose values may change. With no changes, nothing is staged. On
+    /// error, `self` is left unchanged.
     pub fn stage_row_changes(
         &mut self,
         plan: RowChangePlan,
@@ -249,7 +253,7 @@ impl StagedChanges {
         for change in &changes {
             selections.extend(change.committed_selections(&step)?);
         }
-        step.pins_base_version = plan.has_unresolved_predicate && !selections.is_empty();
+        step.pins_base_version = plan.predicate_pins_version && !selections.is_empty();
         step.assert_cells_unchanged(plan.guarded_field_ids, selections)?;
         for change in changes {
             change.stage(&mut step)?;
@@ -323,22 +327,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exact("id", &[0], false)]
-    #[case::other_case("TOTAL", &[4], false)]
-    #[case::nested_path("s.x", &[1], false)]
-    #[case::row_id("_RowId", &[], false)]
-    #[case::row_address("_rowaddr", &[], false)]
-    #[case::created_at("_row_created_at_version", &[], false)]
-    #[case::last_updated_at("_row_last_updated_at_version", &[], true)]
-    #[case::unknown("gone", &[], true)]
+    #[case::exact("id", Some(0), &[0], false)]
+    #[case::other_case("TOTAL", Some(4), &[4], false)]
+    // A container column cannot be asserted, so its guard pins instead.
+    #[case::nested_path("s.x", Some(1), &[1], true)]
+    #[case::row_id("_RowId", Some(-3), &[], false)]
+    #[case::row_address("_RowAddr", None, &[], false)]
+    #[case::created_at("_row_created_at_version", Some(-4), &[], false)]
+    #[case::last_updated_at("_row_last_updated_at_version", Some(-5), &[], true)]
+    #[case::unknown("gone", None, &[], true)]
     fn test_predicate_resolution(
         #[case] column: &str,
-        #[case] expected: &[i32],
-        #[case] unresolved: bool,
+        #[case] resolved: Option<i32>,
+        #[case] guarded: &[i32],
+        #[case] pins: bool,
     ) {
         let mut changes = staged();
         let plan = RowChangePlan::delete(changes.working_manifest().schema(), [column]);
-        assert_eq!(plan.guarded_field_ids, expected);
+        assert_eq!(plan.guarded_field_ids, guarded);
 
         // Matching no rows stages nothing and pins nothing, but the step still
         // reports what it resolved.
@@ -349,14 +355,9 @@ mod tests {
         changes
             .stage_row_changes(plan, touch_fragment_zero())
             .unwrap();
-        // A container column cannot be asserted, so it pins as well.
-        assert_eq!(
-            changes.requires_original_version(),
-            unresolved || column == "s.x"
-        );
+        assert_eq!(changes.requires_original_version(), pins);
 
-        let resolved = expected.first().copied();
-        let expected = decisions(&[(FieldRole::Predicate, column, resolved)], &[]);
+        let expected = decisions(&[(FieldRole::Read, column, resolved)], &[]);
         assert_eq!(changes.decisions(), [expected.clone(), expected]);
     }
 
@@ -382,9 +383,9 @@ mod tests {
         changes.stage_row_changes(plan, rewritten).unwrap();
 
         let named = [
-            (FieldRole::Predicate, "id", Some(0)),
+            (FieldRole::Read, "id", Some(0)),
             (FieldRole::SetTarget, assigned, Some(assigned_id)),
-            (FieldRole::SetInput, "Total", Some(4)),
+            (FieldRole::Read, "Total", Some(4)),
         ];
         assert_eq!(changes.decisions(), [decisions(&named, copied)]);
 

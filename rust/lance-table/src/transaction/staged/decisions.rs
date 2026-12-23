@@ -12,12 +12,10 @@ use crate::transaction::action::FieldRef;
 pub enum FieldRole {
     /// Appended rows carry a value for it.
     AppendInput,
-    /// The WHERE clause reads it.
-    Predicate,
+    /// The WHERE clause or the value of a SET clause reads it.
+    Read,
     /// A SET clause assigns it.
     SetTarget,
-    /// The value of a SET clause reads it.
-    SetInput,
     Added,
     Altered,
     Dropped,
@@ -33,8 +31,8 @@ pub enum FieldRole {
 /// two nested fields that swap names go unnoticed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepDecisions {
-    /// The field that each given name resolved to, or `None` if the schema has
-    /// no such field. The name keeps two fields that swapped names apart.
+    /// The field that each given name resolved to, or `None` if it names
+    /// no field. The name keeps two fields that swapped names apart.
     pub named: HashMap<(FieldRole, String), Option<FieldRef>>,
     /// Fields the step uses, recorded without a name: those an update copies,
     /// and every field of a column that is appended, added, or dropped. That

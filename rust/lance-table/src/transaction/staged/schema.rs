@@ -235,8 +235,8 @@ mod tests {
                 decisions(&[(FieldRole::Altered, "extra", local(0))], &[]),
                 decisions(
                     &[
-                        (FieldRole::Predicate, "id", FieldRef::Committed(0)),
-                        (FieldRole::Predicate, "more", local(0)),
+                        (FieldRole::Read, "id", FieldRef::Committed(0)),
+                        (FieldRole::Read, "more", local(0)),
                     ],
                     &[]
                 ),
