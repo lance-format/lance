@@ -13,9 +13,13 @@ use crate::dataset::write::{TargetBaseInfo, WriteParams, write_fragments_interna
 use crate::{
     Dataset,
     datafusion::dataframe::SessionContextExt,
-    dataset::{fragment::FileFragment, versions},
+    dataset::{
+        fragment::{FileFragment, FragReadConfig},
+        versions,
+    },
 };
 use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field};
@@ -40,7 +44,10 @@ use lance_arrow::{RecordBatchExt, SchemaExt, interleave_batches};
 use lance_core::utils::address::RowAddress;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result,
-    datatypes::{Field as LanceField, OnMissing, OnTypeMismatch, format_field_path_minimal},
+    datatypes::{
+        BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema,
+        format_field_path_minimal,
+    },
 };
 use lance_datafusion::{
     chunker::chunk_stream,
@@ -51,7 +58,7 @@ use lance_datafusion::{
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
 use lance_table_runtime::write::FragmentColumnRewrite;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::{
     collections::HashSet,
     iter::Peekable,
@@ -124,8 +131,20 @@ where
 /// A source struct that supplies only part of the target subtree.
 struct PartialStruct {
     index: usize,
+    name: String,
     path: String,
     children: Vec<Self>,
+    /// A non-nullable target field this struct does not supply, if any.
+    omitted_required: Option<OmittedField>,
+}
+
+/// A non-nullable target field that a partial source struct leaves out.
+struct OmittedField {
+    path: String,
+    /// One leaf beneath the struct that omits the field. Reading it returns
+    /// the validity of that struct and of every struct that encloses it,
+    /// without reading the whole subtree.
+    leaf: String,
 }
 
 impl PartialStruct {
@@ -134,6 +153,7 @@ impl PartialStruct {
         source: &'a Field,
         target_fields: &[LanceField],
         ancestors: &mut Vec<&'a str>,
+        nullable_ancestor: bool,
     ) -> Option<Self> {
         let DataType::Struct(source_children) = source.data_type() else {
             return None;
@@ -146,18 +166,53 @@ impl PartialStruct {
         }
 
         ancestors.push(source.name());
+        // This struct can only be null where it or an enclosing struct is nullable.
+        let nullable = nullable_ancestor || target.nullable;
         let children: Vec<_> = source_children
             .iter()
             .enumerate()
             .filter_map(|(index, child)| {
-                Self::from_fields(index, child, &target.children, ancestors)
+                Self::from_fields(index, child, &target.children, ancestors, nullable)
             })
             .collect();
+        let omitted_required = target
+            .children
+            .iter()
+            .find(|child| {
+                nullable && !child.nullable && source_children.find(&child.name).is_none()
+            })
+            .map(|child| {
+                let mut segments: Vec<&str> = ancestors.to_vec();
+                segments.push(&child.name);
+                let path = format_field_path_minimal(&segments);
+                segments.pop();
+                // The leaf the reader itself picks to carry a struct's validity.
+                segments.extend(target.validity_leaf_path().unwrap_or_else(|| {
+                    // No fixed-width leaf: any leaf carries the validity.
+                    let mut leaf_path = vec![];
+                    let mut node = target;
+                    while !(node.is_blob()
+                        || node.is_packed_struct()
+                        || matches!(node.data_type(), DataType::Map(..)))
+                        && let Some(first) = node.children.first()
+                    {
+                        leaf_path.push(first.name.as_str());
+                        node = first;
+                    }
+                    leaf_path
+                }));
+                OmittedField {
+                    path,
+                    leaf: format_field_path_minimal(&segments),
+                }
+            });
         let partial =
             (source_children.len() < target.children.len() || !children.is_empty()).then(|| Self {
                 index,
+                name: source.name().clone(),
                 path: format_field_path_minimal(ancestors),
                 children,
+                omitted_required,
             });
         ancestors.pop();
         partial
@@ -185,6 +240,85 @@ impl PartialStruct {
         }
         Ok(())
     }
+
+    /// Collects one leaf to read for every struct that omits a non-nullable
+    /// field.
+    fn required_leaves<'a>(&'a self, leaves: &mut Vec<&'a str>) {
+        if let Some(omitted) = &self.omitted_required {
+            leaves.push(&omitted.leaf);
+        }
+        for child in &self.children {
+            child.required_leaves(leaves);
+        }
+    }
+
+    /// Rejects a matched row whose target struct is null where the source
+    /// omits a non-nullable field.
+    ///
+    /// `target` holds this struct for the matched rows only, or `None` when
+    /// nothing beneath it needed reading. `ancestors` is the validity of the
+    /// structs that enclose it.
+    fn validate_target(
+        &self,
+        target: Option<&ArrayRef>,
+        ancestors: Option<&NullBuffer>,
+    ) -> Result<()> {
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let target = target.as_struct();
+        let nulls = NullBuffer::union(ancestors, target.nulls());
+        if let Some(omitted) = &self.omitted_required
+            && nulls.as_ref().is_some_and(|nulls| nulls.null_count() > 0)
+        {
+            // A column patch stores only the supplied leaves. The omitted
+            // field keeps recording the struct as null while the patched
+            // leaves record it as valid, and that row can no longer be read.
+            return Err(Error::invalid_input(format!(
+                "Cannot update a matched row where '{}' is null with a partial struct, because the omitted field '{}' is not nullable; supply the complete struct schema",
+                self.path, omitted.path
+            )));
+        }
+        for child in &self.children {
+            child.validate_target(target.column_by_name(&child.name), nulls.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks the target rows at the `matched` row addresses against
+/// `partial_structs`, with one read per fragment.
+///
+/// `projection` holds the leaves from [`PartialStruct::required_leaves`].
+async fn validate_partial_struct_targets(
+    dataset: &Dataset,
+    projection: &Schema,
+    partial_structs: &[PartialStruct],
+    matched: &RoaringTreemap,
+) -> Result<()> {
+    // A row address is the fragment id over the row offset, which is how the
+    // treemap splits it.
+    stream::iter(matched.bitmaps().map(Ok::<_, Error>))
+        .try_for_each_concurrent(
+            dataset.table_state.object_store.io_parallelism(),
+            |(fragment_id, offsets)| async move {
+                let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
+                    Error::internal(format!(
+                        "Got non-existent fragment id from merge result: {fragment_id}"
+                    ))
+                })?;
+                let offsets: Vec<u32> = offsets.iter().collect();
+                // `take_rows` addresses physical offsets, as row addresses do.
+                let target = fragment
+                    .take_rows(&offsets, projection, FragReadConfig::default())
+                    .await?;
+                for partial in partial_structs {
+                    partial.validate_target(target.column_by_name(&partial.name), None)?;
+                }
+                Ok(())
+            },
+        )
+        .await
 }
 
 impl MergeInsertJob {
@@ -225,9 +359,29 @@ impl MergeInsertJob {
                 if on.contains(field.name()) {
                     return None;
                 }
-                PartialStruct::from_fields(index, field, &dataset.schema().fields, &mut Vec::new())
+                let target_fields = &dataset.schema().fields;
+                PartialStruct::from_fields(index, field, target_fields, &mut Vec::new(), false)
             })
             .collect();
+        // A struct that omits a non-nullable field can only be patched where
+        // the target struct is valid, so read that validity for the matched
+        // rows. Other merges read nothing extra.
+        let mut required_leaves = Vec::new();
+        for partial in &partial_structs {
+            partial.required_leaves(&mut required_leaves);
+        }
+        let target_validity = (!required_leaves.is_empty())
+            .then(|| -> Result<Schema> {
+                let mut projection = dataset.schema().project(&required_leaves)?;
+                // Only the validity is read, so a blob leaf is read as its description.
+                projection.fields = projection
+                    .fields
+                    .into_iter()
+                    .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
+                    .collect();
+                Ok(projection)
+            })
+            .transpose()?;
 
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while
@@ -238,27 +392,39 @@ impl MergeInsertJob {
         // in-memory allowance would weaken the operation's bounded-memory
         // contract.
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
-        let counts = provider_to_stream(staged_source.clone())
+        let collect_matched = target_validity.is_some();
+        let (counts, matched) = provider_to_stream(staged_source.clone())
             .await?
-            .try_fold(MatchCounts::default(), |mut counts, batch| {
-                let partial_structs = &partial_structs;
-                async move {
-                    // These are the joined rows chosen for writing, not the raw
-                    // source. Validate before writing any fragment. A null row
-                    // address means an insert, which has no old siblings to keep.
-                    let unmatched = batch.column(row_addr_index).nulls();
-                    for partial in partial_structs {
-                        partial.validate(batch.columns(), unmatched)?;
+            .try_fold(
+                (MatchCounts::default(), RoaringTreemap::new()),
+                |(mut counts, mut matched), batch| {
+                    let partial_structs = &partial_structs;
+                    async move {
+                        // These are the joined rows chosen for writing, not the raw
+                        // source. Validate before writing any fragment. A null row
+                        // address means an insert, which has no old siblings to keep.
+                        let row_addrs = batch.column(row_addr_index);
+                        for partial in partial_structs {
+                            partial.validate(batch.columns(), row_addrs.nulls())?;
+                        }
+                        if collect_matched {
+                            matched.extend(row_addrs.as_primitive::<UInt64Type>().iter().flatten());
+                        }
+                        if may_move_rows {
+                            counts
+                                .observe(&batch)
+                                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                        }
+                        Ok::<_, DataFusionError>((counts, matched))
                     }
-                    if may_move_rows {
-                        counts
-                            .observe(&batch)
-                            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    }
-                    Ok::<_, DataFusionError>(counts)
-                }
-            })
+                },
+            )
             .await?;
+        // Still before any fragment is written.
+        if let Some(projection) = &target_validity {
+            validate_partial_struct_targets(&dataset, projection, &partial_structs, &matched)
+                .await?;
+        }
         let source = provider_to_stream(staged_source).await?;
         let source_schema = source.schema();
         let update_projection: Vec<usize> = source_schema
