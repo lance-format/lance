@@ -875,8 +875,15 @@ async fn native_fast_fallback_respects_filter_refinement_and_bounds(
     }
 }
 
+/// A session that keeps the small columns resident: the fixtures' files
+/// colocate each partition's pages, where `auto` keeps them in the file.
 fn resident_session(backend: Arc<dyn CacheBackend>) -> Session {
     Session::with_index_cache_backend(backend, LAZY_METADATA_CACHE_BYTES, Arc::default())
+        .with_index_resident_columns(ResidentColumnsSetting::On)
+}
+
+fn resident_on_session() -> Session {
+    Session::default().with_index_resident_columns(ResidentColumnsSetting::On)
 }
 
 fn assert_default_resident(index: &Arc<dyn VectorIndex>) {
@@ -956,13 +963,13 @@ async fn default_resident_fast_preserves_schedule(#[case] parallelism: i32) {
         let (dataset, batch) = native_fixture(dir.as_str()).await;
         let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
         let (_calibration_dataset, calibrated) = strategy
-            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .open_in_session(dir.as_str(), &dataset, resident_on_session())
             .await;
         let (_eager_dataset, eager) = strategy
-            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .open_in_session(dir.as_str(), &dataset, resident_on_session())
             .await;
         let (_sign_dataset, signs) = strategy
-            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .open_in_session(dir.as_str(), &dataset, resident_on_session())
             .await;
         assert_default_resident(&eager);
         assert_default_resident(&signs);
@@ -1191,7 +1198,7 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
     }
     let (_configured, index) = if remap {
         strategy
-            .open_in_session(dir.as_str(), &dataset, Session::default())
+            .open_in_session(dir.as_str(), &dataset, resident_on_session())
             .await
     } else {
         let meta = dataset.load_indices().await.unwrap()[0].clone();
@@ -1205,6 +1212,7 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
             meta.file_size_map(),
             super::super::super::IvfOpenContext {
                 rabit_scan_factory: Some(strategy.clone()),
+                resident_columns: ResidentColumnsSetting::On,
                 file_cache: Some(dataset.session.index_cache.with_key_prefix("ivf-file")),
                 ..Default::default()
             },
@@ -1302,10 +1310,10 @@ async fn default_resident_fast_keeps_cutoff_ties_across_chunks(#[case] paralleli
         .unwrap();
     let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
     let (_eager_dataset, eager) = strategy
-        .open_in_session(dir.as_str(), &dataset, Session::default())
+        .open_in_session(dir.as_str(), &dataset, resident_on_session())
         .await;
     let (_sign_dataset, signs) = strategy
-        .open_in_session(dir.as_str(), &dataset, Session::default())
+        .open_in_session(dir.as_str(), &dataset, resident_on_session())
         .await;
     assert_default_resident(&eager);
     assert_default_resident(&signs);

@@ -910,6 +910,43 @@ pub fn resident_store_charge(reader: &FileReader) -> Result<u64> {
     Ok(store_charge(&columns, reader.num_rows()))
 }
 
+/// Whether `reader`'s file writes the columns the resident store keeps
+/// partition by partition: at least two of `partitions` (row ranges of the
+/// file) hold rows, and every page of those columns ends at each of their
+/// ends. The colocating index writer flushes every column at each partition
+/// boundary, so a partition read fetches these columns in the same request
+/// as its codes and the store saves no request. A file written by size
+/// carries them in pages that span many partitions, apart from the codes.
+pub fn resident_pages_follow_partitions(
+    reader: &FileReader,
+    partitions: impl IntoIterator<Item = Range<usize>>,
+) -> Result<bool> {
+    let partition_ends: Vec<u64> = partitions
+        .into_iter()
+        .filter(|rows| !rows.is_empty())
+        .map(|rows| rows.end as u64)
+        .collect();
+    if partition_ends.len() < 2 {
+        return Ok(false);
+    }
+    let arrow_schema = Schema::from(reader.schema().as_ref());
+    for field in arrow_schema
+        .fields()
+        .iter()
+        .filter(|field| is_resident(field))
+    {
+        let page_ends = column_page_ends(reader, reader.schema(), field.name())?;
+        let mut page_ends = page_ends.iter().peekable();
+        for end in &partition_ends {
+            while page_ends.next_if(|page_end| *page_end < end).is_some() {}
+            if page_ends.next_if_eq(&end).is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// [`resident_store_charge`] of a store of `num_rows` rows of `columns`,
 /// each a name, a value width and a number of pages.
 fn store_charge(columns: &[(&str, usize, usize)], num_rows: u64) -> u64 {
@@ -1803,16 +1840,28 @@ mod tests {
         let values: Vec<f32> = (0..rows).map(|row| row as f32).collect();
         let factors: ArrayRef = Arc::new(Float32Array::from(values));
         let batch = RecordBatch::try_from_iter([("factor", factors)]).unwrap();
+        write_file(&[batch], false).await
+    }
+
+    /// A reader of an in-memory file of `batches`, flushing every column
+    /// before each batch when `flush_each_batch`, as the colocating index
+    /// writer does at each partition.
+    async fn write_file(batches: &[RecordBatch], flush_each_batch: bool) -> FileReader {
         let store = Arc::new(ObjectStore::memory());
         let path = lance_io::storage::Path::from("resident/factors.lance");
         let mut writer = lance_file::versions::create_writer(
             LanceFileVersion::default().resolve(),
             store.create(&path).await.unwrap(),
-            lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap(),
+            lance_core::datatypes::Schema::try_from(batches[0].schema().as_ref()).unwrap(),
             FileWriterOptions::default(),
         )
         .unwrap();
-        writer.write_batch(&batch).await.unwrap();
+        for batch in batches {
+            if flush_each_batch && batch.num_rows() > 0 {
+                writer.prepare_for_flush();
+            }
+            writer.write_batch(batch).await.unwrap();
+        }
         writer.finish().await.unwrap();
         let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
         FileReader::try_open(
@@ -1827,6 +1876,66 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A file of partitions of `partition_rows` rows of row ids, a factor
+    /// and codes, with each partition's pages flushed together when
+    /// `colocate`, and the row ranges of its partitions.
+    async fn partitioned_file(
+        partition_rows: &[usize],
+        colocate: bool,
+    ) -> (FileReader, Vec<Range<usize>>) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            factor_field(ADD_FACTORS_COLUMN),
+            list_field(RABIT_CODE_COLUMN, DataType::UInt8, 16),
+        ]));
+        let mut ranges = Vec::new();
+        let mut batches = Vec::new();
+        let mut start = 0;
+        for &rows in partition_rows {
+            let ids =
+                arrow_array::UInt64Array::from_iter_values(start as u64..(start + rows) as u64);
+            let factors = Float32Array::from_iter_values((0..rows).map(|row| row as f32));
+            let codes = arrow_array::FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::UInt8, true)),
+                16,
+                Arc::new(arrow_array::UInt8Array::from(vec![7u8; rows * 16])),
+                None,
+            )
+            .unwrap();
+            batches.push(
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(ids), Arc::new(factors), Arc::new(codes)],
+                )
+                .unwrap(),
+            );
+            ranges.push(start..start + rows);
+            start += rows;
+        }
+        (write_file(&batches, colocate).await, ranges)
+    }
+
+    /// Only a file whose small columns' pages end at every boundary of at
+    /// least two non-empty partitions has them next to each partition's
+    /// codes; a file written by size, or one non-empty partition, does not.
+    #[rstest::rstest]
+    #[case::colocated(&[64, 0, 64, 64], true, true)]
+    #[case::written_by_size(&[64, 0, 64, 64], false, false)]
+    #[case::one_partition_colocated(&[0, 192], true, false)]
+    #[case::one_partition_by_size(&[192], false, false)]
+    #[tokio::test]
+    async fn resident_pages_follow_partitions_only_when_flushed_per_partition(
+        #[case] partition_rows: &[usize],
+        #[case] colocate: bool,
+        #[case] expected: bool,
+    ) {
+        let (reader, ranges) = partitioned_file(partition_rows, colocate).await;
+        assert_eq!(
+            resident_pages_follow_partitions(&reader, ranges).unwrap(),
+            expected
+        );
     }
 
     /// A read that finds the store not loaded loads it, as a fallback for

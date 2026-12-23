@@ -1975,6 +1975,13 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
             .index_cache
             .for_dataset(dataset.uri()),
     );
+    // The index file colocates each partition's pages, where `auto` keeps
+    // the small columns in the file.
+    dataset.session = Arc::new(
+        (*dataset.session)
+            .clone()
+            .with_index_resident_columns(crate::session::ResidentColumnsSetting::On),
+    );
 
     let h1 = dataset
         .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)

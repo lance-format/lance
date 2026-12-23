@@ -327,7 +327,8 @@ impl Session {
     /// store charged in the index cache, so that reads fetch only the code
     /// columns from the files. [`ResidentColumnsSetting::Auto`] (the default)
     /// keeps them when the store's charge fits the cache entry limit,
-    /// whatever the origin;
+    /// whatever the origin, unless the file writes them next to each
+    /// partition's codes, where a partition read fetches them anyway;
     /// [`ResidentColumnsSetting::On`] keeps them always and
     /// [`ResidentColumnsSetting::Off`] never. Each index resolves the setting
     /// when it opens; results do not depend on it. Other index types ignore

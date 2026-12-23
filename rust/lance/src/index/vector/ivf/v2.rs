@@ -3112,7 +3112,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// and otherwise `session`, the opening session's
     /// ([`ResidentColumnsSetting::resolve_with_session`]). `off` keeps none
     /// and sizes nothing. `auto` keeps one when its charged bytes fit the
-    /// cache entry limit; without a cache, only `on` keeps one, shared and
+    /// cache entry limit and the file does not write the columns next to
+    /// each partition's codes (such a file counts
+    /// `resident_columns_colocated`); without a cache, only `on` keeps one, shared and
     /// uncharged. A store that does not fit counts
     /// `resident_columns_oversize`. Only IVF_RQ
     /// indexes read (and validate) `LANCE_RQ_RESIDENT_COLUMNS` and
@@ -3136,6 +3138,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let Some(cache) = file_cache else {
             return Ok(setting == ResidentColumnsSetting::On && store.bytes > 0);
         };
+        if setting == ResidentColumnsSetting::Auto && storage.resident_columns_colocated()? {
+            scan_stats::counters().resident_columns_colocated.incr();
+            return Ok(false);
+        }
         let max_entry_bytes = cache.max_entry_bytes();
         if store.bytes > 0 && !resident_store_fits(store.charge, max_entry_bytes) {
             scan_stats::counters().resident_columns_oversize.incr();
