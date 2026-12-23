@@ -925,6 +925,9 @@ class _Dataset:
     def cleanup_frag_reuse_index(
         self, *, commit_message: Optional[str] = None
     ) -> None: ...
+    def validate_vector_index(
+        self, column: str, index_type: str, metric: str
+    ) -> None: ...
     def create_index(
         self,
         columns: List[str],
