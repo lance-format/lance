@@ -36,7 +36,7 @@ use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
 use roaring::RoaringBitmap;
 
 use super::index::IndexReadSchedulers;
@@ -843,6 +843,61 @@ fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
     null_addrs.row_addrs().map(|addrs| addrs.count())
 }
 
+/// Cap concurrent transaction / row-id sequence loads in `zone_null_rows`
+/// history fallback to bound in-flight metadata behind a slow or failing head
+/// read on high-parallelism object stores.
+const MAX_ZONE_NULL_HISTORY_CONCURRENCY: usize = 16;
+
+async fn load_rewrite_fragments_for_versions(
+    dataset: &Dataset,
+    version_numbers: Vec<u64>,
+    fragments: &mut HashMap<u32, Fragment>,
+) -> Result<()> {
+    let concurrency = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY);
+    let load_rewrite_fragments = |version_number: u64| async move {
+        let Some(transaction) = dataset.read_transaction_by_version(version_number).await? else {
+            return Ok::<Option<Vec<Fragment>>, Error>(None);
+        };
+        let Operation::Rewrite { groups, .. } = transaction.operation else {
+            return Ok(None);
+        };
+        let old_fragments = groups
+            .into_iter()
+            .flat_map(|group| group.old_fragments)
+            .collect::<Vec<_>>();
+        Ok(Some(old_fragments))
+    };
+    if version_numbers.len() > 1 && concurrency > 1 {
+        let mut tx_stream = stream::iter(
+            version_numbers
+                .into_iter()
+                .map(load_rewrite_fragments)
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(maybe_old_fragments) = tx_stream.try_next().await? {
+            if let Some(old_fragments) = maybe_old_fragments {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    } else {
+        for version_number in version_numbers {
+            if let Some(old_fragments) = load_rewrite_fragments(version_number).await? {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn remaining_fragments_for_row_ids<'a>(
     dataset: &Dataset,
     cache: &'a mut Option<HashMap<u32, Fragment>>,
@@ -852,20 +907,13 @@ async fn remaining_fragments_for_row_ids<'a>(
         for fragment in dataset.fragments().iter() {
             fragments.insert(fragment.id as u32, fragment.clone());
         }
-        for version in dataset.versions().await? {
-            let Some(transaction) = dataset.read_transaction_by_version(version.version).await?
-            else {
-                continue;
-            };
-            let Operation::Rewrite { groups, .. } = transaction.operation else {
-                continue;
-            };
-            for group in groups {
-                for fragment in group.old_fragments {
-                    fragments.entry(fragment.id as u32).or_insert(fragment);
-                }
-            }
-        }
+        let version_numbers = dataset
+            .versions()
+            .await?
+            .into_iter()
+            .map(|version| version.version)
+            .collect();
+        load_rewrite_fragments_for_versions(dataset, version_numbers, &mut fragments).await?;
         *cache = Some(fragments);
     }
     cache.as_ref().ok_or_else(|| {
@@ -891,7 +939,71 @@ async fn stable_row_ids_from_remaining_fragments(
     if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
     }
-    let mut sequences = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut to_load = Vec::new();
+    for (fragment_id, _) in aliased_nulls.iter() {
+        let fragment = fragments.get(fragment_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
+            ))
+        })?;
+        if seen.insert(*fragment_id) {
+            to_load.push((*fragment_id, fragment));
+        }
+    }
+    let mut sequences = HashMap::with_capacity(to_load.len());
+    let concurrency = if to_load.len() > 1 {
+        let storage = dataset.table_view().storage();
+        let mut min_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+        let mut seen_bases = HashSet::new();
+        for (_, fragment) in &to_load {
+            if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+                && let Ok(Some(data_file)) = fragment.row_lineage_file(ROW_ID_FIELD_ID)
+                && let Some(base_id) = data_file.base_id
+                && seen_bases.insert(base_id)
+                && let Ok(store) = storage
+                    .object_store(Some(base_id), &dataset.manifest.base_paths)
+                    .await
+            {
+                min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+            }
+        }
+        min_parallelism
+            .min(to_load.len())
+            .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY)
+    } else {
+        1
+    };
+    if to_load.len() > 1 && concurrency > 1 {
+        let mut seq_stream = stream::iter(
+            to_load
+                .into_iter()
+                .map(|(fragment_id, fragment)| async move {
+                    load_row_id_sequence(dataset, fragment)
+                        .await
+                        .map(|sequence| (fragment_id, sequence))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(result) = seq_stream.next().await {
+            match result {
+                Ok((fragment_id, sequence)) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    } else {
+        for (fragment_id, fragment) in to_load {
+            match load_row_id_sequence(dataset, fragment).await {
+                Ok(sequence) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
     let mut row_ids = Vec::new();
     for (fragment_id, selection) in aliased_nulls.iter() {
         let fragment = fragments.get(fragment_id).ok_or_else(|| {
@@ -899,14 +1011,6 @@ async fn stable_row_ids_from_remaining_fragments(
                 "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
             ))
         })?;
-        if !sequences.contains_key(fragment_id) {
-            match load_row_id_sequence(dataset, fragment).await {
-                Ok(sequence) => {
-                    sequences.insert(*fragment_id, sequence);
-                }
-                Err(_) => return Ok(None),
-            }
-        }
         let Some(sequence) = sequences.get(fragment_id) else {
             return Ok(None);
         };
@@ -2797,6 +2901,328 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug)]
+    struct DelayedTxStoreWrapper {
+        delay: std::time::Duration,
+        fail_versions: Vec<u64>,
+        armed: Arc<AtomicBool>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DelayedTxStoreWrapper {
+        fn new(delay: std::time::Duration, fail_versions: Vec<u64>) -> Self {
+            Self {
+                delay,
+                fail_versions,
+                armed: Arc::new(AtomicBool::new(false)),
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn arm_and_reset(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak.store(0, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl lance_io::object_store::WrappingObjectStore for DelayedTxStoreWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(DelayedTxStore {
+                target: original,
+                probe: self.clone(),
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(original)
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedTxStore {
+        target: Arc<dyn object_store::ObjectStore>,
+        probe: DelayedTxStoreWrapper,
+    }
+
+    impl std::fmt::Display for DelayedTxStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DelayedTxStore")
+        }
+    }
+
+    impl DelayedTxStore {
+        fn tx_version(location: &object_store::path::Path) -> Option<u64> {
+            let mut parts = location.parts();
+            while let Some(part) = parts.next() {
+                match part.as_ref() {
+                    "_transactions" => {
+                        let filename = parts.next()?;
+                        let prefix = filename.as_ref().split('-').next()?;
+                        return prefix.parse::<u64>().ok();
+                    }
+                    "_versions" => {
+                        let filename = parts.next()?;
+                        return lance_table::io::commit::ManifestNamingScheme::V2
+                            .parse_version(filename.as_ref())
+                            .or_else(|| {
+                                lance_table::io::commit::ManifestNamingScheme::V1
+                                    .parse_version(filename.as_ref())
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        async fn on_tx_read(
+            &self,
+            location: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            if !self.probe.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let Some(version) = Self::tx_version(location) else {
+                return Ok(());
+            };
+            self.probe.reads.fetch_add(1, Ordering::SeqCst);
+            let current = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.peak.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.probe.delay).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.probe.fail_versions.contains(&version) {
+                return Err(object_store::Error::Generic {
+                    store: "DelayedTxStore",
+                    source: format!("injected tx error for version {version}").into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl object_store::ObjectStore for DelayedTxStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.target.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.on_tx_read(location).await?;
+            self.target.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.on_tx_read(location).await?;
+            self.target.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.target.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.target.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.target.rename_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_loads_transactions_concurrently() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 10).await;
+        cleanup_retaining(&dataset, 11).await;
+
+        let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
+        let params = lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(probe.clone())),
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let io_parallelism = reopened.table_state.object_store.io_parallelism().max(1);
+        let version_numbers: Vec<u64> = reopened
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        load_rewrite_fragments_for_versions(&reopened, version_numbers, &mut fragments)
+            .await
+            .unwrap();
+        assert!(probe.reads.load(Ordering::SeqCst) >= 2);
+        let peak = probe.peak.load(Ordering::SeqCst);
+        if io_parallelism >= 2 {
+            assert!(
+                peak >= 2,
+                "expected concurrent transaction reads, got peak={peak} (io_parallelism={io_parallelism})"
+            );
+        }
+        assert!(
+            peak <= io_parallelism,
+            "peak in-flight transaction reads {peak} exceeded io_parallelism {io_parallelism}"
+        );
+        probe.armed.store(false, Ordering::SeqCst);
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_preserves_first_transaction_error() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 6).await;
+        cleanup_retaining(&dataset, 7).await;
+
+        let versions: Vec<u64> = dataset
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert!(versions.len() >= 4);
+        let earlier = versions[1];
+        let later = versions[versions.len() - 1];
+
+        let probe =
+            DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
+        let params = lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(probe.clone())),
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        let err =
+            load_rewrite_fragments_for_versions(&reopened, vec![earlier, later], &mut fragments)
+                .await
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("version {earlier}")),
+            "expected earliest failing version {earlier}, got: {msg}"
+        );
+    }
+
     async fn write_status_dataset(
         uri: &str,
         enable_stable_row_ids: bool,
@@ -3295,6 +3721,7 @@ mod tests {
             assert_send(dataset.statistics().column_value_range("id"));
             assert_send(dataset.statistics().zone_statistics("id_idx"));
             assert_send(dataset.statistics().bitmap_value_counts("id_bitmap", None));
+            assert_send(dataset.statistics().zone_null_rows("x_zonemap"));
         }
         let _ = check;
     }
@@ -4292,6 +4719,73 @@ mod tests {
         );
     }
 
+    /// Concurrent calls over the same segments, each through its own store, must
+    /// all finish when only one segment fits the limit at a time. With a cache
+    /// they also wait for each other's loads.
+    #[rstest::rstest]
+    #[case::cached(crate::session::Session::default())]
+    #[case::uncached(crate::session::Session::new(0, 0, Default::default()))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_concurrent_request_stores(
+        #[case] session: crate::session::Session,
+    ) {
+        use std::time::Duration;
+
+        const CALLS: usize = 16;
+        const ROWS: usize = 4096;
+        let dir = TempStrDir::default();
+        build_two_segment_int64_zonemap_dataset_with_counts(&dir, ROWS, ROWS).await;
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(session))
+            .load()
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        let estimate = AdaptiveZoneMapSizing::new().estimate_bytes(
+            zonemap_file_size_bytes(&segs[0]),
+            u64::MAX,
+            true,
+        );
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(estimate), None));
+        let start = Arc::new(tokio::sync::Barrier::new(CALLS));
+
+        let calls = (0..CALLS).map(|_| {
+            let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+            let ds = ds.with_object_store_wrappers([
+                store as Arc<dyn lance_io::object_store::WrappingObjectStore>
+            ]);
+            let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                try_fold_zonemap_segments_with_limiter(
+                    &ds,
+                    &segs.iter().collect::<Vec<_>>(),
+                    |_| Ok("x".to_string()),
+                    limiter,
+                    0usize,
+                    |_, opened| {
+                        let index = opened.as_any().downcast_ref::<ZoneMapIndex>().unwrap();
+                        Ok(index.zones_as_batch()?.num_rows())
+                    },
+                    |rows, projected| Ok(rows + projected?),
+                )
+                .await
+            })
+        });
+        let rows = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::try_join_all(calls),
+        )
+        .await
+        .expect("concurrent calls must not deadlock")
+        .unwrap();
+        for rows in rows {
+            assert_eq!(rows.unwrap(), 2 * ROWS);
+        }
+        assert!(limiter.budget.stats().waited > Duration::ZERO);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum SharedLimiterExclusionCase {
         UnknownFilesNone,
@@ -4530,10 +5024,13 @@ mod tests {
                         // Hold `opened` (and the admission reservation) on this worker
                         // thread while the other independently spawned task runs on a
                         // separate worker thread. Wakes immediately if overlap occurs,
-                        // or after 50ms when serialized by the limiter.
-                        let (mut guard, _) = cvar
-                            .wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
-                            .unwrap();
+                        // or after 50ms when serialized by the limiter. The other
+                        // task may be queued on this worker, waiting for this load,
+                        // so hand the queue over while blocking.
+                        let (mut guard, _) = tokio::task::block_in_place(|| {
+                            cvar.wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
+                        })
+                        .unwrap();
                         let cur_after = *guard;
                         peak_admitted.fetch_max(cur_after, Ordering::SeqCst);
                         if is_seg0 || seg0_active.load(Ordering::SeqCst) > 0 {

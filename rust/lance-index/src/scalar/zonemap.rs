@@ -19,8 +19,8 @@ use crate::scalar::expression::{SargableQueryParser, ScalarQueryParser};
 #[cfg(test)]
 use crate::scalar::in_list_bytes::BorrowedBytes;
 use crate::scalar::registry::{
-    BasicTrainer, QueryDomain, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
-    TrainingRequest,
+    BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
+    TrainingOrdering, TrainingRequest, single_flight_store_bound_open,
 };
 use crate::scalar::seed::IndexSeedWriter;
 use crate::scalar::{
@@ -369,7 +369,7 @@ impl NullRowsState {
 /// 2           | 15  | 16  | 2
 /// 3           | 20  | 23  | 4
 pub struct ZoneMapIndex {
-    soa: soa::ZoneMapSoa,
+    soa: Arc<soa::ZoneMapSoa>,
     data_type: DataType,
     // The maximum rows per zone provided by user
     rows_per_zone: u64,
@@ -575,8 +575,10 @@ impl ZoneMapIndex {
     fn mutate_zones(&mut self, f: impl FnOnce(&mut Vec<ZoneMapStatistics>)) {
         let mut zones = self.zones();
         f(&mut zones);
-        self.soa = soa::ZoneMapSoa::from_zones(&self.data_type, &zones, self.version)
-            .expect("rebuild ZoneMapSoa after test mutation");
+        self.soa = Arc::new(
+            soa::ZoneMapSoa::from_zones(&self.data_type, &zones, self.version)
+                .expect("rebuild ZoneMapSoa after test mutation"),
+        );
     }
 
     /// The builder parameters that reproduce this index's configuration.
@@ -677,7 +679,7 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
-        soa::ZoneMapSoa::value_range_over(segments.into_iter().map(|segment| &segment.soa))
+        soa::ZoneMapSoa::value_range_over(segments.into_iter().map(|segment| segment.soa.as_ref()))
     }
 
     /// A scalar usable as a global-range bound: non-null and, for floats, non-NaN.
@@ -1204,7 +1206,7 @@ impl ZoneMapIndex {
         let soa = soa::ZoneMapSoa::from_record_batch(&data, version)?;
         let data_type = soa.data_type().clone();
         Ok(Self {
-            soa,
+            soa: Arc::new(soa),
             data_type,
             rows_per_zone,
             use_seeds,
@@ -1216,6 +1218,42 @@ impl ZoneMapIndex {
             index_cache: WeakLanceCache::from(index_cache),
             null_rows,
         })
+    }
+
+    /// Share this index's zones with another request, which reads and remaps
+    /// through its own store, remapper and cache handle.
+    fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        fri: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> Self {
+        debug_assert!(fri.is_none() || batch_remapper.is_none());
+        let index_cache = WeakLanceCache::from(index_cache);
+        let null_rows = match &self.null_rows {
+            // Keeping the instance id shares a bitmap that is already cached.
+            NullRowsState::Lazy(lazy) => NullRowsState::Lazy(LazyNullBitmap {
+                instance_id: lazy.instance_id,
+                buffer_index: lazy.buffer_index,
+                store: store.clone(),
+                index_cache: index_cache.clone(),
+            }),
+            NullRowsState::Absent | NullRowsState::Loaded(_) => self.null_rows.clone(),
+        };
+        Self {
+            soa: self.soa.clone(),
+            data_type: self.data_type.clone(),
+            rows_per_zone: self.rows_per_zone,
+            use_seeds: self.use_seeds,
+            version: self.version,
+            store_null_bitmap: self.store_null_bitmap,
+            store,
+            fri,
+            batch_remapper,
+            index_cache,
+            null_rows,
+        }
     }
 }
 
@@ -2593,6 +2631,13 @@ impl BasicTrainer for ZoneMapIndexPlugin {
     }
 }
 
+fn downcast_cached(index: &dyn ScalarIndex) -> Result<&ZoneMapIndex> {
+    index
+        .as_any()
+        .downcast_ref::<ZoneMapIndex>()
+        .ok_or_else(|| Error::internal("cached ZoneMap index has an unexpected type"))
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for ZoneMapIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -2735,6 +2780,39 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
             version,
         )
         .await? as Arc<dyn ScalarIndex>)
+    }
+
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open(index_store, cache, load, |index| async move {
+            let index = downcast_cached(index.as_ref())?;
+            Ok(Some(
+                Arc::new(index.rebind_for_request(rebind_store, frag_reuse_index, None, cache))
+                    as Arc<dyn ScalarIndex>,
+            ))
+        })
+        .await
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let index = downcast_cached(index)?;
+        Ok(Some(
+            Arc::new(index.rebind_for_request(index_store, None, remapping, cache))
+                as Arc<dyn ScalarIndex>,
+        ))
     }
 
     fn might_use_seeds(&self, index_details: &prost_types::Any) -> bool {

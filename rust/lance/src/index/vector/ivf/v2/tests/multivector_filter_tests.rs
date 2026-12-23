@@ -4,6 +4,8 @@
 //! Prefiltered searches of multivector rows through an IVF_HNSW index.
 
 use super::*;
+use datafusion::config::ConfigOptions;
+use datafusion::physical_optimizer::{PhysicalOptimizerRule, sanity_checker::SanityCheckPlan};
 use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
 
 /// A unit vector of `dim` dimensions whose cosine with the axis `axis` is
@@ -188,6 +190,54 @@ async fn test_multivector_xtr_scores_rows_of_a_selective_filter(
     search
         .assert_matches_flat(&dataset, if bounded { 3 } else { 4 })
         .await;
+}
+
+/// The scoring reads the candidates of a query vector closest first and stops at
+/// its limit, so they must arrive in that order when parts of the plan run in
+/// parallel.
+#[rstest]
+#[tokio::test]
+async fn test_multivector_xtr_scores_the_closest_candidates(
+    #[values(false, true)] quantized: bool,
+) {
+    // The lower its id, the closer a row is to the query vector. All 200 rows are
+    // candidates, and the scoring reads 50 of them.
+    const DIM: usize = 16;
+    let rows = (0..200)
+        .map(|row| {
+            let cos = match row {
+                0..5 => 0.95 - 0.05 * row as f32,
+                _ => 0.6 - 0.002 * row as f32,
+            };
+            vec![unit_vector(DIM, row % 4, cos, 8 + row % 4)]
+        })
+        .collect();
+    let centroids = (0..4)
+        .map(|axis| unit_vector(DIM, axis, 1.0, 8 + axis))
+        .collect();
+    let test_dir = TempStrDir::default();
+    let dataset = index_multivectors(&test_dir, rows, centroids, quantized).await;
+
+    let mut query = vec![0.0_f32; DIM];
+    query[..4].fill(0.5);
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &Float32Array::from(query), 5)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine)
+        .nprobes(4)
+        .batch_size(8)
+        .target_parallelism(4);
+
+    let plan = scanner.create_plan().await.unwrap();
+    SanityCheckPlan::new()
+        .optimize(plan, &ConfigOptions::default())
+        .unwrap();
+    let results = scanner.try_into_batch().await.unwrap();
+    assert_eq!(
+        results["id"].as_primitive::<UInt64Type>().values(),
+        &[0, 1, 2, 3, 4]
+    );
 }
 
 /// A matching row is not crowded out of the candidates of a query vector by
