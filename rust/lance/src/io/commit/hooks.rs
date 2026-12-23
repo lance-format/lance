@@ -24,9 +24,7 @@ use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, validate_stable_row_id_user_indices,
 };
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::{
-    CoverageWalks, unverified_coverage_at_commit, validate_srid_fri_staged_coverage,
-};
+use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
@@ -40,7 +38,6 @@ pub struct LanceCommitHook {
     initial_history_lock: Option<InitialHistoryLock>,
     local_built_indices: Vec<IndexMetadata>,
     prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
-    coverage_walks: CoverageWalks,
 }
 
 impl LanceCommitHook {
@@ -52,7 +49,6 @@ impl LanceCommitHook {
             initial_history_lock: None,
             local_built_indices: Vec::new(),
             prevalidated_vector_contracts: None,
-            coverage_walks: CoverageWalks::default(),
         }
     }
 
@@ -208,7 +204,6 @@ impl CommitIndexHook for LanceCommitHook {
                             Some(read_dataset),
                             None,
                             &self.local_built_indices,
-                            None,
                         )
                         .await?
                         .is_empty()
@@ -231,7 +226,6 @@ impl CommitIndexHook for LanceCommitHook {
                     self.read_dataset.as_deref(),
                     rebased_from,
                     &self.local_built_indices,
-                    Some(&self.coverage_walks),
                 )
                 .await?;
                 if !unverified.is_empty() {
@@ -252,7 +246,6 @@ impl CommitIndexHook for LanceCommitHook {
                             Some(read_dataset),
                             None,
                             &self.local_built_indices,
-                            None,
                         )
                         .await?
                         .is_empty()

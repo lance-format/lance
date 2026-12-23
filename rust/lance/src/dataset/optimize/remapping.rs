@@ -294,9 +294,11 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
 }
 
-/// Commits `remapped` in place of `removed`. A segment computed from this
-/// remap's read snapshot is proven by it, as a freshly built index is, so a
-/// commit replayed over newer versions need not walk the history since.
+/// Commits `remapped` in place of `removed`. The remap has already narrowed
+/// the segment's coverage to what holds at its read snapshot (no overlays
+/// committed after the build, no fragments it no longer owns, no hops it
+/// cannot apply), so a segment stamped with that snapshot is proven by it, as
+/// a freshly built index is, and a replayed commit need not walk the history.
 async fn commit_remapped_segment(
     dataset: &mut Dataset,
     remapped: IndexMetadata,
@@ -5363,7 +5365,6 @@ mod tests {
         use crate::utils::test::captured_warnings::CapturedWarnings;
         use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Schema};
-        use lance_index::scalar::InvertedIndexParams;
         use tracing_subscriber::layer::SubscriberExt;
 
         pub(super) const HISTORY_WALK: &str =
@@ -5391,18 +5392,9 @@ mod tests {
             .unwrap()
         }
 
-        async fn append(dataset: &mut Dataset, start: i32, count: i32) {
-            let batch = rows(start, count);
-            let schema = batch.schema();
-            dataset
-                .append(RecordBatchIterator::new([Ok(batch)], schema), None)
-                .await
-                .unwrap();
-        }
-
-        /// Small fragments indexed on `column`, then compacted with the index
+        /// Small fragments with a B-tree on `i`, then compacted with the index
         /// remap deferred, so the index still points at the old fragments.
-        async fn compacted_with_deferred_remap(column: &str) -> Dataset {
+        async fn compacted_with_deferred_remap() -> Dataset {
             let batch = rows(0, ROWS);
             let schema = batch.schema();
             let mut dataset = Dataset::write(
@@ -5415,29 +5407,16 @@ mod tests {
             )
             .await
             .unwrap();
-            if column == "text" {
-                dataset
-                    .create_index(
-                        &["text"],
-                        IndexType::Inverted,
-                        None,
-                        &InvertedIndexParams::default(),
-                        true,
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                dataset
-                    .create_index(
-                        &[column],
-                        IndexType::BTree,
-                        None,
-                        &ScalarIndexParams::default(),
-                        true,
-                    )
-                    .await
-                    .unwrap();
-            }
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
             compact_files(
                 &mut dataset,
                 CompactionOptions {
@@ -5449,12 +5428,6 @@ mod tests {
             .await
             .unwrap();
             dataset
-        }
-
-        async fn segment(dataset: &Dataset, name: &str) -> IndexMetadata {
-            let mut segments = dataset.load_indices_by_name(name).await.unwrap();
-            assert_eq!(segments.len(), 1);
-            segments.remove(0)
         }
 
         /// Remap on `stale` while capturing warnings.
@@ -5478,63 +5451,6 @@ mod tests {
                 .await
                 .unwrap()
                 .num_rows()
-        }
-
-        async fn full_text_count(dataset: &Dataset, term: &str) -> usize {
-            dataset
-                .scan()
-                .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
-                    term.to_owned(),
-                ))
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap()
-                .num_rows()
-        }
-
-        #[rstest]
-        #[case::btree("i")]
-        #[case::inverted("text")]
-        #[tokio::test]
-        async fn test_remap_replayed_over_appends_reads_no_table_history(#[case] column: &str) {
-            let mut dataset = compacted_with_deferred_remap(column).await;
-            let name = format!("{column}_idx");
-            let mut stale = dataset.clone();
-            let read_version = stale.manifest.version;
-            let before = segment(&stale, &name).await;
-            for start in [100, 200, 300] {
-                append(&mut dataset, start, 4).await;
-            }
-
-            let (result, warnings) = remap_capturing(&mut stale, column).await;
-            result.unwrap();
-
-            assert!(
-                !warnings.contains(HISTORY_WALK),
-                "a replayed remap commit must not walk table history: {:?}",
-                warnings.messages()
-            );
-            assert_eq!(
-                stale.manifest.version,
-                read_version + 4,
-                "committed over the appends"
-            );
-            let after = segment(&stale, &name).await;
-            assert_ne!(after.uuid, before.uuid);
-            assert_eq!(after.dataset_version, read_version);
-            if column == "text" {
-                assert_eq!(full_text_count(&stale, "term7").await, 1);
-                assert_eq!(full_text_count(&stale, "term201").await, 1);
-                assert_eq!(
-                    full_text_count(&stale, "shared").await,
-                    (ROWS + 12) as usize
-                );
-            } else {
-                assert_eq!(count(&stale, "i = 7").await, 1);
-                assert_eq!(count(&stale, "i = 201").await, 1);
-                assert_eq!(count(&stale, "i >= 0").await, (ROWS + 12) as usize);
-            }
         }
 
         /// Rewrite `i` of the row whose `text` is `key` in place (merge-insert
@@ -5571,7 +5487,7 @@ mod tests {
         /// must not publish the rewritten row under its old value.
         #[tokio::test]
         async fn test_remap_replayed_over_an_in_place_rewrite_serves_current_values() {
-            let dataset = compacted_with_deferred_remap("i").await;
+            let dataset = compacted_with_deferred_remap().await;
             let mut stale = dataset.clone();
             rewrite_in_place(dataset, "term5 shared", 1005).await;
 

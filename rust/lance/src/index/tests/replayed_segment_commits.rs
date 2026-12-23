@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! A commit replayed over concurrent writes must not re-read table history on
-//! every attempt: on a busy table a walk can take longer than new versions
-//! take to land, so the commit never wins the race. Paths that build every
-//! segment from their own read snapshot prove coverage from it and never walk;
-//! the rest walk at most once per commit. A new segment-committing path
-//! belongs in [`SegmentCommitPath`].
+//! A commit replayed over concurrent writes must not re-read table history
+//! when its segments prove their own coverage: on a busy table a walk can take
+//! longer than new versions take to land, so the commit never wins the race.
+//! Paths that build every segment from their own read snapshot prove coverage
+//! from it and never walk. A new segment-committing path belongs in
+//! [`SegmentCommitPath`].
 
 use std::sync::Arc;
 
@@ -38,8 +38,11 @@ const ROWS: i32 = 32;
 const ROWS_PER_FILE: usize = 4;
 const CONCURRENT_APPENDS: [i32; 3] = [100, 200, 300];
 /// A key in the first fragment, which every index covers.
-const REWRITTEN_KEY: i32 = 1;
-const REWRITTEN_TO: i32 = 9_999;
+const OLD_KEY: i32 = 1;
+/// A key in the rows appended for an optimize, which only its output covers.
+const OPTIMIZED_KEY: i32 = ROWS + 1;
+/// Added to each rewritten key.
+const REWRITE_OFFSET: i32 = 10_000;
 
 #[derive(Clone, Copy, Debug)]
 enum SegmentCommitPath {
@@ -54,12 +57,25 @@ enum SegmentCommitPath {
 }
 
 impl SegmentCommitPath {
+    fn is_optimize(self) -> bool {
+        matches!(self, Self::OptimizeAppend | Self::DistributedOptimize)
+    }
+
     /// Whether every segment the path commits is built from its own read
     /// snapshot, which proves its coverage. An optimize can carry forward
     /// older segment content, so its commit still verifies the history since
-    /// its read snapshot -- once per commit, however many retries it takes.
+    /// its read snapshot.
     fn proven_by_read_snapshot(self) -> bool {
-        !matches!(self, Self::OptimizeAppend | Self::DistributedOptimize)
+        !self.is_optimize()
+    }
+
+    /// Keys whose rows the path's output segment covers.
+    fn rewritten_keys(self) -> Vec<i32> {
+        if self.is_optimize() {
+            vec![OLD_KEY, OPTIMIZED_KEY]
+        } else {
+            vec![OLD_KEY]
+        }
     }
 }
 
@@ -371,8 +387,8 @@ async fn replayed_segment_commits_do_not_walk_table_history(
 }
 
 /// Proving coverage from the read snapshot must not hide a value rewritten
-/// after it: the commit either refuses, or the committed index still serves
-/// the current value.
+/// after it: the commit either refuses with a commit conflict, or the
+/// committed index serves the same rows as a scan without it.
 #[rstest]
 #[tokio::test]
 async fn replayed_segment_commits_serve_values_rewritten_concurrently(
@@ -389,10 +405,16 @@ async fn replayed_segment_commits_serve_values_rewritten_concurrently(
     let kind = IndexKind::BTree;
     let dataset = prepared(path, kind).await;
     let mut stale = dataset.clone();
+    let keys = path.rewritten_keys();
+    let keys_list = keys
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     UpdateBuilder::new(Arc::new(dataset))
-        .update_where(&format!("i = {REWRITTEN_KEY}"))
+        .update_where(&format!("i IN ({keys_list})"))
         .unwrap()
-        .set("i", &REWRITTEN_TO.to_string())
+        .set("i", &format!("i + {REWRITE_OFFSET}"))
         .unwrap()
         .build()
         .unwrap()
@@ -400,11 +422,23 @@ async fn replayed_segment_commits_serve_values_rewritten_concurrently(
         .await
         .unwrap();
 
-    if run(path, kind, &mut stale).await.is_err() {
-        return;
+    match run(path, kind, &mut stale).await {
+        Ok(()) => {}
+        Err(crate::Error::CommitConflict { .. } | crate::Error::RetryableCommitConflict { .. }) => {
+            return;
+        }
+        Err(error) => panic!("{path:?}: unexpected error {error}"),
     }
 
-    for key in [REWRITTEN_KEY, REWRITTEN_TO] {
+    assert!(
+        !stale
+            .load_indices_by_name(&kind.index_name())
+            .await
+            .unwrap()
+            .is_empty(),
+        "{path:?}: the output segment is committed"
+    );
+    for key in keys.iter().flat_map(|&key| [key, key + REWRITE_OFFSET]) {
         let filter = format!("i = {key}");
         assert_eq!(
             matching_ids(&stale, &filter, true).await,
