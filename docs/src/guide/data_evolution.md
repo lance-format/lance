@@ -331,8 +331,9 @@ the other columns.
 
 !!! note
 
-    If the column has an index, the index will be dropped if the column type is
-    changed.
+    A cast is refused while an index depends on the column, on a field nested
+    inside it, or on a column that contains it. Drop the index first, then
+    build it again after the cast.
 
 This method can be used to change the vector type of a column. For example, we
 can change a float32 embedding column into a float16 column to save disk space

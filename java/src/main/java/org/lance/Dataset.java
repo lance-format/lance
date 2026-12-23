@@ -1167,6 +1167,10 @@ public class Dataset implements Closeable {
   /**
    * Alter columns in the dataset.
    *
+   * <p>A column cannot be cast to another type while an index depends on it, on a field nested
+   * inside it, or on a column that contains it: the call throws {@code IllegalArgumentException}.
+   * Drop the index, cast the column, then create the index again.
+   *
    * @param columnAlterations The list of columns need to be altered.
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
