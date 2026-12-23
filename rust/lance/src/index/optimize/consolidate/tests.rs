@@ -1353,6 +1353,7 @@ async fn a_rebuilt_segment_records_the_generation_of_its_own_output() {
     let output_version = template.index_version + 1;
     test_minor_version::set_for_version(output_version, 2);
     let results = |copied_minor_version| crate::index::append::IndexMergeResults {
+        routing_fingerprint: None,
         new_uuid: Uuid::new_v4(),
         removed_indices: Vec::new(),
         new_fragment_bitmap: RoaringBitmap::new(),

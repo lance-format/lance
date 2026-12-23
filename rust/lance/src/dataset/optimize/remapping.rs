@@ -290,20 +290,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         },
     };
 
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![curr_index_meta],
-        },
-        None,
-    );
-
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    Ok(())
+    commit_remapped_index(dataset, curr_index_meta, new_index_meta).await
 }
 
 /// One planned hop of a segment's forward walk: an ordered compaction's
@@ -1016,20 +1003,33 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     };
     new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
 
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![curr_index_meta],
-        },
-        None,
-    );
+    commit_remapped_index(dataset, curr_index_meta, new_index_meta).await
+}
 
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    Ok(())
+// Both history formats publish deferred remaps via CreateIndex, even when
+// new builds have opted out since the source was published.
+async fn commit_remapped_index(
+    dataset: &mut Dataset,
+    source: IndexMetadata,
+    output: IndexMetadata,
+) -> Result<()> {
+    use crate::index::vector::coarse_quantizer::{LOCAL_REMAPS, RemappedRouting};
+    LOCAL_REMAPS
+        .scope(Default::default(), async {
+            RemappedRouting::record(&source, output.uuid, &output.files);
+            let transaction = Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![output],
+                    removed_indices: vec![source],
+                },
+                None,
+            );
+            dataset
+                .apply_commit(transaction, &Default::default(), &Default::default())
+                .await
+        })
+        .await
 }
 
 /// Remap every stored segment of the index named `name` (default

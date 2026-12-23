@@ -9,6 +9,7 @@
 //! drop the index. Getting this wrong does not fail the commit -- it silently
 //! returns stale rows from the index -- so each rule here is paired with a test.
 
+use crate::feature_flags::IVF_FINGERPRINT_KEY;
 use crate::format::clustering::ChangedReferences;
 use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affects_index};
 use crate::format::{Fragment, IndexMetadata};
@@ -984,6 +985,7 @@ impl Transaction {
         indices: &mut Vec<IndexMetadata>,
         rewritten_indices: &[RewrittenIndex],
         groups: &[RewriteGroup],
+        fingerprint_enabled: bool,
     ) -> Result<()> {
         let mut modified_indices = HashSet::new();
         for rewritten_index in rewritten_indices {
@@ -1077,14 +1079,29 @@ impl Transaction {
             }
             // Independent remaps preserve the source's historical metadata. Only
             // a physical merge publishes a new segment's details and version,
-            // and a merged segment is a new object: it carries neither the
-            // first source's clustering reference nor its metadata.
+            // without inheriting unrelated metadata or clustering references.
             if replacements.len() > 1 {
                 replacement.index_details =
                     Some(Arc::new(rewritten_index.new_index_details.clone()));
                 replacement.index_version = rewritten_index.new_index_version as i32;
                 replacement.clustering_id = None;
-                replacement.metadata = Default::default();
+                replacement.metadata.clear();
+                // A physical merge keeps a common routing model. Its output is
+                // checked by the index implementation before publication.
+                if fingerprint_enabled
+                    && let Some(value) = first_source.metadata.get(IVF_FINGERPRINT_KEY)
+                    && value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    && source_indices
+                        .iter()
+                        .all(|(_, source)| source.metadata.get(IVF_FINGERPRINT_KEY) == Some(value))
+                {
+                    replacement
+                        .metadata
+                        .insert(IVF_FINGERPRINT_KEY.to_owned(), value.clone());
+                }
             }
             // A remapped segment has the minor version its writer stated, not
             // the one it inherited from the segment it was copied from.
@@ -1928,7 +1945,8 @@ mod tests {
         }];
 
         // Should succeed (skip missing index) instead of error
-        let result = Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[]);
+        let result =
+            Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &[], false);
         assert!(result.is_ok());
         assert!(indices.is_empty());
     }
@@ -1991,6 +2009,13 @@ mod tests {
             old_fragments: vec![Fragment::new(1), Fragment::new(2)],
             new_fragments: vec![Fragment::new(5)],
         }];
+        let fingerprint = "ab".repeat(32);
+        first
+            .metadata
+            .insert(IVF_FINGERPRINT_KEY.into(), fingerprint.clone());
+        second
+            .metadata
+            .insert(IVF_FINGERPRINT_KEY.into(), fingerprint.clone());
         let mut indices = vec![first, second];
 
         match expected_error {
@@ -2004,15 +2029,32 @@ mod tests {
             _ => {}
         }
         if let Some(expected) = expected_error {
-            let error =
-                Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups)
-                    .unwrap_err();
+            let error = Transaction::handle_rewrite_indices(
+                &mut indices,
+                &rewritten_indices,
+                &groups,
+                false,
+            )
+            .unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected), "{error}");
             return;
         }
 
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups).unwrap();
+        let mut enabled = indices.clone();
+        Transaction::handle_rewrite_indices(&mut enabled, &rewritten_indices, &groups, true)
+            .unwrap();
+        assert_eq!(
+            enabled[0].metadata,
+            HashMap::from([(IVF_FINGERPRINT_KEY.into(), fingerprint)])
+        );
+        let mut mixed = indices.clone();
+        mixed[1].metadata.remove(IVF_FINGERPRINT_KEY);
+        Transaction::handle_rewrite_indices(&mut mixed, &rewritten_indices, &groups, true).unwrap();
+        assert!(mixed[0].metadata.is_empty());
+
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, false)
+            .unwrap();
 
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, merged_id);
@@ -2064,7 +2106,8 @@ mod tests {
             new_fragments: vec![Fragment::new(5)],
         }];
         let mut indices = vec![source];
-        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups, false)
+            .unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, new_id);
         assert_eq!(indices[0].clustering_id, Some(1));
@@ -2106,13 +2149,13 @@ mod tests {
 
         let mut indices = vec![source.clone()];
         let remapped = [rewritten(Uuid::new_v4())];
-        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups, false).unwrap();
         assert_eq!(indices[0].minor_version, expected);
 
         // A segment kept under its own id keeps what it recorded.
         let mut indices = vec![source.clone()];
         let kept = [rewritten(source.uuid)];
-        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups, false).unwrap();
         assert_eq!(indices[0].minor_version, 3);
     }
 
@@ -2157,6 +2200,7 @@ mod tests {
                 old_fragments: vec![Fragment::new(1), Fragment::new(2)],
                 new_fragments: vec![Fragment::new(3)],
             }],
+            false,
         )
         .unwrap();
         assert_eq!(indices[0].index_details, source_details);
@@ -2191,7 +2235,7 @@ mod tests {
             new_minor_version: None,
         };
         let mut indices = vec![index];
-        Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[]).unwrap();
+        Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[], false).unwrap();
         assert_eq!(indices[0].base_id, Some(7));
         assert_eq!(indices[0].local_fragment_aliases.get(&17), Some(&1));
     }

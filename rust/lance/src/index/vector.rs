@@ -16,6 +16,7 @@ use std::{
 
 pub(crate) mod bounded_partition_stream;
 pub mod builder;
+pub(crate) mod coarse_quantizer;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
@@ -34,8 +35,8 @@ use crate::dataset::rowids::{RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Schema};
-use builder::VectorIndexBuildSummary;
 use builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
+use builder::{IvfBuildOutput, VectorIndexBuildSummary};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
@@ -1290,7 +1291,7 @@ pub(crate) async fn build_distributed_vector_index(
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<(Uuid, Vec<IndexFile>)> {
+) -> Result<(Uuid, IvfBuildOutput)> {
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
         column,
@@ -1390,7 +1391,7 @@ pub(crate) async fn build_distributed_vector_index(
                     Vec::new(),
                 )
                 .await?;
-                return Ok((segment_uuid, summary.files));
+                return Ok((segment_uuid, summary));
             }
             DataType::UInt8 => {
                 let ivf_model = make_ivf_model();
@@ -1420,7 +1421,7 @@ pub(crate) async fn build_distributed_vector_index(
                     Vec::new(),
                 )
                 .await?;
-                return Ok((segment_uuid, summary.files));
+                return Ok((segment_uuid, summary));
             }
             _ => {
                 return Err(Error::index(format!(
@@ -1477,7 +1478,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Vec::new(),
                     )
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary));
                 }
             }
         }
@@ -1514,7 +1515,7 @@ pub(crate) async fn build_distributed_vector_index(
                 Vec::new(),
             )
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary));
         }
 
         IndexType::IvfHnswFlat => {
@@ -1554,7 +1555,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Vec::new(),
                     )
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary));
                 }
                 _ => {
                     let summary = build_ivf_index(
@@ -1584,7 +1585,7 @@ pub(crate) async fn build_distributed_vector_index(
                         Vec::new(),
                     )
                     .await?;
-                    return Ok((segment_uuid, summary.files));
+                    return Ok((segment_uuid, summary));
                 }
             }
         }
@@ -1632,7 +1633,7 @@ pub(crate) async fn build_distributed_vector_index(
                 Vec::new(),
             )
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary));
         }
 
         IndexType::IvfHnswSq => {
@@ -1673,7 +1674,7 @@ pub(crate) async fn build_distributed_vector_index(
                 Vec::new(),
             )
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary));
         }
 
         IndexType::IvfHnswRq => {
@@ -1714,7 +1715,7 @@ pub(crate) async fn build_distributed_vector_index(
                 Vec::new(),
             )
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary));
         }
 
         IndexType::IvfRq => {
@@ -1753,7 +1754,7 @@ pub(crate) async fn build_distributed_vector_index(
                 Vec::new(),
             )
             .await?;
-            return Ok((segment_uuid, summary.files));
+            return Ok((segment_uuid, summary));
         }
 
         _ => {
@@ -1770,6 +1771,7 @@ pub(crate) async fn build_distributed_vector_index(
 /// optimize reads it back to decide splits and joins.
 pub(crate) struct BuiltVectorSegment {
     pub(crate) files: Vec<IndexFile>,
+    pub(crate) coarse_quantizer_fingerprint: Option<coarse_quantizer::CoarseQuantizerFingerprint>,
     /// `None` when the build was neither given a target nor derived one (a
     /// fragment subset, a multivector column, or a build that shuffled no
     /// vectors), so optimize falls back to the index type's default.
@@ -1890,7 +1892,10 @@ async fn build_vector_index_impl(
     let explicit_target = ivf_params.target_partition_size;
     let merge_write_pipeline_depth = ivf_params.merge_write_pipeline_depth;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
-    let summary = match index_type {
+    let IvfBuildOutput {
+        summary,
+        coarse_quantizer_fingerprint,
+    } = match index_type {
         IndexType::IvfFlat => match element_type {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
                 let summary = build_ivf_index(
@@ -2003,10 +2008,13 @@ async fn build_vector_index_impl(
                     .await?;
                     // The v1 format never splits or joins its partitions, so
                     // it needs no target.
-                    Ok(VectorIndexBuildSummary {
-                        indices_merged: 0,
-                        files,
-                        num_vectors_shuffled: 0,
+                    Ok(IvfBuildOutput {
+                        summary: VectorIndexBuildSummary {
+                            indices_merged: 0,
+                            files,
+                            num_vectors_shuffled: 0,
+                        },
+                        coarse_quantizer_fingerprint: None,
                     })
                 }
                 IndexFileVersion::V3 => {
@@ -2383,6 +2391,7 @@ async fn build_vector_index_impl(
     });
     Ok(BuiltVectorSegment {
         files: summary.files,
+        coarse_quantizer_fingerprint,
         target_partition_size,
     })
 }
@@ -2398,7 +2407,7 @@ pub(crate) async fn build_vector_index_incremental(
     existing_index: Arc<dyn VectorIndex>,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<VectorIndexBuildSummary> {
+) -> Result<IvfBuildOutput> {
     let stages = &params.stages;
 
     if stages.is_empty() {
@@ -3181,7 +3190,7 @@ pub async fn initialize_vector_index(
         .open_frag_reuse_index(&NoOpMetricsCollector)
         .await?;
 
-    let summary = build_vector_index_incremental(
+    let output = build_vector_index_incremental(
         target_dataset,
         column_name,
         new_uuid,
@@ -3218,13 +3227,17 @@ pub async fn initialize_vector_index(
             as i32,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
-        files: Some(summary.files),
+        files: Some(output.summary.files),
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
     };
+    if let Some(fingerprint) = output.coarse_quantizer_fingerprint {
+        fingerprint.write(&mut new_idx.metadata);
+    }
     new_idx.minor_version = crate::index::segment::written_minor_version(&new_idx);
+    let local_outputs = vec![new_idx.clone()];
 
     let transaction = Transaction::new(
         target_dataset.manifest.version,
@@ -3235,8 +3248,11 @@ pub async fn initialize_vector_index(
         None,
     );
 
-    target_dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
+    coarse_quantizer::LOCAL_OUTPUTS
+        .scope(
+            local_outputs,
+            target_dataset.apply_commit(transaction, &Default::default(), &Default::default()),
+        )
         .await?;
 
     Ok(())

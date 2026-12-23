@@ -13,11 +13,8 @@ use std::time::Instant;
 use arrow::array::{Float32Builder, Int32Builder};
 use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, UInt32Array, UInt64Array};
-use arrow_array::{
-    ArrayRef, BooleanArray, RecordBatch, StringArray,
-    builder::{ListBuilder, UInt32Builder},
-    cast::AsArray,
-};
+use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, StringArray, cast::AsArray};
+use arrow_buffer::OffsetBuffer;
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
@@ -76,13 +73,14 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use uuid::Uuid;
 
 use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{
@@ -242,7 +240,7 @@ async fn raise_budget_for_prefilter(
     Ok(())
 }
 
-/// Holds the segments of one search to the contract of the first one opened:
+/// Holds the segments of one search to the contract of the first one checked:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
 pub fn check_segment_contract(
@@ -286,6 +284,19 @@ pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataF
         .0;
     query.key = key;
     Ok(query)
+}
+
+// Wrap the ranked values as a single list without copying their buffers.
+fn partition_list(values: ArrayRef) -> DataFusionResult<ArrayRef> {
+    let len = i32::try_from(values.len()).map_err(|_| {
+        DataFusionError::Execution(format!("Too many ranked IVF partitions: {}", values.len()))
+    })?;
+    Ok(Arc::new(ListArray::try_new(
+        Arc::new(Field::new("item", values.data_type().clone(), false)),
+        OffsetBuffer::new(vec![0, len].into()),
+        values,
+        None,
+    )?))
 }
 
 /// Scale candidate distances while forwarding the other columns unchanged.
@@ -1400,11 +1411,8 @@ pub fn new_knn_exec_with_refinement_cache(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let opened_indices: OpenedIndicesMap =
         Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
-    let mut ivf_node = ANNIvfPartitionExec::try_new(
-        dataset.clone(),
-        indices.iter().map(|idx| idx.uuid).collect_vec(),
-        query.clone(),
-    )?;
+    let mut ivf_node =
+        ANNIvfPartitionExec::try_new_with_metadata(dataset.clone(), indices, query.clone())?;
     ivf_node.opened_indices = Some(opened_indices.clone());
 
     let mut sub_index = ANNIvfSubIndexExec::try_new(
@@ -1433,18 +1441,17 @@ pub fn new_knn_exec_with_refinement_cache(
 ///
 /// It searches the partition IDs using the input query.
 ///
-/// It searches all index deltas in parallel.  For each delta it returns a
-/// single batch with the partition IDs and the delta index `uuid`:
+/// Segments with the same supported coarse-quantizer fingerprint are grouped.
+/// Partition ranking runs once per group and its result is reused by every
+/// member. Segments without a valid identity form independent groups. For each
+/// segment this node returns one batch with partition IDs and the index `uuid`:
 ///
 /// The number of partitions returned is at most `maximum_nprobes`.  If
 /// `maximum_nprobes` is not set, it will return all partitions.  The partitions
 /// are returned in sorted order from closest to farthest.
 ///
-/// Typically, all partition ids will be identical for each delta index (since delta
-/// indices have identical partitions) but the downstream nodes do not rely on this.
-///
-/// TODO: We may want to search the partitions once instead of once per delta index
-/// since the centroids are the same.
+/// The downstream nodes do not rely on partition IDs being identical across
+/// deltas, so missing or incompatible fingerprints preserve the original path.
 ///
 /// ```text
 /// {
@@ -1462,6 +1469,8 @@ pub struct ANNIvfPartitionExec {
     /// The UUIDs of the indices to search.
     pub index_uuids: Vec<Uuid>,
 
+    routing_fingerprints: HashMap<Uuid, CoarseQuantizerFingerprint>,
+
     pub properties: Arc<PlanProperties>,
 
     pub metrics: ExecutionPlanMetricsSet,
@@ -1472,6 +1481,7 @@ pub struct ANNIvfPartitionExec {
 }
 
 impl ANNIvfPartitionExec {
+    /// Rank partitions independently when only segment UUIDs are available.
     pub fn try_new(dataset: Arc<Dataset>, index_uuids: Vec<Uuid>, query: Query) -> Result<Self> {
         let dataset_schema = dataset.schema();
         get_vector_type(dataset_schema, &query.column)?;
@@ -1493,10 +1503,27 @@ impl ANNIvfPartitionExec {
             dataset,
             query,
             index_uuids,
+            routing_fingerprints: HashMap::new(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             opened_indices: None,
         })
+    }
+
+    pub(super) fn try_new_with_metadata(
+        dataset: Arc<Dataset>,
+        indices: &[IndexMetadata],
+        query: Query,
+    ) -> Result<Self> {
+        let index_uuids = indices.iter().map(|index| index.uuid).collect();
+        let mut exec = Self::try_new(dataset, index_uuids, query)?;
+        exec.routing_fingerprints = indices
+            .iter()
+            .filter_map(|index| {
+                CoarseQuantizerFingerprint::from_metadata(index).map(|fp| (index.uuid, fp))
+            })
+            .collect();
+        Ok(exec)
     }
 }
 
@@ -1590,8 +1617,26 @@ impl ExecutionPlan for ANNIvfPartitionExec {
         let metrics_clone = metrics.clone();
         let opened_indices = self.opened_indices.clone();
 
-        let stream = stream::iter(self.index_uuids.clone())
-            .map(move |uuid| {
+        // Share ranking, not index opens. Keep cells local to this execution so
+        // another query (or execution of this plan) cannot reuse its routing.
+        let mut routing_by_fingerprint = HashMap::<_, Arc<OnceCell<_>>>::new();
+        let output_metrics = metrics.clone();
+        let segments = self
+            .index_uuids
+            .iter()
+            .map(|uuid| {
+                // Missing or invalid identities always get their own cell.
+                let routing = self
+                    .routing_fingerprints
+                    .get(uuid)
+                    .map(|fp| routing_by_fingerprint.entry(fp).or_default().clone())
+                    .unwrap_or_default();
+                (*uuid, routing)
+            })
+            .collect::<Vec<_>>();
+        let concurrency = self.index_uuids.len().min(target_partitions).max(1);
+        let stream = stream::iter(segments)
+            .map(move |(uuid, routing)| {
                 let query = query.clone();
                 let ds = ds.clone();
                 let metrics = metrics.clone();
@@ -1608,48 +1653,51 @@ impl ExecutionPlan for ANNIvfPartitionExec {
                     {
                         guard.insert(uuid, index.clone());
                     }
+                    // Routing identity does not establish index-type compatibility.
                     let contract = VectorQueryContract::of_index(index.as_ref());
-                    // Normalize cosine queries once before partition ranking.
-                    let query = normalize_query_for_index(index.as_ref(), query.clone())?;
-
-                    metrics.partitions_ranked.add(index.total_partitions());
-
-                    let (partitions, dist_q_c) = {
-                        let _timer = metrics.find_partitions_elapsed.timer();
-                        find_partitions_on_cpu(index, query).await?
-                    };
-
-                    let mut part_list_builder = ListBuilder::new(UInt32Builder::new())
-                        .with_field(Field::new("item", DataType::UInt32, false));
-                    part_list_builder.append_value(partitions.iter());
-                    let partition_col = part_list_builder.finish();
-
-                    let mut dist_q_c_list_builder = ListBuilder::new(Float32Builder::new())
-                        .with_field(Field::new("item", DataType::Float32, false));
-                    dist_q_c_list_builder.append_value(dist_q_c.iter());
-                    let dist_q_c_col = dist_q_c_list_builder.finish();
-
-                    let uuid_col = StringArray::from(vec![uuid.to_string()]);
+                    // The first opened member computes routing; cache errors too
+                    // so waiting members do not retry a failed ranking.
+                    let (partitions, dist_q_c) = routing
+                        .get_or_init(|| {
+                            async {
+                                let query = normalize_query_for_index(index.as_ref(), query)?;
+                                metrics.partitions_ranked.add(index.total_partitions());
+                                let (ids, distances) = {
+                                    let _timer = metrics.find_partitions_elapsed.timer();
+                                    find_partitions_on_cpu(index, query).await?
+                                };
+                                Ok::<_, DataFusionError>((
+                                    partition_list(Arc::new(ids))?,
+                                    partition_list(Arc::new(distances))?,
+                                ))
+                            }
+                            .map_err(Arc::new)
+                        })
+                        .await
+                        .as_ref()
+                        .map_err(|error| DataFusionError::Shared(error.clone()))?;
                     let batch = RecordBatch::try_new(
                         KNN_PARTITION_SCHEMA.clone(),
                         vec![
-                            Arc::new(partition_col),
-                            Arc::new(dist_q_c_col),
-                            Arc::new(uuid_col),
+                            partitions.clone(),
+                            dist_q_c.clone(),
+                            Arc::new(StringArray::from(vec![uuid.to_string()])),
                         ],
                     )?;
-                    metrics.baseline_metrics.record_output(batch.num_rows());
                     Ok::<_, DataFusionError>((batch, uuid, contract))
                 }
             })
-            .buffered(self.index_uuids.len().min(target_partitions).max(1))
+            .buffered(concurrency)
             .map({
-                // `buffered` keeps the order, so the first segment listed sets
-                // the contract.
+                // Preserve the original segment order and contract baseline,
+                // without waiting for every member of a routing group.
                 let mut first = None;
                 move |opened| {
                     let (batch, uuid, contract) = opened?;
                     check_segment_contract(&mut first, uuid, contract)?;
+                    output_metrics
+                        .baseline_metrics
+                        .record_output(batch.num_rows());
                     Ok(batch)
                 }
             })
@@ -5363,6 +5411,9 @@ impl ExecutionPlan for MultivectorScoringExec {
 }
 
 #[cfg(test)]
+mod routing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::adaptive_probe::AutoProbeConfig;
     use super::*;
@@ -8409,19 +8460,19 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StatsHolder {
+    pub(super) struct StatsHolder {
         pub collected_stats: Arc<Mutex<Option<ExecutionSummaryCounts>>>,
     }
 
     impl StatsHolder {
-        fn get_setter(&self) -> ExecutionStatsCallback {
+        pub(super) fn get_setter(&self) -> ExecutionStatsCallback {
             let collected_stats = self.collected_stats.clone();
             Arc::new(move |stats| {
                 *collected_stats.lock().unwrap() = Some(stats.clone());
             })
         }
 
-        fn consume(self) -> ExecutionSummaryCounts {
+        pub(super) fn consume(self) -> ExecutionSummaryCounts {
             self.collected_stats.lock().unwrap().take().unwrap()
         }
     }

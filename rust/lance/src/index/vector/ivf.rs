@@ -14,12 +14,15 @@ use super::{
     },
 };
 use super::{
-    builder::{ExistingIndex, IvfIndexBuilder, index_type_string},
+    builder::{
+        ExistingIndex, IvfBuildOutput, IvfIndexBuilder, VectorIndexBuildSummary, index_type_string,
+    },
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
 use crate::{
@@ -43,9 +46,9 @@ use arrow_array::{
 use arrow_buffer::MutableBuffer;
 use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
-use futures::TryFutureExt;
+use futures::future::BoxFuture;
 use futures::{
-    Stream, TryStreamExt,
+    FutureExt, Stream, TryFutureExt, TryStreamExt,
     stream::{self, StreamExt},
 };
 use lance_arrow::*;
@@ -68,7 +71,6 @@ use lance_index::metrics::MetricsCollector;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::prefilter::NoFilter;
 use lance_index::scalar::RowAddrTranslator;
-use lance_index::vector::DISTANCE_TYPE_KEY;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::storage::{
     RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQuantizationStorage,
@@ -776,14 +778,14 @@ fn existing_index_sources(
 
 // TODO: move to `lance-index` crate.
 ///
-/// Returns (new_uuid, num_indices_merged, files)
+/// Returns the new segment UUID and its build summary.
 pub(crate) async fn optimize_vector_indices(
     dataset: Dataset,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
     vector_column: &str,
     logical_index: &LogicalIvfView<'_>,
     options: &OptimizeOptions,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<(Uuid, IvfBuildOutput)> {
     let existing_indices = logical_index.indices().cloned().collect::<Vec<_>>();
     // Sanity check the indices
     if existing_indices.is_empty() {
@@ -888,7 +890,17 @@ pub(crate) async fn optimize_vector_indices(
 
     // never change the index version,
     // because we won't update the legacy vector index format
-    Ok((new_uuid, merged, vec![file]))
+    Ok((
+        new_uuid,
+        IvfBuildOutput {
+            summary: VectorIndexBuildSummary {
+                indices_merged: merged,
+                files: vec![file],
+                num_vectors_shuffled: 0,
+            },
+            coarse_quantizer_fingerprint: None,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,7 +918,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     quantizer: Q,
     existing_sources: Vec<ExistingIndex>,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
-) -> Result<super::builder::VectorIndexBuildSummary> {
+) -> Result<IvfBuildOutput> {
     let input = match unindexed {
         Some(stream) => VectorInput::Stream(stream.boxed()),
         None => VectorInput::Empty,
@@ -963,14 +975,13 @@ pub(crate) async fn optimize_vector_indices_v2(
     existing_indices: &[ExistingIndex],
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<(Uuid, IvfBuildOutput)> {
     // Sanity check the indices
     if existing_indices.is_empty() {
         return Err(Error::index(
             "optimizing vector index: no existing index found".to_string(),
         ));
     }
-    let existing_indices = existing_indices.to_vec();
 
     let new_uuid = Uuid::new_v4();
     let index_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -995,9 +1006,11 @@ pub(crate) async fn optimize_vector_indices_v2(
     };
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
-    let summary = match index_type {
+    let existing_indices = existing_indices.to_vec();
+    // Keep each variant's temporaries off the outer poll frame for Java's 1 MiB stack.
+    let build: BoxFuture<'_, Result<IvfBuildOutput>> = match index_type {
         // IVF_FLAT
-        (SubIndexType::Flat, QuantizationType::Flat) => {
+        (SubIndexType::Flat, QuantizationType::Flat) => async {
             if element_type == DataType::UInt8 {
                 optimize_partitions::<FlatIndex, FlatBinQuantizer>(
                     dataset,
@@ -1014,7 +1027,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     existing_indices,
                     unindexed,
                 )
-                .await?
+                .await
             } else {
                 optimize_partitions::<FlatIndex, FlatQuantizer>(
                     dataset,
@@ -1031,11 +1044,12 @@ pub(crate) async fn optimize_vector_indices_v2(
                     existing_indices,
                     unindexed,
                 )
-                .await?
+                .await
             }
         }
+        .boxed(),
         // IVF_FLAT (binary vectors)
-        (SubIndexType::Flat, QuantizationType::FlatBin) => {
+        (SubIndexType::Flat, QuantizationType::FlatBin) => async {
             optimize_partitions::<FlatIndex, FlatBinQuantizer>(
                 dataset,
                 vector_column,
@@ -1051,10 +1065,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_PQ
-        (SubIndexType::Flat, QuantizationType::Product) => {
+        (SubIndexType::Flat, QuantizationType::Product) => async {
             optimize_partitions::<FlatIndex, ProductQuantizer>(
                 dataset,
                 vector_column,
@@ -1070,10 +1085,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_SQ
-        (SubIndexType::Flat, QuantizationType::Scalar) => {
+        (SubIndexType::Flat, QuantizationType::Scalar) => async {
             optimize_partitions::<FlatIndex, ScalarQuantizer>(
                 dataset,
                 vector_column,
@@ -1089,9 +1105,10 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
-        (SubIndexType::Flat, QuantizationType::Rabit) => {
+        .boxed(),
+        (SubIndexType::Flat, QuantizationType::Rabit) => async {
             optimize_partitions::<FlatIndex, RabitQuantizer>(
                 dataset,
                 vector_column,
@@ -1107,10 +1124,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_FLAT
-        (SubIndexType::Hnsw, QuantizationType::Flat) => {
+        (SubIndexType::Hnsw, QuantizationType::Flat) => async {
             if element_type == DataType::UInt8 {
                 optimize_partitions::<HNSW, FlatBinQuantizer>(
                     dataset,
@@ -1127,7 +1145,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     existing_indices,
                     unindexed,
                 )
-                .await?
+                .await
             } else {
                 optimize_partitions::<HNSW, FlatQuantizer>(
                     dataset,
@@ -1144,11 +1162,12 @@ pub(crate) async fn optimize_vector_indices_v2(
                     existing_indices,
                     unindexed,
                 )
-                .await?
+                .await
             }
         }
+        .boxed(),
         // IVF_HNSW_FLAT (binary vectors)
-        (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
+        (SubIndexType::Hnsw, QuantizationType::FlatBin) => async {
             optimize_partitions::<HNSW, FlatBinQuantizer>(
                 dataset,
                 vector_column,
@@ -1164,10 +1183,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_SQ
-        (SubIndexType::Hnsw, QuantizationType::Scalar) => {
+        (SubIndexType::Hnsw, QuantizationType::Scalar) => async {
             optimize_partitions::<HNSW, ScalarQuantizer>(
                 dataset,
                 vector_column,
@@ -1183,10 +1203,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_PQ
-        (SubIndexType::Hnsw, QuantizationType::Product) => {
+        (SubIndexType::Hnsw, QuantizationType::Product) => async {
             optimize_partitions::<HNSW, ProductQuantizer>(
                 dataset,
                 vector_column,
@@ -1202,10 +1223,11 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
         // IVF_HNSW_RQ
-        (SubIndexType::Hnsw, QuantizationType::Rabit) => {
+        (SubIndexType::Hnsw, QuantizationType::Rabit) => async {
             optimize_partitions::<HNSW, RabitQuantizer>(
                 dataset,
                 vector_column,
@@ -1221,11 +1243,13 @@ pub(crate) async fn optimize_vector_indices_v2(
                 existing_indices,
                 unindexed,
             )
-            .await?
+            .await
         }
+        .boxed(),
     };
 
-    Ok((new_uuid, summary.indices_merged, summary.files))
+    let summary = build.await?;
+    Ok((new_uuid, summary))
 }
 
 /// Fails for a legacy IVF_PQ segment whose 4-bit codes search cannot read,
@@ -2702,6 +2726,7 @@ pub(crate) async fn merge_segments(
         );
     }
     merge_segments_inner(
+        CoarseQuantizerFingerprint::enabled(dataset),
         dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
@@ -2718,7 +2743,10 @@ pub(crate) async fn merge_remapped_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    // Rewrite inherits a common fingerprint at commit; this intermediate
+    // result only carries the physical files and index details.
     merge_segments_inner(
+        false,
         dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
@@ -2754,6 +2782,7 @@ pub(crate) async fn merge_segments_with_progress(
         })
         .collect::<Result<Vec<_>>>()?;
     merge_segments_inner(
+        false,
         object_store,
         indices_dir,
         segments,
@@ -2765,6 +2794,7 @@ pub(crate) async fn merge_segments_with_progress(
 }
 
 async fn merge_segments_inner(
+    fingerprint_enabled: bool,
     object_store: &ObjectStore,
     indices_dir: &Path,
     segments: Vec<TableIndexMetadata>,
@@ -2813,13 +2843,13 @@ async fn merge_segments_inner(
     let index_version = infer_source_index_version(&segments)?;
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
-    let files = merge_segments_to_dir(
+    let (files, fingerprint) = merge_segments_to_dir(
         object_store,
         indices_dir,
         &final_dir,
         &segments,
         row_filters.as_deref(),
-        None,
+        fingerprint_enabled,
         progress,
     )
     .await?;
@@ -2835,6 +2865,9 @@ async fn merge_segments_inner(
         metadata: Default::default(),
         ..merged_segment
     };
+    if let Some(fingerprint) = fingerprint {
+        fingerprint.write(&mut merged_segment.metadata);
+    }
     Ok(merged_segment)
 }
 
@@ -2926,9 +2959,9 @@ async fn merge_segments_to_dir(
     final_dir: &Path,
     segments: &[TableIndexMetadata],
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
-    _requested_index_type: Option<IndexType>,
+    fingerprint_enabled: bool,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<Vec<IndexFile>> {
+) -> Result<(Vec<IndexFile>, Option<CoarseQuantizerFingerprint>)> {
     reset_final_segment_dir(object_store, final_dir).await?;
 
     debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
@@ -2969,16 +3002,16 @@ async fn merge_segments_to_dir(
         )
         .await?
     };
-    let index_file = write_root_vector_index_from_auxiliary(
+    let (index_file, fingerprint) = write_root_vector_index_from_auxiliary(
         object_store,
         final_dir,
-        None,
+        fingerprint_enabled,
         &source_index_paths,
         progress.clone(),
     )
     .await?;
 
-    Ok(vec![auxiliary_file, index_file])
+    Ok((vec![auxiliary_file, index_file], fingerprint))
 }
 
 fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
@@ -3005,10 +3038,10 @@ async fn reset_final_segment_dir(object_store: &ObjectStore, final_dir: &Path) -
 async fn write_root_vector_index_from_auxiliary(
     object_store: &ObjectStore,
     index_dir: &Path,
-    requested_index_type: Option<IndexType>,
+    fingerprint_enabled: bool,
     centroid_source_index_paths: &[Path],
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<IndexFile> {
+) -> Result<(IndexFile, Option<CoarseQuantizerFingerprint>)> {
     let aux_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
     let scheduler = ScanScheduler::new(
         Arc::new(object_store.clone()),
@@ -3076,28 +3109,16 @@ async fn write_root_vector_index_from_auxiliary(
     let nlist = ivf_model.num_partitions();
     let ivf_bytes = pb_ivf.encode_to_vec().into();
 
-    // Determine index metadata JSON from auxiliary or requested index type.
-    let mut idx_meta: IndexMetadata =
-        if let Some(idx_json) = meta.file_schema.metadata.get(INDEX_METADATA_SCHEMA_KEY) {
-            serde_json::from_str(idx_json)?
-        } else {
-            let dt = meta
-                .file_schema
-                .metadata
-                .get(DISTANCE_TYPE_KEY)
-                .cloned()
-                .unwrap_or_else(|| "l2".to_string());
-            let index_type = requested_index_type.ok_or_else(|| {
-                Error::index(
-                    "Index type must be provided when auxiliary metadata is missing index metadata"
-                        .to_string(),
-                )
-            })?;
-            IndexMetadata {
-                index_type: index_type.to_string(),
-                distance_type: dt,
-            }
-        };
+    let idx_json = meta
+        .file_schema
+        .metadata
+        .get(INDEX_METADATA_SCHEMA_KEY)
+        .ok_or_else(|| {
+            Error::index(
+                "Index type must be provided when auxiliary metadata is missing index metadata",
+            )
+        })?;
+    let mut idx_meta: IndexMetadata = serde_json::from_str(idx_json)?;
     if let Some(source_hnsw_index_metadata) =
         read_hnsw_index_metadata_from_sources(object_store, &scheduler, centroid_source_index_paths)
             .await?
@@ -3177,11 +3198,21 @@ async fn write_root_vector_index_from_auxiliary(
     progress.stage_progress("write_root_index", 1).await?;
     progress.stage_complete("write_root_index").await?;
 
-    Ok(IndexFile {
-        path: INDEX_FILE_NAME.to_string(),
-        size_bytes: result.summary().size_bytes,
-        file_metadata_size_bytes: Some(result.metadata_size_bytes()),
-    })
+    let fingerprint = if fingerprint_enabled {
+        DistanceType::try_from(idx_meta.distance_type.as_str())
+            .ok()
+            .and_then(|metric| CoarseQuantizerFingerprint::from_model(&ivf_model, metric))
+    } else {
+        None
+    };
+    Ok((
+        IndexFile {
+            path: INDEX_FILE_NAME.to_string(),
+            size_bytes: result.summary().size_bytes,
+            file_metadata_size_bytes: Some(result.metadata_size_bytes()),
+        },
+        fingerprint,
+    ))
 }
 
 async fn read_hnsw_index_metadata_from_sources(

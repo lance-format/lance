@@ -1664,8 +1664,14 @@ async fn standalone_commit_does_not_cache_unreadable_index_timestamps() {
     assert!(error.to_string().contains("invalid created_at timestamp"));
 }
 
+#[rstest::rstest]
+#[case::multiple_segments(false, "multiple segments of index 'vector_index'")]
+#[case::routing_identity(true, lance_table::feature_flags::IVF_FINGERPRINT_KEY)]
 #[tokio::test]
-async fn standalone_refuses_multisegment_vector_validation_without_index_hook() {
+async fn standalone_refuses_vector_validation_without_index_hook(
+    #[case] fingerprint: bool,
+    #[case] expected: &str,
+) {
     let schema = ArrowSchema::new(vec![ArrowField::new(
         "vector",
         DataType::FixedSizeList(
@@ -1688,14 +1694,20 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         .await
         .unwrap();
     let version = table.version_id();
+    let mut new_indices = vec![opaque_segment("vector_index", Some(RoaringBitmap::new()))];
+    if fingerprint {
+        new_indices[0].metadata.insert(
+            lance_table::feature_flags::IVF_FINGERPRINT_KEY.into(),
+            "a".repeat(64),
+        );
+    } else {
+        new_indices.push(opaque_segment("vector_index", Some(RoaringBitmap::new())));
+    }
     let error = CommitBuilder::new(Arc::new(table.clone()))
         .execute(Transaction::new(
             version,
             Operation::CreateIndex {
-                new_indices: vec![
-                    opaque_segment("vector_index", Some(RoaringBitmap::new())),
-                    opaque_segment("vector_index", Some(RoaringBitmap::new())),
-                ],
+                new_indices,
                 removed_indices: vec![],
             },
             None,
@@ -1703,16 +1715,62 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("multiple segments of index 'vector_index'"),
-        "{error}"
-    );
+    assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 
 mod initial_history;
+#[tokio::test]
+async fn detached_rewrite_rejects_user_index_in_frag_reuse_slot() {
+    let table = test_commit_table(2, 1).await;
+    let version = table.version_id();
+    let mut segment = opaque_segment("vector_index", Some(RoaringBitmap::from_iter([0])));
+    segment.metadata.insert(
+        lance_table::feature_flags::IVF_FINGERPRINT_KEY.into(),
+        "ab".repeat(32),
+    );
+    let op = Operation::Rewrite {
+        groups: vec![],
+        rewritten_indices: vec![],
+        frag_reuse_index: Some(segment),
+    };
+    let err = CommitBuilder::new(Arc::new(table))
+        .with_detached(true)
+        .execute(Transaction::new(version, op, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Rewrite.frag_reuse_index"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn standalone_rewrite_cannot_publish_unverified_routing() {
+    let table = test_commit_table(2, 1).await;
+    let key = lance_table::feature_flags::IVF_FINGERPRINT_KEY;
+    let mut output = opaque_segment("vector_index", Some(RoaringBitmap::from_iter([0])));
+    output.metadata.insert(key.into(), "ab".repeat(32));
+    let op = Operation::Rewrite {
+        groups: vec![],
+        rewritten_indices: vec![lance_table::transaction::RewrittenIndex {
+            old_id: Uuid::new_v4(),
+            new_id: output.uuid,
+            new_index_details: output.index_details.as_deref().unwrap().clone(),
+            new_index_version: output.index_version as u32,
+            new_index_files: output.files.clone(),
+            new_minor_version: None,
+        }],
+        frag_reuse_index: None,
+    };
+    let err = super::index::validate_new_segments(None, &table, &op, table.manifest(), &[output])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains(key), "{err}");
+}
+
 #[rstest::rstest]
 #[case::attached(false)]
 #[case::detached(true)]

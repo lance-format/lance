@@ -1472,6 +1472,11 @@ impl Transaction {
                     assembly.map(|assembly| &assembly.reordered_sources),
                 )?;
 
+                let fingerprint_enabled = current_manifest.is_some_and(|m| {
+                    m.config
+                        .get(crate::feature_flags::IVF_FINGERPRINT_CONFIG)
+                        .is_some_and(|v| v == "true")
+                });
                 if next_row_id.is_some() {
                     // We can re-use indices, but need to rewrite the fragment bitmaps.
                     //
@@ -1488,6 +1493,7 @@ impl Transaction {
                             &mut final_indices,
                             rewritten_indices,
                             &ordered_groups,
+                            fingerprint_enabled,
                         )?;
                     }
                     let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
@@ -1528,6 +1534,7 @@ impl Transaction {
                         &mut final_indices,
                         rewritten_indices,
                         &ordered_groups,
+                        fingerprint_enabled,
                     )?;
                 }
 
@@ -2209,6 +2216,12 @@ impl Transaction {
         )?;
         decoding_check?;
 
+        if writes_config_key(
+            &self.operation,
+            crate::feature_flags::IVF_FINGERPRINT_CONFIG,
+        ) {
+            crate::feature_flags::validate_ivf_fingerprint_config(&manifest.config)?;
+        }
         if changes_auto_cleanup_config(&self.operation) {
             validate_auto_cleanup_config(&manifest)?;
         }
@@ -2996,6 +3009,42 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("nested_idx"));
         assert!(error.to_string().contains("unknown fragment coverage"));
+    }
+
+    #[rstest]
+    #[case::enabled("true", true)]
+    #[case::disabled("false", true)]
+    #[case::invalid("yes", false)]
+    fn ivf_config_alone_never_requires_object_metadata(#[case] value: &str, #[case] valid: bool) {
+        use crate::feature_flags::IVF_FINGERPRINT_CONFIG;
+        let manifest = sample_manifest();
+        let operation = Operation::UpdateConfig {
+            config_updates: Some(crate::transaction::UpdateMap {
+                update_entries: vec![(IVF_FINGERPRINT_CONFIG, Some(value)).into()],
+                replace: false,
+            }),
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        };
+        let result = Transaction::new(manifest.version, operation, None).build_manifest(
+            Some(&manifest),
+            Vec::new(),
+            "txn",
+            &default_build_config(),
+        );
+        if valid {
+            let (next, _) = result.unwrap();
+            assert_eq!(next.config[IVF_FINGERPRINT_CONFIG], value);
+            assert_eq!(next.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(IVF_FINGERPRINT_CONFIG)
+            );
+        }
     }
 
     /// Only an operation that writes the opt-in key activates minor-version

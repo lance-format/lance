@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use arrow_schema::DataType;
 use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
@@ -40,6 +41,13 @@ use lance_index::{
         v3::subindex::SubIndexType,
     },
 };
+use lance_index::{
+    pb,
+    vector::{
+        ivf::storage::{IVF_METADATA_KEY, IvfModel},
+        pca::PCA_METADATA_KEY,
+    },
+};
 use lance_io::{
     object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
@@ -47,11 +55,13 @@ use lance_io::{
     utils::{CachedFileSize, read_version},
 };
 use lance_linalg::distance::DistanceType;
+use lance_table::feature_flags::{IVF_FINGERPRINT_CONFIG, IVF_FINGERPRINT_KEY};
 use lance_table::{
     format::{IndexMetadata as TableIndexMetadata, Manifest},
     transaction::action::Action,
 };
 use object_store::path::Path;
+use prost::Message;
 use uuid::Uuid;
 
 use super::v2::{IVFIndex, IvfOpenContext};
@@ -252,6 +262,51 @@ impl PrevalidatedVectorContracts {
             .filter(|(prev, _)| prev == segment)
             .map(|(_, contract)| *contract)
     }
+}
+
+/// Caller-supplied segment metadata is mutable. Check against the root file,
+/// not the advertised metric or a coverage receipt. Never open the postings.
+async fn verify_routing_fingerprint(
+    dataset: &Dataset,
+    segment: &TableIndexMetadata,
+    expected: CoarseQuantizerFingerprint,
+) -> Result<()> {
+    let store = dataset.object_store_for_index(segment).await?;
+    let path = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let reader = dataset
+        .open_vector_index_metadata_reader(&store, &path, &segment.file_size_map())
+        .await?;
+    let schema = &reader.schema().metadata;
+    let invalid = || {
+        Error::invalid_input(format!(
+            "Segment {}: {IVF_FINGERPRINT_KEY} does not match the supported IVF routing model in {path}",
+            segment.uuid
+        ))
+    };
+    if schema.contains_key(PCA_METADATA_KEY) {
+        return Err(invalid());
+    }
+    let metadata: IndexMetadata =
+        serde_json::from_str(schema.get(INDEX_METADATA_SCHEMA_KEY).ok_or_else(invalid)?)?;
+    let metric = VectorQueryContract::from_file_metadata(&metadata)?.metric;
+    let position = schema
+        .get(IVF_METADATA_KEY)
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|p| *p > 0 && (*p as usize) < reader.metadata().file_buffers.len())
+        .ok_or_else(invalid)?;
+    let bytes = reader.read_global_buffer(position).await?;
+    let actual = lance_core::utils::tokio::spawn_cpu(move || -> Result<_> {
+        let model = IvfModel::try_from(pb::Ivf::decode(bytes)?)?;
+        Ok(CoarseQuantizerFingerprint::from_model(&model, metric))
+    })
+    .await?;
+    if actual != Some(expected) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) enum BoundedFileProbe {
@@ -1016,29 +1071,50 @@ impl std::fmt::Display for VectorQueryContract {
 /// zone map on a vector-typed column, is not a vector index.
 pub async fn validate_committed_vector_segments(
     dataset: &Dataset,
+    local_builds: &[TableIndexMetadata],
     operation: &Operation,
     proposed_manifest: &Manifest,
     proposed_indices: &[TableIndexMetadata],
     prevalidated: Option<&PrevalidatedVectorContracts>,
 ) -> Result<()> {
     let is_create_index = matches!(operation, Operation::CreateIndex { .. });
+    let mut claimed = std::collections::HashSet::new();
     let mut segments_by_name: BTreeMap<&str, Vec<&TableIndexMetadata>> = match operation {
         Operation::CreateIndex { new_indices, .. } => new_indices
             .iter()
-            .map(|index| (index.name.as_str(), Vec::new()))
+            .map(|index| {
+                if index.metadata.contains_key(IVF_FINGERPRINT_KEY) {
+                    claimed.insert(index.uuid);
+                }
+                (index.name.as_str(), Vec::new())
+            })
             .collect(),
         Operation::CompositeOperation(composite) => composite
             .iter_actions()
             .filter_map(|action| match action {
                 Action::AddIndexSegment(segment) => {
+                    if segment.parts().metadata.contains_key(IVF_FINGERPRINT_KEY) {
+                        claimed.insert(segment.parts().uuid);
+                    }
                     Some((segment.parts().name.as_str(), Vec::new()))
                 }
                 _ => None,
             })
             .collect(),
+        Operation::Rewrite {
+            rewritten_indices, ..
+        } => {
+            claimed.extend(
+                rewritten_indices
+                    .iter()
+                    .filter(|r| r.old_id != r.new_id)
+                    .map(|r| r.new_id),
+            );
+            BTreeMap::new()
+        }
         _ => return Ok(()),
     };
-    if segments_by_name.is_empty() {
+    if segments_by_name.is_empty() && claimed.is_empty() {
         return Ok(());
     }
     // Actions can introduce fields and base paths in the same commit, so
@@ -1046,8 +1122,44 @@ pub async fn validate_committed_vector_segments(
     let proposed_dataset = matches!(operation, Operation::CompositeOperation(_))
         .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())));
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
+    // Check new claims even on a single segment: a later append can make
+    // that segment a routing representative. Retained segments need no I/O.
+    let rewrite = matches!(operation, Operation::Rewrite { .. });
     let operation = operation.name();
     for segment in proposed_indices {
+        if claimed.contains(&segment.uuid)
+            && let Some(value) = segment.metadata.get(IVF_FINGERPRINT_KEY)
+        {
+            // Deferred remaps publish via CreateIndex. They retain a previously
+            // published identity even if new builds have since opted out.
+            let inherited =
+                super::super::coarse_quantizer::RemappedRouting::matches(segment, value);
+            if !rewrite
+                && !inherited
+                && proposed_manifest
+                    .config
+                    .get(IVF_FINGERPRINT_CONFIG)
+                    .is_none_or(|v| v != "true")
+            {
+                return Err(Error::invalid_input(format!(
+                    "Segment {} declares {IVF_FINGERPRINT_KEY} without {IVF_FINGERPRINT_CONFIG}=true",
+                    segment.uuid
+                )));
+            }
+            if let Some(expected) = CoarseQuantizerFingerprint::from_metadata(segment) {
+                if !inherited
+                    && !local_builds.contains(segment)
+                    && !super::super::coarse_quantizer::is_local_build_output(segment)
+                {
+                    Box::pin(verify_routing_fingerprint(dataset, segment, expected)).await?;
+                }
+            } else if !rewrite && !inherited {
+                return Err(Error::invalid_input(format!(
+                    "Invalid {IVF_FINGERPRINT_KEY} for segment {}",
+                    segment.uuid
+                )));
+            }
+        }
         if let Some(segments) = segments_by_name.get_mut(segment.name.as_str()) {
             segments.push(segment);
         }

@@ -2610,7 +2610,22 @@ impl DatasetIndexExt for Dataset {
 
             // Without results this still commits when MemWAL catch-up needs it.
             let commit_stage = stages.start("commit");
-            optimize::commit_optimize_indices(self, merged, &options).await?;
+            let claims = merged
+                .iter()
+                .filter(|result| {
+                    result
+                        .segment
+                        .metadata
+                        .contains_key(lance_table::feature_flags::IVF_FINGERPRINT_KEY)
+                })
+                .map(|result| result.segment.clone())
+                .collect();
+            super::vector::coarse_quantizer::LOCAL_OUTPUTS
+                .scope(
+                    claims,
+                    optimize::commit_optimize_indices(self, merged, &options),
+                )
+                .await?;
             commit_stage.complete();
             scope.finish();
             Ok(())

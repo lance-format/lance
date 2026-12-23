@@ -39,6 +39,7 @@ use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::coarse_quantizer::assert_stored_fingerprint;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
@@ -5312,6 +5313,10 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
     let mut dataset =
         write_dataset_from_batches_with_max_rows(&dataset_uri, schema, batches, max_rows_per_file)
             .await;
+    dataset
+        .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
 
     let fragments = dataset.get_fragments();
     assert!(fragments.len() >= 2);
@@ -5387,6 +5392,8 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
         .commit_existing_index_segments("vector_idx", "vector", vec![merged])
         .await
         .unwrap();
+
+    assert_stored_fingerprint(&dataset, "vector").await;
 
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
@@ -5905,12 +5912,17 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
     let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range).await;
+    dataset
+        .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let original_fingerprint = assert_stored_fingerprint(&dataset, vector_column).await;
     let indexed_version = dataset.version().version;
 
     let query = vectors.value(0);
@@ -5939,6 +5951,11 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
+    let dataset = Dataset::open(test_uri).await.unwrap();
+    assert_eq!(
+        assert_stored_fingerprint(&dataset, vector_column).await,
+        original_fingerprint
+    );
     // query again, the result should not include the deleted row
     let result = dataset.scan().try_into_batch().await.unwrap();
     let ids = result["id"].as_primitive::<UInt64Type>();

@@ -90,6 +90,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use super::index::DatasetIndexRemapperOptions;
+use crate::index::vector::coarse_quantizer::LOCAL_REMAPS;
 use crate::{Dataset, Result};
 
 mod hooks;
@@ -206,14 +207,18 @@ async fn compact_files_with_planner_impl(
     let plan = planner.plan(dataset).await?;
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
-    let result = runtime::execute_compaction_plan_with_progress(
-        &mut table,
-        plan.into(),
-        &bindings.runtime(),
-        &scope.stages(),
-        progress,
-    )
-    .await;
+    let result = LOCAL_REMAPS
+        .scope(
+            Default::default(),
+            runtime::execute_compaction_plan_with_progress(
+                &mut table,
+                plan.into(),
+                &bindings.runtime(),
+                &scope.stages(),
+                progress,
+            ),
+        )
+        .await;
     dataset.set_table(table);
     let metrics = result?;
     scope.finish();
@@ -240,9 +245,16 @@ pub async fn execute_compaction_plan_with_output_bases(
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
-    let result =
-        runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
-            .await;
+    let result = LOCAL_REMAPS
+        .scope(
+            Default::default(),
+            runtime::execute_compaction_plan_with_output_bases(
+                &mut table,
+                plan.0,
+                &bindings.runtime(),
+            ),
+        )
+        .await;
     dataset.set_table(table);
     result
 }
@@ -353,13 +365,17 @@ pub async fn commit_compaction_with_outcome(
 ) -> std::result::Result<CompactionMetrics, Box<CompactionCommitError>> {
     let mut table = dataset.table_view().to_table();
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
-    let result = runtime::commit_compaction_with_outcome(
-        &mut table,
-        completed_tasks,
-        options,
-        &bindings.runtime(),
-    )
-    .await;
+    let result = LOCAL_REMAPS
+        .scope(
+            Default::default(),
+            runtime::commit_compaction_with_outcome(
+                &mut table,
+                completed_tasks,
+                options,
+                &bindings.runtime(),
+            ),
+        )
+        .await;
     // If a later repack fails, the earlier rewrite can already be published.
     dataset.set_table(table);
     result

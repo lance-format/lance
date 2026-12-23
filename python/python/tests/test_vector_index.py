@@ -5955,24 +5955,45 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     assert 0 < len(results) <= 5
 
 
-def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_path):
-    dim = 32
+@pytest.mark.parametrize(
+    "opt_in, model_ids, expected_partitions_ranked",
+    [
+        pytest.param(False, (0, 0, 0), 24, id="default"),
+        pytest.param(True, (0, 0, 0), 8, id="shared-model"),
+        pytest.param(True, (0, 0, 1), 16, id="partially-shared-models"),
+        pytest.param(True, (0, 1, 2), 24, id="distinct-models"),
+    ],
+)
+def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(
+    tmp_path, opt_in, model_ids, expected_partitions_ranked
+):
+    dim = 16
+    num_partitions = 8
     ds = _make_sample_dataset_base(
         tmp_path,
         "segment_commit_ds",
-        n_rows=512,
+        n_rows=384,
         dim=dim,
-        max_rows_per_file=256,
+        max_rows_per_file=128,
     )
     frags = ds.get_fragments()
-    assert len(frags) == 2
+    assert len(frags) == 3
     ivf_model = IndicesBuilder(ds, "vector").train_ivf(
-        num_partitions=2,
+        num_partitions=num_partitions,
         distance_type="l2",
         sample_rate=8,
         max_iters=2,
     )
 
+    config = "lance.vector_index.coarse_quantizer_fingerprint"
+    key = "lance.ivf.coarse_quantizer_fingerprint.v1"
+    object_metadata_flag = 1 << 17
+    if opt_in:
+        ds.update_config({config: "true"})
+    assert not ds.manifest_info().writer_feature_flags & object_metadata_flag
+
+    # Reordering centroids changes partition IDs and therefore routing identity,
+    # without relying on independently trained models being different by chance.
     segments = [
         ds.create_index_uncommitted(
             "vector",
@@ -5980,18 +6001,79 @@ def test_commit_existing_index_segments_accepts_uncommitted_vector_segments(tmp_
             name="vector_idx",
             train=True,
             fragment_ids=[fragment.fragment_id],
-            num_partitions=2,
-            ivf_centroids=ivf_model.centroids,
+            num_partitions=num_partitions,
+            ivf_centroids=ivf_model.centroids.take(
+                np.roll(np.arange(num_partitions), model_id)
+            ),
         )
-        for fragment in frags
+        for fragment, model_id in zip(frags, model_ids)
     ]
 
-    assert len(segments) == 2
-    ds = ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    assert all((key in segment.metadata) == opt_in for segment in segments)
+    if not opt_in:
+        segments[0].metadata[key] = "a" * 64
+        with pytest.raises((ValueError, OSError, RuntimeError), match=config):
+            ds.commit_existing_index_segments("vector_idx", "vector", [segments[0]])
+        del segments[0].metadata[key]
+    elif model_ids == (0, 1, 2):
+        # Even a single external segment must not introduce a false claim.
+        actual = segments[1].metadata[key]
+        for invalid in ("abcd", segments[0].metadata[key]):
+            segments[1].metadata[key] = invalid
+            with pytest.raises((ValueError, OSError, RuntimeError), match=key):
+                ds.commit_existing_index_segments("vector_idx", "vector", [segments[1]])
+        segments[1].metadata[key] = actual
 
-    q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
-    assert 0 < len(results) <= 5
+    ds = ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    if opt_in:
+        ds.update_config({config: "false"})
+    assert (
+        bool(ds.manifest_info().writer_feature_flags & object_metadata_flag) == opt_in
+    )
+    if model_ids == (0, 0, 1):
+        # The writer flag remains set, but it is not itself an opt-in.
+        new_segment = ds.create_index_uncommitted(
+            "vector",
+            "IVF_FLAT",
+            name="after_disable",
+            fragment_ids=[frags[0].fragment_id],
+            ivf_centroids=ivf_model.centroids,
+        )
+        assert key not in new_segment.metadata
+    del ds, frags
+    ds = lance.dataset(tmp_path / "segment_commit_ds")
+
+    nearest = {
+        "column": "vector",
+        "q": np.random.default_rng(43).random(dim, dtype=np.float32),
+        "k": 10,
+        "minimum_nprobes": num_partitions,
+        "maximum_nprobes": num_partitions,
+    }
+    captured = []
+    results = ds.scanner(
+        columns=[],
+        with_row_id=True,
+        nearest=nearest,
+        scan_stats_callback=captured.append,
+    ).to_table()
+    # Exhaustive IVF_FLAT probing must agree with exact search (Recall@10 = 1).
+    expected = ds.to_table(
+        columns=[], with_row_id=True, nearest={**nearest, "use_index": False}
+    )
+    assert len(results) == len(expected) == nearest["k"]
+    assert results["_rowid"] == expected["_rowid"]
+    np.testing.assert_allclose(
+        results["_distance"].to_numpy(), expected["_distance"].to_numpy(), rtol=1e-5
+    )
+    assert ds.stats.index_stats("vector_idx")["num_segments"] == 3
+    assert len(captured) == 1
+    assert captured[0].all_counts["partitions_ranked"] == expected_partitions_ranked
+    assert captured[0].all_counts["partitions_searched"] == 3 * num_partitions
+
+    plan = ds.scanner(columns=[], with_row_id=True, nearest=nearest).analyze_plan()
+    assert "ANNIvfPartition:" in plan
+    assert "ANNSubIndex:" in plan
 
 
 def test_distributed_ivf_pq_order_invariance(tmp_path: Path):

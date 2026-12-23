@@ -1367,7 +1367,7 @@ async fn train_model_segment(
         progress,
     )
     .await?;
-    Ok(IndexMetadata {
+    let mut model = IndexMetadata {
         uuid,
         name: segment.name.clone(),
         fields: segment.fields.clone(),
@@ -1388,7 +1388,11 @@ async fn train_model_segment(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
-    })
+    };
+    if let Some(fingerprint) = built.coarse_quantizer_fingerprint {
+        fingerprint.write(&mut model.metadata);
+    }
+    Ok(model)
 }
 
 fn has_live_coverage(dataset: &Dataset, segment: &IndexMetadata) -> bool {
@@ -1855,7 +1859,7 @@ async fn merge_vector_segments(
         pairs.push((metadata.clone(), index));
     }
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
-    let (uuid, merged_count, files) = optimize_vector_indices(
+    let (uuid, output) = optimize_vector_indices(
         dataset.clone(),
         Option::<
             lance_io::stream::RecordBatchStreamAdapter<
@@ -1868,9 +1872,10 @@ async fn merge_vector_segments(
     )
     .boxed()
     .await?;
-    if merged_count != inputs.len() {
+    if output.summary.indices_merged != inputs.len() {
         return Err(Error::internal(format!(
-            "optimize merge combined {merged_count} segments, expected {}",
+            "optimize merge combined {} segments, expected {}",
+            output.summary.indices_merged,
             inputs.len()
         )));
     }
@@ -1895,12 +1900,15 @@ async fn merge_vector_segments(
         index_version: last.index_version,
         created_at: Some(Utc::now()),
         base_id: None,
-        files: Some(files),
+        files: Some(output.summary.files),
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
     };
+    if let Some(fingerprint) = output.coarse_quantizer_fingerprint {
+        fingerprint.write(&mut merged.metadata);
+    }
     merged.minor_version = merged_minor_version(&inputs);
     Ok(merged)
 }
@@ -2172,6 +2180,7 @@ mod tests {
     };
     use crate::index::provenance::STAGED_COVERAGE_FILE;
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
+    use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, common_fingerprint};
     use crate::session::Session;
 
     #[rstest::rstest]
@@ -2607,6 +2616,10 @@ mod tests {
     async fn test_vector_append_then_merge() {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 1000, 500).await;
+        dataset
+            .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+            .await
+            .unwrap();
         create_vector_index(&mut dataset).await;
         let original = segments(&dataset, VECTOR_INDEX).await[0].uuid;
         append(&mut dataset, 1000, 250).await; // fragments 2..=5
@@ -2667,6 +2680,7 @@ mod tests {
         assert_eq!(dataset.manifest.version, before_commit + 1);
         let segments = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(segments.len(), 3);
+        assert!(common_fingerprint(&segments).is_some());
         assert_eq!(coverage(&segments), RoaringBitmap::from_iter(0u32..=5));
         assert_eq!(indexed_rows(&dataset, &segments).await, 2000);
 
@@ -2735,6 +2749,10 @@ mod tests {
     async fn test_vector_retrain(#[values(false, true)] hnsw_rq: bool) {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 1000, 500).await;
+        dataset
+            .update_config([(lance_table::feature_flags::IVF_FINGERPRINT_CONFIG, "true")])
+            .await
+            .unwrap();
         if hnsw_rq {
             let (ivf, hnsw) = (IvfBuildParams::new(2), HnswBuildParams::default());
             let rq = RQBuildParams::default();
@@ -2759,6 +2777,7 @@ mod tests {
             vec![(0, vec![0]), (1, vec![1]), (2, vec![2, 3])]
         );
         let model = &plan.tasks[0].reference;
+        let fingerprint = CoarseQuantizerFingerprint::from_metadata(model).unwrap();
         assert_ne!(model.uuid, original);
         assert_eq!(model.fragment_bitmap, Some(RoaringBitmap::new()));
         // The model segment carries the trained model only: no rows, no graphs.
@@ -2780,6 +2799,7 @@ mod tests {
             .unwrap();
         let rebuilt = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(rebuilt.len(), 1);
+        assert_eq!(common_fingerprint(&rebuilt), Some(fingerprint));
         assert_ne!(rebuilt[0].uuid, original);
         assert_eq!(coverage(&rebuilt), RoaringBitmap::from_iter([0u32]));
 

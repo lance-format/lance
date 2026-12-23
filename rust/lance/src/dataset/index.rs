@@ -18,6 +18,7 @@ use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::DatasetIndexExt;
 use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
+use crate::index::vector::coarse_quantizer::RemappedRouting;
 use arrow_schema::DataType;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
@@ -222,7 +223,10 @@ impl DatasetIndexRemapper {
                     minor_version: index.minor_version,
                 }))
             }
-            RemapResult::Remapped(remapped_index) => Ok(Some(remapped_index)),
+            RemapResult::Remapped(remapped_index) => {
+                RemappedRouting::record(index, remapped_index.new_id, &remapped_index.files);
+                Ok(Some(remapped_index))
+            }
         }
     }
 
@@ -369,6 +373,9 @@ impl DatasetIndexRemapper {
             })
             .await;
 
+        // The merge already checked the physical model. The transaction
+        // only carries this identity forward if all source claims agree.
+        RemappedRouting::record(segments[0], merged.uuid, &merged.files);
         let minor_version = crate::index::segment::merged_minor_version(segments.iter().copied());
         Ok(Some(
             segments

@@ -97,6 +97,7 @@ use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, SharedDecodedBudget, WeightedJob,
 };
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::utils::{
     estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
 };
@@ -879,6 +880,19 @@ struct FreshPartitionInput {
     loss: f64,
 }
 
+/// Public build statistics and files, independent of internal manifest metadata.
+///
+/// ```
+/// use lance::index::vector::builder::VectorIndexBuildSummary;
+/// let result = VectorIndexBuildSummary {
+///     indices_merged: 0,
+///     files: vec![],
+///     num_vectors_shuffled: 0,
+/// };
+/// let VectorIndexBuildSummary { indices_merged, files, num_vectors_shuffled } = result;
+/// assert!(files.is_empty());
+/// ```
+#[derive(Debug)]
 pub struct VectorIndexBuildSummary {
     pub indices_merged: usize,
     pub files: Vec<IndexFile>,
@@ -887,6 +901,12 @@ pub struct VectorIndexBuildSummary {
     /// old entries copied directly into the output are excluded. A train-only
     /// build shuffles nothing and counts zero.
     pub num_vectors_shuffled: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct IvfBuildOutput {
+    pub(crate) summary: VectorIndexBuildSummary,
+    pub(crate) coarse_quantizer_fingerprint: Option<CoarseQuantizerFingerprint>,
 }
 
 /// Retain completed stages and unconsumed input on error or cancellation. The
@@ -1042,7 +1062,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             builder: self,
             input,
         };
-        pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
+        let output =
+            pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources)
+                .await?;
+        Ok(output.summary)
     }
 
     fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {

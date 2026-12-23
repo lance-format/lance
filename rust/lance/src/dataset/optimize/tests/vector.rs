@@ -152,6 +152,11 @@ async fn test_ivf_pq_index_remap_after_compaction(#[case] index_remap_mode: Inde
         .await
         .unwrap();
 
+    use lance_table::feature_flags::{IVF_FINGERPRINT_CONFIG, IVF_FINGERPRINT_KEY};
+    dataset
+        .update_config([(IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
     let params = VectorIndexParams::with_ivf_pq_params(
         DistanceType::L2,
         small_ivf(),
@@ -171,12 +176,17 @@ async fn test_ivf_pq_index_remap_after_compaction(#[case] index_remap_mode: Inde
         )
         .await
         .unwrap();
-    let original_uuid = dataset
+    let original = dataset
         .load_index_by_name("vec_idx")
         .await
         .unwrap()
-        .unwrap()
-        .uuid;
+        .unwrap();
+    let original_uuid = original.uuid;
+    let fingerprint = original.metadata[IVF_FINGERPRINT_KEY].clone();
+    dataset
+        .update_config([(IVF_FINGERPRINT_CONFIG, "false")])
+        .await
+        .unwrap();
 
     // Delete rows scattered across fragments so the remap must drop some old
     // addresses and shift the survivors.
@@ -238,16 +248,13 @@ async fn test_ivf_pq_index_remap_after_compaction(#[case] index_remap_mode: Inde
     assert!(metrics.fragments_added > 0);
 
     // The index was physically remapped inline, so its uuid must change.
-    assert_ne!(
-        dataset
-            .load_index_by_name("vec_idx")
-            .await
-            .unwrap()
-            .unwrap()
-            .uuid,
-        original_uuid,
-        "vector index must be physically remapped inline"
-    );
+    let remapped = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(remapped.uuid, original_uuid);
+    assert_eq!(remapped.metadata[IVF_FINGERPRINT_KEY], fingerprint);
 
     // The remap only relabels row addresses; it must not resurrect deleted
     // rows, and KNN must stay close to the pre-compaction answer in both
@@ -557,6 +564,11 @@ async fn test_compaction_merges_only_connected_segments(
         .into_ram_dataset(FragmentCount::from(8), FragmentRowCount::from(8))
         .await
         .unwrap();
+    use lance_table::feature_flags::{IVF_FINGERPRINT_CONFIG, IVF_FINGERPRINT_KEY};
+    dataset
+        .update_config([(IVF_FINGERPRINT_CONFIG, "true")])
+        .await
+        .unwrap();
     let centroids =
         FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 4]), 4).unwrap();
     let params = VectorIndexParams::with_ivf_flat_params(
@@ -579,6 +591,7 @@ async fn test_compaction_merges_only_connected_segments(
                 .unwrap(),
         );
     }
+    let fingerprint = segments[0].metadata[IVF_FINGERPRINT_KEY].clone();
     dataset
         .commit_existing_index_segments("vec_idx", "vec", segments)
         .await
@@ -605,10 +618,11 @@ async fn test_compaction_merges_only_connected_segments(
     )
     .await
     .unwrap();
-    assert_eq!(
-        dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
-        expected_segments
-    );
+    let indices = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(indices.len(), expected_segments);
+    for segment in indices {
+        assert_eq!(segment.metadata[IVF_FINGERPRINT_KEY], fingerprint);
+    }
     assert_vector_index_coverage(&dataset).await;
 }
 #[rstest]

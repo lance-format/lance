@@ -390,6 +390,23 @@ pub const ZONE_WRITE_SEEDS_CONFIG_PREFIX: &str = "lance.zone_write_seeds.";
 /// Table config key that opts a table into [`FLAG_INDEX_MINOR_VERSIONS`] when
 /// set to `"true"`. Removing it later does not clear the flag.
 pub const INDEX_MINOR_VERSIONS_KEY: &str = "lance.index.track_minor_versions";
+/// Experimental writer opt-in. Only publishing a nonempty segment map requires
+/// FLAG_OBJECT_METADATA, not changing this setting.
+pub const IVF_FINGERPRINT_CONFIG: &str = "lance.vector_index.coarse_quantizer_fingerprint";
+/// Writer-owned identity of a segment's final IVF routing model.
+pub const IVF_FINGERPRINT_KEY: &str = "lance.ivf.coarse_quantizer_fingerprint.v1";
+
+pub(crate) fn validate_ivf_fingerprint_config(config: &HashMap<String, String>) -> Result<()> {
+    if let Some(value) = config.get(IVF_FINGERPRINT_CONFIG)
+        && value.parse::<bool>().is_err()
+    {
+        return Err(Error::invalid_input(format!(
+            "{IVF_FINGERPRINT_CONFIG} must be 'true' or 'false', got {value:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Dataset config key that enables zone map seeds for columns without a
 /// seeded ZoneMap index (`"true"` / `"false"`).
 pub const ZONE_WRITE_SEEDS_ENABLED_KEY: &str = "lance.zone_write_seeds.enabled";

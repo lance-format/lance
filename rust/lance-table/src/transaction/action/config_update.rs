@@ -7,8 +7,8 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{ConfigMap, FieldRef, Footprint};
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, INDEX_MINOR_VERSIONS_KEY, MANAGED_BLOBS_META_KEY,
-    ZONE_WRITE_SEEDS_VERSION_KEY, managed_blobs_enabled,
+    AUTO_CLEANUP_INTERVAL_KEY, INDEX_MINOR_VERSIONS_KEY, IVF_FINGERPRINT_CONFIG,
+    MANAGED_BLOBS_META_KEY, ZONE_WRITE_SEEDS_VERSION_KEY, managed_blobs_enabled,
 };
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
@@ -150,6 +150,15 @@ impl ConfigUpdate {
                 state.mark_index_minor_versions_written();
             }
             apply_update_map(state.config_mut(), updates);
+            if updates.replace
+                || updates
+                    .update_entries
+                    .iter()
+                    .any(|entry| entry.key == IVF_FINGERPRINT_CONFIG)
+            {
+                crate::feature_flags::validate_ivf_fingerprint_config(state.config_mut())
+                    .map_err(ApplyError::rejection)?;
+            }
         }
         if let Some(updates) = &self.table_metadata {
             apply_update_map(state.table_metadata_mut(), updates);
@@ -404,6 +413,15 @@ mod tests {
                 .collect(),
             replace: true,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::merge(merge(&[(IVF_FINGERPRINT_CONFIG, Some("yes"))]))]
+    #[case::replace(replace(&[(IVF_FINGERPRINT_CONFIG, "1")]))]
+    fn invalid_routing_config_is_rejected(#[case] updates: UpdateMap) {
+        let action = Action::ConfigUpdate(ConfigUpdate::default().with_config(updates));
+        let err = apply(&backed_manifest(), vec![action]).unwrap_err();
+        assert!(err.to_string().contains(IVF_FINGERPRINT_CONFIG), "{err}");
     }
 
     #[test]
