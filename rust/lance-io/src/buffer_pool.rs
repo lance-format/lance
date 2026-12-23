@@ -16,35 +16,56 @@ use std::sync::{Arc, RwLock};
 /// safety contract is the one described on [`DirectBufAllocator`].
 pub struct PoolBuf {
     pub(crate) ptr: NonNull<u8>,
-    pub(crate) capacity: usize,
+    /// Size of the block behind `ptr`, when the pool reported it.
+    pub(crate) capacity: Option<usize>,
     pub(crate) release: Box<dyn FnOnce() + Send + Sync>,
 }
 
 impl PoolBuf {
-    /// Wraps `ptr` and the `release` callback that gives it back to the pool.
+    /// Wraps `ptr` and the `release` callback that gives it back to the pool, without saying
+    /// how large the block behind `ptr` is.
     ///
-    /// `capacity` is the size of the block the loan holds from the pool, which may be larger
-    /// than the `len` that was asked for (for example because of alignment padding). Lance
-    /// uses it to decide whether a result that keeps a slice of the buffer alive would pin
-    /// much more memory than it uses, so report the whole block: a pool that reports less than
-    /// it holds only causes Lance to keep pool memory alive longer than it accounts for.
+    /// The pool contract only promises at least `len` bytes, so Lance cannot tell how much
+    /// memory a slice of the buffer keeps alive and always copies results out of it instead of
+    /// reusing it. Use [`PoolBuf::with_capacity`] to allow reuse.
     ///
     /// # Safety
     ///
-    /// `ptr` must be aligned to 4096 bytes and point to an allocation of at least `capacity`
-    /// bytes, and `capacity` must be at least the `len` that was passed to
-    /// [`DirectBufAllocator::alloc`]. The allocation must stay valid, and must not be read or
-    /// written through any other pointer, from now until `release` has been called, even if
-    /// the allocator has been uninstalled or replaced in the meantime. `release` is called
-    /// exactly once, after the last use of the buffer, and is what gives the memory back.
-    pub unsafe fn new(
+    /// `ptr` must be aligned to 4096 bytes and point to an allocation of at least the `len`
+    /// that was passed to [`DirectBufAllocator::alloc`]. The allocation must stay valid, and
+    /// must not be read or written through any other pointer, from now until `release` has
+    /// been called, even if the allocator has been uninstalled or replaced in the meantime.
+    /// `release` is called exactly once, after the last use of the buffer, and is what gives
+    /// the memory back.
+    pub unsafe fn new(ptr: NonNull<u8>, release: Box<dyn FnOnce() + Send + Sync>) -> Self {
+        Self {
+            ptr,
+            capacity: None,
+            release,
+        }
+    }
+
+    /// Like [`PoolBuf::new`], and also reports `capacity`, the size of the block the loan
+    /// holds from the pool, which may be larger than the requested `len` (for example because
+    /// of alignment padding).
+    ///
+    /// Lance uses it to decide whether a result that keeps a slice of the buffer alive would
+    /// pin much more memory than it uses, and reuses the buffer instead of copying only when
+    /// it would not. Report the whole block: a pool that reports less than it holds makes
+    /// Lance keep pool memory alive longer than it accounts for.
+    ///
+    /// # Safety
+    ///
+    /// As for [`PoolBuf::new`], and the allocation must be at least `capacity` bytes, with
+    /// `capacity` at least the requested `len`.
+    pub unsafe fn with_capacity(
         ptr: NonNull<u8>,
         capacity: usize,
         release: Box<dyn FnOnce() + Send + Sync>,
     ) -> Self {
         Self {
             ptr,
-            capacity,
+            capacity: Some(capacity),
             release,
         }
     }
@@ -56,7 +77,7 @@ impl PoolBuf {
 ///
 /// Lance reads file data straight into the returned buffers and hands them on as `Bytes`, so
 /// an implementation must uphold the contract of [`PoolBuf::new`] for every buffer it returns
-/// from `alloc(len)`: the buffer is 4096-aligned, spans at least `len` bytes (and the `capacity` it reports), is exclusively
+/// from `alloc(len)`: the buffer is 4096-aligned, spans at least `len` bytes (and the `capacity` it reports, if any), is exclusively
 /// lance's until its `release` callback runs, and stays valid until then. That holds through
 /// the final release, including after [`set_direct_buf_allocator`] has installed a different
 /// allocator or `None`; the callback must therefore own, or keep alive, whatever it needs to

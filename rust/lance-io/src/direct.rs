@@ -206,8 +206,9 @@ struct AlignedBuf {
     ptr: NonNull<u8>,
     layout: Layout,
     /// Size of the allocation behind `ptr`: the layout's for a heap buffer, the size the
-    /// pool reports for a loan (which can be larger than `layout`).
-    capacity: usize,
+    /// pool reported for a loan (which can be larger than `layout`), or `None` for a loan
+    /// whose pool did not report it.
+    capacity: Option<usize>,
     /// Bytes written so far; only this prefix is exposed through `AsRef`.
     filled: usize,
     /// Set when the memory came from the pool installed through
@@ -237,7 +238,7 @@ impl AlignedBuf {
         if buf_align <= DIRECT_IO_ALIGN
             && let Some(pooled) = crate::buffer_pool::try_alloc(len)
         {
-            if pooled.capacity >= len {
+            if pooled.capacity.is_none_or(|capacity| capacity >= len) {
                 return Ok(Self {
                     ptr: pooled.ptr,
                     layout,
@@ -262,7 +263,7 @@ impl AlignedBuf {
         Ok(Self {
             ptr,
             layout,
-            capacity: layout.size(),
+            capacity: Some(layout.size()),
             filled: 0,
             release: None,
             extent: None,
@@ -271,9 +272,12 @@ impl AlignedBuf {
 
     /// Records the extent of this allocation until the buffer is dropped, so a
     /// consumer that keeps a slice of it can see how much memory it retains: the layout's
-    /// size for a heap buffer, the size the pool reported for a loan.
+    /// size for a heap buffer, the size the pool reported for a loan. A loan of unknown
+    /// size stays unregistered, so consumers copy out of it.
     fn record_extent(&mut self) {
-        self.extent = Some(register_extent(self.ptr.as_ptr(), self.capacity));
+        if let Some(capacity) = self.capacity {
+            self.extent = Some(register_extent(self.ptr.as_ptr(), capacity));
+        }
     }
 
     /// Reads from `file` at `offset` into the not-yet-filled tail of the buffer
@@ -1119,6 +1123,8 @@ mod tests {
     /// 4096 when `block` is `None`, and reports the block size as the loan's capacity.
     struct SizedPoolAllocator {
         block: Option<usize>,
+        /// Whether to report the capacity (`with_capacity`) or not (`new`).
+        report: bool,
         releases: Arc<AtomicUsize>,
     }
 
@@ -1135,27 +1141,29 @@ mod tests {
             let ptr = std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) })?;
             let addr = ptr.as_ptr() as usize;
             let releases = self.releases.clone();
+            let release = Box::new(move || {
+                // SAFETY: allocated above with this layout, freed only here.
+                unsafe { std::alloc::dealloc(addr as *mut u8, layout) };
+                releases.fetch_add(1, Ordering::SeqCst);
+            });
             // SAFETY: ownership of the whole allocation moves to the loan; `release` runs
             // once, after the last use, and frees it.
             Some(unsafe {
-                crate::buffer_pool::PoolBuf::new(
-                    ptr,
-                    capacity,
-                    Box::new(move || {
-                        // SAFETY: allocated above with this layout, freed only here.
-                        std::alloc::dealloc(addr as *mut u8, layout);
-                        releases.fetch_add(1, Ordering::SeqCst);
-                    }),
-                )
+                if self.report {
+                    crate::buffer_pool::PoolBuf::with_capacity(ptr, capacity, release)
+                } else {
+                    crate::buffer_pool::PoolBuf::new(ptr, release)
+                }
             })
         }
     }
 
     /// Reads just over 1 MiB (where the pool is consulted) through a pool that lends
-    /// `block`-byte blocks and returns the registered extent of the result, after checking
+    /// `block`-byte blocks, reporting their capacity or not, and returns the registered extent of the result, after checking
     /// the loan is released only when the bytes are dropped.
     fn pool_read_extent(
         block: Option<usize>,
+        report: bool,
     ) -> Option<lance_core::utils::allocation_extent::AllocationExtent> {
         use lance_core::utils::allocation_extent::extent_containing;
 
@@ -1168,6 +1176,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(SizedPoolAllocator {
             block,
+            report,
             releases: releases.clone(),
         })));
         let _uninstall = UninstallAllocator;
@@ -1185,15 +1194,20 @@ mod tests {
     // A pool loan is registered with the size the pool reports, so a consumer can tell a
     // tight loan from an oversized one.
     #[test]
-    fn test_read_direct_registers_pool_loan_capacity() {
+    fn test_read_direct_registers_reported_pool_loan_capacity() {
         let size: usize = 1024 * 1024 + 123;
-        let Some(tight) = pool_read_extent(None) else {
+        let Some(tight) = pool_read_extent(None, true) else {
             return;
         };
         assert_eq!(tight.len, size.next_multiple_of(4096));
 
-        let oversized = pool_read_extent(Some(4 * 1024 * 1024)).expect("registered");
+        let oversized = pool_read_extent(Some(4 * 1024 * 1024), true).expect("registered");
         assert_eq!(oversized.len, 4 * 1024 * 1024);
+
+        // A pool that does not report its capacity (`PoolBuf::new`) stays unregistered,
+        // whatever the size of its blocks.
+        assert_eq!(pool_read_extent(None, false), None);
+        assert_eq!(pool_read_extent(Some(4 * 1024 * 1024), false), None);
     }
 
     #[test]
