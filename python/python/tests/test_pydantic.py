@@ -268,14 +268,14 @@ def test_constrained_type_with_decorator_serializer_is_rejected():
     # [175] is dumped as [1.75]; an inferred list<int64> would store it as [1].
     assert FieldSerializer(amounts=[175]).model_dump() == {"amounts": [1.75]}
     for model in (FieldSerializer, WildcardSerializer, ModelSerializer):
-        with pytest.raises(TypeError, match="custom serializer"):
+        with pytest.raises(TypeError, match="custom serialization"):
             pydantic_to_schema(model)
-    with pytest.raises(TypeError, match="custom serializer"):
+    with pytest.raises(TypeError, match="custom serialization"):
         pydantic_to_schema(ParentSerializer)
 
     # The same holds when the caller supplies the schema.
     floats = pa.schema([pa.field("amounts", pa.list_(pa.float64()), False)])
-    with pytest.raises(TypeError, match="custom serializer"):
+    with pytest.raises(TypeError, match="custom serialization"):
         _pydantic_table_with_schema(
             FieldSerializer, [FieldSerializer(amounts=[175])], floats
         )
@@ -295,6 +295,70 @@ def test_constrained_type_with_decorator_serializer_is_rejected():
 
     assert pydantic_to_schema(Mixed).field("amounts").type == pa.list_(pa.int64())
     assert pydantic_to_schema(Child).field("amount").type == pa.int64()
+
+
+def test_constrained_type_with_serialization_on_field_path_is_rejected():
+    pydantic = pytest.importorskip("pydantic")
+    annotated_types = pytest.importorskip("annotated_types")
+    PositiveInt = pydantic.PositiveInt
+    to_dollars = pydantic.PlainSerializer(lambda v: v / 100, return_type=float)
+
+    # Pydantic moves the metadata of an outer Annotated to the field itself.
+    class OuterSerializer(BaseModel):
+        amounts: Annotated[
+            List[PositiveInt],
+            pydantic.PlainSerializer(lambda values: [v / 100 for v in values]),
+        ]
+
+    class Child(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+    class ParentOuterSerializer(BaseModel):
+        child: Annotated[
+            Child, pydantic.PlainSerializer(lambda c: {"amount": c.amount / 100})
+        ]
+
+    class SubclassFields(BaseModel):
+        child: pydantic.SerializeAsAny[Child]
+
+    class Computed(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+        @pydantic.computed_field
+        @property
+        def dollars(self) -> float:
+            return self.amount / 100
+
+    assert OuterSerializer(amounts=[175]).model_dump() == {"amounts": [1.75]}
+    for model in (OuterSerializer, ParentOuterSerializer, SubclassFields, Computed):
+        with pytest.raises(TypeError, match="custom serialization"):
+            pydantic_to_schema(model)
+    floats = pa.schema([pa.field("amounts", pa.list_(pa.float64()), False)])
+    with pytest.raises(TypeError, match="custom serialization"):
+        _pydantic_table_with_schema(
+            OuterSerializer, [OuterSerializer(amounts=[175])], floats
+        )
+
+    # A serializer can also hide inside metadata that looks like a constraint.
+    class GtWithHook(annotated_types.Gt):
+        def __get_pydantic_core_schema__(self, source, handler):
+            return handler(Annotated[source, to_dollars])
+
+    class Grouped(annotated_types.GroupedMetadata):
+        def __iter__(self):
+            yield to_dollars
+
+    in_field_info = pydantic.fields.FieldInfo.from_annotation(
+        Annotated[int, to_dollars]
+    )
+    for metadata in (GtWithHook(0), Grouped(), in_field_info):
+
+        class Hidden(BaseModel):
+            amount: Optional[Annotated[int, metadata]] = None
+
+        assert Hidden(amount=175).model_dump() == {"amount": 1.75}
+        with pytest.raises(TypeError, match="other than constraints"):
+            pydantic_to_schema(Hidden)
 
 
 def test_v1_style_field_nullable_vector_overrides_allow_none():

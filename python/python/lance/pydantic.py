@@ -50,20 +50,44 @@ try:
     from pydantic.fields import FieldInfo
 
     # Annotated metadata that only validates a value and never changes how it is
-    # dumped: Gt, Len, StringConstraints, Strict, Field(gt=...) and similar.
-    _CONSTRAINT_METADATA: tuple = (
-        annotated_types.BaseMetadata,
-        annotated_types.GroupedMetadata,
-        FieldInfo,
-        pydantic.AllowInfNan,
-        type(None),
+    # dumped. Exact types only: a subclass can add a serialization hook.
+    _CONSTRAINT_TYPES: frozenset = frozenset(
+        [
+            annotated_types.Gt,
+            annotated_types.Ge,
+            annotated_types.Lt,
+            annotated_types.Le,
+            annotated_types.MultipleOf,
+            annotated_types.MinLen,
+            annotated_types.MaxLen,
+            annotated_types.Len,
+            annotated_types.Interval,
+            pydantic.Strict,
+            pydantic.StringConstraints,
+            pydantic.AllowInfNan,
+            type(None),
+        ]
     )
 except (ImportError, AttributeError):
-    _CONSTRAINT_METADATA = ()
+    FieldInfo = None
+    _CONSTRAINT_TYPES = frozenset()
 
-# True while converting a field whose dumped value is produced by a
-# @field_serializer or @model_serializer.
+# True while converting a field whose dumped value may differ from its annotation
+# because of custom serialization on the field or on its model.
 _CUSTOM_SERIALIZER = contextvars.ContextVar("_CUSTOM_SERIALIZER", default=False)
+
+
+def _is_constraint(metadata: Any) -> bool:
+    if FieldInfo is not None and type(metadata) is FieldInfo:
+        # Field(gt=0) stores its constraints as metadata of its own. Arrow
+        # settings such as json_schema_extra={"tz": ...} are read from the
+        # top-level field only, so a nested Field that carries them is not
+        # constraint-only.
+        return metadata.json_schema_extra is None and all(
+            _is_constraint(item) for item in metadata.metadata
+        )
+    return type(metadata) in _CONSTRAINT_TYPES
+
 
 try:
     from pydantic_core import CoreSchema, core_schema
@@ -325,7 +349,20 @@ def _has_custom_serializer(model: Type[pydantic.BaseModel], name: str) -> bool:
     decorators = getattr(model, "__pydantic_decorators__", None)
     if decorators is None:
         return False
-    if decorators.model_serializers:
+    if (
+        decorators.model_serializers
+        or decorators.computed_fields
+        or model.model_dump is not pydantic.BaseModel.model_dump
+        or model.model_config.get("extra") == "allow"
+        or any(
+            "__get_pydantic_core_schema__" in base.__dict__
+            for base in model.__mro__
+            if base is not pydantic.BaseModel
+        )
+    ):
+        return True
+    # Pydantic moves the metadata of an outer Annotated to the field.
+    if not all(_is_constraint(item) for item in _model_fields(model)[name].metadata):
         return True
     return any(
         name in decorator.info.fields or "*" in decorator.info.fields
@@ -368,7 +405,7 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         # the value is dumped, so accept constraint-only metadata and nothing else
         # (a PlainSerializer or SerializeAsAny, for example, is rejected).
         base, *metadata = get_args(tp)
-        if not all(isinstance(m, _CONSTRAINT_METADATA) for m in metadata):
+        if not all(_is_constraint(m) for m in metadata):
             raise TypeError(
                 f"Converting Pydantic type to Arrow Type: {tp} has metadata other "
                 "than constraints, so its Arrow type cannot be inferred."
@@ -376,7 +413,7 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         if _CUSTOM_SERIALIZER.get():
             raise TypeError(
                 f"Converting Pydantic type to Arrow Type: {tp} is in a field with "
-                "a custom serializer, so its Arrow type cannot be inferred."
+                "custom serialization, so its Arrow type cannot be inferred."
             )
         return _pydantic_type_to_arrow_type(base, field)
 
