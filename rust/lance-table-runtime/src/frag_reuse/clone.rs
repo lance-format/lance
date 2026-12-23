@@ -7,11 +7,11 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use lance_core::Error;
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
 use lance_table::system_index::frag_reuse::ledger::Mapping;
 use lance_table::system_index::frag_reuse::stable_partition::MAPPING_FILE;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use crate::Table;

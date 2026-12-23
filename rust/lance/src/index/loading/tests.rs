@@ -32,9 +32,8 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
-};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::BackendWrapper;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
@@ -2688,7 +2687,7 @@ async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
     let tracker_a = Arc::new(IOTracker::default());
     let tracker_b = Arc::new(IOTracker::default());
     let params_with_wrapper = |tracker: &Arc<IOTracker>| ObjectStoreParams {
-        object_store_wrapper: Some(tracker.clone() as Arc<dyn WrappingObjectStore>),
+        backend_wrappers: vec![tracker.clone() as Arc<dyn BackendWrapper>],
         ..Default::default()
     };
 

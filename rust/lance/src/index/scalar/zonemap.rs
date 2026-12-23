@@ -26,9 +26,9 @@ use lance_index::scalar::{
     CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
@@ -36,7 +36,10 @@ use crate::index::append::SeedHarvester;
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
 };
-use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+use crate::{
+    Dataset, Error, Result,
+    dataset::index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
+};
 
 /// Recheck only the live fragments whose older staged metadata cannot prove
 /// freshness. Reuse the writer's statistics and null tracking, and compare to
@@ -806,7 +809,20 @@ pub(in crate::index) async fn stored_merge_parameters(
 /// metadata cache afterwards). `true` unless the index was created with
 /// `store_null_bitmap: false`; an index without the key (legacy or default)
 /// keeps the default.
+#[cfg(test)]
 pub async fn stored_null_bitmap_policy(dataset: &Dataset, index: &IndexMetadata) -> Result<bool> {
     let (_, store_null_bitmap) = stored_merge_parameters(dataset, index).await?;
+    Ok(store_null_bitmap)
+}
+
+/// Like `stored_null_bitmap_policy`, but reuses `shared` so concurrent
+/// lookups against the same backing store respect that store's `io_parallelism`.
+pub async fn stored_null_bitmap_policy_with_schedulers(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: &IndexReadSchedulers,
+) -> Result<bool> {
+    let store = open_index_store(dataset, index, Some(shared)).await?;
+    let (_, store_null_bitmap) = ZoneMapIndex::load_merge_parameters(&store).await?;
     Ok(store_null_bitmap)
 }

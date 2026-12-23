@@ -176,7 +176,7 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        let data_paths = |objects: &[object_store::ObjectMeta]| {
+        let data_paths = |objects: &[lance_io::storage::ObjectMeta]| {
             objects
                 .iter()
                 .filter(|o| o.location.extension() == Some("lance"))

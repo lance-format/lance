@@ -37,7 +37,14 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
+from .._dataset.refs import (
+    Branch,
+    BranchDeletionBlockers,
+    Tag,
+    TransactionHistoryPage,
+    Version,
+    VersionRef,
+)
 from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
@@ -815,14 +822,24 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
-    def _version_as_of(
+    def versions_before(
+        self, before_version: int, limit: Optional[int] = None
+    ) -> List[Version]: ...
+    def _checkout_as_of(
         self, matches_timestamp: Callable[[int], bool]
-    ) -> int | None: ...
+    ) -> _Dataset | None: ...
     def count_versions(self) -> int: ...
+    def transaction_history(
+        self,
+        limit: int,
+        before_version: Optional[int] = None,
+        property_keys: Optional[List[str]] = None,
+    ) -> TransactionHistoryPage: ...
     def version_refs(self) -> List[VersionRef]: ...
     def uuid(self) -> Optional[str]: ...
     def manifest_info(self) -> ManifestInfo: ...
     def version(self) -> int: ...
+    def read_snapshot(self) -> ReadSnapshot: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
     def checkout_version(
@@ -922,6 +939,9 @@ class _Dataset:
     def cleanup_frag_reuse_index(
         self, *, commit_message: Optional[str] = None
     ) -> None: ...
+    def validate_vector_index(
+        self, column: str, index_type: str, metric: str
+    ) -> None: ...
     def create_index(
         self,
         columns: List[str],
@@ -982,6 +1002,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -1001,6 +1022,7 @@ class _Dataset:
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -1616,6 +1638,17 @@ class ManifestWriterVersion:
     def prerelease(self) -> Optional[str]: ...
     @property
     def build_metadata(self) -> Optional[str]: ...
+
+class ReadSnapshot:
+    @property
+    def version(self) -> int: ...
+    @property
+    def branch(self) -> Optional[str]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    @staticmethod
+    def _from_json(json: str) -> ReadSnapshot: ...
+    def __reduce__(self) -> Tuple[Callable[[str], ReadSnapshot], Tuple[str]]: ...
 
 class ManifestInfo:
     @property

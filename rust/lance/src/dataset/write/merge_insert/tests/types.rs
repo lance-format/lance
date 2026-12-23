@@ -1831,7 +1831,7 @@ async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_con
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             object_store: &lance_io::object_store::ObjectStore,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,

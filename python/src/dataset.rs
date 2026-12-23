@@ -23,8 +23,8 @@ use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
+use lance_io::storage::Path;
 use log::error;
-use object_store::path::Path;
 use pyo3::exceptions::{
     PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
 };
@@ -62,7 +62,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -124,6 +124,7 @@ use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
 use self::manifest_info::ManifestInfo;
+use self::read_snapshot::PyReadSnapshot;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -137,6 +138,7 @@ pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
+pub(crate) mod read_snapshot;
 mod replayable;
 pub(crate) mod sql;
 pub mod stats;
@@ -2535,12 +2537,25 @@ impl Dataset {
         Ok(pyvers)
     }
 
-    fn _version_as_of(
+    #[pyo3(signature = (before_version, limit = None))]
+    fn versions_before(
+        &self,
+        py: Python<'_>,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let versions = rt()
+            .block_on(Some(py), self.ds.versions_before(before_version, limit))?
+            .infer_error()?;
+        versions.iter().map(|v| version_to_py(py, v)).collect()
+    }
+
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2551,12 +2566,63 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
         rt().block_on(Some(self_.py()), self_.ds.count_versions())?
             .infer_error()
+    }
+
+    #[pyo3(signature = (limit, before_version = None, property_keys = None))]
+    fn transaction_history(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.transaction_history(
+                    limit,
+                    before_version,
+                    property_keys.as_deref().unwrap_or_default(),
+                ),
+            )?
+            .infer_error()?;
+        let entries = PyList::empty(py);
+        for row in page.entries {
+            let entry = PyDict::new(py);
+            entry.set_item("version", row.version)?;
+            entry.set_item(
+                "timestamp",
+                row.timestamp.timestamp_nanos_opt().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Timestamp out of range for version {}",
+                        row.version
+                    ))
+                })?,
+            )?;
+            entry.set_item("operation", row.operation)?;
+            entry.set_item("transaction_properties", row.transaction_properties)?;
+            entries.append(entry)?;
+        }
+        let result = PyDict::new(py);
+        result.set_item("entries", entries)?;
+        result.set_item(
+            "gaps",
+            page.gaps
+                .into_iter()
+                .map(|gap| gap.into_inner())
+                .collect::<Vec<_>>(),
+        )?;
+        result.into_py_any(py)
     }
 
     /// Fetches the currently checked out version of the dataset, with its
@@ -2593,6 +2659,14 @@ impl Dataset {
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
+    }
+
+    /// Identify the opened version, so that a later commit can check that it
+    /// lands on the same table and branch.
+    fn read_snapshot(self_: PyRef<'_, Self>) -> PyResult<PyReadSnapshot> {
+        rt().block_on(Some(self_.py()), self_.ds.read_snapshot())?
+            .infer_error()
+            .map(PyReadSnapshot)
     }
 
     fn latest_version(self_: PyRef<'_, Self>) -> PyResult<u64> {
@@ -3180,6 +3254,20 @@ impl Dataset {
         Ok(())
     }
 
+    fn validate_vector_index(&self, column: &str, index_type: &str, metric: &str) -> PyResult<()> {
+        let field = self
+            .ds
+            .schema()
+            .field_case_insensitive(column)
+            .ok_or_else(|| PyKeyError::new_err(format!("{column} not found in schema")))?;
+        let index_type = IndexType::try_from(index_type.to_uppercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let metric = MetricType::try_from(metric.to_lowercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_vector_index(index_type, metric, &field.data_type())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
@@ -3760,7 +3848,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3778,6 +3866,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3808,13 +3897,14 @@ impl Dataset {
             None,
             base_store_params,
             enable_table_uuid,
+            read_snapshot,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3831,6 +3921,7 @@ impl Dataset {
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3889,6 +3980,7 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
+        let has_read_snapshot = read_snapshot.is_some();
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
@@ -3917,11 +4009,21 @@ impl Dataset {
                         if rust_transaction.read_version != 0
                             && dataset.version_id() != rust_transaction.read_version =>
                     {
-                        Some(Arc::new(
-                            dataset
-                                .checkout_version(rust_transaction.read_version)
-                                .await?,
-                        ))
+                        match dataset
+                            .checkout_version(rust_transaction.read_version)
+                            .await
+                        {
+                            Ok(dataset) => Some(Arc::new(dataset)),
+                            // The version or branch is gone, so the commit fails too.
+                            // With a snapshot it can tell what was recreated.
+                            Err(
+                                Error::DatasetNotFound { .. }
+                                | Error::NotFound { .. }
+                                | Error::RefNotFound { .. }
+                                | Error::VersionNotFound { .. },
+                            ) if has_read_snapshot => Some(dataset),
+                            Err(error) => return Err(error),
+                        }
                     }
                     dataset => dataset,
                 };
@@ -3948,6 +4050,10 @@ impl Dataset {
 
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
+        }
+
+        if let Some(snapshot) = read_snapshot {
+            builder = builder.with_read_snapshot(snapshot.0.clone());
         }
 
         match transaction.getattr("_staged_merge_write") {

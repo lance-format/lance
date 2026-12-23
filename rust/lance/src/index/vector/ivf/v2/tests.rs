@@ -4480,13 +4480,13 @@ async fn test_raw_index_commit_reads_cloned_segment_through_its_base() {
     let own_tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
     let mut cloned = crate::DatasetBuilder::from_uri(&clone_uri)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(own_tracker.clone()),
+            backend_wrappers: vec![own_tracker.clone()],
             ..Default::default()
         })
         .with_base_store_params(
             &base.path,
             ObjectStoreParams {
-                object_store_wrapper: Some(base_tracker.clone()),
+                backend_wrappers: vec![base_tracker.clone()],
                 ..Default::default()
             },
         )
@@ -7367,7 +7367,7 @@ const HNSW_NEIGHBORS_COL: &str = "__neighbors";
 /// overlap, so a delay is what makes concurrency observable at all.
 #[derive(Debug)]
 struct ConcurrencyProbeStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn lance_io::storage::StorageBackend>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
 }
@@ -7388,38 +7388,38 @@ impl ConcurrencyProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for ConcurrencyProbeStore {
+impl lance_io::storage::StorageBackend for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.target.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.target.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         self.enter().await;
         self.target.get_opts(location, options).await
     }
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         self.enter().await;
         self.target.get_ranges(location, ranges).await
     }
@@ -7428,33 +7428,61 @@ impl object_store::ObjectStore for ConcurrencyProbeStore {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.target.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -7480,11 +7508,17 @@ async fn test_storage_open_fetches_ivf_and_quantizer_buffers_together() {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let mut probed = dataset.table_state.object_store.as_ref().clone();
-    probed.inner = Arc::new(ConcurrencyProbeStore {
-        target: probed.inner.clone(),
-        in_flight: in_flight.clone(),
-        max_in_flight: max_in_flight.clone(),
-    });
+    let in_flight_clone = in_flight.clone();
+    let max_in_flight_clone = max_in_flight.clone();
+    probed.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        move |target| {
+            Arc::new(ConcurrencyProbeStore {
+                target,
+                in_flight: in_flight_clone.clone(),
+                max_in_flight: max_in_flight_clone.clone(),
+            })
+        },
+    ));
     let probed = Arc::new(probed);
     let scheduler = ScanScheduler::new(probed, SchedulerConfig::default_for_testing());
     let reader = open_rq_aux_reader(&dataset, scheduler, &indices[0].uuid.to_string()).await;
@@ -11224,6 +11258,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
 }
 
 mod empty_prefilter_tests;
+mod multivector_filter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;
@@ -11231,6 +11266,7 @@ mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
 mod row_address_domain_tests;
+mod row_id_only_reader_tests;
 
 struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
 

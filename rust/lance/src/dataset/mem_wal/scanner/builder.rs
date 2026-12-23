@@ -1079,16 +1079,7 @@ impl LsmScanner {
             .map_err(|e| Error::invalid_input(e.to_string()))?;
         // One key per row, in the index key space (typed value, or encoded
         // `Binary` tuple for a composite PK).
-        let keys: Vec<ScalarValue> = (0..pks.num_rows())
-            .map(|row| {
-                let values: Vec<ScalarValue> = pk_indices
-                    .iter()
-                    .map(|&col| ScalarValue::try_from_array(pks.column(col), row))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| Error::invalid_input(e.to_string()))?;
-                super::block_list::on_disk_pk_key(&values)
-            })
-            .collect::<Result<_>>()?;
+        let keys = super::block_list::on_disk_pk_keys(pks, &pk_indices)?;
 
         super::exec::probe_blocked_keys(&keys, &memberships).await
     }

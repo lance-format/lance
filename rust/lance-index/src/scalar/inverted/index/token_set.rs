@@ -226,9 +226,17 @@ impl TokenSet {
     }
 
     pub async fn load(reader: Arc<dyn IndexReader>, format: TokenSetFormat) -> Result<Self> {
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        Self::decode_batch(batch, format).await
+    }
+
+    pub(in crate::scalar::inverted) async fn decode_batch(
+        batch: RecordBatch,
+        format: TokenSetFormat,
+    ) -> Result<Self> {
         match format {
-            TokenSetFormat::Arrow => Self::load_arrow(reader).await,
-            TokenSetFormat::Fst => Self::load_fst(reader).await,
+            TokenSetFormat::Arrow => Self::decode_arrow_batch(batch).await,
+            TokenSetFormat::Fst => Self::decode_fst_batch(batch),
         }
     }
 
@@ -290,11 +298,6 @@ impl TokenSet {
         .await
     }
 
-    async fn load_arrow(reader: Arc<dyn IndexReader>) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        Self::decode_arrow_batch(batch).await
-    }
-
     async fn decode_arrow_batch(batch: RecordBatch) -> Result<Self> {
         let (tokens, next_id, total_length) = spawn_blocking(move || {
             let mut next_id = 0;
@@ -324,11 +327,6 @@ impl TokenSet {
             next_id,
             total_length,
         })
-    }
-
-    async fn load_fst(reader: Arc<dyn IndexReader>) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        Self::decode_fst_batch(batch)
     }
 
     async fn load_admitted_fst(

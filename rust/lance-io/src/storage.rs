@@ -10,5 +10,5 @@ mod types;
 
 pub use crate::object_store::providers::{BackendConfig, LocalIo};
 pub use backend::{BackendWrapper, MultipartUpload, StorageBackend};
-pub use lance_core::storage::{Error, Path, Result, path};
+pub use lance_core::storage::{Error, Path, Result, path, path::PathPart};
 pub use types::*;

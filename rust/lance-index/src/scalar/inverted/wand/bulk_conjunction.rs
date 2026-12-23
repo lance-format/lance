@@ -16,6 +16,8 @@ use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
+#[cfg(test)]
+use super::WideOverride;
 use super::bounds::{
     exclusive_partial_score_limit, score_sum_upper_bound_factor, widened_score_sum,
 };
@@ -25,7 +27,9 @@ use super::doc_source::{DocCandidate, WandDocuments};
 use super::posting::find_next_geq_avx2;
 #[cfg(target_arch = "aarch64")]
 use super::posting::find_next_geq_neon;
-use super::posting::{PostingIterator, find_next_geq, find_next_geq_scalar};
+use super::posting::{PackedDeltaSeek, PostingIterator, find_next_geq, find_next_geq_scalar};
+use super::posting_reuse::{PostingReuse, replay_logical_offsets};
+use super::wide_window::{WIDE_MAX_SPAN, WideState, wide_auto_gate, wide_gate_inputs};
 use super::{TERMINATED_DOC_ID, Wand, intersection};
 
 mod group;
@@ -34,7 +38,24 @@ mod group_window;
 use group::{BulkGroup, GroupWindow};
 pub(super) use group_window::MAX_WINDOW_GROUP_MEMBERS;
 
+/// At most 16 logical clauses may share postings or open wide windows.
+///
+/// Detection and column movement are O(C²). Phrase wide windows keep three
+/// matrices of 4+4+8-byte rows; with a 256-row cap, 16 clauses use at most
+/// 64 KiB. Grouped queries, search-after pagination, and searches outside
+/// this budget stay on the original unshared narrow windows.
+pub(super) const SHARED_AND_MAX_LOGICAL_CLAUSES: usize = 16;
+
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
+    /// True when reuse and wide windows are admitted: at most 16 logical
+    /// clauses, no search-after pagination, and no memory reservation.
+    fn shared_and_admitted(&self) -> bool {
+        self.lead.len() <= SHARED_AND_MAX_LOGICAL_CLAUSES
+            && self.search_after.is_none()
+            && self.memory.is_none()
+            && self.candidate_memory.is_none()
+    }
+
     /// Bulk conjunction search. The window ends at the nearest next-block
     /// boundary across the clauses, so within a window every clause
     /// contributes exactly one decompressed block and the intersection is a
@@ -48,16 +69,79 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         params: &FtsSearchParams,
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        let limit = params.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(vec![]);
+        }
         // One instance per case, so a conjunction without a group runs no
-        // group test in its window and candidate loops.
+        // group test in its window and candidate loops. An ungrouped query
+        // without a shared source keeps `HAS_REUSE = false` and `reuse = None`.
+        // Ordinary queries that cannot open a wide window take an instance
+        // whose `ALLOW_WIDE` flag is false, so that monomorphization contains
+        // neither wide scratch nor the per-window wide check.
         match self
             .lead
             .iter()
             .position(|posting| posting.has_grouped_terms())
         {
-            Some(clause) => self.and_bulk_search_with::<true>(params, metrics, Some(clause)),
-            None => self.and_bulk_search_with::<false>(params, metrics, None),
+            Some(clause) => {
+                self.and_bulk_search_with::<true, false, false>(params, metrics, Some(clause), None)
+            }
+            None => {
+                // Searches outside the shared-AND budget skip reuse.
+                let reuse = if self.shared_and_admitted() {
+                    PostingReuse::detect(&self.lead)
+                } else {
+                    None
+                };
+                match reuse.as_ref() {
+                    Some(reuse) => self.and_bulk_search_with::<false, true, true>(
+                        params,
+                        metrics,
+                        None,
+                        Some(reuse),
+                    ),
+                    None if self.should_open_wide(None) => {
+                        self.and_bulk_search_with::<false, false, true>(params, metrics, None, None)
+                    }
+                    None => self
+                        .and_bulk_search_with::<false, false, false>(params, metrics, None, None),
+                }
+            }
         }
+    }
+
+    /// Query-level wide-window admission, including test Off/Auto/Always.
+    ///
+    /// Grouped clauses never call this helper: they take the grouped
+    /// instance, which is compiled without wide windows.
+    fn should_open_wide(&self, reuse: Option<&PostingReuse>) -> bool {
+        #[cfg(test)]
+        if matches!(self.wide_override, WideOverride::Off) {
+            return false;
+        }
+        let wide_supported = self.shared_and_admitted()
+            && !self.has_grouped_terms
+            && self
+                .lead
+                .iter()
+                .all(|posting| posting.is_compressed() && !posting.has_grouped_terms());
+        #[cfg(test)]
+        if matches!(self.wide_override, WideOverride::Always) {
+            return wide_supported;
+        }
+        if !wide_supported || self.lead.len() < 2 {
+            return false;
+        }
+        let (lead_cost, followers_cost, block_size, num_clauses) =
+            wide_gate_inputs(&self.lead, reuse);
+        wide_auto_gate(
+            lead_cost,
+            followers_cost,
+            block_size,
+            num_clauses,
+            self.documents.len() as u64,
+        )
     }
 
     /// Prepare a fresh, ungrouped narrow window. On a low bound, leave the
@@ -91,16 +175,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
     }
 
-    fn and_bulk_search_with<const HAS_GROUP: bool>(
+    fn and_bulk_search_with<
+        const HAS_GROUP: bool,
+        const HAS_REUSE: bool,
+        const ALLOW_WIDE: bool,
+    >(
         &mut self,
         params: &FtsSearchParams,
         metrics: &dyn MetricsCollector,
         group_clause: Option<usize>,
+        reuse: Option<&PostingReuse>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
-            return Ok(vec![]);
-        }
+        debug_assert!(!HAS_GROUP || !HAS_REUSE);
+        debug_assert!(!HAS_GROUP || !ALLOW_WIDE);
+        let reuse = if HAS_REUSE {
+            Some(reuse.expect("HAS_REUSE requires a detected PostingReuse"))
+        } else {
+            None
+        };
         debug_assert!(
             self.lead.iter().enumerate().all(|(clause, posting)| {
                 !posting.has_grouped_terms()
@@ -109,6 +202,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             "the bulk AND kernels read each clause's own posting list or a group's two members"
         );
         let num_lists = self.lead.len();
+        let phrase_slop = params.phrase_slop;
+        // Groups and unproven sources stay on the original per-clause decode.
+        // A query with no shared source keeps `None` and the original hot loops.
+        // Phrases reuse the same physical decode; each logical clause still
+        // parks its own iterator for an independent position cursor.
+        //
+        // Ordinary wide-capable queries already passed `should_open_wide` at
+        // dispatch, so `!HAS_REUSE` skips a second scan. Shared queries keep
+        // the runtime decision here. The ordinary narrow instance sets
+        // `ALLOW_WIDE` false and never builds wide scratch.
+        let wide_enabled = ALLOW_WIDE && (!HAS_REUSE || self.should_open_wide(reuse));
+        #[cfg(test)]
+        let wide_always = wide_enabled && matches!(self.wide_override, WideOverride::Always);
+        #[cfg(not(test))]
+        let wide_always = false;
         let mut group = group_clause
             .filter(|_| HAS_GROUP)
             .map(|clause| BulkGroup::new(clause, self.lead[clause].may_split_members(), num_lists));
@@ -119,9 +227,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
         // A group leading has no frequency block of its own to prune by.
         let has_lead_frequencies = !HAS_GROUP || group_clause != Some(0);
+        let merge_lists = reuse.map_or(num_lists, PostingReuse::physical_count);
         let use_pairwise_intersection =
-            num_lists >= 4 && self.lead.iter().all(|posting| posting.has_impacts());
-        let phrase_slop = params.phrase_slop;
+            merge_lists >= 4 && self.lead.iter().all(|posting| posting.has_impacts());
         // The bulk path never evaluates score-first windows, so keep the block
         // advance from preparing suffix bounds it would not use.
         self.invalidate_score_first_and_window();
@@ -136,6 +244,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // clause's `CompressedState`; valid for the whole window because the
         // block cursor does not move within a window (position decoding writes
         // to separate fields of the same state).
+        #[derive(Clone, Copy)]
         struct WindowList {
             docs: *const u32,
             freqs: *const u32,
@@ -638,6 +747,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         );
         let mut num_comparisons: usize = 0;
         let mut wins: Vec<WindowList> = Vec::with_capacity(num_lists);
+        // Physical scratch is only needed when a proven shared source exists.
+        let mut phys_wins: Vec<WindowList> = Vec::new();
+        let mut phys_offs: Vec<u8> = Vec::new();
+        if reuse.is_some() {
+            phys_wins.reserve(merge_lists);
+            phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
+        }
         // Per-window candidate batch. The merge kernel only records matches;
         // scoring then runs in two passes so the doc-length gather issues
         // independent loads (their cache misses overlap) instead of
@@ -661,10 +777,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
+        // Shared phrase queries copy PackedDelta seeks for one candidate.
+        // Ordinary phrases keep the original no-seek confirmation path.
+        let mut phrase_seeks: Vec<Option<PackedDeltaSeek>> = Vec::new();
+        if phrase_slop.is_some() && reuse.is_some() {
+            phrase_seeks.resize(num_lists, None);
+        }
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             workspace_memory.as_ref(),
             wins.capacity() * size_of::<WindowList>()
+                + phys_wins.capacity() * size_of::<WindowList>()
+                + phys_offs.capacity()
                 + (batch_docs.capacity() + batch_lens.capacity()) * size_of::<u32>()
                 + batch_offs.capacity()
                 + batch_norms.capacity()
@@ -674,7 +798,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 } else {
                     0
                 }
-                + group.as_ref().map_or(0, BulkGroup::retained_bytes),
+                + group.as_ref().map_or(0, BulkGroup::retained_bytes)
+                + phrase_seeks.capacity() * size_of::<Option<PackedDeltaSeek>>(),
         )?;
         // Norm cache: one byte-norm load plus a cached addend replaces the
         // per-clause BM25 denominator recompute in pass B.
@@ -692,6 +817,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // candidate still goes through the exact per-candidate prune below.
         const FREQ_LUT_BUCKETS: usize = 64;
         let mut freq_bound_lut: Option<[f32; FREQ_LUT_BUCKETS]> = None;
+        let mut wide_state: Option<WideState> = None;
         // Exclusive limit on the first clause's partial score for the current
         // window: scores at or below it cannot beat the floor. Recomputed only
         // when the floor or the followers' block maxes change.
@@ -759,6 +885,56 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 end
             };
 
+            // A wide window runs to the lead block's end instead of the nearest
+            // follower block end, so the window setup is paid once per lead block.
+            if ALLOW_WIDE && wide_enabled {
+                let lead_block = self.lead[0].block_idx;
+                let lead_block_end = {
+                    let PostingList::Compressed(ref list) = self.lead[0].list else {
+                        unreachable!("bulk AND requires compressed postings");
+                    };
+                    if lead_block + 1 < list.blocks.len() {
+                        u64::from(list.block_least_doc_id(lead_block + 1)).saturating_sub(1)
+                    } else {
+                        // The wide window ends the query once it reaches the
+                        // end of the u32 doc id space.
+                        u64::from(u32::MAX)
+                    }
+                };
+                let wide_end = lead_block_end.min(target.saturating_add(WIDE_MAX_SPAN - 1));
+                if wide_always || win_end < wide_end {
+                    #[cfg(test)]
+                    {
+                        self.and_window_stats.wide_windows += 1;
+                    }
+                    self.up_to = None;
+                    let state = wide_state
+                        .get_or_insert_with(|| WideState::new(num_lists, phrase_slop.is_some()));
+                    let (next_target, done) = self.run_wide_window(
+                        state,
+                        target,
+                        wide_end,
+                        lead_block,
+                        &score_order,
+                        &mut norm_k,
+                        &mut norm_k_initialized,
+                        &mut candidates,
+                        &mut num_comparisons,
+                        params,
+                        reuse,
+                    )?;
+                    if done {
+                        break 'window;
+                    }
+                    target = next_target;
+                    continue 'window;
+                }
+                #[cfg(test)]
+                {
+                    self.and_window_stats.wide_fit_windows += 1;
+                }
+            }
+
             // Decompress each clause's block and slice it to [target, win_end].
             wins.clear();
             let mut skip_window = false;
@@ -808,6 +984,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         end,
                         block_start,
                     });
+                    continue;
+                }
+                // A later copy of a proven source reuses the representative
+                // slice. Lead order visits that representative first.
+                if let Some(reuse) = reuse
+                    && !reuse.is_representative(j)
+                {
+                    let representative = reuse.representative(j);
+                    debug_assert!(representative < j);
+                    wins.push(wins[representative]);
                     continue;
                 }
                 let slice = slice_block(posting, &mut slice_prev[j], target32, win_end32);
@@ -928,17 +1114,36 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 if window_started_with_floor && !use_frequency_prune {
                     self.and_window_stats.windows_floor_unpruned += 1;
                 }
-                match (num_lists, use_frequency_prune) {
-                    (1, _) => merge_window_1(&wins, &mut batch_docs, &mut batch_offs),
+                if let Some(reuse) = reuse {
+                    phys_wins.clear();
+                    for physical in 0..merge_lists {
+                        phys_wins.push(wins[reuse.physical_rep(physical)]);
+                    }
+                    phys_offs.clear();
+                }
+                let merge_wins = if reuse.is_some() {
+                    phys_wins.as_slice()
+                } else {
+                    wins.as_slice()
+                };
+                let merge_offs = if reuse.is_some() {
+                    &mut phys_offs
+                } else {
+                    &mut batch_offs
+                };
+                match (merge_lists, use_frequency_prune) {
+                    // After sharing, a physical one-list merge can still need the LUT.
+                    // MERGE_WINDOW_N with only the lead has empty follower loops.
+                    (1, false) => merge_window_1(merge_wins, &mut batch_docs, merge_offs),
                     (2, false) => self.merge_kernel(&MERGE_WINDOW_DOCS_2).call(
-                        &wins,
+                        merge_wins,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
                     (3, false) => self.merge_kernel(&MERGE_WINDOW_DOCS_3).call(
-                        &wins,
+                        merge_wins,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
                     (_, false) if use_pairwise_intersection => {
                         #[cfg(test)]
@@ -953,47 +1158,67 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             workspace_memory.as_ref(),
                         )?;
                         merge_window_docs_pairwise(
-                            &wins,
+                            merge_wins,
                             &mut intersection_scratch,
                             &mut batch_docs,
-                            &mut batch_offs,
+                            merge_offs,
                         )
                     }
                     (_, false) => merge_window_docs_n(
-                        &wins,
+                        merge_wins,
                         &mut cursor_scratch,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
                     (2, true) => self.merge_kernel(&MERGE_WINDOW_2).call(
-                        &wins,
+                        merge_wins,
                         &freq_cannot_beat,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
                     (3, true) => self.merge_kernel(&MERGE_WINDOW_3).call(
-                        &wins,
+                        merge_wins,
                         &freq_cannot_beat,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
                     (_, true) => self.merge_kernel(&MERGE_WINDOW_N).call(
-                        &wins,
+                        merge_wins,
                         &freq_cannot_beat,
                         &mut cursor_scratch,
                         &mut batch_docs,
-                        &mut batch_offs,
+                        merge_offs,
                     ),
+                }
+                if let Some(reuse) = reuse {
+                    replay_logical_offsets(
+                        &phys_offs,
+                        merge_lists,
+                        reuse,
+                        num_lists,
+                        &mut batch_offs,
+                    );
                 }
 
                 if !batch_docs.is_empty() {
                     if HAS_GROUP && let Some(group) = group.as_mut() {
                         group.locate_members(&self.lead[group.clause], &batch_docs, &batch_offs);
                     }
-                    for (j, (win, posting)) in wins.iter_mut().zip(self.lead.iter()).enumerate() {
+                    for j in 0..wins.len() {
                         if HAS_GROUP && group_clause == Some(j) {
                             continue;
                         }
+                        if let Some(reuse) = reuse
+                            && !reuse.is_representative(j)
+                        {
+                            let representative = reuse.representative(j);
+                            debug_assert!(representative < j);
+                            let freqs = wins[representative].freqs;
+                            debug_assert!(!freqs.is_null());
+                            wins[j].freqs = freqs;
+                            continue;
+                        }
+                        let posting = &self.lead[j];
                         let PostingList::Compressed(ref list) = posting.list else {
                             unreachable!("bulk AND requires compressed postings");
                         };
@@ -1003,7 +1228,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let state = unsafe {
                             &mut *posting.ensure_compressed_block_ptr(list, posting.block_idx)
                         };
-                        win.freqs = state.freqs.as_ptr();
+                        wins[j].freqs = state.freqs.as_ptr();
                     }
                     if !norm_k_initialized {
                         norm_k = self.norm_k_cache();
@@ -1197,15 +1422,39 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 group.park_members(posting, index, doc);
                                 continue;
                             }
-                            posting.index = win.block_start + off as usize;
-                            posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                                doc_id: doc,
-                                // SAFETY: off is this candidate's offset in win's
-                                // decoded block, whose frequency buffer is live.
-                                frequency: unsafe { *win.freqs.add(off as usize) },
-                            }));
+                            park_logical_phrase_posting(
+                                posting,
+                                win.block_start,
+                                win.freqs,
+                                off,
+                                doc,
+                            );
                         }
-                        let matched = if slop == 0 {
+                        // Window freqs may alias the representative block.
+                        // PackedDelta duplicates take a copied seek from the
+                        // representative's already decoded frequencies. Other
+                        // codecs keep the previous per-leaf prepare. Ordinary
+                        // phrases skip this buffer and use the original check.
+                        let matched = if let Some(reuse) = reuse.as_ref() {
+                            phrase_seeks.fill(None);
+                            for (j, seek) in phrase_seeks.iter_mut().enumerate() {
+                                if reuse.is_representative(j) {
+                                    continue;
+                                }
+                                let src = reuse.representative(j);
+                                debug_assert_eq!(self.lead[j].index, self.lead[src].index);
+                                if let Some(parked) = self.lead[src].packed_delta_parked_range()? {
+                                    *seek = Some(parked);
+                                } else {
+                                    prepare_logical_position_block(&self.lead[j]);
+                                }
+                            }
+                            if slop == 0 {
+                                self.check_exact_positions_bulk_with_seeks(Some(&phrase_seeks))?
+                            } else {
+                                self.check_positions_with_seeks(slop, Some(&phrase_seeks))?
+                            }
+                        } else if slop == 0 {
                             self.check_exact_positions_bulk()?
                         } else {
                             self.check_positions(slop)?
@@ -1311,6 +1560,46 @@ fn clause_score<S: Scorer + ?Sized>(
         Some(addend) => posting.query_weight * bm25_doc_weight_with_norm(freq, addend),
         None => posting.score(scorer, freq, doc_length),
     }
+}
+
+/// Park one logical clause on `doc` for a phrase position check.
+///
+/// `freqs` may alias another clause's decoded block after posting reuse.
+/// The frequency is read from that live window view. The iterator keeps its
+/// own query position; `position_cursor` must not read the aliased buffer.
+fn park_logical_phrase_posting(
+    posting: &mut PostingIterator,
+    block_start: usize,
+    freqs: *const u32,
+    off: u8,
+    doc: u32,
+) {
+    debug_assert!(!freqs.is_null());
+    posting.index = block_start + off as usize;
+    posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
+        doc_id: doc,
+        // SAFETY: `off` is this candidate's offset in the live decoded block
+        // addressed by `freqs`. Reuse aliases share that representative buffer
+        // for the rest of the window.
+        frequency: unsafe { *freqs.add(off as usize) },
+    }));
+}
+
+/// Decode this iterator's own compressed block for a phrase position read.
+///
+/// Posting reuse may have decoded the same source only on the representative.
+/// Window views can alias that representative's frequency buffer, but
+/// `position_cursor` reads this iterator's `CompressedState` and must not
+/// observe an unprepared cell.
+fn prepare_logical_position_block(posting: &PostingIterator) {
+    let PostingList::Compressed(ref list) = posting.list else {
+        return;
+    };
+    let block_idx = posting.index >> list.block_shift();
+    // The parked `index` selects this iterator's own block. The decode call
+    // is safe; only a later dereference of the returned pointer needs unsafe.
+    // Reuse does not share this state cell with another clause.
+    posting.ensure_compressed_block_ptr(list, block_idx);
 }
 
 /// Put `posting`'s block cursor on the block that can hold `target`; returns

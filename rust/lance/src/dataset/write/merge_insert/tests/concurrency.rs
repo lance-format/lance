@@ -316,7 +316,7 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
 
     // Increase likelihood of contention by throttling the store
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             // For benchmarking: Increase this to simulate object storage.
             wait_list_per_call: Duration::from_millis(20),
             wait_get_per_call: Duration::from_millis(20),
@@ -329,7 +329,7 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
     let mut dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -354,7 +354,7 @@ async fn test_merge_insert_concurrency(#[case] timeout: Duration) {
             let dataset = DatasetBuilder::from_uri("memory://")
                 .with_read_params(ReadParams {
                     store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(throttled_ref.clone()),
+                        backend_wrappers: vec![throttled_ref.clone()],
                         ..Default::default()
                     }),
                     session: Some(session_ref.clone()),
@@ -446,7 +446,7 @@ async fn test_merge_insert_large_concurrent() {
 
     // Adding latency helps ensure we get contention
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             wait_list_per_call: Duration::from_millis(10),
             wait_get_per_call: Duration::from_millis(10),
             ..Default::default()
@@ -457,7 +457,7 @@ async fn test_merge_insert_large_concurrent() {
     let dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -518,7 +518,7 @@ async fn test_merge_insert_large_concurrent() {
     let dataset2 = DatasetBuilder::from_uri("memory://")
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -761,7 +761,7 @@ async fn test_upsert_concurrent_full_frag() {
 
     // Increase likelihood of contention by throttling the store
     let throttled = Arc::new(ThrottledStoreWrapper {
-        config: ThrottleConfig {
+        config: DelayConfig {
             wait_list_per_call: Duration::from_millis(5),
             wait_get_per_call: Duration::from_millis(5),
             wait_put_per_call: Duration::from_millis(5),
@@ -773,7 +773,7 @@ async fn test_upsert_concurrent_full_frag() {
     let mut dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled.clone()),
+                backend_wrappers: vec![throttled.clone()],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -2193,7 +2193,7 @@ async fn test_merge_insert_cleans_up_data_on_apply_deletions_failure() {
     let dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             }),
             ..Default::default()

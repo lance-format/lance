@@ -241,7 +241,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         A partial struct updates only the supplied children of a matched row.
         To clear the struct itself, pass a null struct with all its children
-        in the source schema.
+        in the source schema. A partial struct that omits a non-nullable child
+        cannot update a row whose struct is null, so supply every child of the
+        struct for such rows.
 
         An optional condition may be specified.  This should be an SQL filter
         and, if present, then only matched rows that also satisfy this filter will

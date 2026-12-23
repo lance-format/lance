@@ -13,7 +13,7 @@ use futures::StreamExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;

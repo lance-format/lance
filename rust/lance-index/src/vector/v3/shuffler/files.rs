@@ -9,6 +9,7 @@ use std::sync::Arc;
 use lance_core::{Result, cache::LanceCache};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     scheduler::ScanScheduler,
@@ -16,7 +17,6 @@ use lance_io::{
     traits::Writer,
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 pub(super) struct ShuffleFiles {
     pub data: ShuffleFile,

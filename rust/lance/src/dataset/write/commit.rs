@@ -35,6 +35,7 @@ pub struct CommitBuilder<'a> {
 
 pub use lance_table_runtime::commit::{
     CommitArtifacts, CommitDecision, CommitStats, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    ReadSnapshot,
 };
 
 impl<'a> CommitBuilder<'a> {
@@ -479,6 +480,37 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Commit only to the table and branch that `snapshot` was read from.
+    ///
+    /// A transaction names the version it read by number. If the table or branch
+    /// was deleted and recreated since, that number can name a version the writer
+    /// never saw. With a snapshot, the commit then fails. Versions committed since
+    /// the snapshot are handled as in any other commit.
+    ///
+    /// # Errors
+    ///
+    /// - [`crate::Error::DatasetNotFound`] if the table was deleted or recreated, or
+    ///   [`crate::Error::RefConflict`] if only one of the two tables has a table UUID.
+    /// - [`crate::Error::RefNotFound`] if the branch was deleted or recreated. This includes
+    ///   a branch that was deleted with its table.
+    /// - [`crate::Error::VersionNotFound`] if the version that was read was removed. If the
+    ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`crate::Error::InvalidInput`] if the transaction read another version, or the
+    ///   destination is another branch.
+    /// - [`crate::Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
+    ///   and [`Self::execute_with_decision`].
+    ///
+    /// Storage cannot check the history and write the manifest in one step. If the
+    /// branch is recreated between the two, the version can be written although the
+    /// commit returns [`crate::Error::RefNotFound`]. If the table is recreated between
+    /// the two, a commit to the main branch can succeed.
+    ///
+    /// See [`Dataset::read_snapshot`] for an example.
+    pub fn with_read_snapshot(mut self, snapshot: ReadSnapshot) -> Self {
+        self.inner = self.inner.with_read_snapshot(snapshot);
+        self
+    }
+
     pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.inner = self.inner.with_expected_latest_version(version);
         self
@@ -699,7 +731,7 @@ mod tests {
     use lance_table::transaction::{Operation, UpdateMap, resolve_arrow_field_ids};
     use std::time::Duration;
 
-    use object_store::throttle::ThrottleConfig;
+    use lance_io::utils::testing::DelayConfig;
 
     use crate::utils::test::ThrottledStoreWrapper;
 
@@ -923,7 +955,7 @@ mod tests {
             &self,
             _manifest: &mut Manifest,
             _indices: Option<Vec<IndexMetadata>>,
-            _base_path: &object_store::path::Path,
+            _base_path: &lance_io::storage::Path,
             _object_store: &ObjectStore,
             _manifest_writer: ManifestWriter,
             _naming_scheme: ManifestNamingScheme,
@@ -1093,7 +1125,7 @@ mod tests {
         // We need throttled to correctly count num hops. Otherwise, memory store
         // returns synchronously, and each request is 1 hop.
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(5),
                 wait_get_per_call: Duration::from_millis(5),
                 wait_put_per_call: Duration::from_millis(5),
@@ -1102,7 +1134,7 @@ mod tests {
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -1250,14 +1282,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_triggers() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_secs(5),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1289,14 +1321,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_applies_to_execute_batch() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_secs(5),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1333,14 +1365,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_none_disables() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_millis(200),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1419,7 +1451,7 @@ mod tests {
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             object_store: &ObjectStore,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
@@ -1454,14 +1486,14 @@ mod tests {
         let catch_up_latency = Duration::from_millis(400);
         let retry_timeout = Duration::from_millis(300);
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: catch_up_latency,
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1667,7 +1699,7 @@ mod tests {
         // Make `list` artificially slow per entry so a full listing would be
         // obvious; HEAD/GET/PUT stay fast.
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_entry: Duration::from_millis(50),
                 wait_get_per_call: Duration::from_millis(1),
                 wait_put_per_call: Duration::from_millis(1),
@@ -1677,7 +1709,7 @@ mod tests {
         let session = Arc::new(Session::default());
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 list_is_lexically_ordered: Some(false),
                 ..Default::default()
             }),

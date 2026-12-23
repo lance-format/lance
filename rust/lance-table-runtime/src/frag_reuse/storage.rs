@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bytes::Buf;
 use lance_core::Error;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::IndexMetadata;
 use lance_table::format::pb::fragment_reuse_index_details::{
     self as pb_fri, Content, InlineContent,
@@ -15,7 +16,6 @@ use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_DETAILS_FILE_NAME, FRAG_REUSE_INDEX_NAME, FragReuseGroup, FragReuseIndexDetails,
     FragReuseVersion, PreloadedFragReuseHistory, history::HistoryFormat,
 };
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tokio::io::AsyncWriteExt;

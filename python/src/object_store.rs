@@ -17,7 +17,7 @@
 //!
 //! The Python-callable path is intentionally stubbed for this first cut: the
 //! full Python-to-Rust `ObjectStore` bridge (i.e. wrapping a Python-returned
-//! object as an `object_store::ObjectStore`) is a follow-up. The smoke test
+//! object as a `StorageBackend`) is a follow-up. The smoke test
 //! against the built-in memory provider proves the registration + dispatch
 //! plumbing works end to end.
 //!
@@ -30,7 +30,7 @@
 //! no stable ABI, this is sound **only when both wheels are built in lockstep**:
 //! identical `rustc`, identical `lance-io` / `object_store` source, and
 //! identical resolved dependency versions, so the trait object's vtable and the
-//! types in `new_store`'s signature have the same layout on both sides. In
+//! types in `new_backend`'s signature have the same layout on both sides. In
 //! Phase I both wheels are built locally from the same branch and toolchain, so
 //! the constraint holds; distributing pre-built wheels that must interoperate
 //! is deferred (a packaging-phase concern).
@@ -54,9 +54,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
 use lance_io::object_store::providers::memory::MemoryStoreProvider;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
-};
+use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+use lance_io::storage::BackendConfig;
 use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
 use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 use lance_io_ffi::host::ForeignProvider;
@@ -88,13 +87,13 @@ enum PyProviderBridge {
 
 #[async_trait::async_trait]
 impl ObjectStoreProvider for PyProviderBridge {
-    async fn new_store(
+    async fn new_backend(
         &self,
         base_path: url::Url,
         params: &ObjectStoreParams,
-    ) -> lance_core::Result<ObjectStore> {
+    ) -> lance_core::Result<BackendConfig> {
         match self {
-            Self::Memory(inner) => inner.new_store(base_path, params).await,
+            Self::Memory(inner) => inner.new_backend(base_path, params).await,
             Self::PyCallable(_) => Err(lance_core::Error::not_supported(
                 "PyObjectStoreProvider: the Python-callable bridge is not yet \
                  implemented. Use PyObjectStoreProvider.memory() for the current cut.",
@@ -110,7 +109,7 @@ impl ObjectStoreProvider for PyProviderBridge {
 ///
 /// 1. `_ObjectStoreProvider.from_capsule(capsule)` — **fully dispatches.**
 ///    Adopt an `Arc<dyn ObjectStoreProvider>` built by a separate,
-///    ABI-compatible wheel and handed over in a `PyCapsule`. `new_store` then
+///    ABI-compatible wheel and handed over in a `PyCapsule`. `new_backend` then
 ///    calls that provider's own Rust implementation directly — the
 ///    `PyProviderBridge` below is not involved. This is how an out-of-tree Rust
 ///    provider (e.g. an on-node NVMe cache) plugs in without living in the
@@ -123,7 +122,7 @@ impl ObjectStoreProvider for PyProviderBridge {
 ///    Python object implementing `new_store(base_path, storage_options)`.
 ///    Registration succeeds, but dispatch raises `not_supported`: the full
 ///    Python-to-Rust `ObjectStore` bridge (calling back into Python from
-///    `new_store` under the GIL) is a follow-up.
+///    `new_backend` under the GIL) is a follow-up.
 #[pyclass(name = "_ObjectStoreProvider", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct PyObjectStoreProvider {
@@ -143,7 +142,7 @@ impl PyObjectStoreProvider {
     }
 
     /// Return a provider backed by the built-in `MemoryStoreProvider`. Every
-    /// call to `new_store` allocates a fresh in-memory `object_store::InMemory`;
+    /// call to `new_backend` allocates a fresh in-memory backend.
     /// the enclosing `ObjectStoreRegistry` caches the resulting `ObjectStore`
     /// so writers and readers using the same scheme share storage as long as
     /// something holds a strong reference.

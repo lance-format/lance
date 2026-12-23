@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lance_core::{Error, Result};
+use lance_io::local::path_to_filesystem;
 use lance_io::object_store::ObjectStore;
-use object_store::{
-    Error as ObjectStoreError, ObjectStoreExt, local::LocalFileSystem, path::Path as ObjectPath,
-};
+use lance_io::storage::{Error as ObjectStoreError, ObjectMeta, Path as ObjectPath};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -34,9 +33,7 @@ struct CloneReceipt {
     destination_digest: String,
 }
 
-fn copy_generation(
-    meta: object_store::ObjectMeta,
-) -> Option<(Option<String>, Option<String>, u64)> {
+fn copy_generation(meta: ObjectMeta) -> Option<(Option<String>, Option<String>, u64)> {
     if meta.version.is_none() && meta.e_tag.is_none() {
         return None;
     }
@@ -130,18 +127,10 @@ impl InitialHistoryLock {
 
         let path = ManifestNamingScheme::V1.manifest_path(base_path, 1);
         let probe_path = make_staging_manifest_path(&path)?;
-        let native = LocalFileSystem::new();
-        let probe = StagedFile(
-            native
-                .path_to_filesystem(&probe_path)
-                .map_err(Error::from)?,
-        );
+        let probe = StagedFile(lance_io::local::path_to_filesystem(&probe_path)?);
         // Keep a file in _versions while finding and acquiring the lock, so a
         // LanceDB wrapper cannot replace the directory with a staged history.
-        store
-            .inner
-            .put(&probe_path, bytes::Bytes::new().into())
-            .await?;
+        store.put(&probe_path, &[]).await?;
         let directory = manifest_directory(&probe.0)?;
         let Some(mut lock) = acquire(&probe, directory).await? else {
             return Ok(None);
@@ -152,9 +141,7 @@ impl InitialHistoryLock {
             .ok_or_else(|| Error::internal("Clone manifest has no versions directory"))?
             .join(CLONE_STAGING_DIR)
             .join(uuid::Uuid::new_v4().to_string());
-        let local_path = native
-            .path_to_filesystem(&stage_object_path)
-            .map_err(Error::from)?;
+        let local_path = lance_io::local::path_to_filesystem(&stage_object_path)?;
         let resume = snapshot.is_some();
         let stage = lock
             .with_blocking(move |guard| {
@@ -208,7 +195,6 @@ impl InitialHistoryLock {
         let fsync = target
             .native_initial_manifest_fsync()
             .ok_or_else(|| Error::internal("Deep clone copy lost its native store"))?;
-        let native = LocalFileSystem::new();
         let stage_root = lock
             .copy_stage
             .as_ref()
@@ -217,12 +203,8 @@ impl InitialHistoryLock {
             .object_path
             .clone()
             .join(uuid::Uuid::new_v4().to_string());
-        let stage = StagedFile(
-            native
-                .path_to_filesystem(&staged_path)
-                .map_err(Error::from)?,
-        );
-        let destination = native.path_to_filesystem(to).map_err(Error::from)?;
+        let stage = StagedFile(lance_io::local::path_to_filesystem(&staged_path)?);
+        let destination = lance_io::local::path_to_filesystem(to)?;
         let receipt_path = lock.clone_snapshot.as_ref().map(|_| {
             let key = blake3::hash(to.as_ref().as_bytes()).to_hex().to_string();
             lock.directory
@@ -231,7 +213,7 @@ impl InitialHistoryLock {
                 .join(key)
         });
         let generation = if receipt_path.is_some() {
-            copy_generation(source.inner.head(from).await.map_err(Error::from)?)
+            copy_generation(source.stat(from).await.map_err(Error::from)?)
         } else {
             None
         };
@@ -264,7 +246,7 @@ impl InitialHistoryLock {
 
         source.copy_bulk(from, target, &staged_path).await?;
         if let Some(before) = &generation {
-            let after = copy_generation(source.inner.head(from).await.map_err(Error::from)?);
+            let after = copy_generation(source.stat(from).await.map_err(Error::from)?);
             if after.as_ref() != Some(before) {
                 return Err(Error::invalid_input("Clone source changed while copying"));
             }
@@ -443,14 +425,9 @@ pub(super) async fn commit(
 ) -> std::result::Result<ManifestLocation, CommitError> {
     let path = scheme.manifest_path(base_path, manifest.version);
     let stage_location = make_staging_manifest_path(&path)?;
-    let native = LocalFileSystem::new();
-    let destination = native.path_to_filesystem(&path).map_err(Error::from)?;
+    let destination = path_to_filesystem(&path)?;
     let directory = manifest_directory(&destination)?;
-    let stage = StagedFile(
-        native
-            .path_to_filesystem(&stage_location)
-            .map_err(Error::from)?,
-    );
+    let stage = StagedFile(path_to_filesystem(&stage_location)?);
 
     manifest_writer(store, manifest, indices, &stage_location, transaction).await?;
     let meta = store.stat(&stage_location).await.map_err(Error::from)?;
@@ -663,11 +640,7 @@ mod tests {
         let from = source_base.clone().join("file");
         let to = base.clone().join("data").join("file");
         let local_file = Path::new(&target_uri).join("data/file");
-        source
-            .inner
-            .put(&from, bytes::Bytes::from_static(b"original").into())
-            .await
-            .unwrap();
+        source.put(&from, b"original").await.unwrap();
 
         let open = |snapshot: &'static str| {
             InitialHistoryLock::for_deep_clone_with_resume(
@@ -709,11 +682,7 @@ mod tests {
 
         let pending = source_base.join("pending");
         let pending_target = base.clone().join("data").join("pending");
-        source
-            .inner
-            .put(&pending, bytes::Bytes::from_static(b"still pending").into())
-            .await
-            .unwrap();
+        source.put(&pending, b"still pending").await.unwrap();
         assert!(!Path::new(&target_uri).join("data/pending").exists());
         let resumed = open("snapshot-1").await.unwrap().unwrap();
         copy!(&resumed);
@@ -735,11 +704,7 @@ mod tests {
         let another_snapshot = open("snapshot-2").await.unwrap().unwrap();
         copy!(&another_snapshot);
         assert_ne!(fs::metadata(&local_file).unwrap().ino(), repaired);
-        source
-            .inner
-            .put(&from, bytes::Bytes::from_static(b"new value").into())
-            .await
-            .unwrap();
+        source.put(&from, b"new value").await.unwrap();
         copy!(&another_snapshot);
         assert_eq!(fs::read(&local_file).unwrap(), b"new value");
         another_snapshot.finish_clone_resume().await.unwrap();

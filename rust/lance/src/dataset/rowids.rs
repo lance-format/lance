@@ -1416,7 +1416,7 @@ mod test {
         let dataset = DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1477,7 +1477,7 @@ mod test {
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
                 store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing_store.clone()),
+                    backend_wrappers: vec![failing_store.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()

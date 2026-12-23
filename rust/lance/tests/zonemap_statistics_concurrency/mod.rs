@@ -24,14 +24,15 @@ use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
+    StorageBackend,
+};
 use lance_table::format::IndexMetadata;
 use lance_table::io::commit::ManifestNamingScheme;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
-};
 use rstest::rstest;
 use serde_json::json;
 use tokio::sync::watch;
@@ -79,26 +80,18 @@ impl ZoneMapReadProbe {
 #[derive(Debug)]
 struct ZoneMapReadWrapper(Arc<ZoneMapReadProbe>);
 
-impl WrappingObjectStore for ZoneMapReadWrapper {
-    fn wrap(&self, _store_prefix: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ZoneMapReadWrapper {
+    fn wrap(&self, _store_prefix: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ObservedZoneMapStore {
             store,
             probe: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        store: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(store)
-    }
 }
 
 #[derive(Debug)]
 struct ObservedZoneMapStore {
-    store: Arc<dyn ObjectStore>,
+    store: Arc<dyn StorageBackend>,
     probe: Arc<ZoneMapReadProbe>,
 }
 
@@ -109,7 +102,7 @@ impl fmt::Display for ObservedZoneMapStore {
 }
 
 #[async_trait]
-impl ObjectStore for ObservedZoneMapStore {
+impl StorageBackend for ObservedZoneMapStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
         let is_manifest = path
             .filename()
@@ -129,7 +122,7 @@ impl ObjectStore for ObservedZoneMapStore {
         if let Some(reads) = &self.probe.out_of_order_reads {
             if path == &reads.second {
                 reads.second_failed.send_replace(true);
-                return Err(object_store::Error::NotFound {
+                return Err(StorageError::NotFound {
                     path: path.to_string(),
                     source: "injected missing index file".into(),
                 });
@@ -164,6 +157,14 @@ impl ObjectStore for ObservedZoneMapStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StoreResult<Vec<bytes::Bytes>> {
+        self.store.get_ranges(location, ranges).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
@@ -192,12 +193,32 @@ impl ObjectStore for ObservedZoneMapStore {
         self.store.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.store.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
         self.store.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StoreResult<PaginatedListResult> {
+        self.store.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
         self.store.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
+        self.store.rename_opts(from, to, options).await
     }
 }
 
@@ -272,7 +293,7 @@ async fn load_cold(
         .with_store_params(ObjectStoreParams {
             block_size,
             io_parallelism: Some(io_parallelism),
-            object_store_wrapper: Some(Arc::new(ZoneMapReadWrapper(probe))),
+            backend_wrappers: vec![Arc::new(ZoneMapReadWrapper(probe))],
             ..Default::default()
         })
         .load()
@@ -396,7 +417,7 @@ async fn test_zonemap_statistics_respects_registered_remote_base_cap() {
                     base_uri,
                     ObjectStoreParams {
                         io_parallelism: Some(2),
-                        object_store_wrapper: Some(Arc::new(ZoneMapReadWrapper(probe))),
+                        backend_wrappers: vec![Arc::new(ZoneMapReadWrapper(probe))],
                         ..Default::default()
                     },
                 )

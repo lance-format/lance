@@ -23,11 +23,10 @@ use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
 };
+use lance_io::storage::Path;
 use lance_io_ffi::abi::{FfiProvider, FfiStr};
 use lance_io_ffi::host::ForeignProvider;
 use libloading::Library;
-use object_store::ObjectStoreExt;
-use object_store::path::Path;
 
 /// Same layout as the fixture's counters.
 #[repr(C)]
@@ -244,34 +243,33 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     }
     .unwrap();
     let path = Path::from("item");
-    let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+    let bytes = store.read_one_all(&path).await.unwrap();
     assert_eq!(bytes.as_ref(), b"hello");
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 1);
     assert_eq!(stats.read_bytes, 5);
-    assert_eq!(store.inner.head(&path).await.unwrap().size, 5);
+    assert_eq!(store.size(&path).await.unwrap(), 5);
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 2);
     assert_eq!(stats.read_bytes, 5);
     assert_eq!(
-        store.inner.get_range(&path, 1..4).await.unwrap().as_ref(),
+        store.read_one_range(&path, 1..4).await.unwrap().as_ref(),
         b"ell"
     );
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 3);
     assert_eq!(stats.read_bytes, 8);
-    let listed = store.inner.list_with_delimiter(None).await.unwrap();
+    let listed = store.list_with_delimiter(None).await.unwrap();
     assert_eq!(listed.objects.len(), 1);
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 4);
     assert_eq!(stats.read_bytes, 8);
-    let listed: Vec<_> = store.inner.list(None).try_collect().await.unwrap();
+    let listed: Vec<_> = store.list(None).try_collect().await.unwrap();
     assert_eq!(listed.len(), 1);
     let stats = store.io_stats_snapshot();
     assert_eq!(stats.read_iops, 5);
     assert_eq!(stats.read_bytes, 8);
     let listed: Vec<_> = store
-        .inner
         .list_with_offset(None, &Path::from("before"))
         .try_collect()
         .await

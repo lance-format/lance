@@ -21,10 +21,10 @@ use lance_core::datatypes::BlobKind;
 use lance_core::datatypes::{BLOB_V2_LOGICAL_TYPE, BLOB_V2_PREPARED_FIELDS, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::storage::Path;
 use lance_table::format::{DataStorageFormat, Fragment, Manifest, RowIdMeta};
 use lance_table::io::deletion::write_deletion_file;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
-use object_store::path::Path;
 use rstest::rstest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -177,17 +177,7 @@ async fn test_read_blob_files_parallelism(
 ) {
     let (store, first_inner, first_gate) =
         gated_range_store(Bytes::from_static(b"abc"), "mock://first/blob");
-    let first_store = Arc::new(ObjectStore::new(
-        store.inner.clone(),
-        url::Url::parse("mock://first/blob").unwrap(),
-        None,
-        None,
-        false,
-        true,
-        1,
-        0,
-        None,
-    ));
+    let first_store = Arc::new(store.as_ref().clone().with_io_parallelism(1).unwrap());
     let (second_store, second_inner, second_gate) =
         gated_range_store(Bytes::from_static(b"xyz"), "mock://second/blob");
     let first = BlobFile::new_inline(first_store, Path::from("first"), 0, 3);

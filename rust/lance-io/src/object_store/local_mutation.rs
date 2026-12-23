@@ -7,8 +7,8 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use object_store::path::Path as ObjectPath;
-use object_store::{GetOptions, GetResultPayload};
+use crate::storage::path::Path as ObjectPath;
+use crate::storage::{GetOptions, GetResultPayload};
 use tempfile::TempPath;
 
 use super::{MutationBackend, ObjectStore, local_mount};
@@ -34,7 +34,7 @@ impl ObjectStore {
     ///
     /// ```
     /// # use lance_io::object_store::ObjectStore;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::path::Path;
     /// # async fn update_tag(store: &ObjectStore, path: &Path) -> std::io::Result<()> {
     /// if let Some(tag) = store.open_local_mutation(path).await? {
     ///     let mut json = tag.read_all().await?;
@@ -59,7 +59,13 @@ impl ObjectStore {
         }
         let response = self
             .inner
-            .get_opts(location, GetOptions::default().with_head(true))
+            .get_opts(
+                location,
+                GetOptions {
+                    head: true,
+                    ..Default::default()
+                },
+            )
             .await?;
         let GetResultPayload::File(file, path) = response.payload else {
             return Err(io::Error::other("native filesystem HEAD returned no file"));

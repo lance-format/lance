@@ -10,8 +10,8 @@ use lance_encoding::{
     decoder::{DecodeColumnError, DecoderPlugins, FilterExpression, PageEncoding},
     format::pb23::value_plane::Codec,
 };
+use lance_io::storage::Path;
 use lance_io::{ReadBatchParams::RangeFull, utils::CachedFileSize};
-use object_store::path::Path;
 use prost::Message;
 use rstest::rstest;
 

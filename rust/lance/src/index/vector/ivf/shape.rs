@@ -508,7 +508,7 @@ fn bounded_model_tail_read_bytes(store: &ObjectStore) -> u64 {
 async fn validate_cached_or_read_aux_identity_domain(
     dataset: &Dataset,
     store: &Arc<ObjectStore>,
-    aux_path: &object_store::path::Path,
+    aux_path: &lance_io::storage::Path,
     segment: &TableIndexMetadata,
     model_budget: Option<&Arc<PlanningModelByteBudget>>,
 ) -> Result<bool> {
@@ -1392,8 +1392,8 @@ pub async fn inspect_vector_segment_planning_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_io::storage::Path;
     use lance_io::{object_store::ObjectStore, scheduler::IoStats};
-    use object_store::path::Path;
     use rstest::rstest;
     use std::sync::Arc;
 

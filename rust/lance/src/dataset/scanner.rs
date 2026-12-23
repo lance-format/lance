@@ -25,6 +25,7 @@ pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
 mod pagination_vector;
+mod partial_state;
 mod plan;
 mod sort_view;
 mod source;
@@ -52,6 +53,7 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
+pub use partial_state::scan_partial_state;
 pub use source::TakeOperation;
 pub use split::{IndexSplitPolicy, SplitOptions};
 
@@ -1525,7 +1527,12 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, false, None)
+                .filtered_read_source(
+                    &mut filter_plan,
+                    scanner.source_projection().unwrap(),
+                    false,
+                    None,
+                )
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())

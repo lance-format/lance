@@ -22,8 +22,8 @@ use lance_encoding::format::pb23;
 use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 use super::tests::{StrictSingleLeaseBudget, counting_memory_store};
 use super::{RawIoBudget, RawSectionOpenOptions, RawSectionReader};

@@ -471,7 +471,6 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     request.page_token = Some(first.page_token.expect("expected a continuation"));
     for (scheme, version) in [(V2, 5), (V1, 7)] {
         ns.object_store
-            .inner
             .delete(&scheme.manifest_path(&table, version))
             .await
             .unwrap();
@@ -501,7 +500,7 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
 
 #[derive(Debug)]
 struct EntryCountingStore {
-    target: Arc<dyn OSObjectStore>,
+    target: Arc<dyn StorageBackend>,
     entries_listed: Arc<AtomicUsize>,
     list_calls: Arc<AtomicUsize>,
     list_with_offset_calls: Arc<AtomicUsize>,
@@ -514,7 +513,7 @@ impl std::fmt::Display for EntryCountingStore {
 }
 
 #[async_trait]
-impl OSObjectStore for EntryCountingStore {
+impl StorageBackend for EntryCountingStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -534,6 +533,10 @@ impl OSObjectStore for EntryCountingStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
         self.target.get_opts(location, options).await
+    }
+
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        self.target.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
@@ -573,8 +576,20 @@ impl OSObjectStore for EntryCountingStore {
         self.target.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -587,21 +602,21 @@ struct EntryCountingMemoryProvider {
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for EntryCountingMemoryProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        use lance_io::object_store::providers::memory::MemoryStoreProvider;
-
-        let store = MemoryStoreProvider
-            .new_store(base_path.clone(), params)
-            .await?;
-        let inner = Arc::new(EntryCountingStore {
-            target: store.inner,
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        _params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let backend = Arc::new(EntryCountingStore {
+            target: lance_io::utils::testing::memory_backend(),
             entries_listed: self.entries_listed.clone(),
             list_calls: self.list_calls.clone(),
             list_with_offset_calls: self.list_with_offset_calls.clone(),
         });
-        Ok(ObjectStore::new(
-            inner, base_path, None, None, false, true, 1, 0, None,
-        ))
+        let mut config = BackendConfig::new(backend, base_path.scheme());
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 1;
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -650,6 +665,7 @@ async fn entry_counting_s3_namespace(
         .build()
         .await
         .unwrap();
+    assert_eq!(ns.object_store.scheme(), "s3");
     assert!(ns.object_store.list_is_lexically_ordered);
     (ns, entries_listed, list_calls, list_with_offset_calls)
 }
@@ -781,10 +797,10 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     );
     assert_eq!(mutation_error_code(err), ErrorCode::Internal);
 
-    ns.object_store.inner.delete(&alias).await.unwrap();
+    ns.object_store.delete(&alias).await.unwrap();
     for v in [35, 36] {
         let key = ManifestNamingScheme::V2.manifest_path(&table_path, v);
-        ns.object_store.inner.delete(&key).await.unwrap();
+        ns.object_store.delete(&key).await.unwrap();
     }
     let page = ns.list_table_versions(request).await.unwrap();
     assert_eq!(
@@ -882,7 +898,6 @@ async fn test_descending_dense_continuation_bounded_consumption() {
 
     // Deleting a version inside the window triggers fallback to the full scan.
     ns.object_store
-        .inner
         .delete(&V2.manifest_path(&table_path, 145))
         .await
         .unwrap();
@@ -1481,14 +1496,18 @@ struct CountingFileStoreProvider {
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for CountingFileStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
         let provider = FileStoreProvider;
-        let mut store = provider.new_store(base_path, params).await?;
-        store.inner = Arc::new(CountingObjectStore::new(
-            store.inner.clone(),
+        let mut config = provider.new_backend(base_path, params).await?;
+        config.backend = Arc::new(CountingBackend::new(
+            config.backend,
             self.listing_count.clone(),
         ));
-        Ok(store)
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -1528,9 +1547,10 @@ fn build_listing_counting_session(listing_count: Arc<AtomicUsize>) -> Arc<Sessio
 // `list_with_delimiter` (the call `check_table_status` makes) and delegates
 // everything else, so a table can be created before failures are injected.
 use futures::{TryStreamExt, stream::BoxStream};
-use object_store::{
+use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutPayload, PutResult, Result as OSResult,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
+    RenameOptions, Result as OSResult,
 };
 use std::ops::Range;
 
@@ -1553,7 +1573,7 @@ enum ListBehavior {
 
 #[derive(Debug)]
 struct FailingListStore {
-    target: Arc<dyn OSObjectStore>,
+    target: Arc<dyn StorageBackend>,
     behavior: Arc<Mutex<Option<ListBehavior>>>,
 }
 
@@ -1564,7 +1584,7 @@ impl std::fmt::Display for FailingListStore {
 }
 
 #[async_trait]
-impl OSObjectStore for FailingListStore {
+impl StorageBackend for FailingListStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -1690,6 +1710,14 @@ impl OSObjectStore for FailingListStore {
         }
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.target.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         let behavior = *self.behavior.lock().unwrap();
         match behavior {
@@ -1733,8 +1761,20 @@ impl OSObjectStore for FailingListStore {
         }
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -1745,13 +1785,17 @@ struct FailingListStoreProvider {
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for FailingListStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let mut store = FileStoreProvider.new_store(base_path, params).await?;
-        store.inner = Arc::new(FailingListStore {
-            target: store.inner.clone(),
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let mut config = FileStoreProvider.new_backend(base_path, params).await?;
+        config.backend = Arc::new(FailingListStore {
+            target: config.backend,
             behavior: self.behavior.clone(),
         });
-        Ok(store)
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -1803,9 +1847,8 @@ async fn test_drop_keeps_registration_for_unsupported_path() {
     let temp_dir = TempStdDir::default();
     let root_uri = file_object_store_uri(temp_dir.to_str().unwrap());
     let behavior = Arc::new(Mutex::new(None));
-    let session = build_failing_list_session(behavior.clone());
     let namespace = DirectoryNamespaceBuilder::new(root_uri.clone())
-        .session(session.clone())
+        .session(build_failing_list_session(behavior.clone()))
         .dir_listing_enabled(false)
         .build()
         .await
@@ -1847,15 +1890,15 @@ async fn test_drop_keeps_registration_for_unsupported_path() {
         b"keep this object"
     );
 
+    // Reopen with the real file provider to verify the registration survived
+    // independently of the failing session and retry with local directory removal.
     let reopened = DirectoryNamespaceBuilder::new(root_uri)
-        .session(session)
         .dir_listing_enabled(false)
         .build()
         .await
         .unwrap();
     let described = reopened.describe_table(describe).await.unwrap();
     assert_eq!(described.location, expected_location);
-    *behavior.lock().unwrap() = None;
     reopened
         .drop_table(DropTableRequest {
             id: Some(table_id),
@@ -1910,8 +1953,7 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
         dev.tags().create("release", 2).await.unwrap();
         let meta = reader
             .object_store
-            .inner
-            .head(&dev.manifest_location().path)
+            .stat(&dev.manifest_location().path)
             .await
             .unwrap();
         assert!(meta.e_tag.is_none());

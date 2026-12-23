@@ -10,10 +10,12 @@ use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::Field;
 use arrow_schema::{DataType, FieldRef, Schema as ArrowSchema, SchemaRef};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, stream};
 use lance_arrow::interleave_batches;
+use lance_arrow::memory::RetainedBatchMemory;
 use lance_core::ROW_ADDR;
 
 use crate::io::exec::take::batch::array_size;
@@ -101,15 +103,22 @@ pub(in crate::dataset) fn materialize_payloads(
         payload_schema,
         max_batch_bytes,
         false,
+        None,
     )
 }
 
+/// Materializes payload rows in mapping order, letting one row exceed `max_batch_bytes`.
+///
+/// When supplied, `source_reservation` tracks projected payload batches until the output is
+/// built. A refusal flushes any rows already gathered. An empty chunk can still take its
+/// first source without a grant so the stream can make progress.
 pub(in crate::dataset) fn materialize_payloads_allowing_oversized_row(
     mappings: SendableRecordBatchStream,
     payloads: SendableRecordBatchStream,
     row_id_name: &str,
     payload_schema: SchemaRef,
     max_batch_bytes: usize,
+    source_reservation: Option<MemoryReservation>,
 ) -> DataFusionResult<SendableRecordBatchStream> {
     materialize_payloads_with_options(
         mappings,
@@ -118,6 +127,7 @@ pub(in crate::dataset) fn materialize_payloads_allowing_oversized_row(
         payload_schema,
         max_batch_bytes,
         true,
+        source_reservation,
     )
 }
 
@@ -128,6 +138,7 @@ fn materialize_payloads_with_options(
     payload_schema: SchemaRef,
     max_batch_bytes: usize,
     allow_oversized_single_row: bool,
+    source_reservation: Option<MemoryReservation>,
 ) -> DataFusionResult<SendableRecordBatchStream> {
     let mapping_schema = mappings.schema();
     let address_index = mapping_schema.index_of(ROW_ADDR)?;
@@ -170,6 +181,7 @@ fn materialize_payloads_with_options(
         current_mapping: None,
         current_mapping_position: 0,
         chunk: PayloadChunk::default(),
+        source_reservation,
         pending_output: None,
     };
     let output = stream::try_unfold(state, |mut state| async move {
@@ -224,6 +236,7 @@ struct PayloadMaterializationState {
     current_mapping: Option<RecordBatch>,
     current_mapping_position: usize,
     chunk: PayloadChunk,
+    source_reservation: Option<MemoryReservation>,
     pending_output: Option<RecordBatch>,
 }
 
@@ -233,6 +246,7 @@ struct PayloadChunk {
     source_batches: Vec<RecordBatch>,
     source_indices: Vec<(usize, usize)>,
     source_batch_bytes: usize,
+    source_memory: RetainedBatchMemory,
     output_bytes: usize,
     local_source: Option<(u64, usize)>,
 }
@@ -361,8 +375,20 @@ impl PayloadMaterializationState {
             }
         };
 
+        let is_source_refused = match (&source_to_add, &self.source_reservation) {
+            (Some(source), Some(reservation)) => {
+                self.chunk.source_memory.record_batch(source);
+                reservation
+                    .try_resize(self.chunk.source_memory.total())
+                    .is_err()
+            }
+            _ => false,
+        };
+
+        // A chunk needs at least one source, so a refused first source is used unreserved.
         if !self.chunk.is_empty()
-            && (self.chunk.output_bytes.saturating_add(output_bytes) > self.max_batch_bytes
+            && (is_source_refused
+                || self.chunk.output_bytes.saturating_add(output_bytes) > self.max_batch_bytes
                 || (new_source_bytes > 0
                     && self
                         .chunk
@@ -476,6 +502,9 @@ impl PayloadMaterializationState {
             mapping_start: mapping_end,
             ..Default::default()
         };
+        if let Some(reservation) = &self.source_reservation {
+            reservation.free();
+        }
         Ok(batch)
     }
 
@@ -556,8 +585,12 @@ fn payload_row_size(batch: &RecordBatch, row: usize) -> DataFusionResult<usize> 
 #[cfg(test)]
 mod tests {
     use arrow_array::{FixedSizeListArray, Int32Array, Int64Array, record_batch};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+    };
     use futures::TryStreamExt;
     use lance_core::utils::address::RowAddress;
+    use rstest::rstest;
 
     use super::*;
 
@@ -599,6 +632,53 @@ mod tests {
             projected[1].column_by_name("row_id").unwrap().as_ref(),
             &UInt64Array::from(vec![2])
         );
+    }
+
+    #[rstest]
+    #[case::pool_has_room(4096, 4)]
+    #[case::pool_holds_one_source(768, 1)]
+    #[case::pool_is_full(0, 1)]
+    #[tokio::test]
+    async fn test_payload_chunks_follow_source_reservations(
+        #[case] pool_size: usize,
+        #[case] rows_per_batch: usize,
+    ) {
+        let mapping = mapping_batch(&[0, 1, 2, 3]);
+        let payloads = (0..4)
+            .map(|row| wide_payload_batch(&[row], row as i64))
+            .collect::<Vec<_>>();
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            pool_size,
+        ))));
+        let shared: Arc<dyn MemoryPool> = pool.clone();
+        let mut output = materialize_payloads_allowing_oversized_row(
+            batches(mapping.schema(), vec![mapping]),
+            batches(payloads[0].schema(), payloads.clone()),
+            "row_id",
+            payload_schema(),
+            usize::MAX,
+            Some(MemoryConsumer::new("sources").register(&shared)),
+        )
+        .unwrap();
+
+        for sources in payloads.chunks(rows_per_batch) {
+            let batch = output.try_next().await.unwrap().unwrap();
+            assert_eq!(pool.reserved(), 0, "flushing must release the sources");
+            assert_eq!(batch.num_rows(), sources.len());
+            for (i, source) in sources.iter().enumerate() {
+                assert_eq!(
+                    batch["payload"].slice(i, 1).as_ref(),
+                    source["payload"].as_ref()
+                );
+            }
+        }
+        assert!(output.try_next().await.unwrap().is_none());
+        if pool_size == 0 {
+            assert_eq!(pool.max_reserved(), 0);
+        } else {
+            let bytes = payloads[0]["payload"].get_buffer_memory_size();
+            assert!(pool.max_reserved() >= rows_per_batch * bytes);
+        }
     }
 
     #[tokio::test]
@@ -897,6 +977,7 @@ mod tests {
             "row_id",
             payload_schema,
             budget,
+            None,
         )
         .unwrap()
         .try_collect::<Vec<_>>()

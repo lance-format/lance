@@ -9,12 +9,13 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance_core::Error;
 use lance_io::object_store::ObjectStore;
-use lance_table::io::commit::ConditionalPutCommitHandler;
-use object_store::path::{Path, PathPart};
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+use lance_io::storage::{
+    CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
+    ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PathPart, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::utils::testing::TestBackendWrapper;
+use lance_table::io::commit::ConditionalPutCommitHandler;
 use rstest::rstest;
 
 use super::{BranchLocation, Refs, base_tags_path, tag_path};
@@ -29,7 +30,7 @@ const RAW_AND_DOUBLE_ESCAPED: &[(&str, u64)] = &[("é.json", 1), ("%25C3%25A9.js
 /// Records attempted listing and read calls before forwarding them to storage.
 #[derive(Debug)]
 struct RecordingStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     deny_list: bool,
     log: RequestLog,
 }
@@ -47,13 +48,13 @@ impl Display for RecordingStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for RecordingStore {
+impl StorageBackend for RecordingStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -61,15 +62,11 @@ impl object_store::ObjectStore for RecordingStore {
         &self,
         location: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         let method = if options.head { "head" } else { "get_opts" };
         self.record(method, location);
         self.inner.get_opts(location, options).await
@@ -79,19 +76,19 @@ impl object_store::ObjectStore for RecordingStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
+    ) -> StorageResult<Vec<Bytes>> {
         self.record("get_ranges", location);
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let recorded = prefix.cloned().unwrap_or_default();
         self.record("list", &recorded);
         self.inner.list(prefix)
@@ -101,17 +98,25 @@ impl object_store::ObjectStore for RecordingStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let recorded = prefix.cloned().unwrap_or_default();
         self.record("list_with_offset", &recorded);
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         let recorded = prefix.cloned().unwrap_or_default();
         self.record("list_with_delimiter", &recorded);
         if self.deny_list {
-            return Err(object_store::Error::PermissionDenied {
+            return Err(StorageError::PermissionDenied {
                 path: recorded.to_string(),
                 source: "tag LIST denied".into(),
             });
@@ -119,13 +124,17 @@ impl object_store::ObjectStore for RecordingStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -133,11 +142,14 @@ async fn fixture(deny_list: bool) -> (Arc<ObjectStore>, Refs, Path, RequestLog) 
     let (seed_store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
     let log: RequestLog = Arc::new(Mutex::new(Vec::new()));
     let mut wrapped = seed_store.as_ref().clone();
-    wrapped.inner = Arc::new(RecordingStore {
-        inner: wrapped.inner,
-        deny_list,
-        log: log.clone(),
-    });
+    let log_for_wrapper = log.clone();
+    wrapped.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+        Arc::new(RecordingStore {
+            inner,
+            deny_list,
+            log: log_for_wrapper.clone(),
+        })
+    }));
     let root = BranchLocation {
         path: base.clone(),
         uri: "memory:///table".into(),

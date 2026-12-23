@@ -48,7 +48,7 @@ use lance::dataset::mem_wal::util::{shard_base_path, shard_wal_path, wal_entry_f
 use lance::dataset::mem_wal::{DatasetMemWalExt, ShardManifestStore, WalAppender, WalTailer};
 use lance::dataset::{Dataset, WriteParams};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 
