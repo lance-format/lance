@@ -366,7 +366,7 @@ impl Manifest {
                 & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
-            transaction_file: Some(transaction_file),
+            transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
             transaction_section: None,
             fragment_offsets: self.fragment_offsets.clone(),
             next_row_id: self.next_row_id,
@@ -1871,6 +1871,8 @@ mod tests {
             Some(7),
             "the overlay's data file resolves against the parent as well"
         );
+        // An empty name means that there is no transaction file.
+        assert_eq!(cloned.transaction_file, None);
     }
 
     #[test]

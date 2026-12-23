@@ -701,13 +701,26 @@ fn clustering_identity_fence(
 
 fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
-    if expected.table_uuid != observed.table_uuid {
+    ensure_same_table_uuid(
+        dataset.uri(),
+        (expected.version, expected.table_uuid),
+        (observed.version, observed.table_uuid),
+    )
+}
+
+/// Refuse a commit that read one table and would write to another. Each side is
+/// a version and the table UUID it carries.
+pub(super) fn ensure_same_table_uuid(
+    uri: &str,
+    (expected_version, expected): (u64, Option<Uuid>),
+    (observed_version, observed): (u64, Option<Uuid>),
+) -> Result<()> {
+    if expected != observed {
         let message = format!(
-            "Cannot commit across a change in table identity: version {} has table_uuid {:?}, version {} has table_uuid {:?}",
-            expected.version, expected.table_uuid, observed.version, observed.table_uuid
+            "Cannot commit across a change in table identity: version {expected_version} has table_uuid {expected:?}, version {observed_version} has table_uuid {observed:?}"
         );
-        if expected.table_uuid.is_some() && observed.table_uuid.is_some() {
-            return Err(Error::dataset_not_found(dataset.uri(), message.into()));
+        if expected.is_some() && observed.is_some() {
+            return Err(Error::dataset_not_found(uri, message.into()));
         }
         return Err(Error::RefConflict { message });
     }

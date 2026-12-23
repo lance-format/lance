@@ -98,6 +98,7 @@ from .lance import (
     IOStats,
     LanceSchema,
     ManifestInfo,
+    ReadSnapshot,
     ScanStatistics,
     _Dataset,
     _write_dataset,
@@ -3905,6 +3906,39 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.version()
 
+    def read_snapshot(self) -> ReadSnapshot:
+        """
+        Identify the opened version for a later :meth:`commit`.
+
+        Take the snapshot from the dataset you read, and pass it as
+        ``read_version``. The commit then fails if the table or branch was
+        deleted and recreated under the same name in the meantime. A snapshot
+        can be pickled, so one process can read and another can commit.
+
+        On a branch other than main, this reads the manifest and the branch
+        metadata again, in case the branch was recreated while it was opened.
+
+        Returns
+        -------
+        ReadSnapshot
+
+        Raises
+        ------
+        ValueError
+            The version is detached, the opened branch was deleted or recreated,
+            its opened version was removed, or this is the main branch of a table
+            that has neither a :attr:`uuid` nor transaction files.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> dataset = lance.write_dataset(pa.table({"id": [1]}), "memory://")
+        >>> dataset.read_snapshot()
+        ReadSnapshot(version=1, branch=None)
+        """
+        return self._ds.read_snapshot()
+
     @property
     def latest_version(self) -> int:
         """
@@ -6229,7 +6263,7 @@ class LanceDataset(pa.dataset.Dataset):
     def commit(
         base_uri: Union[str, Path, LanceDataset],
         operation: Union[LanceOperation.BaseOperation, Transaction],
-        read_version: Optional[int] = None,
+        read_version: Optional[Union[int, ReadSnapshot]] = None,
         commit_lock: Optional[CommitLock] = None,
         storage_options: Optional[Dict[str, str]] = None,
         enable_v2_manifest_paths: Optional[bool] = None,
@@ -6275,10 +6309,19 @@ class LanceDataset(pa.dataset.Dataset):
         operation: BaseOperation or Transaction
             The operation to apply (see :class:`LanceOperation`) or a transaction
             that includes the operation and its read version.
-        read_version: int, optional
+        read_version: int or ReadSnapshot, optional
             The base version for a bare operation. Optional for overwrite and
             restore. For a Transaction, omit this argument or supply the same
-            value as ``Transaction.read_version``. A mismatch raises ``ValueError``.
+            version as ``Transaction.read_version``. A mismatch raises
+            ``ValueError``.
+
+            Pass the result of :meth:`read_snapshot` to protect against a table
+            or branch that was deleted and recreated under the same name after
+            you read it. An integer does not give this protection: the
+            recreated history reuses the same version numbers, so the commit can
+            apply your change to data you never read. The check runs before the
+            version is written, so it can miss a table recreated during the
+            commit. A snapshot cannot be combined with ``detached=True``.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
             atomic commits. Omit this for a namespace-managed destination.
@@ -6356,6 +6399,12 @@ class LanceDataset(pa.dataset.Dataset):
         lance.AppendAlreadyCommittedError
             The append already committed. Its original version is available
             as ``committed_version``. No new version is published.
+        OSError
+            ``read_version`` is a :class:`ReadSnapshot`, and the table or branch
+            was recreated or the version was removed since the snapshot was
+            taken, or ``detached`` is set. This is checked before the version is
+            written. If the branch is recreated during the write, the version can
+            be written although the commit fails.
 
         Returns
         -------
@@ -6382,6 +6431,17 @@ class LanceDataset(pa.dataset.Dataset):
         1  2  b
         2  3  c
         3  4  d
+
+        Appending to a branch with a snapshot, so that the commit fails if the
+        branch was recreated in the meantime:
+
+        >>> branch = dataset.create_branch("staging")
+        >>> snapshot = branch.read_snapshot()
+        >>> fragment3 = lance.fragment.LanceFragment.create(branch.uri, tab1)
+        >>> append = lance.LanceOperation.Append([fragment3])
+        >>> branch = lance.LanceDataset.commit(branch, append, read_version=snapshot)
+        >>> branch.count_rows()
+        6
         """
         base_store_params = LanceDataset._inherit_base_store_params(
             base_uri, base_store_params
@@ -6398,6 +6458,11 @@ class LanceDataset(pa.dataset.Dataset):
             )
 
         _validate_commit_lock(commit_lock, namespace_client_managed_versioning)
+
+        read_snapshot = None
+        if isinstance(read_version, ReadSnapshot):
+            read_snapshot = read_version
+            read_version = read_snapshot.version
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -6441,6 +6506,7 @@ class LanceDataset(pa.dataset.Dataset):
                 commit_timeout=commit_timeout,
                 append_idempotency_property=append_idempotency_property,
                 base_store_params=base_store_params,
+                read_snapshot=read_snapshot,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
             if append_idempotency_property is not None:
@@ -6465,6 +6531,7 @@ class LanceDataset(pa.dataset.Dataset):
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
                 base_store_params=base_store_params,
+                read_snapshot=read_snapshot,
             )
         else:
             raise TypeError(
