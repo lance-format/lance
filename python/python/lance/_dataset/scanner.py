@@ -487,7 +487,9 @@ def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
     return t
 
 
-def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+def _widen_for_substrait(
+    t: pa.DataType, decode_dictionaries: bool = False
+) -> pa.DataType:
     """Return the type to bind a column of type *t* as when PyArrow would
     otherwise cast the column to compare it with a literal.
 
@@ -495,10 +497,11 @@ def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
     ``int64`` range. That only limits which literals PyArrow accepts, because
     Lance evaluates the filter with the stored column types.
 
-    A dictionary of strings, binary values or integers is bound as a plain
-    column of those values, so that comparing it with a literal needs no cast.
+    With *decode_dictionaries*, a dictionary of strings, binary values or
+    integers is bound as a plain column of those values, so that comparing it
+    with a literal needs no cast.
     """
-    if pa.types.is_dictionary(t):
+    if decode_dictionaries and pa.types.is_dictionary(t):
         values = t.value_type
         # Only the value types that Lance filters the same way in a dictionary
         # as in a plain column. Floats, for one, differ on signed zero.
@@ -510,7 +513,6 @@ def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
             or pa.types.is_large_binary(values)
         ):
             return _widen_for_substrait(values)
-        return t
     if pa.types.is_integer(t):
         return pa.int64()
     if pa.types.is_float32(t):
@@ -519,7 +521,12 @@ def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
         return pa.binary()
     if pa.types.is_struct(t):
         fields = [t.field(i) for i in range(t.num_fields)]
-        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+        return pa.struct(
+            [
+                f.with_type(_widen_for_substrait(f.type, decode_dictionaries))
+                for f in fields
+            ]
+        )
     return t
 
 
@@ -551,16 +558,44 @@ def _substrait_functions(message: bytes) -> set[str]:
     """
     # ExtendedExpression.extensions -> SimpleExtensionDeclaration
     # .extension_function -> ExtensionFunction.name
+    names = _protobuf_children(message, 2, 3, 3)
+    # A name may carry a signature, as in "add:fp32_fp32".
+    return {name.decode().split(":")[0] for name in names}
+
+
+def _substrait_only_calls_functions(message: bytes) -> bool:
+    """Return True if a Substrait ``ExtendedExpression`` is made only of columns,
+    literals and function calls.
+
+    PyArrow writes ``isin`` and ``if_else`` as other kinds of expression, which
+    ``_substrait_functions`` does not report.
+    """
+    # ExtendedExpression.referred_expr -> ExpressionReference.expression
+    expressions = _protobuf_children(message, 3, 1)
+    if not expressions:
+        return False
+    while expressions:
+        expression = expressions.pop()
+        # Expression.literal, .selection and .scalar_function
+        if any(n not in (1, 2, 3) for n, _ in _protobuf_bytes_fields(expression)):
+            return False
+        # ScalarFunction.arguments -> FunctionArgument.value
+        expressions += _protobuf_children(expression, 3, 4, 3)
+    return True
+
+
+def _protobuf_children(message: bytes, *path: int) -> list[bytes]:
+    """Return the content of every field reached by following the field numbers
+    in *path* down from *message*."""
     messages = [message]
-    for field_number in (2, 3, 3):
+    for field_number in path:
         messages = [
             value
             for message in messages
             for number, value in _protobuf_bytes_fields(message)
             if number == field_number
         ]
-    # A name may carry a signature, as in "add:fp32_fp32".
-    return {name.decode().split(":")[0] for name in messages}
+    return messages
 
 
 def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
@@ -661,7 +696,27 @@ def _serialize_expression(
                     [expression], ["my_filter"], wide_schema
                 )
             except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-                raise err
+                # PyArrow also casts a dictionary column to compare it.
+                decoded_schema = pa.schema(
+                    [
+                        field.with_type(
+                            _widen_for_substrait(field.type, decode_dictionaries=True)
+                        )
+                        for field in us_schema
+                    ]
+                )
+                try:
+                    serialized = serialize_expressions(
+                        [expression], ["my_filter"], decoded_schema
+                    )
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                    raise err
+                # Lance and PyArrow differ on `isin` and `if_else` where a value
+                # is null or a float list meets large integers. Keep rejecting
+                # them here, so that a filter does not select, or delete, rows
+                # that PyArrow leaves out.
+                if not _substrait_only_calls_functions(bytes(serialized)):
+                    raise err
             # Wider columns do not change what a comparison returns, but they do
             # change the result of arithmetic: PyArrow would widen the other
             # operand of `float32 + float32` as well.
