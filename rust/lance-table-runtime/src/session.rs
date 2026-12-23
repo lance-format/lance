@@ -43,6 +43,8 @@ struct RecentManifestVersions {
 /// metadata and store providers across opened snapshots.
 #[derive(Clone)]
 pub struct TableSession {
+    /// In-flight manifest loads run with the first caller's session.
+    /// Methods that change the session configuration must reset this field.
     pub(crate) manifest_loads: ManifestLoads,
     metadata_cache: GlobalMetadataCache,
     metadata_cache_is_shared: bool,

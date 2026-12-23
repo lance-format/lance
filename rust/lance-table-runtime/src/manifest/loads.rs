@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use lance_core::{Error, Result};
+use lance_core::Result;
 use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
@@ -50,9 +50,7 @@ struct PendingLoad<'a> {
 
 impl Drop for PendingLoad<'_> {
     fn drop(&mut self) {
-        let Ok(mut loads) = self.loads.0.lock() else {
-            return;
-        };
+        let mut loads = self.loads.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(load) = loads.get_mut(&self.key) {
             load.callers -= 1;
             if load.callers == 0 {
@@ -73,6 +71,8 @@ impl ManifestLoads {
     ) -> Result<LoadedManifest> {
         let key = Arc::new(ManifestLoadKey {
             // The borrowed store remains alive for the lifetime of each caller.
+            // Registry-backed opens can share a wrapper. Each builder with an
+            // explicit store creates its own wrapper and has a distinct key.
             store: std::ptr::from_ref(store).addr(),
             uri: uri.to_owned(),
             path: location.path.clone(),
@@ -83,10 +83,7 @@ impl ManifestLoads {
             prefetched_expected_size: tail.map(|tail| tail.expected_size),
         });
         let cell = {
-            let mut loads = self
-                .0
-                .lock()
-                .map_err(|_| Error::internal("Manifest load table lock poisoned".to_owned()))?;
+            let mut loads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let load = loads.entry(key.clone()).or_default();
             load.callers += 1;
             load.cell.clone()
@@ -109,7 +106,9 @@ mod tests {
     use std::pin::pin;
 
     use futures::poll;
+    use lance_core::Error;
     use lance_table::io::commit::ManifestNamingScheme;
+    use rstest::rstest;
     use tokio::sync::oneshot;
 
     fn fixture() -> LoadedManifest {
@@ -170,15 +169,20 @@ mod tests {
         assert!(loads.0.lock().unwrap().is_empty());
     }
 
+    #[rstest]
+    #[case::strong_etag(true)]
+    #[case::unresolved_generation(false)]
     #[tokio::test]
-    async fn unresolved_generation_opens_from_storage() {
+    async fn manifest_open_joins_load_only_for_resolved_generation(#[case] is_resolved: bool) {
         let session = crate::TableSession::default();
         let uri = "memory://";
         let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
         let mut fixture = fixture();
-        fixture.location.e_tag = None;
-        fixture.location.size = None;
-        fixture.location.naming_scheme = ManifestNamingScheme::V1;
+        if !is_resolved {
+            fixture.location.e_tag = None;
+            fixture.location.size = None;
+            fixture.location.naming_scheme = ManifestNamingScheme::V1;
+        }
         let location = &fixture.location;
         let (send, receive) = oneshot::channel();
         let mut first = pin!(
@@ -199,13 +203,44 @@ mod tests {
         send.send(()).unwrap();
         first.await.unwrap();
 
-        // Storage has no object at this path, even though a previous caller's
-        // result is still in the load table.
-        let error = crate::Table::get_manifest(&store, location, uri, &session)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+        // Storage is empty, so only callers joining the load can succeed.
+        let result = crate::Table::get_manifest(&store, location, uri, &session).await;
+        if is_resolved {
+            assert!(Arc::ptr_eq(&result.unwrap(), &fixture.manifest));
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+        }
         waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_load_table_accepts_loads_and_cleans_up() {
+        let loads = ManifestLoads::default();
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = loads.0.lock().unwrap();
+            panic!("poison the load table");
+        });
+        assert!(panic.is_err());
+        assert!(loads.0.is_poisoned());
+
+        let uri = "memory://";
+        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let fixture = fixture();
+        let loaded = loads
+            .load(&store, &fixture.location, uri, None, || {
+                ready(Ok(fixture.clone()))
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&loaded.manifest, &fixture.manifest));
+        assert!(
+            loads
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[tokio::test]
