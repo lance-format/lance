@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
@@ -16,7 +16,8 @@ use arrow_schema::DataType;
 /// Keep the recorded buffers alive while accumulating so their addresses cannot be reused.
 #[derive(Default)]
 pub struct MemoryAccumulator {
-    /// Each start maps to its exclusive end. Overlapping and adjacent ranges are merged.
+    /// Each start maps to its exclusive end. Overlapping ranges are merged. Adjacent ones stay
+    /// apart because they can belong to separate allocations.
     ranges: BTreeMap<usize, usize>,
     total: usize,
 }
@@ -32,8 +33,8 @@ impl MemoryAccumulator {
         }
         let mut end = start + size;
         let mut already_counted = 0;
-        while let Some((&other_start, &other_end)) = self.ranges.range(..=end).next_back() {
-            if other_end < start {
+        while let Some((&other_start, &other_end)) = self.ranges.range(..end).next_back() {
+            if other_end <= start {
                 break;
             }
             self.ranges.remove(&other_start);
@@ -63,7 +64,12 @@ fn visit_buffers(array: &dyn Array, visit: &mut impl FnMut(usize, usize)) {
         visit(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
     };
     visit_data_buffers(&array.to_data(), &mut visit);
-    visit_validity_buffers(array, &mut visit);
+    // Converting to `ArrayData` can discard an all-valid bitmap that a slice still holds.
+    visit_arrays(array, &mut |array| {
+        if let Some(nulls) = array.nulls() {
+            visit(nulls.buffer());
+        }
+    });
 }
 
 fn visit_data_buffers(data: &ArrayData, visit: &mut impl FnMut(&Buffer)) {
@@ -73,40 +79,127 @@ fn visit_data_buffers(data: &ArrayData, visit: &mut impl FnMut(&Buffer)) {
     }
 }
 
-/// Converting to `ArrayData` can discard an all-valid bitmap that a slice still holds.
-fn visit_validity_buffers(array: &dyn Array, visit: &mut impl FnMut(&Buffer)) {
-    if let Some(nulls) = array.nulls() {
-        visit(nulls.buffer());
-    }
+/// Visits the array nodes used for validity and structure accounting.
+fn visit_arrays(array: &dyn Array, visit: &mut impl FnMut(&dyn Array)) {
+    visit(array);
     match array.data_type() {
         DataType::Struct(_) => {
             for column in array.as_struct().columns() {
-                visit_validity_buffers(column, visit);
+                visit_arrays(column, visit);
             }
         }
-        DataType::List(_) => visit_validity_buffers(array.as_list::<i32>().values(), visit),
-        DataType::LargeList(_) => visit_validity_buffers(array.as_list::<i64>().values(), visit),
-        DataType::ListView(_) => {
-            visit_validity_buffers(array.as_list_view::<i32>().values(), visit)
-        }
-        DataType::LargeListView(_) => {
-            visit_validity_buffers(array.as_list_view::<i64>().values(), visit)
-        }
-        DataType::FixedSizeList(_, _) => {
-            visit_validity_buffers(array.as_fixed_size_list().values(), visit)
-        }
-        DataType::Map(_, _) => visit_validity_buffers(array.as_map().entries(), visit),
-        DataType::Dictionary(_, _) => {
-            visit_validity_buffers(array.as_any_dictionary().values(), visit)
-        }
-        DataType::RunEndEncoded(_, _) => visit_validity_buffers(array.as_any_ree().values(), visit),
+        DataType::List(_) => visit_arrays(array.as_list::<i32>().values(), visit),
+        DataType::LargeList(_) => visit_arrays(array.as_list::<i64>().values(), visit),
+        DataType::ListView(_) => visit_arrays(array.as_list_view::<i32>().values(), visit),
+        DataType::LargeListView(_) => visit_arrays(array.as_list_view::<i64>().values(), visit),
+        DataType::FixedSizeList(_, _) => visit_arrays(array.as_fixed_size_list().values(), visit),
+        DataType::Map(_, _) => visit_arrays(array.as_map().entries(), visit),
+        DataType::Dictionary(_, _) => visit_arrays(array.as_any_dictionary().values(), visit),
+        DataType::RunEndEncoded(_, _) => visit_arrays(array.as_any_ree().values(), visit),
         DataType::Union(fields, _) => {
             for (type_id, _) in fields.iter() {
-                visit_validity_buffers(array.as_union().child(type_id), visit);
+                visit_arrays(array.as_union().child(type_id), visit);
             }
         }
         _ => {}
     }
+}
+
+/// Estimates the memory retained by a collection of [`RecordBatch`]es.
+///
+/// [`Self::total`] counts buffers once and estimates array and batch overhead per batch.
+/// Many small slices can share buffers while each holds its own array structures.
+///
+/// ```
+/// use arrow_array::record_batch;
+/// use lance_arrow::memory::RetainedBatchMemory;
+///
+/// let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
+/// let slices = [batch.slice(0, 1), batch.slice(1, 1)];
+/// let mut memory = RetainedBatchMemory::default();
+/// for slice in &slices {
+///     memory.record_batch(slice);
+/// }
+/// let remaining = RetainedBatchMemory::after_each_drop(&slices);
+/// assert!(remaining[0] >= memory.buffer_bytes());
+/// assert!(remaining[0] < memory.total());
+/// assert_eq!(remaining[1], 0);
+/// ```
+#[derive(Default)]
+pub struct RetainedBatchMemory {
+    buffers: MemoryAccumulator,
+    structures: usize,
+}
+
+impl RetainedBatchMemory {
+    /// Counts this batch's structures and any buffer capacity not already recorded.
+    /// Keep the buffers alive while recording batches so their addresses cannot be reused.
+    pub fn record_batch(&mut self, batch: &RecordBatch) {
+        self.buffers.record_batch(batch);
+        self.structures += batch_structure_bytes(batch);
+    }
+
+    /// Estimates the bytes retained by the remaining batches after each drop in input order.
+    ///
+    /// Overlapping buffer ranges are charged together until their last use. Adjacent
+    /// ranges are charged independently, even if an import shares a single owner.
+    pub fn after_each_drop(batches: &[RecordBatch]) -> Vec<usize> {
+        let mut buffers = MemoryAccumulator::default();
+        batches.iter().for_each(|batch| buffers.record_batch(batch));
+
+        // Walking backwards charges each shared buffer to the last batch that uses it.
+        let mut seen = HashSet::new();
+        let mut retained = 0;
+        let mut after = vec![0; batches.len()];
+        for (batch, after) in batches.iter().zip(&mut after).rev() {
+            *after = retained;
+            retained += batch_structure_bytes(batch);
+            for array in batch.columns() {
+                visit_buffers(array, &mut |address, size| {
+                    if size > 0
+                        && let Some((&start, &end)) = buffers.ranges.range(..=address).next_back()
+                        && seen.insert(start)
+                    {
+                        retained += end - start;
+                    }
+                });
+            }
+        }
+        after
+    }
+
+    /// Bytes in distinct buffers, as counted by [`MemoryAccumulator`].
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffers.total()
+    }
+
+    /// Bytes in distinct buffers plus estimated per-batch overhead.
+    pub fn total(&self) -> usize {
+        self.buffers.total() + self.structures
+    }
+}
+
+fn batch_structure_bytes(batch: &RecordBatch) -> usize {
+    // Estimate two Arc counters per array and one extra reference per nested array.
+    let arrays = batch
+        .columns()
+        .iter()
+        .map(|array| {
+            let mut array_count = 0;
+            visit_arrays(array, &mut |_| array_count += 1);
+            array
+                .get_array_memory_size()
+                .saturating_sub(array.get_buffer_memory_size())
+                + array_count * 2 * size_of::<usize>()
+                + (array_count - 1) * size_of::<ArrayRef>()
+        })
+        .sum::<usize>();
+    arrays + batch_reference_bytes(batch)
+}
+
+/// Size of the batch header and one column reference per column in `batch`.
+pub fn batch_reference_bytes(batch: &RecordBatch) -> usize {
+    size_of::<RecordBatch>() + batch.num_columns() * size_of::<ArrayRef>()
 }
 
 #[cfg(test)]
@@ -117,7 +210,7 @@ mod tests {
     use arrow_array::types::Int32Type;
     use arrow_array::{
         ArrayRef, DictionaryArray, FixedSizeListArray, Int32Array, ListArray, ListViewArray,
-        MapArray, RunArray, StructArray, UnionArray, record_batch,
+        MapArray, RunArray, StructArray, UInt8Array, UnionArray, record_batch,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
@@ -136,6 +229,58 @@ mod tests {
             acc.record_range(range.start, range.len());
             assert_eq!(acc.total(), *expected, "after adding {range:?}");
         }
+    }
+
+    #[test]
+    fn test_retained_batch_memory_counts_nested_structures_per_slice() {
+        let child: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let children = RecordBatch::try_from_iter([("x", child.clone()), ("y", child)]).unwrap();
+        let array = Arc::new(StructArray::from(children)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
+        let mut memory = RetainedBatchMemory::default();
+        memory.record_batch(&batch.slice(0, 1));
+        let buffer_bytes = memory.buffer_bytes();
+        assert_eq!(buffer_bytes, 2 * size_of::<i32>());
+
+        // Slicing creates two child arrays even though both share the same values.
+        let structure_bytes = memory.total() - buffer_bytes;
+        let child_bytes = size_of::<ArrayRef>() + 2 * size_of::<usize>() + size_of::<Int32Array>();
+        assert!(
+            structure_bytes
+                >= batch_reference_bytes(&batch)
+                    + 2 * size_of::<usize>()
+                    + size_of::<StructArray>()
+                    + 2 * child_bytes
+        );
+
+        memory.record_batch(&batch.slice(1, 1));
+        assert_eq!(memory.buffer_bytes(), buffer_bytes);
+        assert_eq!(memory.total(), buffer_bytes + 2 * structure_bytes);
+    }
+
+    #[rstest]
+    #[case::larger_last([0..4, 0..64], 64)]
+    #[case::larger_first([0..64, 0..4], 64)]
+    #[case::partial_overlap([0..6, 4..8], 8)]
+    #[case::adjacent_forward([0..3, 3..8], 5)]
+    #[case::adjacent_reverse([3..8, 0..3], 3)]
+    fn test_retained_batch_memory_after_dropping_import(
+        #[case] ranges: [Range<usize>; 2],
+        #[case] expected: usize,
+    ) {
+        let owner = Arc::new(Buffer::from(vec![0u8; 64]));
+        // As the C data interface does, each import wraps its own part of the allocation.
+        let batches = ranges.map(|range| {
+            let part = &owner[range];
+            let address = std::ptr::NonNull::from(part).cast();
+            // SAFETY: `part` lies within the allocation that `owner` keeps alive.
+            let buffer =
+                unsafe { Buffer::from_custom_allocation(address, part.len(), owner.clone()) };
+            let values = UInt8Array::new(buffer.into(), None);
+            RecordBatch::try_from_iter([("a", Arc::new(values) as ArrayRef)]).unwrap()
+        });
+        let after = RetainedBatchMemory::after_each_drop(&batches);
+        assert_eq!(after, [expected + batch_structure_bytes(&batches[1]), 0]);
     }
 
     #[test]
@@ -270,9 +415,12 @@ mod tests {
             array.to_data().get_buffer_memory_size() + bitmap_bytes
         );
 
-        let mut acc = MemoryAccumulator::default();
-        acc.record_array(&array);
-        assert_eq!(acc.total(), expected);
+        let batch = RecordBatch::try_from_iter([("a", array)]).unwrap();
+        let mut retained = RetainedBatchMemory::default();
+        retained.record_batch(&batch);
+        assert_eq!(retained.buffer_bytes(), expected);
+        let after = RetainedBatchMemory::after_each_drop(&[batch.clone(), batch]);
+        assert_eq!(after, [retained.total(), 0]);
     }
 
     #[test]
