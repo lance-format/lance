@@ -931,7 +931,10 @@ def test_pydantic_serialized_positional_struct(tmp_path, write):
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
-def test_pydantic_aliased_model_tuple(tmp_path, write):
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("by_alias", [False, True])
+def test_pydantic_aliased_model_tuple(tmp_path, write, explicit, nested, by_alias):
     from pydantic import ConfigDict, Field, model_serializer
 
     class Point(BaseModel):
@@ -942,20 +945,61 @@ def test_pydantic_aliased_model_tuple(tmp_path, write):
         def coordinates(self):
             return self.latitude, self.longitude
 
+    class ReversedPoint(BaseModel):
+        longitude: float
+        latitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.longitude, self.latitude
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=by_alias)
+        point: Point = Field(serialization_alias="other")
+        other: ReversedPoint = Field(serialization_alias="point")
+        origin: Point = Field(serialization_alias="location")
+
+    paris = {"latitude": 48.85, "longitude": 2.35}
+    nyc = {"latitude": 40.7, "longitude": -74.0}
+    row = Row(point=Point(**paris), other=ReversedPoint(**nyc), origin=Point(**paris))
+    expected = (
+        {"other": paris, "point": nyc, "location": paris}
+        if by_alias
+        else {"point": paris, "other": nyc, "origin": paris}
+    )
+    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
+    schema = pa.schema([(name, dtype) for name in expected])
+    if nested:
+
+        class Outer(BaseModel):
+            rows: list[Row]
+
+        row = Outer(rows=[row])
+        expected = {"rows": [expected]}
+        schema = pa.schema([("rows", pa.list_(pa.struct(schema)))])
+    args = () if write is lance.write_dataset else (type(row),)
+    for mode in ("create", "append"):
+        write(*args, [row], tmp_path, schema=schema if explicit else None, mode=mode)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
+
+
+def test_pydantic_duplicate_dump_name(tmp_path):
+    from pydantic import ConfigDict, Field, field_serializer
+
     class Row(BaseModel):
         model_config = ConfigDict(serialize_by_alias=True)
-        point: Point = Field(serialization_alias="location")
+        first: int = Field(serialization_alias="second")
+        second: int
 
-    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
-    schema = pa.schema([("location", dtype)])
-    args = () if write is lance.write_dataset else (Row,)
-    row = Row(point=Point(latitude=48.85, longitude=2.35))
-    for mode in ("create", "append"):
-        write(*args, [row], tmp_path, schema=schema, mode=mode)
-    assert (
-        lance.dataset(tmp_path).to_table().to_pylist()
-        == [{"location": {"latitude": 48.85, "longitude": 2.35}}] * 2
-    )
+        @field_serializer("first")
+        def as_text(self, value):
+            return str(value)
+
+    with pytest.raises(
+        ValueError, match="Duplicate serialized Pydantic field 'second'"
+    ):
+        lance.write_dataset([Row(first=1, second=2)], tmp_path)
+    assert not any(tmp_path.iterdir())
 
 
 def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):

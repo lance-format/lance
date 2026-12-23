@@ -697,13 +697,23 @@ def _has_custom_serialization(model) -> bool:
     return False
 
 
-def _fields_by_dump_name(fields):
-    aliases = {
-        field.serialization_alias: field
-        for field in fields.values()
-        if field.serialization_alias is not None
-    }
-    return {**aliases, **fields} if aliases else fields
+def _fields_by_dump_name(model):
+    fields = model.model_fields
+    if not model.model_config.get("serialize_by_alias"):
+        return fields
+
+    # Aliases can exchange two declared names. Only the active dump names
+    # identify the annotations of the serialized values.
+    result = {}
+    for name, field in fields.items():
+        if field.exclude:
+            continue
+        alias = field.serialization_alias
+        key = name if alias is None else alias
+        if key in result:
+            raise ValueError(f"Duplicate serialized Pydantic field {key!r}")
+        result[key] = field
+    return result
 
 
 def _serialized_value(value, annotation=None, dtype=None):
@@ -760,7 +770,7 @@ def _serialized_value(value, annotation=None, dtype=None):
     annotation = _unwrap_optional_annotation(annotation) or annotation
     fields = {}
     if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
-        fields = _model_fields(annotation)
+        fields = _fields_by_dump_name(annotation)
         if isinstance(value, tuple):
             # A model serializer may return positional values or name/value pairs.
             if all(
@@ -774,6 +784,7 @@ def _serialized_value(value, annotation=None, dtype=None):
                     raise ValueError("Duplicate names in serialized Pydantic record")
                 value = pairs
             else:
+                fields = annotation.model_fields
                 value = dict(zip(fields, value, strict=True))
     if isinstance(value, tuple) and isinstance(dtype, pa.StructType):
         # Arrow interprets tuples positionally and lists as key/value pairs.
@@ -786,11 +797,10 @@ def _serialized_value(value, annotation=None, dtype=None):
             if isinstance(dtype, (pa.Schema, pa.StructType))
             else {}
         )
-        if isinstance(dtype, pa.Schema):
-            for name, field in fields.items():
-                if field.serialization_alias and name in types:
+        if isinstance(dtype, pa.Schema) and fields:
+            for name, field in annotation.model_fields.items():
+                if field.serialization_alias is not None and name in types:
                     types.setdefault(field.serialization_alias, types[name])
-        fields = _fields_by_dump_name(fields)
         return {
             key: _serialized_value(
                 item, fields[key].annotation if key in fields else None, types.get(key)
@@ -853,9 +863,9 @@ def _matches_dump(value, stored):
 
 
 def _dump_fields(model, rows):
-    fields = _fields_by_dump_name(model.model_fields)
+    fields = _fields_by_dump_name(model)
     names = dict.fromkeys(key for row in rows for key in row)
-    for name in names if rows else model.model_fields:
+    for name in names if rows else fields:
         yield name, fields.get(name)
 
 
