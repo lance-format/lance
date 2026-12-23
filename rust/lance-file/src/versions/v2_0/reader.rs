@@ -224,7 +224,9 @@ pub fn projection_from_column_names(
     column_names: &[&str],
 ) -> Result<ReaderProjection> {
     let field_id_to_column_index = super::field_id_to_column_index(schema);
-    let projected = schema.project(column_names)?;
+    let mut marked = schema.clone();
+    crate::reader::structural::mark_packed_child_sources(&mut marked.fields);
+    let projected = marked.project(column_names)?;
     Ok(projection_from_field_ids(
         &projected,
         &field_id_to_column_index,

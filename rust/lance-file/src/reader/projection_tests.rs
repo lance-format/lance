@@ -2571,6 +2571,11 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 /// The same holds when the reassigned ids overlap the stored ones: with `s`,
 /// `a` and `b` renumbered from 0, 1, 2 to 1, 2, 3, `a` has the stored id of `b`,
 /// and reading only `s.a` must still return `a`.
+///
+/// Changing ids after the projection is built must not change which stored
+/// child a projected child reads either: neither giving only the renamed
+/// parent a new id, nor reassigning the ids of a projection of `s.b` (which
+/// gives `b` the stored id of `a`) or of `s.b, s.a`.
 #[rstest]
 #[tokio::test]
 async fn test_project_packed_struct_after_swapping_child_names(
@@ -2587,7 +2592,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
         "swapped_only_b",
         "swapped_reversed",
         "new_ids_reversed",
-        "shifted_ids_only_a"
+        "shifted_ids_only_a",
+        "swapped_new_parent_id",
+        "reassigned_only_b",
+        "reassigned_reversed"
     )]
     case: &str,
 ) {
@@ -2634,6 +2642,19 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let mut schema = reader.schema().as_ref().clone();
         schema.try_reassign_field_ids(Some(100)).unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.b", "s.a"]).unwrap()
+    } else if case == "reassigned_only_b" || case == "reassigned_reversed" {
+        let columns: &[&str] = if case == "reassigned_only_b" {
+            &["s.b"]
+        } else {
+            &["s.b", "s.a"]
+        };
+        let mut projection =
+            versions::reader_projection_from_column_names(version, reader.schema(), columns)
+                .unwrap();
+        Arc::make_mut(&mut projection.schema)
+            .try_reassign_field_ids(None)
+            .unwrap();
+        projection
     } else if case == "shifted_ids_only_a" {
         let mut schema = reader.schema().as_ref().clone();
         schema.try_reassign_field_ids(Some(0)).unwrap();
@@ -2642,7 +2663,14 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let mut projection =
             versions::reader_projection_from_column_names(version, reader.schema(), &["s"])
                 .unwrap();
-        let fields = &mut Arc::make_mut(&mut projection.schema).fields[0].children;
+        let parent = &mut Arc::make_mut(&mut projection.schema).fields[0];
+        if case == "swapped_new_parent_id" {
+            parent.id = 100;
+            for child in &mut parent.children {
+                child.parent_id = 100;
+            }
+        }
+        let fields = &mut parent.children;
         fields[0].name = "b".into();
         fields[1].name = "a".into();
         match case {
@@ -2698,7 +2726,7 @@ async fn test_project_packed_struct_after_swapping_child_names(
         .map(|field| field.name().as_str())
         .collect::<Vec<_>>();
     match case {
-        "swapped" => {
+        "swapped" | "swapped_new_parent_id" => {
             assert_eq!(names, ["b", "a"]);
             assert_eq!(values("b"), [100, 101]);
             assert_eq!(values("a"), [200, 201]);
@@ -2715,6 +2743,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
         "shifted_ids_only_a" => {
             assert_eq!(names, ["a"]);
             assert_eq!(values("a"), [100, 101]);
+        }
+        "reassigned_only_b" => {
+            assert_eq!(names, ["b"]);
+            assert_eq!(values("b"), [200, 201]);
         }
         _ => {
             assert_eq!(names, ["b", "a"]);

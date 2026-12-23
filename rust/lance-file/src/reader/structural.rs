@@ -333,6 +333,54 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
+/// Field metadata key that a projection built from a schema puts on every
+/// field inside a packed struct: the position, among its parent's children in
+/// that schema, of the stored child it reads. The marker travels with the child
+/// when a caller later renames, reorders or drops children or reassigns field
+/// ids, so the stored child does not depend on the output names or ids. The
+/// reader removes it before decoding; it never reaches the output schema.
+pub const PACKED_SOURCE_CHILD_KEY: &str = "lance-file:packed-source-child";
+
+/// Record, on every field inside a non-Blob packed struct of `fields`, its
+/// position among its parent's children (see [`PACKED_SOURCE_CHILD_KEY`]).
+pub fn mark_packed_child_sources(fields: &mut [Field]) {
+    fn mark_children(field: &mut Field) {
+        for (position, child) in field.children.iter_mut().enumerate() {
+            child
+                .metadata
+                .insert(PACKED_SOURCE_CHILD_KEY.to_string(), position.to_string());
+            mark_children(child);
+        }
+    }
+    for field in fields {
+        if field.is_packed_struct() && !field.is_blob() {
+            mark_children(field);
+        } else {
+            mark_packed_child_sources(&mut field.children);
+        }
+    }
+}
+
+/// Remove [`PACKED_SOURCE_CHILD_KEY`] from `fields` and their children.
+/// Returns whether any field had it.
+fn strip_packed_child_sources(fields: &mut [Field]) -> bool {
+    let mut stripped = false;
+    for field in fields {
+        stripped |= field.metadata.remove(PACKED_SOURCE_CHILD_KEY).is_some();
+        stripped |= strip_packed_child_sources(&mut field.children);
+    }
+    stripped
+}
+
+/// The stored position recorded on `child` by [`mark_packed_child_sources`].
+/// `Some(None)` when the marker is present but not a position.
+fn marked_source(child: &Field) -> Option<Option<usize>> {
+    child
+        .metadata
+        .get(PACKED_SOURCE_CHILD_KEY)
+        .map(|position| position.parse().ok())
+}
+
 /// Whether the children of `projected` and `stored` can be matched by field
 /// id: both structs have the same id, both sides' children carry ids and every
 /// projected child's id is one of the stored children's. A metadata-only rename
@@ -354,8 +402,13 @@ fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
             .all(|child| stored.children.iter().any(|source| source.id == child.id))
 }
 
-/// The stored child that `child` (a child of `projected`) reads.
+/// The stored child that `child` (a child of `projected`) reads: the one at the
+/// position recorded by [`mark_packed_child_sources`] when the child has it,
+/// otherwise the one matched as in [`children_match_by_id`].
 fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a Field> {
+    if let Some(position) = marked_source(child) {
+        return position.and_then(|position| stored.children.get(position));
+    }
     if by_id {
         stored.children.iter().find(|source| source.id == child.id)
     } else {
@@ -365,7 +418,9 @@ fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a
 
 /// Whether decoding `stored` by position would not give `projected`: it leaves
 /// out children that `stored` has, or asks for them in another order, at any
-/// depth. Children are matched as in [`children_match_by_id`]; without ids,
+/// depth. A child that carries a recorded position (see
+/// [`mark_packed_child_sources`]) reads the stored child at that position.
+/// Otherwise children are matched as in [`children_match_by_id`]; without ids,
 /// children that are all stored under their names are matched by name, and any
 /// others by position.
 fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
@@ -373,27 +428,34 @@ fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
         return true;
     }
     let by_id = children_match_by_id(projected, stored);
-    let reordered = projected
+    let sources = projected
         .children
         .iter()
-        .zip(&stored.children)
-        .any(|(projected, stored)| {
-            if by_id {
-                projected.id != stored.id
-            } else {
-                projected.name != stored.name
-            }
-        })
-        && projected
+        .map(|child| stored_child(child, stored, by_id))
+        .collect::<Option<Vec<_>>>();
+    let Some(sources) = sources else {
+        // A recorded position that the stored struct does not have must be
+        // reported, not decoded by position. Unmatched names or ids without a
+        // recorded position keep the positional read.
+        return projected
             .children
             .iter()
-            .all(|child| stored_child(child, stored, by_id).is_some());
-    reordered
+            .any(|child| marked_source(child).is_some())
+            || projected
+                .children
+                .iter()
+                .zip(&stored.children)
+                .any(|(projected, stored)| needs_stored_children(projected, stored));
+    };
+    sources
+        .iter()
+        .zip(&stored.children)
+        .any(|(source, stored)| !std::ptr::eq(*source, stored))
         || projected
             .children
             .iter()
-            .zip(&stored.children)
-            .any(|(projected, stored)| needs_stored_children(projected, stored))
+            .zip(sources)
+            .any(|(projected, source)| needs_stored_children(projected, source))
 }
 
 /// The children to decode for `projected` when it must read all of `stored`'s
@@ -674,7 +736,9 @@ impl ReaderProjection {
             Ok(expanded)
         }
 
-        let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
+        let mut requested_schema = self.schema.as_ref().clone();
+        let marked = strip_packed_child_sources(&mut requested_schema.fields);
+        let requested = Arc::new(arrow_schema::Schema::from(&requested_schema));
         let mut stored_fields = Vec::new();
         visit_column_fields(&file_schema.fields, shape, &mut |field| {
             stored_fields.push(field);
@@ -693,7 +757,10 @@ impl ReaderProjection {
             shape,
             expand_blobs,
         )?;
-        Ok(expanded.then_some(requested))
+        if marked {
+            strip_packed_child_sources(&mut Arc::make_mut(&mut self.schema).fields);
+        }
+        Ok((expanded || marked).then_some(requested))
     }
 }
 
@@ -764,7 +831,9 @@ pub fn projection_from_column_names(
     column_names: &[&str],
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> Result<ReaderProjection> {
-    let projected = schema.project(column_names)?;
+    let mut marked = schema.clone();
+    mark_packed_child_sources(&mut marked.fields);
+    let projected = marked.project(column_names)?;
     Ok(projection_from_field_ids(
         &projected,
         field_id_to_column_index,
