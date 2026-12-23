@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use blob::LanceBlobFile;
 use chrono::{DateTime, Duration, Utc};
 use datafusion_common::ScalarValue;
-use futures::{StreamExt, TryFutureExt};
+use futures::StreamExt;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
@@ -3287,12 +3287,8 @@ impl Dataset {
     fn optimize_indices(&mut self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let options = optimize_indices::optimize_options(kwargs)?;
-        rt().block_on(
-            None,
-            new_self
-                .optimize_indices(&options)
-                .map_err(|err| PyIOError::new_err(err.to_string())),
-        )??;
+        rt().block_on(None, new_self.optimize_indices(&options))?
+            .io_or_commit_conflict_error()?;
 
         self.ds = Arc::new(new_self);
         Ok(())

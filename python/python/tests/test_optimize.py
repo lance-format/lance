@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -2425,6 +2426,35 @@ def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
     version_latest = stale.version
     stale.optimize.cleanup_frag_reuse_index()
     assert stale.version == version_latest
+
+
+@pytest.mark.parametrize("operation", ["optimize_indices", "compact_files"])
+def test_maintenance_commit_conflict_is_typed(tmp_path: Path, operation):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(2_000), "c": ["a"] * 2_000}),
+        tmp_path,
+        max_rows_per_file=200,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_scalar_index("id", "BTREE")
+    dataset.delete("id % 3 = 0")
+    dataset.insert(pa.table({"id": range(2_000, 2_100), "c": ["a"] * 100}))
+
+    stale = lance.dataset(tmp_path)
+    options = dict(target_rows_per_fragment=400, num_threads=1)
+    if operation == "optimize_indices":
+        dataset.optimize.compact_files(**options)
+        run = stale.optimize.optimize_indices
+    else:
+        dataset.update({"c": "'b'"}, where="id < 50")
+        run = partial(stale.optimize.compact_files, defer_index_remap=True, **options)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    run()
 
 
 def test_compaction_commit_message(tmp_path: Path):
