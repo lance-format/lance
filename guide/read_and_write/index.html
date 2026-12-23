@@ -933,8 +933,17 @@ filter and columns. Bind values such as <code>now()</code> as literals first.</p
 </div>
 </div>
 </div>
-<p>Searches, limits, offsets, pagination, ordering, aggregates, row
-allowlists and blocklists, existing fragment slices and legacy storage are
+<p>In Rust, <code>with_row_id_prefilter</code> accepts an allowlist or blocklist of
+<code>_rowid</code> values from the same dataset version. With stable row IDs enabled,
+these values can differ from physical addresses (<code>_rowaddr</code>). An empty
+allowlist selects no rows.</p>
+<p>Give every worker the same mask, including for aggregate splits. The
+slices carry only physical ranges. Workers intersect those ranges with
+the mask and apply the scan filter before aggregating. Split caps do not
+limit the size of the mask. Each worker processes the full mask, including
+resolving stable row IDs to physical addresses when needed.</p>
+<p>Searches, limits, offsets, pagination, ordering, aggregates, existing
+physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.</p>
@@ -1002,7 +1011,9 @@ fit in one.</p>
 <p>The planner uses the indices selected for the scan filter. A fragment
 needs known coverage by every selected search to qualify, including for
 <code>OR</code>. Fragments with overlays, missing coverage or no applicable search
-use the unindexed limits. A filter on an individual aggregate has no
+use the unindexed limits. Scans with a row ID mask also use these limits
+because workers apply the filter to masked rows without searching the
+scalar index. A filter on an individual aggregate has no
 effect on coverage. Workers still apply the same scan filter at the same
 dataset version.</p>
 <p>The general row and byte limits apply to both groups. To limit unindexed
