@@ -1037,6 +1037,29 @@ def test_pydantic_ambiguous_overridden_dump(tmp_path):
     assert not any(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("by_alias", [False, True])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_pydantic_parent_dump_ambiguous_aliases(tmp_path, by_alias, as_list):
+    from pydantic import ConfigDict, Field
+
+    class Child(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=not by_alias)
+        point: int = Field(serialization_alias="other")
+        other: int = Field(serialization_alias="point")
+
+    class Parent(BaseModel):
+        child: list[Child] if as_list else Child
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(by_alias=by_alias, **kwargs)
+
+    child = Child(point=1, other=2)
+    row = Parent(child=[child] if as_list else child)
+    with pytest.raises(ValueError, match="Ambiguous aliases.*Child"):
+        lance.write_dataset([row], tmp_path)
+    assert not any(tmp_path.iterdir())
+
+
 def test_pydantic_excluded_alias(tmp_path):
     from lance.pydantic import pydantic_to_schema
     from pydantic import ConfigDict, Field, field_serializer

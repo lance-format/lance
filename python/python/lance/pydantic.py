@@ -697,7 +697,7 @@ def _has_custom_serialization(model) -> bool:
     return False
 
 
-def _dump_names(model, keys):
+def _dump_names(model, keys, *, dump_overridden=False):
     # An overridden model_dump can select a different mode from model_config.
     # Resolve against the keys actually emitted before consulting the default.
     fields = model.model_fields
@@ -722,10 +722,15 @@ def _dump_names(model, keys):
     if name_only:
         return {}
     if not alias_only:
-        if model.model_dump is not pydantic.BaseModel.model_dump and any(
-            key in keys and key != name for key, name in aliases.items()
-        ):
-            raise ValueError("Ambiguous aliases in overridden Pydantic model_dump")
+        # A root override can force by_alias recursively. For a cycle, the
+        # emitted keys alone cannot tell us which annotation belongs to a tuple.
+        if dump_overridden:
+            for key, name in aliases.items():
+                if key in keys and key != name:
+                    raise ValueError(
+                        f"Ambiguous aliases in {model.__name__} for {key!r} and "
+                        f"{name!r} under an overridden Pydantic model_dump"
+                    )
         if not model.model_config.get("serialize_by_alias"):
             return {}
     if duplicates:
@@ -733,7 +738,7 @@ def _dump_names(model, keys):
     return aliases
 
 
-def _serialized_value(value, annotation=None, dtype=None):
+def _serialized_value(value, annotation=None, dtype=None, *, dump_overridden=False):
     if isinstance(value, pa.Scalar):
         if isinstance(value, pa.StructScalar) and value.is_valid:
             fields = dict(value.items())
@@ -747,7 +752,9 @@ def _serialized_value(value, annotation=None, dtype=None):
         ):
             # Follow the selected child without converting nested times to Python.
             return (
-                _serialized_value(value.value, annotation, dtype)
+                _serialized_value(
+                    value.value, annotation, dtype, dump_overridden=dump_overridden
+                )
                 if value.is_valid
                 else None
             )
@@ -818,7 +825,9 @@ def _serialized_value(value, annotation=None, dtype=None):
         # Prefer dump keys when they fit. A declared-name schema can require
         # renaming a whole cycle of aliases, including keys already in the schema.
         aliases = (
-            _dump_names(annotation, value.keys()) if fields and not positional else {}
+            _dump_names(annotation, value.keys(), dump_overridden=dump_overridden)
+            if fields and not positional
+            else {}
         )
         use_names = (
             types
@@ -833,7 +842,10 @@ def _serialized_value(value, annotation=None, dtype=None):
                 raise ValueError(f"Duplicate serialized Pydantic field {target!r}")
             field = fields.get(name)
             result[target] = _serialized_value(
-                item, field.annotation if field is not None else None, types.get(target)
+                item,
+                field.annotation if field is not None else None,
+                types.get(target),
+                dump_overridden=dump_overridden,
             )
         return result
     if isinstance(value, list) and value and all(type(x) is float for x in value):
@@ -846,7 +858,12 @@ def _serialized_value(value, annotation=None, dtype=None):
             else None
         )
         return [
-            _serialized_value(item, _sequence_item_type(annotation, i), child_type)
+            _serialized_value(
+                item,
+                _sequence_item_type(annotation, i),
+                child_type,
+                dump_overridden=dump_overridden,
+            )
             for i, item in enumerate(value)
         ]
     return _enum_values(value)
@@ -1070,7 +1087,15 @@ def _serialized_column(name, values, dtype, *, infer=False):
 
 
 def _serialized_table(model, data, schema):
-    rows = [_serialized_value(item.model_dump(), model, schema) for item in data]
+    rows = [
+        _serialized_value(
+            item.model_dump(),
+            model,
+            schema,
+            dump_overridden=type(item).model_dump is not pydantic.BaseModel.model_dump,
+        )
+        for item in data
+    ]
     if not all(isinstance(row, dict) and row for row in rows):
         raise ValueError("Pydantic serialization must produce nonempty records")
     if schema is not None:
