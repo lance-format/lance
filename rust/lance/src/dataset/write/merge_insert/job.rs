@@ -48,6 +48,8 @@ use datafusion::common::{
     tree_node::{Transformed, TreeNode, TreeNodeRecursion},
 };
 use datafusion::error::DataFusionError;
+#[allow(deprecated)]
+use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     datasource::{MemTable, provider_as_source, source_as_provider},
@@ -359,11 +361,32 @@ impl MergeInsertJob {
         //     a tighter candidate set than probing a single column.  The
         //     downstream join still filters by the full composite key,
         //     so unindexed `on` columns simply do not prune the candidates.
+        let target_needs_only_join_keys = !matches!(
+            self.params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        ) && !matches!(
+            self.params.delete_not_matched_by_source,
+            WhenNotMatchedBySource::DeleteIf(_)
+        ) && update_condition.is_none();
         let lookup_fields = indexed_keys
             .iter()
             .map(|(col, _)| Ok(schema.field_with_name(col)?.clone()))
             .collect::<Result<Vec<_>>>()?;
-        let index_mapper_input = Arc::new(project(index_input, &Schema::new(lookup_fields))?);
+        let index_mapper_input: Arc<dyn ExecutionPlan> =
+            Arc::new(project(index_input, &Schema::new(lookup_fields))?);
+        const INDEX_PROBE_BATCH_SIZE: usize = 128;
+        let index_mapper_input: Arc<dyn ExecutionPlan> = if indexed_keys.len() == 1 {
+            // Coalesce small projected key batches before scalar-index probing
+            // so streams yielding many tiny RecordBatches do not issue one
+            // `IsIn` lookup per batch. Only the narrow key column is coalesced;
+            // full source batches pass untouched to the downstream join, and
+            // batches already >= INDEX_PROBE_BATCH_SIZE pass through without copy.
+            #[allow(deprecated)]
+            let coalesced = CoalesceBatchesExec::new(index_mapper_input, INDEX_PROBE_BATCH_SIZE);
+            Arc::new(coalesced)
+        } else {
+            index_mapper_input
+        };
 
         let lookups = indexed_keys
             .iter()
@@ -439,10 +462,22 @@ impl MergeInsertJob {
                 )
             })
             .unwrap_or_default();
+        let target_key_schema = if target_needs_only_join_keys {
+            let key_fields = self
+                .params
+                .on
+                .iter()
+                .map(|col| Ok(schema.field_with_name(col)?.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            Some(Schema::new(key_fields))
+        } else {
+            None
+        };
+        let target_schema = target_key_schema.as_ref().unwrap_or(schema.as_ref());
         let projection = self
             .dataset
             .empty_projection()
-            .union_arrow_schema(schema.as_ref(), OnMissing::Error)?
+            .union_arrow_schema(target_schema, OnMissing::Error)?
             .union_columns(
                 condition_columns
                     .iter()

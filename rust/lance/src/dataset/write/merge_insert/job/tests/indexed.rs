@@ -599,3 +599,273 @@ async fn test_indexed_merge_insert_overlay_partial_coverage(
     assert_eq!(results[0], results[1]);
     assert_eq!(results[1].len(), 6);
 }
+
+#[tokio::test]
+async fn test_indexed_insert_only_projects_only_target_keys() {
+    let indexed = record_batch!(("key", Int32, [1, 2]), ("payload", Int32, [10, 20])).unwrap();
+    let unindexed = record_batch!(("key", Int32, [3]), ("payload", Int32, [30])).unwrap();
+    let reader = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["key"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.append(reader(unindexed), None).await.unwrap();
+
+    let source = record_batch!(
+        ("key", Int32, [1, 3, 4]),
+        ("payload", Int32, [100, 300, 400])
+    )
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap();
+
+    let indexed_keys = job.indexed_join_keys().await.unwrap();
+    let provider: Arc<dyn TableProvider> =
+        Arc::new(MemTable::try_new(source.schema(), vec![vec![source.clone()]]).unwrap());
+    let joined = job
+        .create_indexed_scan_joined_stream(
+            provider,
+            SourceProviderMode::StableSnapshot,
+            indexed_keys,
+            None,
+            SchemaComparison::FullCompatible,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(joined.schema().field_with_name("payload").is_ok());
+    assert!(joined.schema().field_with_name("target_key").is_ok());
+    assert!(joined.schema().field_with_name("target_payload").is_err());
+    drop(joined);
+
+    let (updated, stats) = job.execute_reader(Box::new(reader(source))).await.unwrap();
+    assert_eq!((stats.num_inserted_rows, stats.num_updated_rows), (1, 0));
+    let batch = updated.scan().try_into_batch().await.unwrap();
+    let mut rows: Vec<_> = (0..batch.num_rows())
+        .map(|row| {
+            (
+                batch["key"].as_primitive::<Int32Type>().value(row),
+                batch["payload"].as_primitive::<Int32Type>().value(row),
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![(1, 10), (2, 20), (3, 30), (4, 400)]);
+}
+
+#[tokio::test]
+async fn test_indexed_insert_only_coalesces_small_btree_probes_with_parity() {
+    let indexed = record_batch!(
+        ("key", Int32, [Some(1), Some(3), None]),
+        ("payload", Int32, [10, 30, 20])
+    )
+    .unwrap();
+    let unindexed = record_batch!(("key", Int32, [Some(2)]), ("payload", Int32, [200])).unwrap();
+    let reader = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let source = record_batch!(
+        (
+            "key",
+            Int32,
+            [Some(1), Some(2), Some(3), Some(4), None, Some(1)]
+        ),
+        ("payload", Int32, [100, 201, 300, 400, 500, 600])
+    )
+    .unwrap();
+    let make_single_row_batches = || {
+        std::iter::once(Ok(RecordBatch::new_empty(source.schema())))
+            .chain((0..source.num_rows()).map(|row| Ok(source.slice(row, 1))))
+            .collect::<Vec<_>>()
+    };
+
+    let mut results = Vec::new();
+    for use_index in [false, true] {
+        let uri = format!("memory://indexed_probe_parity_{use_index}");
+        let mut dataset = Dataset::write(reader(indexed.clone()), &uri, None)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .append(reader(unindexed.clone()), None)
+            .await
+            .unwrap();
+        dataset.delete("key = 3").await.unwrap();
+
+        let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["key".into()])
+            .unwrap()
+            .when_matched(WhenMatched::DoNothing)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let (updated, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                make_single_row_batches(),
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!((stats.num_inserted_rows, stats.num_updated_rows), (3, 0));
+        let batch = updated.scan().try_into_batch().await.unwrap();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|row| {
+                let key = batch["key"].as_primitive::<Int32Type>();
+                let key = (!key.is_null(row)).then(|| key.value(row));
+                let payload = batch["payload"].as_primitive::<Int32Type>().value(row);
+                (key, payload)
+            })
+            .collect();
+        rows.sort_unstable();
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(
+        results[1],
+        vec![
+            (None, 20),
+            (None, 500),
+            (Some(1), 10),
+            (Some(2), 200),
+            (Some(3), 300),
+            (Some(4), 400),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_indexed_update_all_projects_only_target_keys_and_batches_probes() {
+    let indexed =
+        record_batch!(("key", Int32, [1, 2, 3]), ("payload", Int32, [10, 20, 30])).unwrap();
+    let unindexed = record_batch!(("key", Int32, [4]), ("payload", Int32, [40])).unwrap();
+    let source_rows = record_batch!(
+        ("key", Int32, [1, 4, 5]),
+        ("payload", Int32, [100, 400, 500])
+    )
+    .unwrap();
+    let reader = |b: RecordBatch| RecordBatchIterator::new([Ok(b.clone())], b.schema());
+
+    let make_single_row_batches = || {
+        (0..source_rows.num_rows())
+            .map(|row| Ok(source_rows.slice(row, 1)))
+            .collect::<Vec<_>>()
+    };
+
+    // 1) Verify the indexed join plan projects only `target_key` (not `target_payload`)
+    //    for unconditional `UpdateAll`.
+    let uri = "memory://indexed_update_all_key_only_schema";
+    let mut ds = Dataset::write(reader(indexed.clone()), uri, None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.append(reader(unindexed.clone()), None).await.unwrap();
+
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .use_index(true)
+        .try_build()
+        .unwrap();
+    let indexed_keys = job.indexed_join_keys().await.unwrap();
+    let provider: Arc<dyn TableProvider> =
+        Arc::new(MemTable::try_new(source_rows.schema(), vec![vec![source_rows.clone()]]).unwrap());
+    let joined = job
+        .create_indexed_scan_joined_stream(
+            provider,
+            SourceProviderMode::StableSnapshot,
+            indexed_keys,
+            None,
+            SchemaComparison::FullCompatible,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(joined.schema().field_with_name("payload").is_ok());
+    assert!(joined.schema().field_with_name("target_key").is_ok());
+    assert!(joined.schema().field_with_name("target_payload").is_err());
+    drop(joined);
+
+    // 2) Verify exact parity between unindexed and indexed execution on single-row batches.
+    let mut results = Vec::new();
+    for use_index in [false, true] {
+        let uri = format!("memory://indexed_update_all_parity_{use_index}");
+        let mut dataset = Dataset::write(reader(indexed.clone()), &uri, None)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .append(reader(unindexed.clone()), None)
+            .await
+            .unwrap();
+
+        let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["key".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let (updated, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                make_single_row_batches(),
+                source_rows.schema(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 1));
+        let out = updated.scan().try_into_batch().await.unwrap();
+        let mut rows: Vec<_> = (0..out.num_rows())
+            .map(|row| {
+                (
+                    out["key"].as_primitive::<Int32Type>().value(row),
+                    out["payload"].as_primitive::<Int32Type>().value(row),
+                )
+            })
+            .collect();
+        rows.sort_unstable();
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(
+        results[1],
+        vec![(1, 100), (2, 20), (3, 30), (4, 400), (5, 500)]
+    );
+}

@@ -116,10 +116,14 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         assert!(source_sort.replay_bytes_written > POOL_BYTES);
     }
     // The join and replay have their own spill counters. Check each SortExec directly.
+    // Because unconditional `UpdateAll` projects only target join keys (not the wide
+    // `payload` column), `indexed_join`'s target sort stays well within the pool and
+    // no longer needs to spill, while `indexed_source_sort` and `fragment_update_sort`
+    // still spill the wide source rows.
     let plans = scope.plans();
     for (stage, minimum) in [
         ("indexed_source_sort", 2),
-        ("indexed_join", 1),
+        ("indexed_join", 0),
         ("fragment_update_sort", 1),
     ] {
         let plan = plans.iter().find(|plan| plan.purpose == stage).unwrap();
