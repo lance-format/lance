@@ -141,7 +141,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer
+    from pandas.api.types import is_integer, is_iterator
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -178,6 +178,9 @@ if _PANDAS_AVAILABLE:
         def _from_sequence(
             cls, scalars, *, dtype: PandasBFloat16Type, copy: bool = False
         ):
+            if is_iterator(scalars):
+                # The NA fallback below reads the values more than once.
+                scalars = list(scalars)
             try:
                 data = bfloat16_array(scalars)
             except TypeError:

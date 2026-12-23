@@ -140,6 +140,11 @@ def test_bf16_pandas_nullable_input(dtype):
     assert pa.array(series) == bfloat16_array([1, None, -2])
 
 
+def test_bf16_pandas_nullable_iterator():
+    array = pd.array(iter([1, pd.NA, -2]), dtype="lance.bfloat16")
+    assert pa.array(array) == bfloat16_array([1, None, -2])
+
+
 def test_bf16_pandas_missing_scalars():
     series = pd.Series([pd.NA, None, np.nan], dtype="lance.bfloat16")
     assert series.isna().tolist() == [True, True, False]
