@@ -1866,9 +1866,10 @@ mod tests {
     use arrow::array::AsArray;
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int32Array, Int64Array,
-        RecordBatch, StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
+        Int32Array, Int64Array, RecordBatch, StringArray, StructArray, Time32SecondArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Fields, Schema};
     use datafusion::{
@@ -5540,6 +5541,111 @@ mod tests {
     fn test_lance_context_provider_expr_planners() {
         let ctx_provider = LanceContextProvider::default();
         assert!(!ctx_provider.get_expr_planners().is_empty());
+    }
+
+    /// `nvl` and `ifnull` must not change the values that are not NULL.
+    #[rstest]
+    #[case::uint64(
+        Arc::new(UInt64Array::from(vec![Some(u64::MAX), Some((1 << 24) + 1), None])) as ArrayRef,
+        "0",
+        Arc::new(UInt64Array::from(vec![u64::MAX, (1 << 24) + 1, 0])) as ArrayRef
+    )]
+    #[case::decimal(
+        Arc::new(
+            Decimal128Array::from(vec![Some(1_234_567_890_123_456_789_012), Some(10), None])
+                .with_precision_and_scale(38, 2)
+                .unwrap()
+        ) as ArrayRef,
+        "0",
+        Arc::new(
+            Decimal128Array::from(vec![1_234_567_890_123_456_789_012, 10, 0])
+                .with_precision_and_scale(38, 2)
+                .unwrap()
+        ) as ArrayRef
+    )]
+    #[case::binary(
+        Arc::new(BinaryArray::from(vec![Some(b"\xff".as_slice()), Some(b"a".as_slice()), None])) as ArrayRef,
+        "X'00'",
+        Arc::new(BinaryArray::from(vec![b"\xff".as_slice(), b"a".as_slice(), b"\0".as_slice()])) as ArrayRef
+    )]
+    #[case::int64(
+        Arc::new(Int64Array::from(vec![Some(i64::MAX), Some((1 << 53) + 1), None])) as ArrayRef,
+        "0",
+        Arc::new(Int64Array::from(vec![i64::MAX, (1 << 53) + 1, 0])) as ArrayRef
+    )]
+    fn test_nvl_keeps_values(
+        #[case] values: ArrayRef,
+        #[case] default: &str,
+        #[case] expected: ArrayRef,
+        #[values("nvl", "ifnull")] function: &str,
+    ) {
+        let batch = RecordBatch::try_from_iter_with_nullable([("v", values, true)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+
+        // Cast to the column's type, as `UpdateBuilder::set` does.
+        let expr = planner
+            .parse_expr(&format!("{function}(v, {default})"))
+            .unwrap()
+            .cast_to(expected.data_type(), &df_schema)
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(&result, &expected);
+    }
+
+    /// With a float and a decimal argument, `nvl` stays a float, so the float values that
+    /// are not NULL keep their value instead of being rounded to the decimal's scale.
+    #[rstest]
+    fn test_nvl_float_and_decimal_stays_float(#[values("nvl", "ifnull")] function: &str) {
+        let values = Float64Array::from(vec![Some(1e-16), Some(0.125), None]);
+        let defaults = Decimal128Array::from(vec![Some(100), Some(200), Some(456)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("v", Arc::new(values) as ArrayRef, true),
+            ("d", Arc::new(defaults) as ArrayRef, true),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_expr(&format!("{function}(v, d)")).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &Float64Array::from(vec![1e-16, 0.125, 4.56])
+        );
+    }
+
+    #[test]
+    fn test_nvl_with_string_returns_text() {
+        let values = Int64Array::from(vec![Some(3), None]);
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(values) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_filter("nvl(v, 'none') = 'none'").unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.as_ref(), &BooleanArray::from(vec![false, true]));
     }
 
     #[test]
