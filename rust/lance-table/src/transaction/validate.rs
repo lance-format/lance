@@ -1311,7 +1311,16 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
             prior.encoding, new.encoding
         ));
     }
-    if prior.dictionary != new.dictionary {
+    // A schema held since a write still has the dictionary values it was inferred
+    // with. The manifest persists only the position, so compare positions when one
+    // side comes from there and has no values.
+    let is_dictionary_changed = match (&prior.dictionary, &new.dictionary) {
+        (Some(prior), Some(new)) if prior.values.is_some() != new.values.is_some() => {
+            prior.offset != new.offset || prior.length != new.length
+        }
+        (prior, new) => prior != new,
+    };
+    if is_dictionary_changed {
         changes.push("dictionary".to_string());
     }
     if changes.is_empty() {
@@ -1390,9 +1399,11 @@ mod tests {
         AddField, AlterField, CompositeOperation, DropField, FieldRef, Ref, SetDeletionFile,
         UserStep,
     };
+    use arrow_array::StringArray;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
     use roaring::RoaringBitmap;
+    use rstest::rstest;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -3060,6 +3071,42 @@ mod tests {
                 .contains(r#"changes field id 0 ("d") without rewriting it in every existing fragment: dictionary."#),
             "unexpected error: {err}"
         );
+    }
+
+    /// A schema held since a write carries dictionary values that the persisted
+    /// manifest does not, so only the positions can tell the two apart.
+    #[rstest]
+    #[case::same_position((0, 0), (0, 0), None)]
+    #[case::moved((100, 2), (0, 0), Some("dictionary"))]
+    #[case::resized((100, 2), (100, 3), Some("dictionary"))]
+    fn test_merge_dictionary_with_values_on_one_side(
+        #[case] persisted: (usize, usize),
+        #[case] held: (usize, usize),
+        #[case] expected: Option<&str>,
+    ) {
+        let field = |(offset, length), values| {
+            let mut field = LanceCoreField::try_from(&ArrowField::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+                true,
+            ))
+            .unwrap();
+            field.dictionary = Some(lance_core::datatypes::Dictionary {
+                offset,
+                length,
+                values,
+            });
+            field
+        };
+        let persisted = field(persisted, None);
+        let held = field(held, Some(Arc::new(StringArray::from(vec!["a", "b"]))));
+
+        for (prior, new) in [(&persisted, &held), (&held, &persisted)] {
+            assert_eq!(
+                shared_field_binding_changes(prior, new).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
