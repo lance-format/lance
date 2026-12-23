@@ -314,6 +314,30 @@ struct CachedCommit {
     indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
+/// Map a branch check error after a manifest write was submitted.
+///
+/// `RefNotFound` means the branch was deleted or recreated and stays a
+/// refusal. Any other failure leaves the commit outcome uncertain, so return
+/// `CommitStatusUnknown` rather than a plain error after the manifest may have
+/// landed.
+pub(super) fn map_branch_error_after_publish(version: u64, error: Error) -> Error {
+    match error {
+        error @ Error::RefNotFound { .. } => error,
+        error => Error::commit_status_unknown_source(version, Box::new(error)),
+    }
+}
+
+pub(super) async fn ensure_branch_exists_after_publish(
+    dataset: &Table,
+    version: u64,
+) -> Result<()> {
+    dataset
+        .view()
+        .ensure_branch_exists()
+        .await
+        .map_err(|error| map_branch_error_after_publish(version, error))
+}
+
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
@@ -326,7 +350,7 @@ async fn record_successful_commit(
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
 ) -> Result<CachedCommit> {
-    dataset.view().ensure_branch_exists().await?;
+    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
     let cached_transaction = Arc::new(transaction.clone());
     let cached_manifest = Arc::new(manifest.clone());
     if let Some(key) = ManifestTransactionKey::new(object_store, location) {
@@ -383,7 +407,7 @@ async fn record_successful_commit(
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await?;
+    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
     Ok(CachedCommit {
         transaction: cached_transaction,
         manifest: cached_manifest,
@@ -1598,7 +1622,7 @@ async fn commit_transaction_inner(
         }
         let error = match result {
             Ok(manifest_location) => {
-                original_dataset.view().ensure_branch_exists().await?;
+                ensure_branch_exists_after_publish(&original_dataset, manifest.version).await?;
                 let cached = record_successful_commit(
                     &dataset,
                     object_store,
@@ -1651,7 +1675,7 @@ async fn commit_transaction_inner(
         .await;
         // A replacement branch can reuse the same path and version number.
         // Only interpret the verification read for the original generation.
-        original_dataset.view().ensure_branch_exists().await?;
+        ensure_branch_exists_after_publish(&original_dataset, target_version).await?;
         match outcome {
             CommitOutcome::Ours {
                 manifest: committed_manifest,

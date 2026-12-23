@@ -32,7 +32,8 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::transaction::{
     ConcurrentVersion, check_versions_since_read, commit_attempt_budget,
-    ensure_prepared_on_published,
+    ensure_branch_exists_after_publish, ensure_prepared_on_published,
+    map_branch_error_after_publish,
 };
 use super::{
     CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitStats,
@@ -1420,13 +1421,16 @@ impl<'a> CommitBuilder<'a> {
                     },
                 );
                 let branch_identifier = if let Some(dataset) = dest.table() {
-                    dataset.view().ensure_branch_exists().await?;
+                    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
                     dataset.state.branch_identifier.clone()
                 } else {
                     Arc::new(
                         refs.branches()
                             .get_identifier(manifest.branch.as_deref())
-                            .await?,
+                            .await
+                            .map_err(|error| {
+                                map_branch_error_after_publish(manifest.version, error)
+                            })?,
                     )
                 };
                 let table_state = TableState::new(
