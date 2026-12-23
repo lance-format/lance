@@ -243,6 +243,13 @@ fn resolve_segment_target(
             ))
         })?
     };
+    if let Some(params) = params.as_any().downcast_ref::<VectorIndexParams>() {
+        super::vector::utils::validate_vector_index(
+            params.index_type(),
+            params.metric_type,
+            &field.data_type(),
+        )?;
+    }
     // Reconstruct the column path with correct case from schema
     // Use quoted format for SQL parsing (special chars are quoted)
     let names: Vec<&str> = field_path.iter().map(|f| f.name.as_str()).collect();

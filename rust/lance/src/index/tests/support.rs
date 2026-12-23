@@ -72,6 +72,14 @@ pub fn segment_from_metadata(metadata: &IndexMetadata) -> IndexSegment {
 }
 
 pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Dataset {
+    write_fragmented_vector_dataset_with(uri, dimension, false).await
+}
+
+pub async fn write_fragmented_vector_dataset_with(
+    uri: &str,
+    dimension: i32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new(
@@ -107,6 +115,7 @@ pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Datas
         Some(WriteParams {
             max_rows_per_group: 10,
             max_rows_per_file: 80,
+            enable_stable_row_ids,
             ..Default::default()
         }),
     )

@@ -643,6 +643,331 @@ impl ObjectStoreMetricsExt for Arc<dyn object_store::ObjectStore> {
     }
 }
 
+#[derive(Debug)]
+pub struct MeteredBackend {
+    target: Arc<dyn crate::storage::StorageBackend>,
+    base: String,
+}
+
+impl std::fmt::Display for MeteredBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MeteredBackend({})", self.target)
+    }
+}
+
+#[lance_derive::async_trait]
+#[deny(clippy::missing_trait_methods)]
+impl crate::storage::StorageBackend for MeteredBackend {
+    async fn put_opts(
+        &self,
+        location: &crate::storage::Path,
+        bytes: crate::storage::PutPayload,
+        opts: crate::storage::PutOptions,
+    ) -> crate::storage::Result<crate::storage::PutResult> {
+        let size = bytes.content_length() as u64;
+        let _in_flight = InFlightGuard::new(&self.base, "put");
+        let start = Instant::now();
+        let result = self.target.put_opts(location, bytes, opts).await;
+        record_outcome(&self.base, "put", start, size, result.is_err());
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &crate::storage::Path,
+        opts: crate::storage::PutMultipartOptions,
+    ) -> crate::storage::Result<Box<dyn crate::storage::MultipartUpload>> {
+        let _in_flight = InFlightGuard::new(&self.base, "create_multipart");
+        let start = Instant::now();
+        let result = self.target.put_multipart_opts(location, opts).await;
+        record_outcome(&self.base, "create_multipart", start, 0, result.is_err());
+        let upload = result?;
+        Ok(Box::new(MeteredBackendMultipartUpload {
+            target: upload,
+            base: self.base.clone(),
+        }))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &crate::storage::Path,
+        options: crate::storage::GetOptions,
+    ) -> crate::storage::Result<crate::storage::GetResult> {
+        let is_head = options.head;
+        let operation = if is_head { "head" } else { "get" };
+        let in_flight = InFlightGuard::new(&self.base, operation);
+        let start = Instant::now();
+        let result = self.target.get_opts(location, options).await;
+
+        if is_head || result.is_err() {
+            record_outcome(&self.base, operation, start, 0, result.is_err());
+            return result;
+        }
+
+        let result = result.expect("checked to be Ok above");
+        Ok(meter_backend_get_result(
+            result,
+            self.base.clone(),
+            start,
+            in_flight,
+        ))
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &crate::storage::Path,
+        ranges: &[Range<u64>],
+    ) -> crate::storage::Result<Vec<Bytes>> {
+        let _in_flight = InFlightGuard::new(&self.base, "get");
+        let start = Instant::now();
+        let result = self.target.get_ranges(location, ranges).await;
+        let bytes = match &result {
+            Ok(parts) => parts.iter().map(|b| b.len() as u64).sum(),
+            Err(_) => 0,
+        };
+        record_outcome(&self.base, "get", start, bytes, result.is_err());
+        result
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, crate::storage::Result<crate::storage::Path>>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::Path>> {
+        let base = self.base.clone();
+        record_count(&self.base, "delete");
+        let in_flight = InFlightGuard::new(&self.base, "delete");
+        self.target
+            .delete_stream(locations)
+            .map(move |result| {
+                let _in_flight = &in_flight;
+                if result.is_err() {
+                    record_error(&base, "delete");
+                }
+                result
+            })
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        record_count(&self.base, "list");
+        meter_backend_list_stream(
+            self.target.list(prefix),
+            self.base.clone(),
+            InFlightGuard::new(&self.base, "list"),
+        )
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+        offset: &crate::storage::Path,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        record_count(&self.base, "list");
+        meter_backend_list_stream(
+            self.target.list_with_offset(prefix, offset),
+            self.base.clone(),
+            InFlightGuard::new(&self.base, "list"),
+        )
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> crate::storage::Result<crate::storage::ListResult> {
+        let _in_flight = InFlightGuard::new(&self.base, "list");
+        let start = Instant::now();
+        let result = self.target.list_with_delimiter(prefix).await;
+        record_outcome(&self.base, "list", start, 0, result.is_err());
+        result
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: crate::storage::PaginatedListOptions,
+    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
+        let _in_flight = InFlightGuard::new(&self.base, "list");
+        let start = Instant::now();
+        let result = self.target.list_paginated(prefix, options).await;
+        record_outcome(&self.base, "list", start, 0, result.is_err());
+        result
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::CopyOptions,
+    ) -> crate::storage::Result<()> {
+        let _in_flight = InFlightGuard::new(&self.base, "copy");
+        let start = Instant::now();
+        let result = self.target.copy_opts(from, to, opts).await;
+        record_outcome(&self.base, "copy", start, 0, result.is_err());
+        result
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::RenameOptions,
+    ) -> crate::storage::Result<()> {
+        let _in_flight = InFlightGuard::new(&self.base, "rename");
+        let start = Instant::now();
+        let result = self.target.rename_opts(from, to, opts).await;
+        record_outcome(&self.base, "rename", start, 0, result.is_err());
+        result
+    }
+}
+
+fn meter_backend_list_stream(
+    stream: BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>>,
+    base: String,
+    in_flight: InFlightGuard,
+) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+    stream
+        .map(move |result| {
+            let _in_flight = &in_flight;
+            if result.is_err() {
+                record_error(&base, "list");
+            }
+            result
+        })
+        .boxed()
+}
+
+fn meter_backend_get_result(
+    mut result: crate::storage::GetResult,
+    base: String,
+    start: Instant,
+    in_flight: InFlightGuard,
+) -> crate::storage::GetResult {
+    match result.payload {
+        crate::storage::GetResultPayload::Stream(stream) => {
+            result.payload = crate::storage::GetResultPayload::Stream(
+                MeteredBackendGetStream {
+                    inner: stream,
+                    base,
+                    start,
+                    bytes: 0,
+                    errored: false,
+                    recorded: false,
+                    _in_flight: in_flight,
+                }
+                .boxed(),
+            );
+            result
+        }
+        other => {
+            let bytes = result.range.end - result.range.start;
+            record_outcome(&base, "get", start, bytes, false);
+            result.payload = other;
+            result
+        }
+    }
+}
+
+struct MeteredBackendGetStream {
+    inner: BoxStream<'static, crate::storage::Result<Bytes>>,
+    base: String,
+    start: Instant,
+    bytes: u64,
+    errored: bool,
+    recorded: bool,
+    _in_flight: InFlightGuard,
+}
+
+impl MeteredBackendGetStream {
+    fn record(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        record_outcome(&self.base, "get", self.start, self.bytes, self.errored);
+    }
+}
+
+impl Stream for MeteredBackendGetStream {
+    type Item = crate::storage::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.poll_next_unpin(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.bytes += chunk.len() as u64;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.errored = true;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                self.record();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for MeteredBackendGetStream {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
+#[derive(Debug)]
+struct MeteredBackendMultipartUpload {
+    target: Box<dyn crate::storage::MultipartUpload>,
+    base: String,
+}
+
+#[lance_derive::async_trait]
+impl crate::storage::MultipartUpload for MeteredBackendMultipartUpload {
+    fn put_part(&mut self, data: crate::storage::PutPayload) -> crate::storage::UploadPart {
+        let base = self.base.clone();
+        let size = data.content_length() as u64;
+        let inner = self.target.put_part(data);
+        async move {
+            let _in_flight = InFlightGuard::new(&base, "put_part");
+            let start = Instant::now();
+            let result = inner.await;
+            record_outcome(&base, "put_part", start, size, result.is_err());
+            result
+        }
+        .boxed()
+    }
+
+    async fn complete(&mut self) -> crate::storage::Result<crate::storage::PutResult> {
+        let _in_flight = InFlightGuard::new(&self.base, "complete_multipart");
+        let start = Instant::now();
+        let result = self.target.complete().await;
+        record_outcome(&self.base, "complete_multipart", start, 0, result.is_err());
+        result
+    }
+
+    async fn abort(&mut self) -> crate::storage::Result<()> {
+        let _in_flight = InFlightGuard::new(&self.base, "abort_multipart");
+        let start = Instant::now();
+        let result = self.target.abort().await;
+        record_outcome(&self.base, "abort_multipart", start, 0, result.is_err());
+        result
+    }
+}
+
+pub trait StorageBackendMetricsExt {
+    /// Wrap this backend so its operations publish metrics under the given `base` label.
+    fn metered(self, base: String) -> Arc<dyn crate::storage::StorageBackend>;
+}
+
+impl StorageBackendMetricsExt for Arc<dyn crate::storage::StorageBackend> {
+    fn metered(self, base: String) -> Arc<dyn crate::storage::StorageBackend> {
+        Arc::new(MeteredBackend { target: self, base })
+    }
+}
+
 // --- Layer 2: HTTP-level throttle metrics for native cloud stores ---
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -1911,5 +2236,50 @@ mod tests {
         ) -> OSResult<()> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn test_metered_backend_records_put_get_and_list_paginated() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                    object_store::memory::InMemory::new(),
+                ))
+                .metered("mem".to_string());
+                let path = crate::storage::Path::from("metered/obj");
+                backend
+                    .put(&path, crate::storage::PutPayload::from_static(b"abcd"))
+                    .await
+                    .unwrap();
+                let data = backend.get(&path).await.unwrap().bytes().await.unwrap();
+                assert_eq!(data.as_ref(), b"abcd");
+                let _ = backend
+                    .list_paginated(
+                        Some("metered"),
+                        crate::storage::PaginatedListOptions::default(),
+                    )
+                    .await;
+            });
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        let request_ops: Vec<_> = snapshot
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name() == METRIC_REQUESTS)
+            .filter_map(|(key, _, _, _)| {
+                key.key()
+                    .labels()
+                    .find(|l| l.key() == "operation")
+                    .map(|l| l.value().to_string())
+            })
+            .collect();
+        assert!(request_ops.contains(&"put".to_string()), "{request_ops:?}");
+        assert!(request_ops.contains(&"get".to_string()), "{request_ops:?}");
+        assert!(request_ops.contains(&"list".to_string()), "{request_ops:?}");
     }
 }

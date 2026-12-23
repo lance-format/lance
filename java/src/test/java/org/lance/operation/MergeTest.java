@@ -15,21 +15,27 @@ package org.lance.operation;
 
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
+import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.TestUtils;
 import org.lance.Transaction;
 import org.lance.fragment.DataFile;
+import org.lance.fragment.FragmentMergeResult;
 import org.lance.ipc.LanceScanner;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
 
+import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -38,6 +44,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -46,6 +55,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 public class MergeTest extends OperationTestBase {
 
@@ -399,6 +409,74 @@ public class MergeTest extends OperationTestBase {
         }
       }
     }
+  }
+
+  @Test
+  void testMergeAddedColumnsAfterDropColumn(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("testMergeAddedColumnsAfterDropColumn").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      int rowCount = 15;
+      try (Dataset base = createAndAppendRows(testDataset, rowCount)) {
+        // The remaining column keeps its ID, so positional IDs no longer match the dataset's IDs.
+        base.dropColumns(Collections.singletonList("id"));
+
+        Fragment fragment = base.getFragments().get(0);
+        FragmentMergeResult result;
+        try (ArrowReader reader = intColumns(allocator, rowCount, "d", "e");
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, reader, stream);
+          result = fragment.addColumns(stream, Optional.empty());
+        }
+
+        try (Transaction transaction =
+                new Transaction.Builder()
+                    .readVersion(base.version())
+                    .operation(
+                        Merge.builder()
+                            .fragments(Collections.singletonList(result.getFragmentMetadata()))
+                            .schema(result.getSchema().asArrowSchema())
+                            .build())
+                    .build();
+            Dataset merged = new CommitBuilder(base).execute(transaction);
+            LanceScanner scanner = merged.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          Assertions.assertTrue(reader.loadNextBatch());
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          Assertions.assertEquals(rowCount, root.getRowCount());
+          for (int i = 0; i < rowCount; i++) {
+            Assertions.assertEquals(i, root.getVector("d").getObject(i));
+            Assertions.assertEquals(1000 + i, root.getVector("e").getObject(i));
+          }
+        }
+      }
+    }
+  }
+
+  /** Int columns where row {@code i} of column {@code c} is {@code 1000 * c + i}. */
+  private static ArrowReader intColumns(RootAllocator allocator, int rowCount, String... names)
+      throws IOException {
+    Schema schema =
+        new Schema(
+            Arrays.stream(names)
+                .map(name -> Field.nullable(name, new ArrowType.Int(32, true)))
+                .collect(Collectors.toList()));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+      root.allocateNew();
+      for (int column = 0; column < names.length; column++) {
+        for (int i = 0; i < rowCount; i++) {
+          ((IntVector) root.getVector(column)).setSafe(i, 1000 * column + i);
+        }
+      }
+      root.setRowCount(rowCount);
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    }
+    return new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
   }
 
   private Map<String, String> fieldMeta(int fieldId) {

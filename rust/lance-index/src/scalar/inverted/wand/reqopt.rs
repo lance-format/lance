@@ -24,12 +24,14 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+pub(in crate::scalar::inverted) const MAX_OPTIONAL_TERMS: usize = 3;
+
 /// Each SHOULD refers to the required term (zero) or a distinct optional
 /// posting (one-based). Keep logical order for both bounds and exact sums.
 #[derive(Clone, Copy)]
 pub(in crate::scalar::inverted) struct Layout {
     required: u8,
-    slots: [u8; 3],
+    slots: [u8; MAX_OPTIONAL_TERMS],
     len: u8,
     sources: u8,
 }
@@ -38,7 +40,7 @@ impl Layout {
     pub(in crate::scalar::inverted) fn new(required: usize) -> Self {
         Self {
             required: required as u8,
-            slots: [0; 3],
+            slots: [0; MAX_OPTIONAL_TERMS],
             len: 0,
             sources: 0,
         }
@@ -71,7 +73,7 @@ impl Layout {
     // must round exactly as they do in the Boolean scorer. A missing term
     // contributes zero. Bounds follow the same tree with outward rounding.
     #[inline]
-    fn sum<const BOUND: bool>(self, values: [f32; 4]) -> f32 {
+    fn sum<const BOUND: bool>(self, values: [f32; MAX_OPTIONAL_TERMS + 1]) -> f32 {
         let add = |a: f32, b: f32| if BOUND { next_up_f32(a + b) } else { a + b };
         let mut required = values[0];
         for _ in 1..self.required {
@@ -189,7 +191,7 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
 ) -> Result<ControlFlow<()>> {
     let mut optional = optional
         .map(|(posting, scorer)| (posting, scorer, None))
-        .collect::<SmallVec<[_; 3]>>();
+        .collect::<SmallVec<[_; MAX_OPTIONAL_TERMS]>>();
     debug_assert_eq!(optional.len(), layout.sources.count_ones() as usize);
 
     // A dense optional might have hundreds of blocks per required
@@ -204,14 +206,15 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
             .all(|(p, _, _)| p.cost() <= required.cost().saturating_mul(2));
     let mut entries = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
     let mut targets = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-    let mut frequencies = [[0; MAX_POSTING_BLOCK_SIZE]; 3];
+    let mut frequencies = [[0; MAX_POSTING_BLOCK_SIZE]; MAX_OPTIONAL_TERMS];
     let mut comparisons = 0;
 
     while let Some(start) = required.current_doc_id() {
         let block_end = required.block_end_doc();
         let mut end = block_end;
         let required_bound = required.block_max_score(required_scorer);
-        let mut bounds = [required_bound, 0.0, 0.0, 0.0];
+        let mut bounds = [0.0; MAX_OPTIONAL_TERMS + 1];
+        bounds[0] = required_bound;
         let base_upper = if SHARED {
             layout.sum::<true>(bounds)
         } else {
@@ -335,10 +338,11 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
             if upper < min_score {
                 break;
             }
+            // The physical sources are fixed for this partition. Unused rows
+            // stay zero, so a single OR can test for any optional hit without
+            // branching on the number or order of the sources.
             if base_upper < min_score
-                && frequencies[..optional.len()]
-                    .iter()
-                    .all(|freqs| freqs[index] == 0)
+                && frequencies.iter().fold(0, |hits, row| hits | row[index]) == 0
             {
                 continue;
             }
@@ -350,7 +354,8 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
             let length = documents.scoring_num_tokens(doc_id);
             let mut score = 0.0 + required.score(required_scorer, required_freq, length);
             if SHARED {
-                let mut values = [score, 0.0, 0.0, 0.0];
+                let mut values = [0.0; MAX_OPTIONAL_TERMS + 1];
+                values[0] = score;
                 for (source, ((posting, scorer, _), freqs)) in
                     optional.iter().zip(&frequencies).enumerate()
                 {

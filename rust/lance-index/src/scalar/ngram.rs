@@ -23,7 +23,6 @@ use super::{
     ScalarIndex, ScalarIndexParams, SearchResult, TextQuery,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
-use crate::metrics::NoOpMetricsCollector;
 use crate::pbold;
 use crate::scalar::expression::{ScalarQueryParser, TextQueryParser};
 use crate::scalar::registry::{
@@ -773,17 +772,41 @@ impl Index for NGramIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+        if self.tokens.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let reader = self.list_reader.reader.clone();
+        let batch_rows = if reader.guarantees_byte_splitting() {
+            POSTING_LIST_READ_BATCH_ROWS as u64
+        } else {
+            1
+        };
+        let mut batches = reader
+            .read_record_batch_stream(batch_rows, POSTING_LIST_READ_BATCH_READAHEAD)
+            .await?;
         let mut frag_ids = RoaringBitmap::new();
-        for row_offset in self.tokens.values() {
-            let list = self
-                .list_reader
-                .ngram_list(*row_offset, &NoOpMetricsCollector)
-                .await?;
-            frag_ids.extend(
-                list.bitmap
-                    .iter()
-                    .map(|row_addr| RowAddress::from(row_addr).fragment_id()),
-            );
+        while let Some(batch) = batches.try_next().await? {
+            let postings = batch
+                .column_by_name(POSTING_LIST_COL)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        POSTINGS_FILENAME,
+                        format!("missing column {POSTING_LIST_COL}"),
+                    )
+                })?
+                .as_binary::<i32>();
+            for i in 0..batch.num_rows() {
+                let bitmap = RoaringTreemap::deserialize_from(postings.value(i)).map_err(|e| {
+                    Error::internal(format!("Error deserializing ngram list: {}", e))
+                })?;
+                let list = self.list_reader.posting_list(bitmap).await?;
+                frag_ids.extend(
+                    list.bitmap
+                        .bitmaps()
+                        .filter(|(_, bm)| !bm.is_empty())
+                        .map(|(frag_id, _)| frag_id),
+                );
+            }
         }
         Ok(frag_ids)
     }
@@ -2461,7 +2484,7 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::{StreamExt, TryStreamExt, stream};
     use itertools::Itertools;
-    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey};
+    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey, WeakLanceCache};
     use lance_core::{Error, ROW_ADDR, Result, cache::LanceCache, utils::tempfile::TempDir};
     use lance_datagen::{BatchCount, ByteCount, RowCount};
     use lance_derive::async_trait;
@@ -2472,7 +2495,7 @@ mod tests {
     };
     use lance_select::RowAddrTreeMap;
     use lance_tokenizer::TextAnalyzer;
-    use roaring::RoaringTreemap;
+    use roaring::{RoaringBitmap, RoaringTreemap};
     use std::pin::Pin;
     use tokio::sync::{Notify, Semaphore};
 
@@ -2489,8 +2512,8 @@ mod tests {
 
     use super::{
         MAX_POSTING_LIST_BATCH_BYTES, NGRAM_TOKENIZER, NGramIndexSpillState, NGramPostingList,
-        NGramPostingListKey, POSTING_LIST_READ_BATCH_ROWS, POSTINGS_FILENAME, POSTINGS_SCHEMA,
-        ngram_to_token, tokenize_visitor,
+        NGramPostingListKey, NGramPostingListReader, POSTING_LIST_READ_BATCH_ROWS,
+        POSTINGS_FILENAME, POSTINGS_SCHEMA, ngram_to_token, tokenize_visitor,
     };
 
     #[rstest]
@@ -2990,6 +3013,196 @@ mod tests {
             SearchResult::at_most(RowAddrTreeMap::from_iter([moved(0)]))
         );
         assert_eq!(loads.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_streams_without_caching() {
+        // Three hex digits each: one trigram (one posting list) per row,
+        // spread across 16 fragments (256 rows each).
+        let values = (0..4096).map(|i| format!("{i:03x}")).collect::<Vec<_>>();
+        let row_addrs = (0..4096u32)
+            .map(|i| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    i / 256,
+                    i % 256,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(&values)),
+                Arc::new(UInt64Array::from_iter_values(row_addrs)),
+            ],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+        let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let spill_files = builder.train(data).await.unwrap();
+        let tmpdir = TempDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let store = Arc::new(LanceIndexStore::new(
+            object_store.clone(),
+            tmpdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        builder
+            .write_index(store.as_ref(), spill_files, None)
+            .await
+            .unwrap();
+
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let index = NGramIndex::load(store, None, &cache, true).await.unwrap();
+        let num_lists = index.tokens.len();
+        assert_eq!(num_lists, values.len());
+
+        object_store.io_stats_incremental();
+        let frags = index.calculate_included_frags().await.unwrap();
+        let iops = object_store.io_stats_incremental().read_iops;
+
+        assert_eq!(frags, RoaringBitmap::from_iter(0..16u32));
+        assert!(
+            iops < num_lists as u64 / 4,
+            "calculate_included_frags issued {iops} requests for {num_lists} posting lists"
+        );
+        for row_offset in index.tokens.values() {
+            let key = NGramPostingListKey {
+                row_offset: *row_offset,
+            };
+            assert!(
+                cache.get_with_key(&key).await.is_none(),
+                "posting list {row_offset} should not be cached by calculate_included_frags"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_empty_index() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let empty = RecordBatch::new_empty(schema.clone());
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(empty))),
+        ));
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (stored_index, _merges, _tmpdir) = do_train(builder, data).await;
+        assert!(stored_index.tokens.is_empty());
+
+        let counting_reader = Arc::new(StreamCountingReader::new(
+            stored_index.list_reader.reader.clone(),
+        ));
+        let stream_calls = counting_reader.stream_calls.clone();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = NGramIndex {
+            tokens: stored_index.tokens.clone(),
+            list_reader: Arc::new(NGramPostingListReader {
+                reader: counting_reader,
+                frag_reuse_index: None,
+                batch_remapper: None,
+                index_cache: WeakLanceCache::from(&cache),
+            }),
+            tokenizer: NGRAM_TOKENIZER.clone(),
+            io_parallelism: stored_index.io_parallelism,
+            store: stored_index.store.clone(),
+            results_are_row_addresses: true,
+        };
+
+        let frags = index.calculate_included_frags().await.unwrap();
+        assert!(frags.is_empty());
+        assert_eq!(stream_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_applies_runtime_remapping() {
+        use crate::scalar::lookup_test_util::CompactedToFragmentOne;
+
+        // Every row starts in fragment 0; CompactedToFragmentOne moves live rows
+        // to fragment 1 and drops deleted rows.
+        let values = ["alpha", "beta", "gamma"];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(values)),
+                Arc::new(UInt64Array::from_iter_values(0..values.len() as u64)),
+            ],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (stored_index, _merges, _tmpdir) = do_train(builder, data).await;
+        let cache = LanceCache::with_capacity(1024 * 1024);
+
+        // Partial deletion via sync frag_reuse_index: live rows move to fragment 1.
+        let partial_remapper = Arc::new(CompactedToFragmentOne {
+            deleted: HashSet::from([1]),
+        });
+        let index = NGramIndex::load(
+            stored_index.store.clone(),
+            Some(partial_remapper.clone()),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([1u32])
+        );
+
+        // Full deletion via sync frag_reuse_index: no fragments remain.
+        let full_remapper = Arc::new(CompactedToFragmentOne {
+            deleted: HashSet::from([0, 1, 2]),
+        });
+        let index = NGramIndex::load(
+            stored_index.store.clone(),
+            Some(full_remapper.clone()),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(index.calculate_included_frags().await.unwrap().is_empty());
+
+        // Same checks via async batch_remapper path.
+        let index = NGramIndex::load_with_remapping(
+            stored_index.store.clone(),
+            Some(partial_remapper),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([1u32])
+        );
+
+        let index = NGramIndex::load_with_remapping(
+            stored_index.store.clone(),
+            Some(full_remapper),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(index.calculate_included_frags().await.unwrap().is_empty());
     }
 
     #[test_log::test(tokio::test)]
@@ -3702,7 +3915,7 @@ mod tests {
     #[test]
     fn test_remap_then_keep_relocates_and_filters() {
         use arrow_array::UInt32Array;
-        use roaring::{RoaringBitmap, RoaringTreemap};
+        use roaring::RoaringTreemap;
         use uuid::Uuid;
 
         use super::NGramIndexSpillState;

@@ -8,7 +8,9 @@ mod prewarm;
 use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
-use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
+use crate::vector::bq::planes::{
+    EntryColumns, PlaneBatch, PlaneKey, plane_columns, plane_entry_columns,
+};
 use crate::vector::bq::resident::{ResidentLoadTrigger, ResidentRows, is_resident};
 use crate::vector::bq::row_addresses::{SignTombstonesKey, TranslatedRowAddressesKey};
 use crate::vector::bq::scan_stats;
@@ -2725,15 +2727,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.estimate_file_columns(part_id, &columns).await
     }
 
-    /// The bytes reading plane `plane` of partition `part_id` from the file
-    /// loads and decodes; its resident columns are in memory already.
+    /// Estimate the encoded and decoded bytes for the columns
+    /// [`Self::read_plane_entry`] reads under [`Self::entry_columns`].
     pub async fn estimate_plane(&self, part_id: usize, plane: u8) -> Result<u64> {
-        let columns: Vec<_> = self
-            .rabit_plane_columns(plane)?
-            .iter()
-            .copied()
-            .filter(|name| super::bq::resident::is_file_column(name))
-            .collect();
+        self.rabit_plane_columns(plane)?;
+        let columns = plane_entry_columns(plane, self.entry_columns());
         self.estimate_file_columns(part_id, &columns).await
     }
 
@@ -3062,6 +3060,47 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             futures::future::try_join_all(RABIT_PARTITION_PLANES.iter().copied().map(load_plane))
                 .await?
         };
+        self.partition_from_plane_batches(planes).await
+    }
+
+    /// Assemble a RaBitQ partition from entries in [`RABIT_PARTITION_PLANES`] order.
+    ///
+    /// Retaining the entries across admission lets the caller reuse them even
+    /// after eviction. Code-only entries get their missing columns from the
+    /// resident store.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_index::vector::{bq::planes::PlaneBatch, quantizer::Quantization, storage::IvfQuantizationStorage};
+    /// # async fn assemble<Q: Quantization>(storage: &IvfQuantizationStorage<Q>, part_id: usize,
+    /// #     sign: Arc<PlaneBatch>, extra: Arc<PlaneBatch>) -> lance_core::Result<Q::Storage> {
+    /// storage.rabit_partition_from_planes(part_id, &[sign, extra], None).await
+    /// # }
+    /// ```
+    pub async fn rabit_partition_from_planes(
+        &self,
+        part_id: usize,
+        entries: &[Arc<PlaneBatch>],
+        io_stats: Option<&IoStats>,
+    ) -> Result<Q::Storage> {
+        if entries.len() != RABIT_PARTITION_PLANES.len() {
+            return Err(Error::internal(format!(
+                "partition {part_id} needs {} planes, got {}",
+                RABIT_PARTITION_PLANES.len(),
+                entries.len()
+            )));
+        }
+        let mut planes = Vec::with_capacity(entries.len());
+        for (plane, entry) in RABIT_PARTITION_PLANES.into_iter().zip(entries) {
+            planes.push(
+                self.attach_resident(part_id, plane, &entry.0, None, io_stats)
+                    .await?,
+            );
+        }
+        self.partition_from_plane_batches(planes).await
+    }
+
+    async fn partition_from_plane_batches(&self, planes: Vec<RecordBatch>) -> Result<Q::Storage> {
         let mut fields = Vec::new();
         let mut columns = Vec::new();
         for batch in planes {

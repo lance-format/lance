@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_io::object_store::{ObjectStore, is_local_storage_uri};
@@ -14,6 +14,23 @@ use super::managed::blob_descriptor_stream;
 use crate::dataset::write::seeds::LanceWriteSeedHook;
 use crate::{Dataset, Result};
 
+pub async fn clone_requirements(
+    source: &Dataset,
+    external_bases: Option<&mut RoaringBitmap>,
+) -> Result<HashMap<(Option<u32>, String), bool>> {
+    match blob_descriptor_stream(source, source.scan()).await? {
+        Some(stream) => {
+            lance_table_runtime::blob::managed_clone_requirements(
+                &source.table_view().to_table(),
+                stream,
+                external_bases,
+            )
+            .await
+        }
+        None => Ok(Default::default()),
+    }
+}
+
 pub async fn copy_blob_columns(
     source: Arc<Dataset>,
     store: Arc<ObjectStore>,
@@ -25,17 +42,8 @@ pub async fn copy_blob_columns(
     let remote_target = !is_local_storage_uri(uri)?;
     let mut external_bases = RoaringBitmap::new();
     let source_table = source.table_view().to_table();
-    let requirements = match blob_descriptor_stream(&source, source.scan()).await? {
-        Some(stream) => {
-            lance_table_runtime::blob::managed_clone_requirements(
-                &source_table,
-                stream,
-                remote_target.then_some(&mut external_bases),
-            )
-            .await?
-        }
-        None => Default::default(),
-    };
+    let requirements =
+        clone_requirements(&source, remote_target.then_some(&mut external_bases)).await?;
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
     // Each payload streams from the store of its own base, which may be remote
     // even when the primary store and the target are local.

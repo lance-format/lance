@@ -88,7 +88,7 @@ from .dependencies import (
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .fragment import FragmentSlice, LanceFragment
-from .indices import IndexConfig, IndexSegment
+from .indices import IndexConfig, IndexSegment, ScalarIndexEvaluation
 from .lance import (
     CleanupExplanation,
     CleanupStats,
@@ -1435,6 +1435,103 @@ class LanceDataset(pa.dataset.Dataset):
         if not isinstance(query, FullTextQuery):
             raise TypeError("query must be a FullTextQuery")
         return self._ds.fts_global_statistics(query.inner, index_name=index_name)
+
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation:
+        """Evaluate a predicate using explicitly assigned scalar index segments.
+
+        Parameters
+        ----------
+        filter : str
+            SQL predicate resolved against this pinned dataset. Only built-in
+            immutable row-level expressions are accepted. Resolve query-local
+            values such as ``now()`` to literals before distributing the query.
+        index_name : str
+            Explicit logical index. Initially only B-tree is supported.
+        expected_snapshot_identity : str
+            Trusted immutable identity, required to match this handle. Numeric
+            version alone is insufficient; historical handles without an identity
+            are rejected.
+        scope_fragments : lance.bitmap.Bitmap or sequence of int
+            Requested output fragments, independently of segment ownership.
+        assigned_segments : sequence of str or uuid.UUID
+            Compatible committed segments of the named index. Duplicates and
+            foreign segments are errors, including with an empty fragment scope.
+
+        Returns
+        -------
+        lance.indices.ScalarIndexEvaluation
+            Immutable, snapshot-pinned native bounds and evaluation coverage.
+            Unknown membership is not an exact empty answer. Empty assignments
+            with a nonempty scope require residual evaluation.
+
+        Notes
+        -----
+        Exact evaluation requires complete contributors and coverage for the
+        entire predicate and scope. Disjoint segment UUIDs do not imply disjoint
+        output rows. The caller owns task assignment, retries, composition and
+        residual execution. A non-indexable deterministic predicate or incomplete
+        coverage returns native unknown bounds for the whole scope; no fallback
+        scan is executed here. Metadata discovery may inspect unassigned segments.
+
+        ``to_arrow()`` retains compact native TwoMask bounds. Its two rows are
+        control records, not matching data rows. Use compatible native readers;
+        request metadata is not producer authentication. ``iter_row_addresses``
+        is available only for exact bounds with complete evaluation coverage.
+        It yields physical ``_rowaddr`` even with stable row IDs enabled. Use
+        :meth:`take_row_addrs` on the same immutable snapshot, not logical-ID
+        take or the Scanner's logical row-ID mask parameters.
+
+        For unresolved membership, preserve the original predicate and evaluate
+        it with existing fragment-scoped reads, disabling scalar index reuse if
+        it could open unassigned payloads. Evaluation coverage is not an external
+        task completion ledger. SQL NOT must remain native and NULL-aware.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"value": [1, 2, None, 3]}), tmp,
+        ...         max_rows_per_file=2, enable_stable_row_ids=True,
+        ...     )
+        ...     ds.create_scalar_index("value", "BTREE", name="value_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     identity = pinned.snapshot_identity
+        ...     assert identity is not None
+        ...     description = next(
+        ...         d for d in pinned.describe_indices() if d.name == "value_idx"
+        ...     )
+        ...     scope = pinned.fragment_ids()
+        ...     result = pinned.evaluate_assigned_scalar_filter(
+        ...         "value >= 2", index_name="value_idx",
+        ...         expected_snapshot_identity=identity, scope_fragments=scope,
+        ...         assigned_segments=[s.uuid for s in description.segments],
+        ...     )
+        ...     assert not result.requires_residual
+        ...     assert result.evaluated_fragments == result.scope_fragments == scope
+        ...     assert result.to_arrow().num_rows == 2
+        ...     rows = [pinned.take_row_addrs(
+        ...         addresses, columns=["value"], missing_row_policy="error"
+        ...     ) for addresses in result.iter_row_addresses(batch_size=1)]
+        ...     assert pa.concat_tables(rows)["value"].to_pylist() == [2, 3]
+        """
+        return self._ds.evaluate_assigned_scalar_filter(
+            filter,
+            index_name=index_name,
+            expected_snapshot_identity=expected_snapshot_identity,
+            scope_fragments=scope_fragments,
+            assigned_segments=assigned_segments,
+        )
 
     def checked_indexed_bm25(
         self,
@@ -3393,10 +3490,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         commit_message : str, optional
             Message to store on the delete transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
@@ -3610,10 +3707,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         data_storage_version : str, optional
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
@@ -3690,6 +3787,41 @@ class LanceDataset(pa.dataset.Dataset):
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be non-negative, got {limit}")
         versions = self._ds.versions(offset, limit, descending)
+        for v in versions:
+            _convert_version_timestamp(v)
+        return versions
+
+    def versions_before(
+        self, before_version: int, *, limit: Optional[int] = None
+    ) -> List[Version]:
+        """Read retained versions strictly below a version number, newest first.
+
+        Pass the last version of a descending page on the same dataset handle.
+        New commits do not shift the next page. The boundary need not exist.
+        The number does not identify a branch across reopens. Cleanup may remove
+        versions or cause a read error during the call.
+
+        Each call starts a new listing and can revisit newer entries. Only the
+        selected manifests are read. By default all matching versions are
+        returned. A zero limit performs no I/O.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"x": [1]}), "memory://")
+        >>> ds = lance.write_dataset(pa.table({"x": [2]}), ds, mode="append")
+        >>> first = ds.versions_before(ds.version + 1, limit=1)
+        >>> [v["version"] for v in ds.versions_before(first[-1]["version"], limit=1)]
+        [1]
+        """
+        if before_version < 0:
+            raise ValueError(
+                f"before_version must be non-negative, got {before_version}"
+            )
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        versions = self._ds.versions_before(before_version, limit)
         for v in versions:
             _convert_version_timestamp(v)
         return versions
@@ -4107,9 +4239,13 @@ class LanceDataset(pa.dataset.Dataset):
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
 
-            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
-            belong to data not yet compacted into the table are kept regardless of
-            this flag. Compact the MemWAL and run cleanup again to reclaim them.
+            Exception: objects under ``_blobs/`` modified within the Blob v2 upload
+            deadline (five minutes by default) before cleanup starts are kept
+            regardless of this flag or ``unverified_min_age``, because a MemWAL
+            writer may not have recorded them yet. On a table with a MemWAL,
+            cleanup also keeps those that may belong to data not yet compacted
+            into the table. Compact the MemWAL and run cleanup again to reclaim
+            them.
 
         unverified_min_age: timedelta, optional
             Only remove unverified files last modified strictly more than this
@@ -5039,14 +5175,12 @@ class LanceDataset(pa.dataset.Dataset):
             if lance_field is None:
                 raise KeyError(f"{c} not found in schema")
             field = lance_field.to_arrow()
-            is_multivec = False
             if pa.types.is_fixed_size_list(field.type):
                 dimension = field.type.list_size
             elif pa.types.is_list(field.type) and pa.types.is_fixed_size_list(
                 field.type.value_type
             ):
                 dimension = field.type.value_type.list_size
-                is_multivec = True
             elif (
                 isinstance(field.type, pa.FixedShapeTensorType)
                 and len(field.type.shape) == 1
@@ -5062,17 +5196,6 @@ class LanceDataset(pa.dataset.Dataset):
                 raise ValueError(
                     f"dimension ({dimension}) must be divisible by num_sub_vectors"
                     f" ({num_sub_vectors})"
-                )
-
-            element_type = field.type.value_type
-            if is_multivec:
-                element_type = field.type.value_type.value_type
-            if not (
-                pa.types.is_floating(element_type) or pa.types.is_uint8(element_type)
-            ):
-                raise TypeError(
-                    f"Vector column {c} must have floating value type, "
-                    f"got {field.type.value_type}"
                 )
 
         if index_cache_size is not None:
@@ -5111,6 +5234,10 @@ class LanceDataset(pa.dataset.Dataset):
             raise NotImplementedError(
                 f"Only {valid_index_types} index types supported. Got {index_type}"
             )
+
+        # Accelerated builds train in Python before reaching Rust's build path.
+        for c in column:
+            self._ds.validate_vector_index(c, index_type, metric)
 
         # Handle timing for various parts of accelerated builds
         timers = {}
@@ -5519,6 +5646,9 @@ class LanceDataset(pa.dataset.Dataset):
             The type of the index. Vector index types are ``"IVF_FLAT"``,
             ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
             ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
+            Int8 index builds support L2 with IVF_PQ/IVF_HNSW_PQ and L2 or dot with
+            IVF_RQ/IVF_HNSW_RQ. UInt8 binary vectors support hamming with
+            IVF_FLAT/IVF_HNSW_FLAT. Multivectors require cosine distance.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
@@ -7810,12 +7940,18 @@ def write_dataset(
             DescribeTableRequest,
         )
 
-        # Determine which namespace method to call based on mode
+        # Determine which namespace method to call based on mode. Some servers
+        # vend credentials only when asked, and the write needs them to reach
+        # the table's storage.
         if mode == "create":
-            declare_request = DeclareTableRequest(id=table_id, location=None)
+            declare_request = DeclareTableRequest(
+                id=table_id, location=None, vend_credentials=True
+            )
             response = namespace_client.declare_table(declare_request)
         elif mode in ("append", "overwrite"):
-            request = DescribeTableRequest(id=table_id, version=None)
+            request = DescribeTableRequest(
+                id=table_id, version=None, vend_credentials=True
+            )
             response = namespace_client.describe_table(request)
         else:
             raise ValueError(f"Invalid mode: {mode}")

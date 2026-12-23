@@ -51,6 +51,7 @@ use crate::io::exec::fts::search_after::{
 };
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
+use lance_select::MaskDomain;
 
 use super::Scanner;
 use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
@@ -416,7 +417,7 @@ impl Scanner {
             .fragments_covered_by_fts_query(&resolved_fts.query)
             .await?;
         let prefilter_source = base_scanner
-            .prefilter_source(filter_plan, covered_fragments)
+            .prefilter_source(filter_plan, covered_fragments, MaskDomain::RowAddress)
             .await?;
 
         // Fully indexed (or `fast_search` ignoring unindexed fragments): run the
@@ -510,6 +511,7 @@ impl Scanner {
                 .prefilter_source(
                     filter_plan,
                     unindexed_fragments.iter().map(|f| f.id as u32).collect(),
+                    MaskDomain::RowAddress,
                 )
                 .await?;
             base_scanner

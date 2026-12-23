@@ -70,13 +70,17 @@ def _to_logical_order(
     storage = tensors.storage
     num_tensors = len(storage)
     list_size = storage.type.list_size
-    indices = (
-        np.arange(num_tensors * list_size)
-        .reshape((num_tensors, *shape))
-        .transpose(0, *(np.array(permutation) + 1))
-        .reshape(-1)
-    )
     values = storage.values.slice(storage.offset * list_size, num_tensors * list_size)
+    physical_shape = (num_tensors, *shape)
+    axes = (0, *(axis + 1 for axis in permutation))
+    if pa.types.is_uint8(values.type) and values.null_count == 0:
+        # Transpose the bytes directly instead of building a full grid of indices.
+        # flatten copies even when moving a singleton axis leaves a contiguous view.
+        pixels = values.to_numpy().reshape(physical_shape)
+        logical_values = pa.array(pixels.transpose(axes).flatten())
+    else:
+        indices = np.arange(len(values)).reshape(physical_shape)
+        logical_values = values.take(pa.array(indices.transpose(axes).reshape(-1)))
     validity = None
     if storage.null_count:
         validity = storage.is_valid().buffers()[1]
@@ -85,7 +89,7 @@ def _to_logical_order(
         num_tensors,
         [validity],
         null_count=storage.null_count,
-        children=[values.take(pa.array(indices))],
+        children=[logical_values],
     )
     return logical_storage, [shape[axis] for axis in permutation]
 
@@ -690,14 +694,15 @@ def cast(
                 "Only support casting floating array to bfloat16 array,"
                 + f"got: {arr.type}"
             )
-        np_arr = arr.to_numpy(zero_copy_only=False)
-        bf16_arr = BFloat16Array.from_numpy(np_arr.astype(bfloat16))
-        if arr.null_count == 0:
-            return bf16_arr
+        # astype owns the converted values. Keep the read-only snapshot without
+        # copying the entire result again in BFloat16Array.from_numpy.
+        values = arr.to_numpy(zero_copy_only=False).astype(bfloat16)
+        values.setflags(write=False)
+        validity = arr.is_valid().buffers()[1] if arr.null_count else None
         return pa.Array.from_buffers(
             BFloat16Type(),
             len(arr),
-            [arr.is_valid().buffers()[1], bf16_arr.storage.buffers()[1]],
+            [validity, pa.py_buffer(values)],
             null_count=arr.null_count,
         )
     elif pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(

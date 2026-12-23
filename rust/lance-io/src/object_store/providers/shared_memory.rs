@@ -7,7 +7,8 @@ use std::{
 };
 
 use crate::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, providers::memory::MemoryStoreProvider,
+    ObjectStore, ObjectStoreParams, ObjectStoreProvider,
+    providers::{BackendConfig, memory::MemoryStoreProvider},
 };
 use lance_core::error::Result;
 use object_store::{memory::InMemory, path::Path};
@@ -58,6 +59,21 @@ impl ObjectStoreProvider for SharedMemoryStoreProvider {
         store.scheme = String::from("shared-memory");
         store.store_prefix = self.calculate_object_store_prefix(&base_path, None)?;
         Ok(store)
+    }
+
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let mut config = self.inner.new_backend_with_in_memory(
+            &base_path,
+            params,
+            shared_backend_for(&base_path),
+        )?;
+        config.scheme = String::from("shared-memory");
+        config.store_prefix = Some(self.calculate_object_store_prefix(&base_path, None)?);
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -164,5 +180,32 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
         assert_eq!(a, "shared-memory$x");
+    }
+
+    #[tokio::test]
+    async fn test_shared_memory_new_backend_shares_state() {
+        let provider = SharedMemoryStoreProvider::default();
+        let params = ObjectStoreParams::default();
+        let url = Url::parse("shared-memory://backend-shared-test/").unwrap();
+        let writer = provider.new_backend(url.clone(), &params).await.unwrap();
+        let reader = provider.new_backend(url, &params).await.unwrap();
+        assert_eq!(writer.scheme, "shared-memory");
+        assert!(writer.prefers_lite_scheduler);
+
+        let key = crate::storage::Path::from("obj");
+        writer
+            .backend
+            .put(&key, crate::storage::PutPayload::from_static(b"shared"))
+            .await
+            .unwrap();
+        let bytes = reader
+            .backend
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"shared");
     }
 }
