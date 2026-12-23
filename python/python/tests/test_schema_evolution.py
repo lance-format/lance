@@ -134,6 +134,23 @@ def test_add_columns_udf(tmp_path, use_fragments):
     check_add_columns(dataset, expected, use_fragments, triple_a, read_columns=["a"])
 
 
+@pytest.mark.parametrize("use_fragments", [False, True])
+def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments):
+    @lance.batch_udf()
+    def double_a(batch):
+        return pa.record_batch([pc.multiply(batch["a"], 2)], ["double_a"])
+
+    ints = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path / "ints")
+    floats = lance.write_dataset(pa.table({"a": [1.5, 2.5]}), tmp_path / "floats")
+
+    expected = pa.table({"a": [1, 2], "double_a": [2, 4]})
+    check_add_columns(ints, expected, use_fragments, double_a)
+    # The schema inferred from `ints` must not be kept for `floats`.
+    expected = pa.table({"a": [1.5, 2.5], "double_a": [3.0, 5.0]})
+    check_add_columns(floats, expected, use_fragments, double_a)
+    assert double_a.output_schema is None
+
+
 def test_add_columns_from_rbr(tmp_path):
     tab = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(tab, tmp_path / "dataset", max_rows_per_file=25)
