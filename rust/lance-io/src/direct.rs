@@ -210,8 +210,8 @@ struct AlignedBuf {
     /// Set when the memory came from the pool installed through
     /// [`crate::buffer_pool`]; called instead of freeing with `layout`.
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
-    /// Set by [`Self::record_extent`] for reads whose padding is within
-    /// [`MAX_READ_PADDING`]. Dropped before the memory is released, in [`Drop`].
+    /// Set by [`Self::record_extent`] for heap allocations of reads whose padding is
+    /// within [`MAX_READ_PADDING`]. Dropped before the memory is released, in [`Drop`].
     extent: Option<ExtentRegistration>,
 }
 
@@ -261,7 +261,14 @@ impl AlignedBuf {
 
     /// Records the extent of this allocation until the buffer is dropped, so a
     /// consumer that keeps a slice of it can see how much memory it retains.
+    ///
+    /// Only heap allocations are recorded: their size is the layout's. A pool loan may be
+    /// larger than the `len` it was asked for, and the pool does not say by how much, so
+    /// what a slice of it retains is unknown and the buffer stays unregistered.
     fn record_extent(&mut self) {
+        if self.release.is_some() {
+            return;
+        }
         self.extent = Some(register_extent(self.ptr.as_ptr(), self.layout.size()));
     }
 
@@ -330,7 +337,8 @@ fn read_direct(file: &File, range: Range<u64>, align: DioAlign) -> std::io::Resu
     let mut buf = AlignedBuf::new(aligned_len, align.mem_align)?;
     // The padding of the widened read is under one alignment unit at each end. Register
     // the buffer only if that fits the limit consumers rely on; a device that needs
-    // coarser alignment keeps its buffers unregistered, and consumers copy them.
+    // coarser alignment keeps its buffers unregistered, and consumers copy them. Pool
+    // loans are never registered (see `record_extent`).
     if align.offset_align.saturating_mul(2) <= MAX_READ_PADDING {
         buf.record_extent();
     }
@@ -1102,6 +1110,71 @@ mod tests {
         fn drop(&mut self) {
             crate::buffer_pool::set_direct_buf_allocator(None);
         }
+    }
+
+    const OVERSIZED_LOAN: usize = 4 * 1024 * 1024;
+
+    /// Lends a 4 MiB buffer for every read, however small, as the pool contract allows
+    /// ("at least `len` bytes").
+    struct OversizedPoolAllocator {
+        releases: Arc<AtomicUsize>,
+    }
+
+    // SAFETY: each loan is a fresh, exclusive, 4096-aligned allocation of `OVERSIZED_LOAN`
+    // bytes, which covers every `len` the test asks for, and stays valid until `release`.
+    unsafe impl crate::buffer_pool::DirectBufAllocator for OversizedPoolAllocator {
+        fn alloc(&self, len: usize) -> Option<crate::buffer_pool::PoolBuf> {
+            if len > OVERSIZED_LOAN {
+                return None;
+            }
+            let layout = std::alloc::Layout::from_size_align(OVERSIZED_LOAN, 4096).unwrap();
+            // SAFETY: the layout has a non-zero size.
+            let ptr = std::ptr::NonNull::new(unsafe { std::alloc::alloc(layout) })?;
+            let addr = ptr.as_ptr() as usize;
+            let releases = self.releases.clone();
+            // SAFETY: ownership of the whole allocation moves to the loan; `release` runs
+            // once, after the last use, and frees it.
+            Some(unsafe {
+                crate::buffer_pool::PoolBuf::new(
+                    ptr,
+                    Box::new(move || {
+                        // SAFETY: allocated above with this layout, freed only here.
+                        std::alloc::dealloc(addr as *mut u8, layout);
+                        releases.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+            })
+        }
+    }
+
+    // A pool loan may be much larger than the read, and the pool does not say how much,
+    // so its extent is unknown: it must not be registered as the size that was asked for.
+    #[test]
+    fn test_read_direct_does_not_register_pool_loans() {
+        use lance_core::utils::allocation_extent::extent_containing;
+
+        // Above the 1 MiB threshold where the buffer pool is consulted.
+        let size = 1024 * 1024 + 123;
+        let (_dir, path, data) = create_test_file(size);
+        let Some(file) = open_direct(&path) else {
+            return;
+        };
+        let releases = Arc::new(AtomicUsize::new(0));
+        let _serial = crate::buffer_pool::TEST_ALLOCATOR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(OversizedPoolAllocator {
+            releases: releases.clone(),
+        })));
+        let _uninstall = UninstallAllocator;
+
+        let bytes = read_direct(&file, 0..size as u64, DEFAULT_ALIGN).unwrap();
+        assert_eq!(bytes.as_ref(), data.as_slice());
+        // The buffer came from the pool: it is still on loan until the bytes are dropped.
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        assert_eq!(extent_containing(bytes.as_ptr()), None);
+        drop(bytes);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]
