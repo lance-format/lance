@@ -23,9 +23,27 @@ def test_file_read_projection(tmp_path):
     assert reader.read_all().to_table() == table.select("a")
 
 
-def test_file_reader_rejects_invalid_block_size():
-    with pytest.raises(ValueError, match="block_size.*64KiB"):
-        LanceFileReader("memory:///file.lance", storage_options={"block_size": "64KiB"})
+@pytest.mark.parametrize(
+    "uri, options, exception, message",
+    [
+        (
+            "memory:///file.lance",
+            {"block_size": "64KiB"},
+            ValueError,
+            "block_size.*64KiB",
+        ),
+        ("file:///%FF", {}, ValueError, "%FF"),
+        (
+            "s3://bucket/file.lance",
+            {"use_opendal": "true", "aws_provider_scheme": "ecs"},
+            NotImplementedError,
+            "provider_scheme",
+        ),
+    ],
+)
+def test_file_reader_storage_errors(uri, options, exception, message):
+    with pytest.raises(exception, match=message):
+        LanceFileReader(uri, storage_options=options)
 
 
 def test_file_writer(tmp_path):

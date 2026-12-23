@@ -387,9 +387,6 @@ fn copy_error(message: String) -> Error {
 // Recover the storage category when crossing back into the storage API.
 fn storage_error(error: LanceError) -> Error {
     match error {
-        LanceError::InvalidInput { source, .. } if source.is::<path::Error>() => {
-            Error::InvalidPath { source }
-        }
         LanceError::InvalidInput { source, .. } => Error::InvalidInput { source },
         LanceError::NotSupported { source, .. } => Error::NotSupported { source },
         LanceError::IO { source, .. } => match source.downcast::<Error>() {
@@ -487,8 +484,8 @@ enum MutationBackend {
 /// All fallible methods return [`lance_io::storage::Result`](Result), including
 /// each item in a listing or removal stream. Match [`Error`] here to distinguish
 /// missing objects, invalid input, and conditional write failures. Conversion
-/// to [`lance_core::Error`] preserves [`Error::NotFound`] and [`Error::InvalidInput`].
-/// Other storage errors become I/O errors.
+/// to [`lance_core::Error`] preserves [`Error::NotFound`], [`Error::InvalidInput`]
+/// and [`Error::NotSupported`]. Other storage errors become I/O errors.
 #[derive(Clone)]
 pub struct Storage {
     inner: Arc<dyn StorageBackend>,
@@ -4572,8 +4569,39 @@ mod tests {
         assert!(error.to_string().contains("Invalid storage URI"));
 
         let error = Storage::from_uri("file:///%FF").await.unwrap_err();
-        assert!(matches!(error, Error::InvalidPath { .. }), "{error}");
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("%FF"), "{error}");
+        assert!(matches!(
+            LanceError::from(error),
+            LanceError::InvalidInput { .. }
+        ));
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn storage_preserves_unsupported_provider_options() {
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("use_opendal".to_string(), "true".to_string()),
+                    ("aws_provider_scheme".to_string(), "ecs".to_string()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let error = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
+            "s3://bucket/file.lance",
+            &params,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(error.to_string().contains("provider_scheme"), "{error}");
+        assert!(matches!(
+            LanceError::from(error),
+            LanceError::NotSupported { .. }
+        ));
     }
 
     #[tokio::test]

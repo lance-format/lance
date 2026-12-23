@@ -117,24 +117,38 @@ keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
 | `calculate_object_store_prefix` | `calculate_storage_prefix` |
 | `calculate_object_store_prefix_for_match` | `calculate_storage_prefix_for_match` |
 | `ReadParams::store_options` | `ReadParams::store_params` (matches `WriteParams::store_params`) |
+| `object_store` field on `CloudObjectReader`, `TableStorage`, `TableState`, `TargetBaseInfo`, `GenerationWrite` and `FsFixture` | `storage` |
 | `Dataset::object_store`, `Dataset::with_object_store` | `Dataset::storage`, `Dataset::with_storage` |
-| `DatasetBuilder::build_object_store` | `DatasetBuilder::build_storage` |
+| `object_store` method on `Table`, `TableStorage` and `BlobFile` | `storage` |
+| `CommitBuilder::with_object_store` (dataset and table) | `CommitBuilder::with_storage` |
+| `DatasetBuilder::build_object_store`, `TableBuilder::build_object_store` | `DatasetBuilder::build_storage`, `TableBuilder::build_storage` |
 | `TableView::storage()` | `TableView::table_storage()` (returns `TableStorage`) |
 | `TableView::object_store(base_id)` | `TableView::storage(base_id)` (returns an `Arc<Storage>` on success) |
-| `with_object_store_wrappers` | `with_backend_wrappers` |
+| `resolved_object_store` on `TableStorage` and `TableView` | `resolved_storage` |
+| `TableState::set_object_store` | `TableState::set_storage` |
+| `TableState::clear_base_object_stores` | `TableState::clear_base_stores` |
+| `with_object_store_wrappers` on `Dataset`, `Table` and `TableView` | `with_backend_wrappers` |
+| `StorageOptions::object_store_cache_prune_threshold` | `StorageOptions::storage_cache_prune_threshold` |
+| `lance_io::utils::testing::TestObjectStoreProvider` | `lance_io::utils::testing::TestStorageProvider` |
 | `OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION` | `STORAGE_CACHE_PRUNE_THRESHOLD_OPTION` |
 
 All fallible `Storage` methods now return `lance_io::storage::Result<T>`.
 Listing and removal streams yield that result for each item. Match
 `storage::Error` before converting it to `lance_core::Error` if you need
 to distinguish invalid paths, permission failures, or write conflicts.
-Conversion preserves `NotFound` and `InvalidInput`. Other storage errors,
-including `External` errors from readers and callbacks, become `IO`.
+Conversion preserves `NotFound`, `InvalidInput` and `NotSupported`. For example,
+`Dataset::deep_clone` now reports a missing managed blob payload as
+`lance_core::Error::NotFound` (previously `IO`). Malformed paths in caller
+URIs produce `InvalidInput`. Other storage errors become `IO`, including
+`InvalidPath` for an invalid key returned by a backend and `External` errors
+from readers and callbacks.
 
 Python and Java callers can keep their existing exception handlers for
 invalid configuration. For example, a `block_size` of `"64KiB"` still raises
 `ValueError` in Python's `LanceFileReader` and `IllegalArgumentException` in
-Java's `Dataset.open`. Specify the number of bytes as `"65536"`.
+Java's `Dataset.open`. Specify the number of bytes as `"65536"`. Unsupported
+options raise `NotImplementedError` in Python and `UnsupportedOperationException`
+in Java.
 
 Custom providers implement `StorageProvider::new_backend` and return a
 `BackendConfig` containing a `StorageBackend`. Wrap this backend with

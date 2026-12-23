@@ -21,7 +21,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::storage::Path;
-use lance_io::storage::{Error as StorageError, Storage, StorageParams, StorageRegistry};
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 
 use super::BlobWriteSources;
 use super::external::{
@@ -884,11 +884,7 @@ impl BlobPreprocessor {
             store
                 .with_block_size(BLOB_SOURCE_MAX_REQUEST_SIZE)
                 .open_with_expected_size(&path, size)
-                .await
-                .map_err(|error| match error {
-                    StorageError::InvalidInput { source } => Error::invalid_input_source(source),
-                    other => other.into(),
-                })?
+                .await?
         } else {
             store.open(&path).await?
         };

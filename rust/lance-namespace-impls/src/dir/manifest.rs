@@ -3737,13 +3737,7 @@ impl LanceNamespace for ManifestNamespace {
                 self.storage
                     .preflight_remove_dir_all(&table_path)
                     .boxed()
-                    .await
-                    .map_err(|error| match error {
-                        StorageError::NotSupported { source } => {
-                            Error::not_supported_source(source)
-                        }
-                        other => other.into(),
-                    })?;
+                    .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory

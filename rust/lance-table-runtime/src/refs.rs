@@ -609,7 +609,6 @@ impl TagUpdate {
                     StorageError::Precondition { .. } | StorageError::NotFound { .. } => {
                         tag_conflict(tag)
                     }
-                    StorageError::NotSupported { source } => Error::not_supported_source(source),
                     error => error.into(),
                 }),
             Self::Overwrite(path) => store
@@ -655,7 +654,6 @@ impl BranchUpdate {
                     StorageError::Precondition { .. } | StorageError::NotFound { .. } => {
                         branch_conflict(branch)
                     }
-                    StorageError::NotSupported { source } => Error::not_supported_source(source),
                     error => error.into(),
                 }),
             Self::Overwrite(path) => store
