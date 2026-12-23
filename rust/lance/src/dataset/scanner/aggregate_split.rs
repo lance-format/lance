@@ -128,19 +128,22 @@ impl Scanner {
     /// `AVG` converts integers to `Float64` first.
     ///
     /// Give each worker the same dataset snapshot, scan options and aggregate.
+    /// If you use [a row ID mask](Self::with_row_id_prefilter), supply it to
+    /// every worker. Each worker aggregates only masked rows within its slices.
     /// Send its [`Self::execute_aggregate_split`] batches to [`AggregateSplitPlan::merge`].
     /// Only the coordinator needs the plan. This example runs the workers locally.
     ///
     /// ```
     /// # use futures::{stream, StreamExt, TryStreamExt};
     /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::scanner::{AggregateExpr, SplitOptions};
+    /// # use lance::dataset::scanner::{AggregateExpr, RowAddrMask, SplitOptions};
     /// use lance::deps::datafusion::functions_aggregate::{
     ///     array_agg::array_agg, average::avg, first_last::last_value,
     /// };
     /// use lance::deps::datafusion::logical_expr::{ExprFunctionExt, col};
-    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// # async fn example(dataset: &Dataset, mask: RowAddrMask) -> Result<()> {
     /// let mut scan = dataset.scan();
+    /// scan.with_row_id_prefilter(mask);
     /// let order = vec![col("ts").sort(true, false), col("id").sort(true, false)];
     /// scan.filter("price > 0")?.aggregate(AggregateExpr::datafusion(
     ///     vec![col("category")],
@@ -174,9 +177,10 @@ impl Scanner {
 
     /// Plan partial aggregates with separate split sizes for indexed and unindexed input.
     ///
-    /// Only the scan filter determines index coverage. A filter on an individual
-    /// aggregate can still contribute columns to the byte estimate. Execute and
-    /// merge the splits as for [`Self::plan_aggregate_splits`].
+    /// A [row ID mask](Self::with_row_id_prefilter) uses the unindexed caps.
+    /// Otherwise, coverage depends on the scan filter. Filters on individual
+    /// aggregates can contribute columns to the byte estimate without affecting
+    /// coverage. Execute and merge the splits as for [`Self::plan_aggregate_splits`].
     ///
     /// ```
     /// # use lance::{Dataset, Result};
