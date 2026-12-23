@@ -151,6 +151,18 @@ impl ReadSnapshot {
         Ok(opened)
     }
 
+    /// Check a `table` from [`Self::checkout`] again, in case it was recreated since.
+    ///
+    /// The commit itself checks a branch again, by its metadata. The main branch
+    /// has none.
+    pub(super) async fn recheck_main(&self, table: &Table) -> Result<()> {
+        if self.branch().is_none() {
+            let store = table.state.object_store.clone();
+            self.checkout(table, store).await?;
+        }
+        Ok(())
+    }
+
     /// The error for a commit to a URI where there is no table or branch.
     pub(super) fn missing_destination(&self, uri: &str) -> Error {
         match self.branch() {

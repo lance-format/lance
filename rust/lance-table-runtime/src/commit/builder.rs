@@ -1341,7 +1341,8 @@ impl<'a> CommitBuilder<'a> {
                 .with_pending_data_uploads(self.pending_data_uploads.clone())
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
-                .with_append_idempotency_key(append_idempotency_key);
+                .with_append_idempotency_key(append_idempotency_key)
+                .with_read_snapshot(self.read_snapshot.as_ref());
                 options.publication = Some(publication);
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);

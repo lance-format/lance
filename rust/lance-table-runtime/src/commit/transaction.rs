@@ -552,6 +552,7 @@ pub struct CommitTransactionOptions<'a> {
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    read_snapshot: Option<&'a super::ReadSnapshot>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -574,6 +575,7 @@ impl<'a> CommitTransactionOptions<'a> {
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
+            read_snapshot: None,
             publication: None,
         }
     }
@@ -622,6 +624,12 @@ impl<'a> CommitTransactionOptions<'a> {
 
     pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
         self.allow_overwrite_rebase = allow_overwrite_rebase;
+        self
+    }
+
+    /// The snapshot that the committed table was checked out from.
+    pub(super) fn with_read_snapshot(mut self, snapshot: Option<&'a super::ReadSnapshot>) -> Self {
+        self.read_snapshot = snapshot;
         self
     }
 
@@ -1121,6 +1129,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
+        read_snapshot,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1292,12 +1301,7 @@ async fn commit_transaction_inner(
             }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
-            let CommitWindow {
-                dataset: loaded_dataset,
-                mut rebase,
-                other_transactions,
-                latest_location: location,
-            } = check_commit_window(
+            let window = check_commit_window(
                 &original_dataset,
                 &dataset,
                 &read_version_dataset,
@@ -1309,7 +1313,23 @@ async fn commit_transaction_inner(
                 identity_fence.as_ref(),
                 registered.take(),
             )
-            .await?;
+            .await;
+            // A replacement table can reuse the same path and version numbers. Only
+            // interpret newer versions, or retry, if the original is still there.
+            if let Some(snapshot) = read_snapshot
+                && (backoff.attempt() > 0
+                    || !window
+                        .as_ref()
+                        .is_ok_and(|window| window.dataset.manifest.version == read_version))
+            {
+                snapshot.recheck_main(&read_version_dataset).await?;
+            }
+            let CommitWindow {
+                dataset: loaded_dataset,
+                mut rebase,
+                other_transactions,
+                latest_location: location,
+            } = window?;
             dataset = loaded_dataset;
             latest_location = location.filter(|_| reuse_read_location);
 
@@ -1668,6 +1688,9 @@ async fn commit_transaction_inner(
                     .await;
                 }
                 if duplicate_append {
+                    if let Some(snapshot) = read_snapshot {
+                        snapshot.recheck_main(&read_version_dataset).await?;
+                    }
                     return Err(Error::append_already_committed(target_version));
                 }
             }

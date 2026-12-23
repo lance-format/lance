@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::AtomicBool;
+
 use arrow_array::ArrayRef;
 use lance_table::format::is_detached_version;
 use rstest::rstest;
@@ -202,6 +204,153 @@ async fn read_snapshot_refuses_recreated_main(
     assert_eq!(latest, recreated.version_id());
 }
 
+/// When a table is recreated while a commit to it runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum During {
+    /// Before the commit looks for newer versions.
+    Listing,
+    /// Before its first write, which then loses to another writer.
+    Write,
+}
+
+/// Recreates the table once during a commit, with appends that carry the same
+/// [`job_id`] as the commit. Listings have no ETag, which some stores do not
+/// provide, so they cannot show that a manifest was replaced.
+#[derive(Clone, Debug)]
+struct RecreateTable {
+    during: During,
+    uri: String,
+    enable_table_uuid: bool,
+    appends: usize,
+    done: Arc<AtomicBool>,
+}
+
+impl RecreateTable {
+    async fn reach(&self, step: During) -> bool {
+        let recreate = self.during == step && !self.done.swap(true, Ordering::Relaxed);
+        if recreate {
+            std::fs::remove_dir_all(&self.uri).unwrap();
+            let params = WriteParams {
+                transaction_properties: job_id(),
+                ..main_params(self.enable_table_uuid)
+            };
+            create_main(&self.uri, &params, self.appends).await;
+        }
+        recreate
+    }
+}
+
+fn job_id() -> Option<Arc<HashMap<String, String>>> {
+    Some(Arc::new(HashMap::from([("job_id".into(), "1".into())])))
+}
+
+#[lance_derive::async_trait]
+impl CommitHandler for RecreateTable {
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
+    fn list_manifest_locations_since<'a>(
+        &self,
+        base_path: &Path,
+        object_store: &'a ObjectStore,
+        since_version: u64,
+    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+        let (handler, base_path) = (self.clone(), base_path.clone());
+        futures::stream::once(async move {
+            handler.reach(During::Listing).await;
+            ConditionalPutCommitHandler
+                .list_manifest_locations_since(&base_path, object_store, since_version)
+                .map_ok(|location| ManifestLocation {
+                    e_tag: None,
+                    ..location
+                })
+        })
+        .flatten()
+        .boxed()
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> Result<ManifestLocation, CommitError> {
+        if self.reach(During::Write).await {
+            return Err(CommitError::CommitConflict);
+        }
+        ConditionalPutCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// The table is recreated after the commit first checked the snapshot. A delete
+/// must not remove a fragment of the new table, and an append to the new table must
+/// not count as this one.
+#[rstest]
+#[case::newer_version(During::Listing, 1, false)]
+#[case::retry_newer_version(During::Write, 1, false)]
+#[case::retry_version_read(During::Write, 0, false)]
+#[case::same_job(During::Listing, 1, true)]
+#[case::conflict_with_same_job(During::Write, 1, true)]
+#[tokio::test]
+async fn read_snapshot_refuses_main_recreated_during_commit(
+    #[case] during: During,
+    #[case] appends: usize,
+    #[case] append_job: bool,
+    #[values(false, true)] enable_table_uuid: bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let uri = directory.path().join("table");
+    let uri = uri.to_str().unwrap();
+    let old = create_main(uri, &main_params(enable_table_uuid), 0).await;
+    let snapshot = old.read_snapshot().await.unwrap();
+    let handler = RecreateTable {
+        during,
+        uri: uri.into(),
+        enable_table_uuid,
+        appends,
+        done: Arc::default(),
+    };
+
+    let mut commit = CommitBuilder::new(uri)
+        .with_commit_handler(Arc::new(handler.clone()))
+        .with_read_snapshot(snapshot);
+    let transaction = if append_job {
+        commit = commit.with_append_idempotency_property("job_id");
+        Transaction {
+            transaction_properties: job_id(),
+            ..stage(&old).await
+        }
+    } else {
+        let delete = Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![0],
+            predicate: "true".into(),
+        };
+        Transaction::new(1, delete, None)
+    };
+
+    let error = commit.execute(transaction).await.unwrap_err();
+    assert_eq!(refusal(&error), Refusal::DatasetNotFound, "{error}");
+    assert!(handler.done.load(Ordering::Relaxed));
+    let latest = TableBuilder::from_uri(uri).load().await.unwrap();
+    assert_eq!(latest.version_id(), 1 + appends as u64);
+}
+
 /// The destination was opened before the table was recreated, and the snapshot
 /// after. The commit must not use anything from the old manifest.
 #[rstest]
@@ -370,7 +519,8 @@ async fn read_snapshot_does_not_create_missing_table() {
     assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
 }
 
-/// The snapshot is sent to another process, and another commit lands first.
+/// The snapshot is sent to another process, another commit lands first, and the
+/// first write conflicts.
 #[rstest]
 #[case::table_uuid(false, true, false)]
 #[case::table_uuid_without_transaction_file(false, true, true)]
@@ -404,6 +554,7 @@ async fn read_snapshot_accepts_unchanged_history(
     let table = commit.execute(concurrent).await.unwrap();
 
     let committed = CommitBuilder::new(table.uri())
+        .with_commit_handler(Arc::new(ConflictHandler::default()))
         .with_read_snapshot(received)
         .execute(transaction)
         .await
@@ -411,18 +562,19 @@ async fn read_snapshot_accepts_unchanged_history(
     assert_eq!(committed.version_id(), 4);
 }
 
-/// The commit resolves and reads one more manifest. Taking a snapshot of a branch
-/// does the same, and reads the branch metadata.
+/// The commit resolves and reads one more manifest. On main, it does that again if
+/// it finds a newer version. Taking a snapshot of a branch does it once, and reads
+/// the branch metadata.
 #[rstest]
-#[case::table_uuid(false, true, 0, 2)]
-#[case::transaction_file(false, false, 0, 2)]
-#[case::branch(true, false, 3, 2)]
+#[case::table_uuid(false, true, 0)]
+#[case::transaction_file(false, false, 0)]
+#[case::branch(true, false, 3)]
 #[tokio::test]
 async fn read_snapshot_extra_reads(
     #[case] on_branch: bool,
     #[case] enable_table_uuid: bool,
     #[case] to_take: u64,
-    #[case] to_commit: u64,
+    #[values(false, true)] newer_version: bool,
 ) {
     let mut commit_reads = [0, 0];
     for (protected, commit_reads) in [false, true].into_iter().zip(&mut commit_reads) {
@@ -434,6 +586,10 @@ async fn read_snapshot_extra_reads(
             create_main(uri, &main_params(enable_table_uuid), 1).await
         };
         let transaction = stage(&table).await;
+        if newer_version {
+            let commit = CommitBuilder::new(Arc::new(table.clone()));
+            commit.execute(stage(&table).await).await.unwrap();
+        }
         let store = table.state.object_store.clone();
         store.io_stats_incremental();
         let snapshot = table.read_snapshot().await.unwrap();
@@ -447,7 +603,8 @@ async fn read_snapshot_extra_reads(
         *commit_reads = store.io_stats_incremental().read_iops;
     }
     let [plain, protected] = commit_reads;
-    assert_eq!(protected - plain, to_commit);
+    let checks = if newer_version && !on_branch { 2 } else { 1 };
+    assert_eq!(protected - plain, 2 * checks);
 }
 
 #[tokio::test]
