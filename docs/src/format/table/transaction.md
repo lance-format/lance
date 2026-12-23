@@ -80,9 +80,9 @@ The authoritative specification for transaction types is defined in [`protos/tra
 Each transaction contains a `read_version` field indicating the table version from which the transaction was built,
 a `uuid` field uniquely identifying the transaction, and an `operation` field specifying the type of change.
 
-For named operations, each Compatibility section is normative. It defines
-how the pending operation conflicts with operations committed since
-`read_version` and what a rebase must preserve. Commit order matters.
+For a named operation, its Compatibility section defines when it can
+rebase over commits since `read_version` and what the result must preserve.
+Read these rules from the perspective of the pending operation.
 A pending [Append](#append-compatibility) conflicts with a committed
 Overwrite, but a pending [Overwrite](#overwrite-compatibility) can commit
 over an Append.
@@ -147,13 +147,17 @@ A delete can rebase over an overlapping DataReplacement with `data_change` set t
 values used by the delete predicate and the physical row offsets used by the deletion vector. For each fragment the
 delete updates, the rebased transaction uses the current data files.
 
-When two Deletes modify the same fragment, the pending Delete may rebase if
-both keep the fragment in the manifest with a deletion vector. This includes
-a vector that covers every row. The merged vector must be the union of the
-two, counting rows deleted by both only once. If the union covers every
-physical row, the rebased Delete may remove the fragment. An implementation
-may return a retryable conflict instead. If either Delete removes the fragment
-before the merge, the conflict is retryable.
+When two Deletes affect the same fragment, the conflict is retryable if the
+committed Delete removed the fragment. A fragment that remains in the manifest
+with a deletion vector still exists even if the vector covers every row.
+
+If the committed Delete kept the fragment, the pending Delete may rebase
+when it can identify the affected rows at the same physical offsets. This
+includes a pending Delete that selected the entire fragment for removal.
+The merged deletion vector must be the union of the two sets of deleted
+rows, counting each row only once. If the union covers every physical row,
+the rebased Delete may remove the fragment. An implementation may return
+a retryable conflict instead of merging.
 
 A Delete and an Update that modify the same rows must not merge. The conflict
 is retryable because the Update may have moved or changed the rows the Delete
@@ -225,11 +229,13 @@ that are retryable conflicts with index creation:
 - Rewrite (only if overlapping fragments, no stable row ids, and no fragment reuse index)
 - DataReplacement (only if the column being replaced is being indexed and `data_change` is not false)
 
-Some indices are special singleton indices. For example, the fragment reuse index and the mem wal index. If a conflict occurs
-between two operations that are modifying the same singleton index, then we must rebase the operation and merge the indexes.
-As a result, these are the operations that are rebaseable conflicts with index creation:
+Singleton indices have their own retry rules.
 
-- CreateIndex (only if both operations are modifying the same singleton index)
+- If both CreateIndex operations publish the fragment reuse index, or both
+  publish the MemWal index, the conflict is retryable.
+- A pending CreateIndex that trims version 1 fragment reuse history must
+  retry if a committed CreateIndex added, replaced, or removed the fragment
+  reuse index. This includes two trims that both remove the entire entry.
 
 ### Rewrite
 
