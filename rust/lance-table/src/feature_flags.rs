@@ -13,103 +13,43 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 
-/// Fragments may contain deletion files, which record the tombstones of
-/// soft-deleted rows.
-pub const FLAG_DELETION_FILES: u64 = 1 << 0;
-/// Row ids are stable for both moves and updates. Fragments contain an index
-/// mapping row ids to row addresses.
-pub const FLAG_STABLE_ROW_IDS: u64 = 1 << 1;
-/// Files are written with the new v2 format (this flag is no longer used)
-pub const FLAG_USE_V2_FORMAT_DEPRECATED: u64 = 1 << 2;
-/// Table config is present
-pub const FLAG_TABLE_CONFIG: u64 = 1 << 3;
-/// Dataset uses multiple base paths (for shallow clones or multi-base datasets)
-pub const FLAG_BASE_PATHS: u64 = 1 << 4;
-/// Disable writing transaction file under _transaction/, this flag is set when we only want to write inline transaction in manifest
-pub const FLAG_DISABLE_TRANSACTION_FILE: u64 = 1 << 5;
-/// Fragments contain data overlay files, which supply new values for a subset of
-/// cells without rewriting base data files. A reader that does not understand
-/// overlays must refuse the dataset, since ignoring an overlay would silently
-/// return stale base values.
-///
-/// Data overlay files are not yet a released feature: in release builds this flag
-/// is treated as unknown (so a release reader/writer refuses an overlay dataset)
-/// unless [`ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV`] is set, which lets benchmarks opt in.
-/// Debug builds always understand it so tests exercise the path.
-pub const FLAG_UNSTABLE_DATA_OVERLAY_FILES: u64 = 1 << 6;
-/// Some index declares covering columns: `IndexMetadata.covering_fields` names
-/// columns the index carries values for, whether or not it is also keyed on
-/// them.
-///
-/// Without [`FLAG_INDEPENDENT_COVERING_FIELDS`], the carried columns form the
-/// trailing suffix of `fields` in emission order. A reader without this bit still selects
-/// a vector index by testing membership of `fields`, so it would answer a query
-/// on a merely-carried column with an index keyed on a different column and
-/// return wrong neighbours with no error. A writer without it would maintain the
-/// index as though every entry of `fields` were keyed. Both must refuse the table.
-///
-/// This takes the bit reclaimed from the retired MemWAL index-catchup flag
-/// (<https://github.com/lance-format/lance/pull/8680>), which is the boundary the
-/// current released build treats as unknown -- so that build refuses a covering
-/// dataset without needing a change of its own. Builds from the window where the
-/// bit was allocated to index catch-up (v11.0.0-beta.4 through beta.17) still
-/// count it as supported and will open a covering dataset rather than refuse it;
-/// that exposure comes with the reclamation and is inherited by whichever flag
-/// takes the bit.
-pub const FLAG_COVERED_INDEX_METADATA: u64 = 1 << 7;
-/// A dataset may reference recognized V2 data files with different exact
-/// versions. Readers and writers must both understand the per-file version
-/// contract before either can safely access the dataset.
-pub const FLAG_MIXED_DATA_FILE_VERSIONS: u64 = 1 << 8;
-/// The table uses stable row ids and carries a fragment reuse index.
-pub const FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS: u64 = 1 << 9;
-/// Tagged FRI requires a reader that interprets its mappings and a writer that
-/// preserves them during maintenance. Legacy-only FRI does not set this bit.
-/// Bit 9 is taken by the stable-row-id FRI compatibility flag.
-pub const FLAG_FRAGMENT_REUSE_INDEX: u64 = 1 << 10;
-/// Some fragment stores a row lineage sequence -- its row ids, or its
-/// created-at or last-updated-at versions -- as a hidden column of a data file
-/// rather than inline in the manifest (`RowIdMeta::Column`,
-/// `RowDatasetVersionMeta::Column`).
-///
-/// A reader without this bit sees an unset `row_id_sequence` oneof and would
-/// take the fragment to have no row ids at all, on a table whose manifest says
-/// every fragment has them; a writer without it would carry the fragment
-/// forward and drop the sequence. Both must refuse the table.
-///
-/// Supported in every build. Table configuration controls whether a writer
-/// spills sequences; readers must understand existing spilled sequences even
-/// when spilling is disabled for subsequent writes.
-///
-/// ```
-/// use lance_table::feature_flags::{FLAG_SPILLED_ROW_LINEAGE, can_read_dataset};
-///
-/// assert!(can_read_dataset(FLAG_SPILLED_ROW_LINEAGE));
-/// ```
-pub const FLAG_SPILLED_ROW_LINEAGE: u64 = 1 << 11;
+mod feature;
+
+pub use feature::{Feature, FeatureSet};
+
+/// Mask of [`Feature::DeletionFiles`].
+pub const FLAG_DELETION_FILES: u64 = Feature::DeletionFiles.mask();
+/// Mask of [`Feature::StableRowIds`].
+pub const FLAG_STABLE_ROW_IDS: u64 = Feature::StableRowIds.mask();
+/// Mask of [`Feature::UseV2FormatDeprecated`].
+pub const FLAG_USE_V2_FORMAT_DEPRECATED: u64 = Feature::UseV2FormatDeprecated.mask();
+/// Mask of [`Feature::TableConfig`].
+pub const FLAG_TABLE_CONFIG: u64 = Feature::TableConfig.mask();
+/// Mask of [`Feature::BasePaths`].
+pub const FLAG_BASE_PATHS: u64 = Feature::BasePaths.mask();
+/// Mask of [`Feature::DisableTransactionFile`].
+pub const FLAG_DISABLE_TRANSACTION_FILE: u64 = Feature::DisableTransactionFile.mask();
+/// Mask of [`Feature::UnstableDataOverlayFiles`].
+pub const FLAG_UNSTABLE_DATA_OVERLAY_FILES: u64 = Feature::UnstableDataOverlayFiles.mask();
+/// Mask of [`Feature::CoveredIndexMetadata`].
+pub const FLAG_COVERED_INDEX_METADATA: u64 = Feature::CoveredIndexMetadata.mask();
+/// Mask of [`Feature::MixedDataFileVersions`].
+pub const FLAG_MIXED_DATA_FILE_VERSIONS: u64 = Feature::MixedDataFileVersions.mask();
+/// Mask of [`Feature::FragReuseWithStableRowIds`].
+pub const FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS: u64 = Feature::FragReuseWithStableRowIds.mask();
+/// Mask of [`Feature::FragmentReuseIndex`].
+pub const FLAG_FRAGMENT_REUSE_INDEX: u64 = Feature::FragmentReuseIndex.mask();
+/// Mask of [`Feature::SpilledRowLineage`].
+pub const FLAG_SPILLED_ROW_LINEAGE: u64 = Feature::SpilledRowLineage.mask();
 /// Deprecated name for [`FLAG_SPILLED_ROW_LINEAGE`].
 #[deprecated(since = "14.0.0", note = "use FLAG_SPILLED_ROW_LINEAGE instead")]
 pub const FLAG_UNSTABLE_SPILLED_ROW_LINEAGE: u64 = FLAG_SPILLED_ROW_LINEAGE;
-/// Reserved for fragment trees. Readers and writers reject it until implemented.
-///
-/// Bit 11 is spilled row lineage, so this takes the next free bit.
-pub const FLAG_FRAGMENT_TREE: u64 = 1 << 12;
-/// Index key fields and covering fields are declared independently.
-///
-/// When this flag is set, `IndexMetadata.fields` contains only the columns the
-/// index is keyed on and `IndexMetadata.covering_fields` separately contains
-/// the columns whose values the index carries. A field may occur in both lists.
-/// The flag requires [`FLAG_COVERED_INDEX_METADATA`] in both feature words, and
-/// the two are retained together while the independent bit is set.
-///
-/// A reader decodes the index section under [`CoveringContract::Independent`]
-/// when this bit is set. A commit sets it only while some index
-/// [`requires_independent_contract`](crate::format::IndexMetadata::requires_independent_contract).
-pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = 1 << 13;
-/// Blob v2 descriptors may independently address Lance-owned objects. Readers
-/// must resolve their explicit bases and writers/GC must preserve those references.
-/// This capability is sticky, including across restore, and requires both words.
-pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
+/// Mask of [`Feature::FragmentTree`].
+pub const FLAG_FRAGMENT_TREE: u64 = Feature::FragmentTree.mask();
+/// Mask of [`Feature::IndependentCoveringFields`].
+pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = Feature::IndependentCoveringFields.mask();
+/// Mask of [`Feature::ManagedBlobs`].
+pub const FLAG_MANAGED_BLOBS: u64 = Feature::ManagedBlobs.mask();
 
 /// Schema metadata controlling Managed blob storage for Blob v2 writes and compaction.
 /// Newly created v2.2+ tables containing Blob v2 fields set this to `"true"` by
@@ -118,14 +58,10 @@ pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
 /// activates [`FLAG_MANAGED_BLOBS`], even without new blob files.
 pub const MANAGED_BLOBS_META_KEY: &str = "lance.blob.managed";
 
-/// Field IDs are allocated from a persistent high-water mark and are never reused.
-/// Writers must understand this allocation contract. It does not change how
-/// readers interpret the schema or data files.
-pub const FLAG_NON_REUSABLE_FIELD_IDS: u64 = 1 << 15;
-/// Required for data files containing version 1 zone-level statistics seeds.
-/// Their min/max exclude NaNs, which are counted separately by sign. Set in
-/// both reader and writer feature flags and preserve across commits.
-pub const FLAG_ZONE_WRITE_SEEDS: u64 = 1 << 16;
+/// Mask of [`Feature::NonReusableFieldIds`].
+pub const FLAG_NON_REUSABLE_FIELD_IDS: u64 = Feature::NonReusableFieldIds.mask();
+/// Mask of [`Feature::ZoneWriteSeeds`].
+pub const FLAG_ZONE_WRITE_SEEDS: u64 = Feature::ZoneWriteSeeds.mask();
 
 /// Dataset config key that opts a table into version 1 zone write seeds
 /// ([`FLAG_ZONE_WRITE_SEEDS`]).
@@ -139,107 +75,45 @@ pub const FLAG_ZONE_WRITE_SEEDS: u64 = 1 << 16;
 /// stored it. Once activated, the capability is sticky and later writes emit
 /// version 1 seeds unless this key explicitly pins the table back to `"0"`.
 pub const ZONE_WRITE_SEEDS_VERSION_KEY: &str = "lance.zone_write_seeds.version";
-/// Writer-only protection for clustering definitions, ID allocation, references,
-/// and generic fragment/index segment metadata maintenance.
-/// Set whenever a manifest carries any of them; a writer that does not preserve
-/// them must refuse the dataset. Ordinary readers can ignore this metadata; all
-/// covered features share this one bit.
-pub const FLAG_OBJECT_METADATA: u64 = 1 << 17;
-/// A stable-row-ID table contains an index that stores physical row addresses.
-/// Older writers may treat its entries as stable row IDs and extend coverage to
-/// rewritten fragments without indexing them, silently losing query results.
-/// Readers can still skip an unsupported index version and scan the data.
-/// This writer-only flag is cleared when the last row-address index is removed.
-pub const FLAG_ROW_ADDR_INDICES: u64 = 1 << 18;
-/// Some fragment stores its deletion vector in the manifest
-/// (`DeletionFile.inline`) rather than in a file under `_deletions/`. A reader
-/// without this flag would look for a file that does not exist.
-pub const FLAG_INLINE_DELETIONS: u64 = 1 << 19;
-/// Local fragment aliases (`IndexMetadata.local_fragment_aliases`).
-/// Both reader and writer bits are required while any retained index segment
-/// has aliases. The flag is non-sticky and currently supported for scalar
-/// indexes that implement batch row-id remapping.
-pub const FLAG_LOCAL_FRAGMENT_ALIASES: u64 = 1 << 20;
-/// Some fragment sets `DeletionFile.path` instead of deriving the path from `fragment_id`.
-/// The reader bit is set while any fragment sets `path`, and the writer bit remains set
-/// on subsequent versions so cleanup preserves files referenced by retained versions.
-pub const FLAG_DELETION_FILE_PATHS: u64 = 1 << 21;
-/// Keeps released writers away from BTree segments whose `BTreeIndexDetails`
-/// sets `key_layout`.
-///
-/// Writer-only. The
-/// [key layout writer rules](https://lance.org/format/index/scalar/btree/#key-layout-writer-rules)
-/// say when a writer sets this bit and how it treats a `key_layout` segment
-/// from a manifest that lacks it.
-///
-/// Reserved ahead of its implementation. This build masks the bit out in
-/// `supported_flags_when`, so it refuses to write a table that sets it.
-pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
-/// The schema contains, or a snapshot this one derives from contained, a
-/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Released
-/// builds cannot parse these logical types, and this bit makes them refuse the
-/// table instead of failing on the schema or appending rows that leave the
-/// fields null. Paired and sticky.
-pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
-/// Some index segment retained by the manifest declares a nonzero
-/// `IndexMetadata.index_feature_flags`, the segment-level word naming the
-/// capabilities a client needs to use that segment.
-///
-/// A client that predates the field ignores it, so it would answer queries from
-/// a segment whose requirements it cannot honor. Both feature words carry this
-/// bit while any retained segment declares flags, and both are cleared when
-/// none do. A client that knows this bit refuses only the individual segments
-/// whose declared flags it does not recognize, falling back to a scan of the
-/// fragments they cover.
-///
-/// Reserved ahead of its implementation. This build masks the bit out in
-/// `supported_flags_when`, so it refuses to read or write a table that sets it.
-pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
-/// The table records `IndexMetadata.minor_version`; set only on request
-/// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
-/// not record minor versions would drop or misstate them.
-pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
-/// The manifest has a persistent table UUID. Older writers would discard it.
-pub const FLAG_TABLE_UUID: u64 = 1 << 26;
+/// Mask of [`Feature::ObjectMetadata`].
+pub const FLAG_OBJECT_METADATA: u64 = Feature::ObjectMetadata.mask();
+/// Mask of [`Feature::RowAddrIndices`].
+pub const FLAG_ROW_ADDR_INDICES: u64 = Feature::RowAddrIndices.mask();
+/// Mask of [`Feature::InlineDeletions`].
+pub const FLAG_INLINE_DELETIONS: u64 = Feature::InlineDeletions.mask();
+/// Mask of [`Feature::LocalFragmentAliases`].
+pub const FLAG_LOCAL_FRAGMENT_ALIASES: u64 = Feature::LocalFragmentAliases.mask();
+/// Mask of [`Feature::DeletionFilePaths`].
+pub const FLAG_DELETION_FILE_PATHS: u64 = Feature::DeletionFilePaths.mask();
+/// Mask of [`Feature::BtreeKeyLayout`].
+pub const FLAG_BTREE_KEY_LAYOUT: u64 = Feature::BtreeKeyLayout.mask();
+/// Mask of [`Feature::Decimal32AndDecimal64`].
+pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = Feature::Decimal32AndDecimal64.mask();
+/// Mask of [`Feature::IndexFeatureFlags`].
+pub const FLAG_INDEX_FEATURE_FLAGS: u64 = Feature::IndexFeatureFlags.mask();
+/// Mask of [`Feature::IndexMinorVersions`].
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = Feature::IndexMinorVersions.mask();
+/// Mask of [`Feature::TableUuid`].
+pub const FLAG_TABLE_UUID: u64 = Feature::TableUuid.mask();
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 27;
+pub const FLAG_UNKNOWN: u64 = 1 << Feature::KNOWN.len();
 
-const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
 // at or above the boundary that build shipped with (bit 7).
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA >= 1 << 7);
-const _: () = assert!(FLAG_MIXED_DATA_FILE_VERSIONS < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_NON_REUSABLE_FIELD_IDS < FLAG_UNKNOWN);
 // Same fence for this bit: v12.0.0 refuses bit 9 and up.
 const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS >= 1 << 9);
-const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_FRAGMENT_REUSE_INDEX < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_SPILLED_ROW_LINEAGE < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_FRAGMENT_TREE < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_INDEPENDENT_COVERING_FIELDS < FLAG_UNKNOWN);
-
-const _: () = assert!(FLAG_MANAGED_BLOBS < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_ZONE_WRITE_SEEDS < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_OBJECT_METADATA < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_ROW_ADDR_INDICES < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_INLINE_DELETIONS < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_LOCAL_FRAGMENT_ALIASES < FLAG_DELETION_FILE_PATHS);
 // Released builds refuse bit 20 and above, so they cannot read this format.
 const _: () = assert!(FLAG_DELETION_FILE_PATHS >= 1 << 20);
-const _: () = assert!(FLAG_DELETION_FILE_PATHS < FLAG_UNKNOWN);
 // Same fence for this bit: v15.0.0-beta.7 refuses bit 19 and up.
 const _: () = assert!(FLAG_BTREE_KEY_LAYOUT >= 1 << 19);
-const _: () = assert!(FLAG_BTREE_KEY_LAYOUT < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.5 refuses bit 23 and up.
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 >= 1 << 23);
-const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 // The fence only works if every released build already refuses this bit, which
 // the previous `FLAG_UNKNOWN` boundary guarantees.
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
-const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
-const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -966,34 +840,14 @@ fn validate_data_overlay_files_when(manifest: &Manifest, enabled: bool) -> Resul
     )))
 }
 
-/// Clear `flag` from `flags` when its gating feature is not enabled in this
-/// build; leave it set otherwise. One call per unstable flag, so support for
-/// several unstable features chains cleanly.
-fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
-    if !feature_enabled {
-        *flags &= !flag;
-    }
-}
-
 /// The feature-flag bits this build understands, given which unstable features
 /// are enabled. Split out from [`unsupported_flags`] so the policy is testable
 /// without toggling the build profile or environment.
 fn supported_flags_when(overlay_enabled: bool) -> u64 {
-    let mut supported = FLAG_UNKNOWN - 1;
-    mark_supported(
-        &mut supported,
-        FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-        overlay_enabled,
-    );
-    mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
-    mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
-    mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
-    // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
-    mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
-    mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
-    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
-    supported
+    Feature::KNOWN
+        .iter()
+        .filter(|feature| feature.is_supported_when(overlay_enabled))
+        .fold(0, |flags, feature| flags | feature.mask())
 }
 
 fn unsupported_flags(flags: u64) -> u64 {
@@ -1021,13 +875,10 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
         if unsupported & flag == 0 {
             continue;
         }
-        let name = match flag {
-            FLAG_UNSTABLE_DATA_OVERLAY_FILES => " (FLAG_UNSTABLE_DATA_OVERLAY_FILES)",
-            FLAG_FRAGMENT_TREE => " (FLAG_FRAGMENT_TREE)",
-            FLAG_BTREE_KEY_LAYOUT => " (FLAG_BTREE_KEY_LAYOUT)",
-            FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
-            _ => "",
-        };
+        let name = Feature::KNOWN
+            .get(bit as usize)
+            .map(|feature| format!(" (FLAG_{})", feature.name().to_ascii_uppercase()))
+            .unwrap_or_default();
         details.push(format!("2^{bit}{name}"));
     }
     Err(Error::not_supported(format!(
@@ -1148,55 +999,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
             "A non-nil table_uuid and its writer flag must occur together, without a reader flag",
         ));
     }
-    if (manifest.reader_feature_flags ^ manifest.writer_feature_flags) & FLAG_FRAGMENT_REUSE_INDEX
-        != 0
-    {
-        return Err(Error::corrupt_file_named(
-            "manifest",
-            "FRI requires both reader and writer feature flags",
-        ));
-    }
-
-    if (manifest.reader_feature_flags | manifest.writer_feature_flags)
-        & FLAG_INDEPENDENT_COVERING_FIELDS
-        != 0
-        && (manifest.reader_feature_flags & COVERING_FLAGS != COVERING_FLAGS
-            || manifest.writer_feature_flags & COVERING_FLAGS != COVERING_FLAGS)
-    {
-        return Err(Error::corrupt_file_named(
-            "manifest",
-            "Independent covering fields require their bit and the covered index metadata bit \
-             in both reader and writer feature flags",
-        ));
-    }
-
-    for (flag, name) in [
-        (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
-        (FLAG_MANAGED_BLOBS, "Managed Blob"),
-        (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
-        (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
-        (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
-        (FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag"),
-    ] {
-        let reader = manifest.reader_feature_flags & flag != 0;
-        let writer = manifest.writer_feature_flags & flag != 0;
-        if reader != writer {
-            return Err(Error::corrupt_file_named(
-                "manifest",
-                format!(
-                    "Manifest has only one of the {name} reader and writer feature bits set, so its semantics are undefined"
-                ),
-            ));
-        }
-    }
-    if manifest.reader_feature_flags & FLAG_DELETION_FILE_PATHS != 0
-        && manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS == 0
-    {
-        return Err(Error::corrupt_file_named(
-            "manifest",
-            "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
-        ));
-    }
+    FeatureSet::parse(manifest.reader_feature_flags, manifest.writer_feature_flags)?;
     Ok(())
 }
 
