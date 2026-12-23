@@ -292,7 +292,7 @@ impl<'a> TransactionRebase<'a> {
                     current_live: None,
                     current_schema: None,
                     read_fragments: None,
-                    read_schema: None,
+                    read_schema: Some(dataset.schema().clone()),
                     reuse: Default::default(),
                     staged_replay: false,
                     delete_row_overlap_requires_retry: false,
@@ -325,10 +325,10 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for every CreateIndex check, and
-    /// to name the fields an action set's conflict message mentions. The
-    /// submitting handle may already be newer, hiding rewritten columns or
-    /// removed fields when compared with the latest version.
+    /// Use the transaction's read snapshot for CreateIndex and Merge schema
+    /// checks, and to name the fields an action set's conflict message
+    /// mentions. The submitting handle may already be newer, hiding rewritten
+    /// columns or removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
@@ -338,7 +338,7 @@ impl<'a> TransactionRebase<'a> {
                 });
                 self.read_schema = Some(dataset.schema().clone());
             }
-            Operation::CompositeOperation(_) => {
+            Operation::Merge { .. } | Operation::CompositeOperation(_) => {
                 self.read_schema = Some(dataset.schema().clone());
             }
             _ => {}
@@ -522,18 +522,20 @@ impl<'a> TransactionRebase<'a> {
 }
 
 /// Whether a schema change hidden in a history gap could be undone or violated
-/// by `operation`. A Project replaces the schema with one derived from its read
-/// version. New rows were only validated against the read schema, and their
-/// files keep the field ids they were written with: a field that was dropped,
-/// recast or reused by an overwrite would read them back as nulls or as the
-/// wrong type, and a column that became non-nullable could hold their nulls.
+/// by `operation`. A Project or a Merge replaces the schema with one derived
+/// from its read version, so it would drop a field added in the gap, and any
+/// index created there on a field it removes. New rows were only validated
+/// against the read schema, and their files keep the field ids they were
+/// written with: a field that was dropped, recast or reused by an overwrite
+/// would read them back as nulls or as the wrong type, and a column that
+/// became non-nullable could hold their nulls.
 fn conflicts_with_unseen_schema_change(
     operation: &Operation,
     read_schema: &Schema,
     latest_schema: &Schema,
 ) -> bool {
     let new_fragments = match operation {
-        Operation::Project { .. } => return true,
+        Operation::Project { .. } | Operation::Merge { .. } => return true,
         Operation::Append { fragments } => fragments,
         Operation::Update { new_fragments, .. } => new_fragments,
         _ => return false,
