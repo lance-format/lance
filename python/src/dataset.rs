@@ -103,7 +103,7 @@ use crate::indices::{
     PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
-use crate::rowids::extract_take_row_ids;
+use crate::rowids::{extract_take_positions, extract_take_row_ids};
 use crate::rt;
 use crate::scanner::{
     PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
@@ -1985,7 +1985,7 @@ impl Dataset {
     #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, io_parallelism = None))]
     fn take<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<u64>,
+        #[pyo3(from_py_with = extract_take_positions)] row_indices: Vec<u64>,
         columns: Option<Vec<String>>,
         columns_with_transform: Option<Vec<(String, String)>>,
         io_parallelism: Option<u32>,

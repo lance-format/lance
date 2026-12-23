@@ -706,7 +706,7 @@ class _Dataset:
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
         io_parallelism: Optional[int] = None,

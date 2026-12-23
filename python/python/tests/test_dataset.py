@@ -2863,13 +2863,25 @@ def test_take_version_system_columns(tmp_path: Path):
     assert created_at == [dataset.version] * 2
 
 
-@pytest.mark.parametrize("indices", [[], [1, 1], [1, 1, 20, 20, 21], [21, 0, 21, 1, 0]])
-def test_take_duplicate_index(tmp_path: Path, indices: List[int]):
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [],
+        [1, 1],
+        [1, 1, 20, 20, 21],
+        [21, 0, 21, 1, 0],
+        pytest.param(pa.array([3, 21, 0, 21], pa.uint64()).slice(1), id="arrow_slice"),
+        pytest.param(
+            pa.chunked_array([[21, 0], [], [21]], pa.int32()), id="arrow_chunks"
+        ),
+    ],
+)
+def test_take_duplicate_index(tmp_path: Path, indices):
     table = pa.table({"x": range(24)})
     dataset = lance.write_dataset(
         table, tmp_path, max_rows_per_group=3, max_rows_per_file=9
     )
-    expected = table.take(pa.array(indices, pa.int64()))
+    expected = table.take(indices) if len(indices) else table.slice(0, 0)
 
     assert dataset.take(indices) == expected
 
