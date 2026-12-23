@@ -690,14 +690,15 @@ def cast(
                 "Only support casting floating array to bfloat16 array,"
                 + f"got: {arr.type}"
             )
-        np_arr = arr.to_numpy(zero_copy_only=False)
-        bf16_arr = BFloat16Array.from_numpy(np_arr.astype(bfloat16))
-        if arr.null_count == 0:
-            return bf16_arr
+        # astype owns the converted values. Keep the read-only snapshot without
+        # copying the entire result again in BFloat16Array.from_numpy.
+        values = arr.to_numpy(zero_copy_only=False).astype(bfloat16)
+        values.setflags(write=False)
+        validity = arr.is_valid().buffers()[1] if arr.null_count else None
         return pa.Array.from_buffers(
             BFloat16Type(),
             len(arr),
-            [arr.is_valid().buffers()[1], bf16_arr.storage.buffers()[1]],
+            [validity, pa.py_buffer(values)],
             null_count=arr.null_count,
         )
     elif pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(
