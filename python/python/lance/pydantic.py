@@ -18,9 +18,10 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
 from enum import Enum
-from numbers import Number
+from numbers import Integral, Number
 from typing import Any, Callable, Dict, Generator, List, Type, Union, _GenericAlias
 
 import pyarrow as pa
@@ -524,9 +525,9 @@ def _model_row(value, fields):
         value = value.as_py()
     if value is None:
         return None
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         if all(isinstance(key, str) for key in value):
-            return value.copy()
+            return dict(value)
         row = {}
         for key, item in value.items():
             name = (
@@ -552,6 +553,76 @@ def _model_row(value, fields):
         type=pa.struct([(name, pa.int64()) for name in fields]),
     ).as_py()
     return {name: value[i][1] for name, i in positions.items() if i is not None}
+
+
+def _checked_integer_values(value, dtype: pa.DataType, path: str):
+    """Check serialized integers before Arrow can silently truncate them."""
+    if not _contains_integer_storage(dtype):
+        return value
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    if value is None:
+        return None
+    if pa.types.is_integer(dtype):
+        if isinstance(value, Number) and not isinstance(value, Integral):
+            try:
+                integer = int(value)
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(
+                    f"Serialized Pydantic value {value!r} at {path} cannot be stored "
+                    f"as {dtype}"
+                ) from exc
+            if value != integer:
+                raise ValueError(
+                    f"Serialized Pydantic value {value!r} at {path} cannot be stored "
+                    f"as {dtype} without losing precision"
+                )
+            # Arrow can also overflow when converting an integral Python float.
+            # Passing a Python int makes Arrow check the integer bounds instead.
+            return integer
+        return value
+    if isinstance(dtype, pa.BaseExtensionType):
+        return _checked_integer_values(value, dtype.storage_type, path)
+    if pa.types.is_dictionary(dtype):
+        return _checked_integer_values(value, dtype.value_type, path)
+    if pa.types.is_struct(dtype):
+        names = [field.name for field in dtype]
+        # Arrow treats tuples as positional struct values, even tuples of pairs.
+        row = (
+            dict(zip(names, value, strict=True))
+            if isinstance(value, tuple)
+            else _model_row(value, names)
+        )
+        return {
+            field.name: _checked_integer_values(
+                row[field.name], field.type, f"{path}.{field.name}"
+            )
+            for field in dtype
+            if field.name in row
+        }
+    if isinstance(dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        return [
+            _checked_integer_values(item, dtype.value_type, f"{path}[{i}]")
+            for i, item in enumerate(value)
+        ]
+    if pa.types.is_map(dtype):
+        items = value.items() if isinstance(value, Mapping) else value
+        return [
+            (
+                _checked_integer_values(key, dtype.key_type, f"{path}.key"),
+                _checked_integer_values(item, dtype.item_type, f"{path}[{key!r}]"),
+            )
+            for key, item in items
+        ]
+    return value
+
+
+def _pydantic_table_from_rows(rows, schema: pa.Schema) -> pa.Table:
+    dtype = pa.struct(schema)
+    rows = [
+        _checked_integer_values(row, dtype, f"row[{i}]") for i, row in enumerate(rows)
+    ]
+    return pa.Table.from_pylist(rows, schema=schema)
 
 
 def _source_type_for_schema(values, annotation, field, target):
@@ -640,7 +711,7 @@ def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
         raise ValueError(f"Model fields {list(fields)} do not match {schema.names}")
     rows = [_dump_model(item, use_field_names=True) for item in data]
     source_schema = _prepare_pydantic_rows(model, rows, schema)
-    return pa.Table.from_pylist(rows, schema=source_schema).cast(schema)
+    return _pydantic_table_from_rows(rows, source_schema).cast(schema)
 
 
 def _use_declared_names(model, schema: pa.Schema) -> bool:
