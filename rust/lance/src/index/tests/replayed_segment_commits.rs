@@ -405,9 +405,12 @@ async fn segment_ids(dataset: &Dataset, name: &str) -> Vec<uuid::Uuid> {
     ids
 }
 
-async fn matching_ids(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i32> {
+async fn matching_ids(dataset: &Dataset, filter: &str, use_scalar_index: bool) -> Vec<i32> {
     let mut scanner = dataset.scan();
-    scanner.filter(filter).unwrap().use_index(use_index);
+    scanner
+        .filter(filter)
+        .unwrap()
+        .use_scalar_index(use_scalar_index);
     let batch = scanner.try_into_batch().await.unwrap();
     let mut ids = batch["i"]
         .as_any()
@@ -462,8 +465,9 @@ async fn replayed_segment_commits_do_not_walk_table_history(
 }
 
 /// Proving coverage from the read snapshot must not hide a value rewritten
-/// after it: the commit either refuses with a commit conflict, or the
-/// committed index serves the same rows as a scan without it.
+/// after it: the commit either refuses with a commit conflict, or both the
+/// committed index and a scan without it find each rewritten row only under
+/// its new value.
 #[rstest]
 #[tokio::test]
 async fn replayed_segment_commits_serve_values_rewritten_concurrently(
@@ -498,12 +502,19 @@ async fn replayed_segment_commits_serve_values_rewritten_concurrently(
         before,
         "{path:?} over {concurrent:?}: the output segment is committed"
     );
-    for key in keys.iter().flat_map(|&key| [key, key + REWRITE_OFFSET]) {
-        let filter = format!("i = {key}");
-        assert_eq!(
-            matching_ids(&stale, &filter, true).await,
-            matching_ids(&stale, &filter, false).await,
-            "{path:?} over {concurrent:?}: indexed and unindexed results differ for {filter}"
-        );
+    for key in keys {
+        let moved = key + REWRITE_OFFSET;
+        for (filter, expected) in [
+            (format!("i = {key}"), vec![]),
+            (format!("i = {moved}"), vec![moved]),
+        ] {
+            for use_scalar_index in [true, false] {
+                assert_eq!(
+                    matching_ids(&stale, &filter, use_scalar_index).await,
+                    expected,
+                    "{path:?} over {concurrent:?}: {filter} (scalar index used: {use_scalar_index})"
+                );
+            }
+        }
     }
 }
