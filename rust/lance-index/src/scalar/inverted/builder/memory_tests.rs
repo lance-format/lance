@@ -1556,3 +1556,369 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     drop(dirs);
     Ok(())
 }
+
+#[test]
+fn test_stream_remap_knob_plan_bounds_high_cardinality_tokens_and_shrinks_strict_budget() {
+    // High-cardinality singleton-token partition (262,144 tokens, 2 MiB
+    // compressed invert.lance, 8,192 docs) under a strict 20 MiB budget:
+    // per-chunk structural allocations (RowPlan + sub_row_ests + Arrow offsets)
+    // exceed 20 MiB if all 262,144 tokens are read in a single chunk, so the
+    // planner MUST shrink `max_chunk_tokens` and `posting_batch_rows` until
+    // `needed_bytes <= available_budget_bytes`.
+    let high_card_budget = 19 * (1 << 20);
+    let high_card_inputs = StreamRemapKnobInputs {
+        can_stream: true,
+        exclusive_mode: true,
+        max_concurrency: 1,
+        posting_rows: 262_144,
+        known_posting_file_bytes: Some(2 << 20),
+        stored_bytes: 3 << 20,
+        doc_load_peak_bytes: 256 << 10,
+        doc_resident_bytes: 8_192 * 12,
+        removed_docs_bytes: 8_192 * 4,
+        removed_tokens_bytes: 262_144 * 4,
+        writer_retained_bytes: 2_560 << 10,
+        post_stream_phase_bytes: 4 << 20,
+        covering_bytes: 0,
+        scratch_overhead_bytes: 1 << 20,
+        base_chunk_bytes: REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES,
+        base_posting_batch_bytes: 8 << 20,
+        base_write_queue_size: 2,
+        base_posting_batch_rows: 65_536,
+        available_budget_bytes: high_card_budget,
+        partition_pool_bytes: high_card_budget,
+    };
+    let plan = plan_stream_remap_knobs(&high_card_inputs);
+    assert!(
+        plan.max_chunk_tokens < 262_144,
+        "high-cardinality partition must shrink max_chunk_tokens below 262,144, got {:?}",
+        plan
+    );
+    assert!(
+        plan.posting_batch_rows < 65_536,
+        "high-cardinality partition must shrink posting_batch_rows below 65,536, got {:?}",
+        plan
+    );
+    assert!(
+        plan.needed_bytes <= high_card_budget,
+        "shrunk plan must fit within strict 19 MiB available budget, got {:?}",
+        plan
+    );
+    assert!(
+        plan.read_window_bytes
+            >= plan
+                .max_chunk_tokens
+                .saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES),
+        "read_window_bytes must cover per-chunk token structural allocations: {:?}",
+        plan
+    );
+
+    // An irreducibly tiny strict budget (where fixed resident/removed/writer
+    // state alone exceeds the budget) must report `needed_bytes > budget` so
+    // pre-admission rejects with Backpressure instead of admitting.
+    let impossible_inputs = StreamRemapKnobInputs {
+        available_budget_bytes: 2 << 20,
+        partition_pool_bytes: 2 << 20,
+        ..high_card_inputs
+    };
+    let impossible_plan = plan_stream_remap_knobs(&impossible_inputs);
+    assert_eq!(impossible_plan.max_chunk_tokens, 256);
+    assert_eq!(impossible_plan.posting_batch_rows, 64);
+    assert!(impossible_plan.needed_bytes > impossible_inputs.available_budget_bytes);
+
+    // Normal multi-MiB partition (25,000 tokens, 4.2 MiB compressed invert.lance)
+    // inside a 2.5 GiB pod (`partition_pool_bytes = 1,216 MiB`) must still stay
+    // small enough (~35-38 MiB) for 30 partitions to run concurrently in 1 wave.
+    let normal_inputs = StreamRemapKnobInputs {
+        can_stream: true,
+        exclusive_mode: false,
+        max_concurrency: 30,
+        posting_rows: 25_000,
+        known_posting_file_bytes: Some(4_400_000),
+        stored_bytes: 6_000_000,
+        doc_load_peak_bytes: 2 << 20,
+        doc_resident_bytes: 66_667 * 12,
+        removed_docs_bytes: 66_667 * 4,
+        removed_tokens_bytes: 25_000 * 4,
+        writer_retained_bytes: 8_800_000,
+        post_stream_phase_bytes: 8 << 20,
+        covering_bytes: 0,
+        scratch_overhead_bytes: 2_200_000,
+        base_chunk_bytes: REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES,
+        base_posting_batch_bytes: 8 << 20,
+        base_write_queue_size: 2,
+        base_posting_batch_rows: 65_536,
+        available_budget_bytes: 1_280 << 20,
+        partition_pool_bytes: 1_216 << 20,
+    };
+    let normal_plan = plan_stream_remap_knobs(&normal_inputs);
+    assert!(
+        normal_plan.needed_bytes.saturating_mul(30) <= normal_inputs.partition_pool_bytes,
+        "30 normal 4.2 MiB partitions should fit in 1 concurrent wave at 2.5 GiB: {:?}",
+        normal_plan
+    );
+}
+
+#[derive(Clone)]
+struct Stage1RangeTrackingReader {
+    inner: Arc<dyn IndexReader>,
+    track_stage1: bool,
+    max_stage1_read_rows: Arc<AtomicUsize>,
+    stage1_read_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl IndexReader for Stage1RangeTrackingReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.inner.read_record_batch(n, batch_size).await
+    }
+
+    async fn read_range(
+        &self,
+        range: std::ops::Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        if self.track_stage1
+            && projection
+                .is_some_and(|cols| cols.contains(&crate::scalar::inverted::index::POSTING_COL))
+        {
+            let span = range.end.saturating_sub(range.start);
+            self.max_stage1_read_rows.fetch_max(span, Ordering::SeqCst);
+            self.stage1_read_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.read_range(range, projection).await
+    }
+
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Stage1RangeTrackingStore {
+    inner: Arc<dyn IndexStore>,
+    max_stage1_read_rows: Arc<AtomicUsize>,
+    stage1_read_calls: Arc<AtomicUsize>,
+}
+
+impl DeepSizeOf for Stage1RangeTrackingStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for Stage1RangeTrackingStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.inner.open_index_file(name).await?;
+        Ok(Arc::new(Stage1RangeTrackingReader {
+            inner: reader,
+            track_stage1: name.ends_with(crate::scalar::inverted::INVERT_LIST_FILE),
+            max_stage1_read_rows: self.max_stage1_read_rows.clone(),
+            stage1_read_calls: self.stage1_read_calls.clone(),
+        }))
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            max_stage1_read_rows: self.max_stage1_read_rows.clone(),
+            stage1_read_calls: self.stage1_read_calls.clone(),
+        })
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            max_stage1_read_rows: self.max_stage1_read_rows.clone(),
+            stage1_read_calls: self.stage1_read_calls.clone(),
+        })
+    }
+
+    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn copy_index_file_to(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<IndexFile> {
+        self.inner
+            .copy_index_file_to(name, new_name, dest_store)
+            .await
+    }
+
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+/// Multi-partition, high-cardinality, low-DF (singleton-identifier) non-positional
+/// V2 index remapped under a strict explicit memory budget must shrink
+/// `max_chunk_tokens` so Stage 1 reads stay strictly bounded per chunk instead
+/// of loading every token in a single unshrunk chunk.
+#[tokio::test]
+async fn test_remap_high_cardinality_low_df_multi_partition_strict_budget() -> Result<()> {
+    let src_dir = TempDir::default();
+    let dest_dir = TempDir::default();
+    let raw_src_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let dest_store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::local()),
+        dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let num_partitions = 2u64;
+    let docs_per_partition = 2_048u32;
+    let tokens_per_doc = 16usize;
+    let tokens_per_partition = docs_per_partition as usize * tokens_per_doc; // 32,768 singleton tokens/part
+    let build_params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format = build_params.resolved_format_version();
+    let block_size = build_params.posting_block_size();
+
+    let mut mapping = HashMap::new();
+    for part_id in 0..num_partitions {
+        let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+            part_id,
+            false,
+            TokenSetFormat::Fst,
+            format,
+            block_size,
+        );
+        for d in 0..docs_per_partition {
+            let old_addr = u64::from(RowAddress::new_from_parts(part_id as u32, d));
+            let doc_id = partition.docs.append(old_addr, tokens_per_doc as u32);
+            if d % 4 == 0 {
+                mapping.insert(old_addr, None);
+            } else {
+                let new_addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 10, d));
+                mapping.insert(old_addr, Some(new_addr));
+            }
+            for t in 0..tokens_per_doc {
+                let tok = format!("p{part_id}d{d:04}t{t:02}");
+                partition.tokens.get_or_add(&tok);
+                let mut posting = PostingListBuilder::new_with_block_size(false, block_size);
+                posting.add(doc_id, PositionRecorder::Count(1));
+                partition.posting_lists.push(posting);
+            }
+        }
+        partition.write(raw_src_store.as_ref()).await?;
+    }
+    InvertedIndexBuilder::new(build_params)
+        .write_metadata(raw_src_store.as_ref(), &[0, 1])
+        .await?;
+
+    let max_stage1_read_rows = Arc::new(AtomicUsize::new(0));
+    let stage1_read_calls = Arc::new(AtomicUsize::new(0));
+    let tracked_src: Arc<dyn IndexStore> = Arc::new(Stage1RangeTrackingStore {
+        inner: raw_src_store.clone(),
+        max_stage1_read_rows: max_stage1_read_rows.clone(),
+        stage1_read_calls: stage1_read_calls.clone(),
+    });
+
+    // Strict 4 MiB explicit budget: 32,768 singleton tokens need >4.5 MiB of
+    // Stage 1 per-token structural allocations if unshrunk, so the planner must
+    // split Stage 1 reads strictly below `tokens_per_partition`.
+    let remap_params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .memory_limit_mb(4)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        remap_params,
+        Some(tracked_src.clone()),
+        vec![0, 1],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper
+        .remap(
+            &lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping),
+            tracked_src,
+            dest_store.as_ref(),
+        )
+        .await?;
+
+    let observed_max_rows = max_stage1_read_rows.load(Ordering::SeqCst);
+    let observed_calls = stage1_read_calls.load(Ordering::SeqCst);
+    assert!(
+        observed_max_rows > 0 && observed_max_rows < tokens_per_partition,
+        "strict 4 MiB budget must shrink Stage 1 chunk tokens below {tokens_per_partition}, \
+         got max_stage1_read_rows={observed_max_rows} across {observed_calls} calls"
+    );
+    assert!(
+        observed_calls >= 4,
+        "expected multiple Stage 1 chunks across 2 high-cardinality partitions, got {observed_calls}"
+    );
+
+    let remapped = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    assert_eq!(remapped.partition_count(), 2);
+    for part_id in 0..num_partitions {
+        // Deleted doc (d = 0, divisible by 4) -> singleton token must be pruned.
+        let deleted_tok = format!("p{part_id}d0000t00");
+        assert!(
+            run_fts_query(&remapped, &[deleted_tok.as_str()], Operator::Or, false)
+                .await
+                .is_empty(),
+            "deleted singleton token {deleted_tok} must be pruned"
+        );
+        // Surviving docs (d = 1, 2047) -> exact remapped row addresses.
+        for &d in &[1u32, docs_per_partition - 1] {
+            let expected_addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 10, d));
+            let tok = format!("p{part_id}d{d:04}t15");
+            let hits = run_fts_query(&remapped, &[tok.as_str()], Operator::Or, false).await;
+            assert_eq!(
+                hits.iter().map(|(addr, _)| *addr).collect::<Vec<_>>(),
+                vec![expected_addr],
+                "surviving singleton token {tok} must map to remapped row address"
+            );
+        }
+    }
+    Ok(())
+}

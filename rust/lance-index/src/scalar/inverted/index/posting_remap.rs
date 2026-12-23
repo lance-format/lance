@@ -1544,6 +1544,17 @@ enum RowPlan {
     },
 }
 
+/// Per-token in-memory structural overhead simultaneously live during one
+/// Stage 1 / Stage 2 streaming chunk:
+/// - `Vec<RowPlan>` (`size_of::<RowPlan>()`)
+/// - `sub_row_ests: Vec<(usize, usize)>` (2x worst-case `Vec` growth)
+/// - Stage 1 & Stage 2 Arrow offset/length buffers (outer list `i32` offsets,
+///   inner `LargeBinaryArray` `i64` offsets, `LENGTH_COL` `u32`, optional
+///   positional block offset arrays and `COMPRESSED_POSITION_COL` `i64`
+///   offsets, plus buffer alignment/null slack = 48 B/token).
+pub(in crate::scalar::inverted) const STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<RowPlan>() + 2 * std::mem::size_of::<(usize, usize)>() + 48;
+
 enum OversizedPlanSource {
     NonPositional,
     Windowed(Arc<dyn IndexBinaryReader>),

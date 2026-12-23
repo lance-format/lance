@@ -97,6 +97,208 @@ const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 // partitions without over-reserving 256 MiB of read-window permits per partition.
 const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
 
+#[derive(Debug, Clone, Copy)]
+struct StreamRemapKnobInputs {
+    can_stream: bool,
+    exclusive_mode: bool,
+    max_concurrency: usize,
+    posting_rows: usize,
+    known_posting_file_bytes: Option<usize>,
+    stored_bytes: u64,
+    doc_load_peak_bytes: usize,
+    doc_resident_bytes: usize,
+    removed_docs_bytes: usize,
+    removed_tokens_bytes: usize,
+    writer_retained_bytes: usize,
+    post_stream_phase_bytes: usize,
+    covering_bytes: usize,
+    scratch_overhead_bytes: usize,
+    base_chunk_bytes: usize,
+    base_posting_batch_bytes: usize,
+    base_write_queue_size: usize,
+    base_posting_batch_rows: usize,
+    available_budget_bytes: usize,
+    partition_pool_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamRemapKnobPlan {
+    target_chunk_bytes: usize,
+    posting_batch_bytes: usize,
+    write_queue_size: usize,
+    max_chunk_tokens: usize,
+    posting_batch_rows: usize,
+    read_window_bytes: usize,
+    output_pipeline_bytes: usize,
+    needed_bytes: usize,
+}
+
+fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPlan {
+    // `plan_posting_chunks` sizes chunks at ~8 B/entry (typically ~2.5-3.5x
+    // compressed `invert.lance` size), so bound by 4x stored posting size to
+    // keep normal partitions in 1 coalesced read while avoiding multi-hundred-MiB
+    // reservations for tiny files.
+    let mut target_chunk_bytes = inputs
+        .known_posting_file_bytes
+        .map_or(inputs.base_chunk_bytes, |sz| {
+            inputs
+                .base_chunk_bytes
+                .min(sz.saturating_mul(4).max(64 << 10))
+        })
+        .max(32 << 10);
+    let mut posting_batch_bytes = inputs.base_posting_batch_bytes.max(1);
+    if let Some(sz) = inputs.known_posting_file_bytes {
+        posting_batch_bytes = posting_batch_bytes
+            .min(sz.saturating_mul(2).max(512 << 10))
+            .max(1);
+    }
+    let mut write_queue_size = if !inputs.exclusive_mode && inputs.max_concurrency > 1 {
+        inputs.base_write_queue_size.clamp(1, 2)
+    } else {
+        inputs.base_write_queue_size.max(1)
+    };
+    if let Some(sz) = inputs.known_posting_file_bytes
+        && sz <= posting_batch_bytes
+    {
+        write_queue_size = 1;
+    }
+    let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS.min(inputs.posting_rows.max(256));
+    let mut posting_batch_rows = inputs
+        .base_posting_batch_rows
+        .max(1)
+        .min(inputs.posting_rows.max(64));
+
+    let compute = |chunk_b: usize,
+                   batch_b: usize,
+                   q_sz: usize,
+                   chunk_tok: usize,
+                   batch_r: usize|
+     -> (usize, usize, usize) {
+        let chunk_tokens = inputs.posting_rows.min(chunk_tok);
+        let chunk_token_overhead =
+            chunk_tokens.saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES);
+        let read_window = {
+            let raw_payload = chunk_b.saturating_mul(2);
+            let payload = match inputs.known_posting_file_bytes {
+                Some(sz) => raw_payload.min(sz.saturating_mul(2).max(128 << 10)),
+                None => raw_payload,
+            };
+            payload.saturating_add(chunk_token_overhead)
+        };
+        let max_batch_footprint = batch_b
+            .saturating_add(batch_r.saturating_mul(64))
+            .saturating_mul(2);
+        let pipeline = {
+            let raw = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
+            match inputs.known_posting_file_bytes {
+                Some(sz) => {
+                    // A partition whose compressed source posting file is `sz`
+                    // bytes emits <= ~1x `sz` compressed payload bytes across
+                    // all batches (times 2x for Arrow 59.3.3 Vec retained
+                    // capacity), plus up to `(q_sz + 2) * batch_r` (capped at
+                    // `posting_rows`) live row-structural entries across the
+                    // active builder, queued batches, and writer batch.
+                    let live_pipeline_rows = inputs
+                        .posting_rows
+                        .min(batch_r.saturating_mul(q_sz.saturating_add(2)));
+                    let partition_output_cap = sz
+                        .saturating_mul(2)
+                        .saturating_add(live_pipeline_rows.saturating_mul(128))
+                        .max(128 << 10);
+                    raw.min(partition_output_cap)
+                }
+                None => raw,
+            }
+        };
+        let needed = if inputs.can_stream {
+            let stream_phase = read_window
+                .saturating_add(pipeline)
+                .saturating_add(inputs.writer_retained_bytes)
+                .saturating_add(inputs.scratch_overhead_bytes);
+            inputs.doc_load_peak_bytes.max(
+                inputs
+                    .doc_resident_bytes
+                    .saturating_add(inputs.removed_docs_bytes)
+                    .saturating_add(inputs.removed_tokens_bytes)
+                    .saturating_add(stream_phase.max(inputs.post_stream_phase_bytes))
+                    .saturating_add(inputs.covering_bytes),
+            )
+        } else {
+            usize::try_from(estimated_merge_working_set_bytes(inputs.stored_bytes))
+                .unwrap_or(usize::MAX)
+                .max(inputs.doc_load_peak_bytes)
+                .saturating_add(inputs.writer_retained_bytes)
+        };
+        (read_window, pipeline, needed)
+    };
+
+    let (mut read_window_bytes, mut output_pipeline_bytes, mut needed_bytes) = compute(
+        target_chunk_bytes,
+        posting_batch_bytes,
+        write_queue_size,
+        max_chunk_tokens,
+        posting_batch_rows,
+    );
+
+    // Deterministically shrink streaming knobs against the active pool
+    // (`available_budget_bytes` when exclusive, `partition_pool_bytes` when concurrent).
+    // Halve chunk byte/token and output batch byte/row knobs together so
+    // high-cardinality partitions shrink `max_chunk_tokens` without needlessly
+    // crushing `target_chunk_bytes` to 32 KiB first.
+    let target_budget = if inputs.exclusive_mode {
+        inputs.available_budget_bytes
+    } else {
+        inputs.partition_pool_bytes
+    };
+    if inputs.can_stream && needed_bytes > target_budget {
+        write_queue_size = 1;
+        (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+            target_chunk_bytes,
+            posting_batch_bytes,
+            write_queue_size,
+            max_chunk_tokens,
+            posting_batch_rows,
+        );
+        while needed_bytes > target_budget
+            && (target_chunk_bytes > (32 << 10)
+                || posting_batch_bytes > (64 << 10)
+                || max_chunk_tokens > 256
+                || posting_batch_rows > 64)
+        {
+            if target_chunk_bytes > (32 << 10) {
+                target_chunk_bytes = (target_chunk_bytes / 2).max(32 << 10);
+            }
+            if posting_batch_bytes > (64 << 10) {
+                posting_batch_bytes = (posting_batch_bytes / 2).max(64 << 10);
+            }
+            if max_chunk_tokens > 256 {
+                max_chunk_tokens = (max_chunk_tokens / 2).max(256);
+            }
+            if posting_batch_rows > 64 {
+                posting_batch_rows = (posting_batch_rows / 2).max(64);
+            }
+            (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                target_chunk_bytes,
+                posting_batch_bytes,
+                write_queue_size,
+                max_chunk_tokens,
+                posting_batch_rows,
+            );
+        }
+    }
+
+    StreamRemapKnobPlan {
+        target_chunk_bytes,
+        posting_batch_bytes,
+        write_queue_size,
+        max_chunk_tokens,
+        posting_batch_rows,
+        read_window_bytes,
+        output_pipeline_bytes,
+        needed_bytes,
+    }
+}
+
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
@@ -1473,144 +1675,37 @@ impl InvertedIndexBuilder {
                     ))
                     .unwrap_or(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES)
                     .min(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES);
-                // `plan_posting_chunks` sizes chunks at ~8 B/entry (typically
-                // ~2.5-3.5x compressed `invert.lance` size), so bound by 4x
-                // stored posting size to keep normal partitions in 1 coalesced
-                // read while avoiding multi-hundred-MiB reservations for tiny files.
-                let mut target_chunk_bytes = known_posting_file_bytes
-                    .map_or(base_chunk_bytes, |sz| {
-                        base_chunk_bytes.min(sz.saturating_mul(4).max(64 << 10))
-                    })
-                    .max(32 << 10);
-                let mut posting_batch_bytes = policy.write_options.posting_batch_bytes.max(1);
-                if let Some(sz) = known_posting_file_bytes {
-                    posting_batch_bytes = posting_batch_bytes
-                        .min(sz.saturating_mul(2).max(512 << 10))
-                        .max(1);
-                }
-                let mut write_queue_size = if !exclusive_mode && max_concurrency > 1 {
-                    policy.write_options.write_queue_size.clamp(1, 2)
-                } else {
-                    policy.write_options.write_queue_size.max(1)
-                };
-                if let Some(sz) = known_posting_file_bytes
-                    && sz <= posting_batch_bytes
-                {
-                    write_queue_size = 1;
-                }
-                let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
-                let mut posting_batch_rows = (*LANCE_FTS_POSTING_BATCH_ROWS).max(1);
-
-                let compute_pipeline_and_needed = |chunk_b: usize,
-                                                   batch_b: usize,
-                                                   q_sz: usize,
-                                                   batch_r: usize|
-                 -> (usize, usize) {
-                    let read_window = {
-                        let raw = chunk_b.saturating_mul(2);
-                        match known_posting_file_bytes {
-                            Some(sz) => raw.min(
-                                sz.saturating_mul(2)
-                                    .max(posting_rows.saturating_mul(32))
-                                    .max(128 << 10),
-                            ),
-                            None => raw,
-                        }
-                    };
-                    let max_batch_footprint = batch_b
-                        .saturating_add(batch_r.saturating_mul(64))
-                        .saturating_mul(2);
-                    let pipeline = {
-                        let raw = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
-                        match known_posting_file_bytes {
-                            Some(sz) => {
-                                // A partition whose compressed source posting file is
-                                // `sz` bytes emits <= ~1x `sz` compressed payload
-                                // bytes across all batches (times 2x for Arrow 59.3.3
-                                // Vec retained capacity), so single-batch partitions
-                                // cannot hold `q_sz + 2` full `posting_batch_bytes`
-                                // buffers simultaneously.
-                                let partition_output_cap = sz
-                                    .saturating_mul(2)
-                                    .saturating_add(posting_rows.min(batch_r).saturating_mul(128))
-                                    .max(128 << 10);
-                                raw.min(partition_output_cap)
-                            }
-                            None => raw,
-                        }
-                    };
-                    let needed = if can_stream {
-                        let stream_phase = read_window
-                            .saturating_add(pipeline)
-                            .saturating_add(writer_retained_bytes)
-                            .saturating_add(scratch_overhead_bytes);
-                        doc_load_peak_bytes.max(
-                            doc_resident_bytes
-                                .saturating_add(removed_docs_bytes)
-                                .saturating_add(removed_tokens_bytes)
-                                .saturating_add(stream_phase.max(post_stream_phase_bytes))
-                                .saturating_add(covering_bytes),
-                        )
-                    } else {
-                        usize::try_from(estimated_merge_working_set_bytes(stored_bytes))
-                            .unwrap_or(usize::MAX)
-                            .max(doc_load_peak_bytes)
-                            .saturating_add(writer_retained_bytes)
-                    };
-                    (pipeline, needed)
-                };
-
-                let (mut output_pipeline_bytes, mut needed_bytes) = compute_pipeline_and_needed(
+                let StreamRemapKnobPlan {
                     target_chunk_bytes,
                     posting_batch_bytes,
                     write_queue_size,
+                    max_chunk_tokens,
                     posting_batch_rows,
-                );
-
-                // Deterministically shrink streaming knobs against the active pool
-                // (`available_budget_bytes` when exclusive, `partition_pool_bytes` when concurrent).
-                let target_budget = if exclusive_mode {
-                    available_budget_bytes
-                } else {
-                    partition_pool_bytes
-                };
-                if can_stream && needed_bytes > target_budget {
-                    write_queue_size = 1;
-                    (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
-                        target_chunk_bytes,
-                        posting_batch_bytes,
-                        write_queue_size,
-                        posting_batch_rows,
-                    );
-                    while needed_bytes > target_budget && target_chunk_bytes > (32 << 10) {
-                        target_chunk_bytes = (target_chunk_bytes / 2).max(32 << 10);
-                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
-                            target_chunk_bytes,
-                            posting_batch_bytes,
-                            write_queue_size,
-                            posting_batch_rows,
-                        );
-                    }
-                    while needed_bytes > target_budget && posting_batch_bytes > (64 << 10) {
-                        posting_batch_bytes = (posting_batch_bytes / 2).max(64 << 10);
-                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
-                            target_chunk_bytes,
-                            posting_batch_bytes,
-                            write_queue_size,
-                            posting_batch_rows,
-                        );
-                    }
-                    while needed_bytes > target_budget && max_chunk_tokens > 256 {
-                        max_chunk_tokens = (max_chunk_tokens / 2).max(256);
-                        posting_batch_rows = (posting_batch_rows / 2).max(64);
-                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
-                            target_chunk_bytes,
-                            posting_batch_bytes,
-                            write_queue_size,
-                            posting_batch_rows,
-                        );
-                    }
-                }
+                    read_window_bytes,
+                    output_pipeline_bytes,
+                    needed_bytes,
+                } = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+                    can_stream,
+                    exclusive_mode,
+                    max_concurrency,
+                    posting_rows,
+                    known_posting_file_bytes,
+                    stored_bytes,
+                    doc_load_peak_bytes,
+                    doc_resident_bytes,
+                    removed_docs_bytes,
+                    removed_tokens_bytes,
+                    writer_retained_bytes,
+                    post_stream_phase_bytes,
+                    covering_bytes,
+                    scratch_overhead_bytes,
+                    base_chunk_bytes,
+                    base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
+                    base_write_queue_size: policy.write_options.write_queue_size,
+                    base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                    available_budget_bytes,
+                    partition_pool_bytes,
+                });
 
                 // Pre-admission strict budget enforcement: reject or defer BEFORE
                 // acquiring semaphore permits or loading `DocSet` so irreducible
@@ -1796,7 +1891,8 @@ impl InvertedIndexBuilder {
                         doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(removed_tokens_bytes)
-                            .saturating_add(writer_retained_bytes),
+                            .saturating_add(writer_retained_bytes)
+                            .saturating_add(read_window_bytes),
                     );
                     let stream_config = posting_remap::StreamRemapConfig {
                         format_version: part_format_version,
