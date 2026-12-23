@@ -31,13 +31,13 @@ use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{FileScheduler, PayloadReadBudget, ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStream;
 use lance_io::traits::Reader;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::format::list_index_files_with_sizes;
-use object_store::path::Path;
 use std::any::Any;
 use std::cmp::min;
 use std::collections::HashMap;
@@ -142,7 +142,7 @@ pub struct LanceIndexStore {
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
     /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request per shared physical `object_store::ObjectStore` (`ObjectStore::inner`)
+    /// request per shared backend (identified by [`ObjectStore::backend_identity`])
     /// so independent cold opens (including `open_index_store(..., None)`) cannot
     /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
     prefetch_permits: Arc<Semaphore>,
@@ -198,11 +198,12 @@ pub(crate) fn admitted_index_path_len(store: &dyn IndexStore) -> usize {
         .map_or(0, |store| store.index_dir.as_ref().len())
 }
 
-type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
+type PrefetchPermitEntry = (lance_io::object_store::BackendIdentity, Weak<Semaphore>);
 
-fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
+fn prefetch_permits_for(store: &ObjectStore) -> Arc<Semaphore> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
-    let addr = Arc::as_ptr(inner) as *const () as usize;
+    let identity = store.backend_identity();
+    let addr = identity.addr();
     let mut map = REGISTRY
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -210,7 +211,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
 
     if map.len() > 64 {
         map.retain(|_, entries| {
-            entries.retain(|(os, sem)| os.strong_count() > 0 && sem.strong_count() > 0);
+            entries.retain(|(os, sem)| os.is_alive() && sem.strong_count() > 0);
             !entries.is_empty()
         });
     }
@@ -218,13 +219,13 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     let entries = map.entry(addr).or_default();
     let mut found = None;
     entries.retain(|(weak_os, weak_sem)| {
-        let Some(live_os) = weak_os.upgrade() else {
+        if !weak_os.is_alive() {
             return false;
-        };
+        }
         let Some(live_sem) = weak_sem.upgrade() else {
             return false;
         };
-        if (Arc::as_ptr(&live_os) as *const () as usize) == addr {
+        if weak_os.ptr_eq(&identity) {
             found = Some(live_sem);
         }
         true
@@ -235,7 +236,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     }
 
     let sem = Arc::new(Semaphore::new(1));
-    entries.push((Arc::downgrade(inner), Arc::downgrade(&sem)));
+    entries.push((identity, Arc::downgrade(&sem)));
     sem
 }
 
@@ -317,7 +318,7 @@ impl LanceIndexStore {
             object_store.clone(),
             SchedulerConfig::max_bandwidth(&object_store),
         );
-        let prefetch_permits = prefetch_permits_for(&object_store.inner);
+        let prefetch_permits = prefetch_permits_for(&object_store);
         Self {
             object_store,
             index_dir,
@@ -348,7 +349,7 @@ impl LanceIndexStore {
     /// # use lance_core::cache::LanceCache;
     /// # use lance_index::scalar::lance_format::LanceIndexStore;
     /// # use lance_io::object_store::ObjectStore;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::Path;
     /// # async fn example() {
     /// let store = Arc::new(ObjectStore::memory());
     /// let segment = LanceIndexStore::new(
@@ -818,15 +819,18 @@ impl Reader for PermitGuardedReader {
         self.inner.io_parallelism()
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         self.inner.size()
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         self.inner.size_u64()
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range(range);
         async move {
@@ -840,7 +844,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<usize>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats(range, stats);
         async move {
@@ -850,7 +854,10 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_u64(range);
         async move {
@@ -860,14 +867,14 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         self.inner.try_get_range_sync(range)
     }
 
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_after_sync_miss_u64(range);
         async move {
@@ -881,7 +888,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self
             .inner
@@ -897,7 +904,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats_u64(range, stats);
         async move {
@@ -907,7 +914,7 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
 }

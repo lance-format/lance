@@ -448,7 +448,7 @@ async fn test_legacy_plain_and_group_scores_match_or_expansions() {
     );
     let store = Arc::new(LanceIndexStore::new(
         ObjectStore::local().into(),
-        object_store::path::Path::from_filesystem_path(&fixture).unwrap(),
+        lance_io::storage::Path::from_filesystem_path(&fixture).unwrap(),
         Arc::new(LanceCache::no_cache()),
     ));
     let cache = LanceCache::with_capacity(4096);

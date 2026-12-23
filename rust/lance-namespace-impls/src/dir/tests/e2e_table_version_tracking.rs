@@ -12,10 +12,11 @@ use lance::dataset::expire::{
     ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use lance_namespace::models::{
     AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
     ListTableTagsResponse, MatchQuery, QueryTableRequestFullTextQuery, QueryTableRequestVector,
@@ -25,7 +26,6 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::{
     ExternalManifestCommitHandler, ExternalManifestStore,
 };
-use object_store::path::Path;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -347,8 +347,7 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .inner
-            .list(Some(&root))
+            .list(Some(root.clone()))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -745,18 +744,18 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
         )),
     };
     let mut objects = ObjectStore::memory();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
-        Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+        Arc::new(move |_: &str, mut meta: ObjectMeta| {
             meta.e_tag = store_etag.map(str::to_string);
             Ok(meta)
         }),
     );
-    objects.inner = Arc::new(ProxyObjectStore::new(
-        objects.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    let policy = Arc::new(Mutex::new(policy));
+    objects.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     objects
         .put_payload(&canonical, b"old!".as_slice().into())
         .await
@@ -878,8 +877,7 @@ async fn test_dataset_commit_with_external_manifest_store() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .list(Some(&dataset.versions_dir()))
+        .list(Some(dataset.versions_dir()))
         .try_collect()
         .await
         .unwrap();
@@ -976,23 +974,11 @@ impl ExternalManifestStore for NoHistory {
 }
 
 #[derive(Debug)]
-struct CommitStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct CommitStore(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl lance_io::object_store::WrappingObjectStore for CommitStore {
-    fn wrap(
-        &self,
-        _: &str,
-        store: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        store: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(store)
+impl BackendWrapper for CommitStore {
+    fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(store, self.0.clone()))
     }
 }
 
@@ -1074,7 +1060,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     .await
     .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let count = reads.clone();
     policy.set_before_policy(
         "transaction",
@@ -1093,7 +1079,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     let mut reader = DatasetBuilder::from_uri(writer.uri())
         .with_commit_handler(writer.commit_handler())
         .with_store_params(lance_io::object_store::ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CommitStore(Arc::new(Mutex::new(policy))))),
+            backend_wrappers: vec![Arc::new(CommitStore(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
         .with_version(version)
@@ -1488,10 +1474,10 @@ async fn managed_commit_uses_registered_history(
         | CommitHistory::RetryRowIds => {
             // ETags identify generations within one key. Both v2 keys return the same token.
             let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
-            let mut policy = ProxyObjectStorePolicy::new();
+            let mut policy = ProxyBackendPolicy::new();
             policy.set_obj_meta_policy(
                 "key-scoped-etag",
-                Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+                Arc::new(move |_: &str, mut meta: ObjectMeta| {
                     if meta.location == original {
                         meta.e_tag = Some(token.clone());
                     }
@@ -1503,7 +1489,7 @@ async fn managed_commit_uses_registered_history(
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
                     .with_store_params(lance_io::object_store::ObjectStoreParams {
-                        object_store_wrapper: Some(wrapper.clone()),
+                        backend_wrappers: vec![wrapper.clone()],
                         ..Default::default()
                     })
                     .with_version(2)
@@ -1995,8 +1981,7 @@ async fn test_cleanup_staging_manifest_without_version_record(
                 .object_store(None)
                 .await
                 .unwrap()
-                .inner
-                .list(Some(&dataset.versions_dir()))
+                .list(Some(dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()

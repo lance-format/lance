@@ -8,14 +8,13 @@ use std::sync::{Arc, Mutex};
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::{
-    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-    StorageOptions, StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri,
-    is_same_registered_base_authority, is_same_storage_authority, parse_base_scoped_key,
-    storage_prefix_match, uri_to_url,
+    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptions, StorageOptionsAccessor,
+    is_local_storage_uri, is_same_registered_base_authority, is_same_storage_authority,
+    parse_base_scoped_key, storage_prefix_match, uri_to_url,
 };
+use lance_io::storage::{BackendWrapper, Path};
 use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 
 use crate::caches::DSMetadataCache;
@@ -324,7 +323,7 @@ impl TableStorage {
                 // fully resolved store in this storage handle's OnceCell, but do not
                 // also put it in the global registry: provider-local state
                 // such as GCS AIMD token buckets must not cross that scope.
-                let (store, _) = if store_params.object_store_wrapper.is_some() {
+                let (store, _) = if !store_params.backend_wrappers.is_empty() {
                     ObjectStore::from_uri_and_params_for_authorized_read_uncached(
                         self.store_registry.clone(),
                         &base_path.path,
@@ -744,7 +743,7 @@ impl TableView<'_> {
     /// object store params used when additional base stores are opened later.
     pub fn with_object_store_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Table {
         let wrappers = wrappers.into_iter().collect::<Vec<_>>();
         if wrappers.is_empty() {
@@ -802,27 +801,20 @@ fn independent_external_store_params(
     store_params: Option<&ObjectStoreParams>,
 ) -> ObjectStoreParams {
     ObjectStoreParams {
-        object_store_wrapper: store_params.and_then(|params| params.object_store_wrapper.clone()),
+        backend_wrappers: store_params
+            .map(|params| params.backend_wrappers.clone())
+            .unwrap_or_default(),
         ..Default::default()
     }
 }
 
 fn append_object_store_wrappers(
     mut store_params: ObjectStoreParams,
-    wrappers: &[Arc<dyn WrappingObjectStore>],
+    wrappers: &[Arc<dyn BackendWrapper>],
 ) -> ObjectStoreParams {
-    let mut all_wrappers = Vec::with_capacity(
-        store_params.object_store_wrapper.as_ref().map_or(0, |_| 1) + wrappers.len(),
-    );
-    if let Some(wrapper) = store_params.object_store_wrapper.take() {
-        all_wrappers.push(wrapper);
-    }
-    all_wrappers.extend(wrappers.iter().cloned());
-    store_params.object_store_wrapper = match all_wrappers.len() {
-        0 => None,
-        1 => all_wrappers.pop(),
-        _ => Some(Arc::new(ChainedWrappingObjectStore::new(all_wrappers))),
-    };
+    store_params
+        .backend_wrappers
+        .extend(wrappers.iter().cloned());
     store_params
 }
 

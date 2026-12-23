@@ -5,14 +5,11 @@ use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{Error as ObjectStoreError, Path, PathPart, UpdateVersion};
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::{CommitHandler, VERSIONS_DIR};
 use lance_table::io::deletion::DELETIONS_DIR;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
-use object_store::{
-    Error as ObjectStoreError, UpdateVersion,
-    path::{Path, PathPart},
-};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -2166,7 +2163,7 @@ pub fn tag_name_from_selector(stem: &str) -> Result<Cow<'_, str>> {
 ///
 /// ```
 /// # use lance_table_runtime::refs::branch_contents_path;
-/// # use object_store::path::Path;
+/// # use lance_io::storage::Path;
 /// let path = branch_contents_path(&Path::from("dataset"), "feature/model");
 /// assert_eq!(path.as_ref(), "dataset/_refs/branches/feature%2Fmodel.json");
 /// ```
@@ -3350,17 +3347,11 @@ mod tests {
             .await
             .unwrap();
 
-        let object = store
-            .inner
-            .get_opts(
-                &branch_file,
-                object_store::GetOptions::default().with_head(true),
-            )
-            .await
+        let local = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lance_io::local::path_to_filesystem(&branch_file).unwrap())
             .unwrap();
-        let object_store::GetResultPayload::File(local, _) = object.payload else {
-            panic!("the local store should return a file descriptor");
-        };
         local.try_lock().unwrap();
         let metadata = HashMap::from([("owner".to_string(), "new".to_string())]);
         let result = if delete {

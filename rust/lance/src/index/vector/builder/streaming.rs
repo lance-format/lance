@@ -33,7 +33,7 @@ use lance_index::vector::v3::shuffler::ShuffleReader;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, VectorIndex};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use roaring::RoaringBitmap;
 
 use super::super::v2::IVFIndex;
@@ -869,10 +869,10 @@ mod tests {
     use lance_index::{INDEX_AUXILIARY_FILE_NAME, IndexType};
     use lance_io::ReadBatchParams;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
     use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
     use lance_io::utils::CachedFileSize;
     use lance_linalg::distance::DistanceType;
-    use object_store::path::Path;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 

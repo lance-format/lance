@@ -17,12 +17,12 @@ use lance_encoding::{
     constants::{COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY},
     decoder::{DecoderConfig, DecoderPlugins, FilterExpression},
 };
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
 };
-use object_store::path::Path;
 use rstest::rstest;
 use tokio::sync::Notify;
 

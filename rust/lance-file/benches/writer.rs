@@ -45,8 +45,8 @@ use lance_derive::async_trait;
 use lance_file::{
     version::ConcreteFileVersion, versions as file_versions, writer::FileWriterOptions,
 };
+use lance_io::storage::Path;
 use lance_io::{object_store::ObjectStore, object_writer::WriteResult, traits::Writer};
-use object_store::path::Path;
 use tokio::{io::AsyncWrite, runtime::Runtime, time::Sleep};
 
 const CODE_WIDTH: i32 = 256;

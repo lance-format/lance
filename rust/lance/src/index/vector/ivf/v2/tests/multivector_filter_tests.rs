@@ -6,6 +6,7 @@
 use super::*;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::{PhysicalOptimizerRule, sanity_checker::SanityCheckPlan};
+use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
 
 /// A unit vector of `dim` dimensions whose cosine with the axis `axis` is
 /// `cos`; the rest of its length lies along the axis `other`.
@@ -282,4 +283,56 @@ async fn test_multivector_xtr_keeps_rows_behind_a_spread_row(
         upper_bound: None,
     };
     search.assert_matches_flat(&dataset, 2).await;
+}
+
+/// A filter raises the first probes of a query vector by the fraction of rows
+/// that it passes, however many vectors a row has.
+#[tokio::test]
+async fn test_multivector_xtr_filter_budget_counts_rows() {
+    // 128 partitions, one per axis 0 to 127, all equally far from the query
+    // vector. Each of the 128 rows has vectors in eight of them.
+    const DIM: usize = 256;
+    let rows = (0..128)
+        .map(|row| {
+            (0..8)
+                .map(|i| unit_vector(DIM, (row + 16 * i) % 128, 0.8, 128 + row))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let centroids = (0..128)
+        .map(|axis| unit_vector(DIM, axis, 1.0, 255))
+        .collect();
+    let test_dir = TempStrDir::default();
+    let dataset = index_multivectors(&test_dir, rows, centroids, false).await;
+    let mut query = vec![0.0_f32; DIM];
+    query[..128].fill(1.0);
+    let query = Float32Array::from(query);
+
+    let partitions_searched = async |filter: Option<&str>| {
+        let partitions = Arc::new(AtomicUsize::new(0));
+        let counter = partitions.clone();
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .distance_metric(DistanceType::Cosine)
+            .prefilter(true)
+            .scan_stats_callback(Arc::new(move |stats| {
+                let searched = stats.all_counts[PARTITIONS_SEARCHED_METRIC];
+                counter.store(searched, Ordering::Relaxed);
+            }));
+        if let Some(filter) = filter {
+            scanner.filter(filter).unwrap();
+        }
+        assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 5);
+        partitions.load(Ordering::Relaxed)
+    };
+    let unfiltered = partitions_searched(None).await;
+    assert_eq!(partitions_searched(Some("id > 0")).await, unfiltered);
+    // An eighth of the rows pass, so k = 5 gets the budget of k = 40.
+    let selective = partitions_searched(Some("id < 16")).await;
+    assert!(
+        unfiltered < selective && selective < 128,
+        "{unfiltered} partitions without a filter, {selective} with it"
+    );
 }

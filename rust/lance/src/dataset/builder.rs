@@ -8,16 +8,13 @@ use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptionsAccessor, StorageOptionsProvider,
 };
+use lance_io::storage::Path;
 use lance_namespace::LanceNamespace;
 use lance_table::{
     format::Manifest,
     io::commit::{CommitHandler, ManifestLocation},
 };
 use lance_table_runtime::TableBuilder;
-#[cfg(feature = "aws")]
-use object_store::aws::AwsCredentialProvider;
-use object_store::{DynObjectStore, path::Path};
-use url::Url;
 
 use super::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE, ReadParams, WriteParams};
 use crate::{Dataset, Result, session::Session};
@@ -196,29 +193,6 @@ impl DatasetBuilder {
     /// This only applies to s3 storage.
     pub fn with_s3_credentials_refresh_offset(mut self, offset: Duration) -> Self {
         self.table = self.table.with_s3_credentials_refresh_offset(offset);
-        self
-    }
-
-    /// Sets the aws credentials provider.
-    /// This only applies to aws object store.
-    #[cfg(feature = "aws")]
-    pub fn with_aws_credentials_provider(mut self, credentials: AwsCredentialProvider) -> Self {
-        self.table = self.table.with_aws_credentials_provider(credentials);
-        self
-    }
-
-    /// Directly set the object store to use.
-    #[deprecated(note = "Implement an ObjectStoreProvider instead")]
-    #[allow(deprecated)]
-    pub fn with_object_store(
-        mut self,
-        object_store: Arc<DynObjectStore>,
-        location: Url,
-        commit_handler: Arc<dyn CommitHandler>,
-    ) -> Self {
-        self.table = self
-            .table
-            .with_object_store(object_store, location, commit_handler);
         self
     }
 

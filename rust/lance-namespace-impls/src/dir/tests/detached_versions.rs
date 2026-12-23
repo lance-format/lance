@@ -35,14 +35,13 @@ async fn reject_invalid_detached_version(
     let staging = dir.clone().join("staging");
     let target = dir.clone().join(format!("d{version}.manifest"));
     let head = &dataset.manifest_location().path;
-    store.inner.copy(head, &staging).await.unwrap();
+    store.copy(head, &staging).await.unwrap();
     if version == STAGED_VERSION {
         // Identical bytes would otherwise be accepted as an idempotent retry.
-        store.inner.copy(head, &target).await.unwrap();
+        store.copy(head, &target).await.unwrap();
     } else if scheme == "V2" {
         store
-            .inner
-            .rename(head, &dir.join("1.manifest"))
+            .rename_if_not_exists(head, &dir.join("1.manifest"))
             .await
             .unwrap();
     }
@@ -65,7 +64,7 @@ async fn reject_invalid_detached_version(
         ),
         "{err}"
     );
-    store.inner.head(&staging).await.unwrap();
+    store.stat(&staging).await.unwrap();
 }
 
 #[tokio::test]
@@ -131,8 +130,7 @@ async fn test_detached_commit_and_checkout_on_directory_namespace() {
     let store = detached.object_store(None).await.unwrap();
     let versions_dir = detached.versions_dir();
     let files: Vec<_> = store
-        .inner
-        .list(Some(&versions_dir))
+        .list(Some(versions_dir.clone()))
         .try_collect()
         .await
         .unwrap();
@@ -241,11 +239,7 @@ async fn test_detached_commit_and_checkout_on_directory_namespace() {
         let staging = versions_dir
             .clone()
             .join(format!("staging_det_retry_{scheme}"));
-        store
-            .inner
-            .copy(&det_manifest_path, &staging)
-            .await
-            .unwrap();
+        store.copy(&det_manifest_path, &staging).await.unwrap();
         let idempotent = namespace
             .create_table_version(CreateTableVersionRequest {
                 id: Some(table_id.clone()),
@@ -260,11 +254,7 @@ async fn test_detached_commit_and_checkout_on_directory_namespace() {
     }
     let staging_conflict = versions_dir.join("staging_det_conflict");
     store
-        .inner
-        .put(
-            &staging_conflict,
-            b"different-manifest-bytes".as_slice().into(),
-        )
+        .put(&staging_conflict, b"different-manifest-bytes")
         .await
         .unwrap();
     let conflict = namespace

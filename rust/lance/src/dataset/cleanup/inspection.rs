@@ -15,6 +15,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
@@ -23,7 +24,6 @@ use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
     read_manifest_indexes_selective,
 };
-use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -455,7 +455,7 @@ impl<'a> CleanupTask<'a> {
                     .resolve_version_location(
                         &self.dataset.table_state.base,
                         version,
-                        self.dataset.table_state.object_store.inner.as_ref(),
+                        self.dataset.table_state.object_store.as_ref(),
                     )
                     .await?;
                 telemetry::record_manifest_open();
@@ -581,7 +581,7 @@ impl<'a> CleanupTask<'a> {
                             base,
                             location.version,
                             &location.path,
-                            object_store.inner.as_ref(),
+                            object_store.as_ref(),
                         )
                         .await?
                 {

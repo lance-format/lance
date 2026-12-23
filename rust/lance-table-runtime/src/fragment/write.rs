@@ -9,11 +9,11 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_io::stream::chunker::{break_stream, chunk_stream};
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::io::manifest::ManifestDescribing;
-use object_store::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 

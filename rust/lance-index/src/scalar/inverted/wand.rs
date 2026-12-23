@@ -36,7 +36,9 @@ mod intersection;
 mod maxscore;
 mod phrase;
 mod posting;
+mod posting_reuse;
 pub(super) mod reqopt;
+mod wide_window;
 
 pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
@@ -158,6 +160,17 @@ fn bulk_and_mode_from_env() -> BulkAndMode {
 
 static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(bulk_and_mode_from_env);
 
+/// Test-only override of the bulk conjunction's wide window: `Off` never
+/// opens it, `Always` opens it for every window, `Auto` follows the gate.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WideOverride {
+    Off,
+    #[default]
+    Auto,
+    Always,
+}
+
 struct HeadPosting {
     // Iterators that are already positioned on or after the next candidate doc.
     // The heap is ordered by smallest doc id so the top element determines
@@ -273,6 +286,12 @@ struct AndWindowStats {
     group_union_cuts: usize,
     // Bulk windows under a floor merged without the frequency prune.
     windows_floor_unpruned: usize,
+    wide_windows: usize,
+    // Gated windows whose narrow end already reaches the lead block end.
+    wide_fit_windows: usize,
+    // Follower blocks skipped because no candidate in them can compete.
+    wide_blocks_skipped: usize,
+    wide_lead_freq_decodes: usize,
 }
 
 impl Eq for TailPosting {}
@@ -368,6 +387,8 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    #[cfg(test)]
+    wide_override: WideOverride,
     // Test-only override for comparing MaxScore and classic disjunction WAND
     // without mutating the process-wide environment.
     use_maxscore_override: Option<bool>,
@@ -523,6 +544,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            #[cfg(test)]
+            wide_override: WideOverride::default(),
             use_maxscore_override: None,
             #[cfg(test)]
             portable_merge_kernels: false,
@@ -599,6 +622,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     #[cfg(test)]
     fn with_bulk_and_mode(mut self, mode: BulkAndMode) -> Self {
         self.bulk_and_mode_override = Some(mode);
+        self
+    }
+
+    /// Test hook: force the bulk conjunction's wide window on or off.
+    #[cfg(test)]
+    fn with_bulk_and_wide(mut self, wide: WideOverride) -> Self {
+        self.wide_override = wide;
         self
     }
 

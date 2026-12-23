@@ -14,8 +14,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
-use object_store::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 

@@ -8,7 +8,7 @@ use super::super::{
     locations::relative_local_data_path,
 };
 use super::*;
-use object_store::ObjectStoreExt;
+
 use std::sync::Mutex;
 
 /// Inspect one work item on a handle opened at the planned root version. Drain
@@ -463,9 +463,9 @@ impl Owner {
         if self.mem_wal_dir_id.is_none() || self.mem_wal_skip_blobs_orphan_gc {
             return Ok(Some(self.mem_wal_skip_blobs_orphan_gc));
         }
-        match store.inner.head(path).await {
+        match store.stat(path).await {
             Ok(meta) => Ok(Some(self.vetoes_verified(meta.last_modified))),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(Error::io(format!(
                 "failed to read last_modified of {path} for MemWAL blob protection: {error}"
             ))),

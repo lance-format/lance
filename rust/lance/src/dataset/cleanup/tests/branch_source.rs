@@ -224,7 +224,6 @@ async fn cleanup_preserves_child_after_source_manifest_failure(
         parent
             .table_state
             .object_store
-            .inner
             .delete(&source_manifest)
             .await
             .unwrap();

@@ -298,12 +298,12 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_derive::async_trait;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path as ObjectPath;
     use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
     use lance_table::io::commit::{
         CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
         RenameCommitHandler,
     };
-    use object_store::path::Path as ObjectPath;
     use rstest::rstest;
 
     use super::*;

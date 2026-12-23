@@ -54,7 +54,7 @@ use lance_table::format::{BasePath, DataFile, Fragment};
 use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
 use futures::TryStreamExt;
 use lance_datafusion::datagen::DatafusionDatagenExt;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use rand::seq::SliceRandom;
 use rstest::rstest;
 

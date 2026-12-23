@@ -23,7 +23,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, FenceReason, Result};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use tracing::instrument;
@@ -1739,7 +1739,7 @@ impl WalAppender {
         &self,
         path: &Path,
         mut expected: &[u8],
-    ) -> object_store::Result<bool> {
+    ) -> lance_io::storage::Result<bool> {
         let data = self.object_store.read_object(path).await?;
         if data.meta.size != expected.len() as u64 {
             return Ok(false);
@@ -1875,7 +1875,7 @@ impl WalAppender {
             let path = self.wal_entry_path(p);
             match self.object_store.stat(&path).await {
                 Ok(_) => highest_existing = Some(p),
-                Err(object_store::Error::NotFound { .. }) => {}
+                Err(lance_io::storage::Error::NotFound { .. }) => {}
                 Err(e) => {
                     return Err(Error::io(format!(
                         "failed to inspect post-gap WAL slot {p} for shard {}: {e}",
@@ -2099,7 +2099,7 @@ impl WalTailer {
             .join(wal_entry_filename(entry_position));
         let data = match self.object_store.read_object(&path).await {
             Ok(data) => data,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
             Err(e) => {
                 return Err(Error::io(format!(
                     "failed to read WAL entry {} for shard {}: {}",
@@ -2616,8 +2616,8 @@ async fn atomic_put(
         .put_if_absent(path, bytes.into())
         .await
         .map_err(|error| match error {
-            object_store::Error::AlreadyExists { .. }
-            | object_store::Error::Precondition { .. } => AtomicPutError::AlreadyExists,
+            lance_io::storage::Error::AlreadyExists { .. }
+            | lance_io::storage::Error::Precondition { .. } => AtomicPutError::AlreadyExists,
             _ => AtomicPutError::Other(Error::io(format!(
                 "failed to create {} atomically: {}",
                 path, error
@@ -2636,7 +2636,7 @@ async fn probe_forward_from(
     let path = wal_dir.clone().join(wal_entry_filename(hint));
     match object_store.stat(&path).await {
         Ok(_) => {}
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
         Err(e) => {
             return Err(Error::io(format!(
                 "failed to check WAL entry {} for shard {}: {}",
@@ -2649,7 +2649,7 @@ async fn probe_forward_from(
         let p = wal_dir.clone().join(wal_entry_filename(pos));
         match object_store.stat(&p).await {
             Ok(_) => pos += 1,
-            Err(object_store::Error::NotFound { .. }) => return Ok(Some(pos)),
+            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
             Err(e) => {
                 return Err(Error::io(format!(
                     "failed to check WAL entry {} for shard {}: {}",

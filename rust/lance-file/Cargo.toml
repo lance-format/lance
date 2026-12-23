@@ -31,7 +31,6 @@ bytes.workspace = true
 futures.workspace = true
 log.workspace = true
 num-traits.workspace = true
-object_store.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 serde.workspace = true
@@ -50,6 +49,7 @@ pretty_assertions.workspace = true
 rand.workspace = true
 test-log.workspace = true
 libc.workspace = true
+url.workspace = true
 
 [features]
 # Retained for compatibility; protobuf sources are now checked in.

@@ -98,7 +98,7 @@ where
     // after this helper returns without leaving temporary directories on disk.
     let store = Arc::new(LanceIndexStore::new(
         Arc::new(ObjectStore::memory()),
-        object_store::path::Path::from("zonemap"),
+        lance_io::storage::Path::from("zonemap"),
         Arc::new(LanceCache::no_cache()),
     ));
     train_and_load_in::<T>(store, fragments).await

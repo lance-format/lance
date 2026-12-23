@@ -78,9 +78,9 @@ use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::scheduler::{bytes_read_counter, iops_counter};
+use lance_io::storage::Path;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 const NUM_FLUSH_GROUPS: usize = 20;
 const NUM_PARTITIONS: usize = 4_096;

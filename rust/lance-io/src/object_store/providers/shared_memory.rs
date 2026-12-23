@@ -7,11 +7,12 @@ use std::{
 };
 
 use crate::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider,
+    ObjectStoreParams, ObjectStoreProvider,
     providers::{BackendConfig, memory::MemoryStoreProvider},
 };
+use crate::storage::Path;
 use lance_core::error::Result;
-use object_store::{memory::InMemory, path::Path};
+use object_store::memory::InMemory;
 use url::Url;
 
 /// Process-global pool of in-memory backends keyed by URL authority.
@@ -40,7 +41,7 @@ fn shared_backend_for(url: &Url) -> Arc<InMemory> {
 /// fence simulations). Choose distinct authorities for isolation
 /// (`shared-memory://test-a` vs `shared-memory://test-b`).
 ///
-/// Unlike `memory://` — which mints a fresh `InMemory` per `new_store` call — this
+/// Unlike `memory://` — which mints a fresh `InMemory` per `new_backend` call — this
 /// provider is opt-in precisely so existing tests relying on per-call isolation are
 /// unaffected.
 #[derive(Default, Debug)]
@@ -50,17 +51,6 @@ pub struct SharedMemoryStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for SharedMemoryStoreProvider {
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let mut store = self.inner.new_store_with_backend(
-            &base_path,
-            params,
-            shared_backend_for(&base_path),
-        )?;
-        store.scheme = String::from("shared-memory");
-        store.store_prefix = self.calculate_object_store_prefix(&base_path, None)?;
-        Ok(store)
-    }
-
     async fn new_backend(
         &self,
         base_path: Url,
@@ -93,9 +83,9 @@ impl ObjectStoreProvider for SharedMemoryStoreProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::ObjectStoreRegistry;
+    use crate::object_store::{ObjectStore, ObjectStoreRegistry};
+    use crate::storage::{BackendWrapper, PutPayload, StorageBackend};
     use bytes::Bytes;
-    use object_store::{ObjectStoreExt as _, PutPayload};
 
     async fn store_for(uri: &str) -> (Arc<ObjectStore>, Path) {
         let registry = Arc::new(ObjectStoreRegistry::default());
@@ -109,28 +99,40 @@ mod tests {
     async fn same_authority_shares_bytes_across_registries() {
         let (writer, _) = store_for("shared-memory://bucket-a/").await;
         writer
-            .inner
-            .put(&Path::from("file"), PutPayload::from_static(b"hello"))
+            .put_payload(&Path::from("file"), PutPayload::from_static(b"hello"))
             .await
             .unwrap();
 
         // Build a *separate* registry — no shared state at the registry layer.
         let (reader, _) = store_for("shared-memory://bucket-a/").await;
-        let bytes = reader.inner.get(&Path::from("file")).await.unwrap();
-        assert_eq!(bytes.bytes().await.unwrap(), Bytes::from_static(b"hello"));
+        let bytes = reader.read_one_all(&Path::from("file")).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"hello"));
     }
 
     #[tokio::test]
     async fn custom_wrapper_does_not_inherit_shared_memory_etag_support() {
-        let uri = Url::parse("shared-memory://wrapped/").unwrap();
-        let mut store = SharedMemoryStoreProvider::default()
-            .new_store(uri, &ObjectStoreParams::default())
-            .await
-            .unwrap();
-        store.inner = Arc::new(object_store::prefix::PrefixStore::new(
-            store.inner,
-            "wrapped",
-        ));
+        #[derive(Debug)]
+        struct IdentityWrapper;
+        impl BackendWrapper for IdentityWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                original
+            }
+        }
+
+        let (store, _) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "shared-memory://wrapped/",
+            &ObjectStoreParams {
+                backend_wrappers: vec![Arc::new(IdentityWrapper)],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let path = Path::from("tag");
         store.put(&path, b"original").await.unwrap();
         assert!(store.read_for_update(&path).await.unwrap().is_none());
@@ -140,11 +142,10 @@ mod tests {
     async fn different_authorities_are_isolated() {
         let (a, _) = store_for("shared-memory://iso-a/").await;
         let (b, _) = store_for("shared-memory://iso-b/").await;
-        a.inner
-            .put(&Path::from("k"), PutPayload::from_static(b"in-a"))
+        a.put_payload(&Path::from("k"), PutPayload::from_static(b"in-a"))
             .await
             .unwrap();
-        assert!(b.inner.get(&Path::from("k")).await.is_err());
+        assert!(b.read_object(&Path::from("k")).await.is_err());
     }
 
     #[tokio::test]
@@ -159,14 +160,13 @@ mod tests {
         let (store, path) = store_for("shared-memory://path-test/sub/dir/obj").await;
         assert_eq!(path, Path::from("sub/dir/obj"));
         store
-            .inner
-            .put(&path, PutPayload::from_static(b"payload"))
+            .put_payload(&path, PutPayload::from_static(b"payload"))
             .await
             .unwrap();
 
         let (peer, peer_path) = store_for("shared-memory://path-test/sub/dir/obj").await;
-        let bytes = peer.inner.get(&peer_path).await.unwrap();
-        assert_eq!(bytes.bytes().await.unwrap(), Bytes::from_static(b"payload"));
+        let bytes = peer.read_one_all(&peer_path).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"payload"));
     }
 
     #[test]

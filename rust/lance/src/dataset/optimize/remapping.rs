@@ -4949,7 +4949,7 @@ mod tests {
             let mut faulted = DatasetBuilder::from_uri(&routed)
                 .with_read_params(ReadParams {
                     store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(failing),
+                        backend_wrappers: vec![failing],
                         ..Default::default()
                     }),
                     ..Default::default()

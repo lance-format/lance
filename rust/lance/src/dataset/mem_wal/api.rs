@@ -969,7 +969,6 @@ impl DatasetMemWalExt for Dataset {
         let prefix = mem_wal_path(&self.branch_location().path, &details.dir_id);
         let object_store = self.object_store(None).await?;
         let list_result = object_store
-            .inner
             .list_with_delimiter(Some(&prefix))
             .await
             .map_err(|e| {
@@ -2325,7 +2324,8 @@ mod tests {
         ] {
             let path = super::super::util::shard_manifest_path(&base_path, dir, &shard)
                 .join("version_hint.json");
-            object_store::ObjectStoreExt::put(store.inner.as_ref(), &path, b"{}".to_vec().into())
+            store
+                .put_payload(&path, b"{}".to_vec().into())
                 .await
                 .unwrap();
         }
@@ -4077,7 +4077,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let reader = DatasetBuilder::from_uri(&uri)
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()

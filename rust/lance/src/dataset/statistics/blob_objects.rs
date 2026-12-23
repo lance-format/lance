@@ -19,12 +19,12 @@ use lance_core::{
 };
 use lance_datafusion::exec::{LanceExecutionOptions, SessionContextExt, new_session_context};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table_runtime::blob::{
     blob_leaf_paths,
     locate::{BlobLocator, StoredBlob, join_base_and_relative_path},
     stored_blob_rows,
 };
-use object_store::path::Path;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
