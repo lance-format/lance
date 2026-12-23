@@ -343,6 +343,89 @@ def test_from_pydantic_model_read_only_rows(tmp_path: Path, wrap):
     assert ds.to_table()["count"].to_pylist() == [3, 7]
 
 
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("dtype", [None, pa.float64(), pa.float32(), pa.int64()])
+def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return [v / 100 for v in values]
+
+    rows = [Payment(amounts=[]), Payment(amounts=[175, 101])]
+    schema = pa.schema([("amounts", pa.list_(dtype))]) if dtype else None
+
+    def write():
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, tmp_path, schema=schema)
+        return lance.LanceDataset.from_pydantic_model(
+            Payment, rows, tmp_path, schema=schema
+        )
+
+    if dtype in (pa.int64(), pa.float32()):
+        with pytest.raises(ValueError, match="amounts.*row 1"):
+            write()
+    else:
+        assert write().to_table().to_pylist() == [row.model_dump() for row in rows]
+
+
+def test_pydantic_serialized_record_keys(tmp_path):
+    from pydantic import ConfigDict, computed_field
+
+    class Row(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        price: int
+
+        @computed_field
+        @property
+        def dollars(self) -> float:
+            return self.price / 100
+
+    rows = [Row(price=175), Row(price=240, note="paid")]
+    ds = lance.write_dataset(rows, tmp_path)
+    assert ds.to_table().to_pylist() == [
+        dict(rows[0].model_dump(), note=None),
+        rows[1].model_dump(),
+    ]
+    with pytest.raises(ValueError, match="dollars"):
+        lance.write_dataset(
+            rows, tmp_path / "partial", schema=pa.schema([("price", pa.int64())])
+        )
+
+
+def test_pydantic_overridden_dump(tmp_path):
+    class Row(BaseModel):
+        count: int
+
+        def model_dump(self, **kwargs):
+            return {"ratio": self.count / 100}
+
+    row = Row(count=175)
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+
+
+def test_pydantic_nested_custom_dump(tmp_path):
+    from pydantic import field_serializer
+
+    class Child(BaseModel):
+        amount: int
+
+        @field_serializer("amount")
+        def dollars(self, value):
+            return value / 100
+
+    class Row(BaseModel):
+        children: list[Child]
+
+    row = Row(children=[Child(amount=175)])
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+
+
 def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
     from pydantic import field_serializer
 
@@ -374,10 +457,11 @@ def test_from_pydantic_model_mixed_tuple_duplicate_struct_key(tmp_path: Path):
             return {"count": pair[0], b"count": pair[1]}
 
     schema = pa.schema([("pair", pa.struct([("count", pa.int64())]))])
-    ds = lance.LanceDataset.from_pydantic_model(
-        Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
-    )
-    assert ds.to_table()["pair"].to_pylist() == [{"count": 7}]
+    # Both keys resolve to the same Arrow field. Silently picking one drops data.
+    with pytest.raises(ValueError, match="pair"):
+        lance.LanceDataset.from_pydantic_model(
+            Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
+        )
 
 
 @pytest.mark.parametrize(

@@ -82,7 +82,6 @@ from .dependencies import (
     _check_for_torch,
     _is_pydantic_base_model_class,
     _validate_pydantic_list,
-    model_to_dict,
     torch,
 )
 from .dependencies import numpy as np
@@ -328,7 +327,10 @@ class LanceDataset(pa.dataset.Dataset):
         The table name is inferred from the model class name converted to snake_case.
         Unless you pass an Arrow schema, Lance infers the schema from the model's
         field annotations, so optional fields keep their type even when all values
-        in a batch are None.
+        in a batch are None. For models with custom serialization, Lance keeps
+        compatible declared types and infers other columns from the serialized
+        records. An explicit schema must preserve serialized values, including
+        floating-point precision. Nested field names must match the dump.
 
         Parameters
         ----------
@@ -357,14 +359,10 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
+        from .pydantic import _pydantic_table
 
         schema = kwargs.pop("schema", None)
-        if schema is None:
-            dicts = [model_to_dict(item, use_field_names=True) for item in data]
-            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
-        else:
-            table = _pydantic_table_with_schema(model_class, data, schema)
+        table = _pydantic_table(model_class, data, schema, match_model_fields=True)
         return write_dataset(table, uri, mode=mode, **kwargs)
 
     def __reduce__(self):
