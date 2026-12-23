@@ -1220,6 +1220,24 @@ def test_versions_pagination(tmp_path: Path, uri: str):
     with pytest.raises(ValueError, match="limit"):
         dataset.versions(limit=-1)
 
+    # A new head moves the offset page, but not the exclusive version bound.
+    first = dataset.versions(limit=2, descending=True)
+    latest = lance.write_dataset(table, dataset, mode="append")
+    assert ids(dataset.versions(offset=2, limit=2, descending=True)) == [4, 3]
+    assert (
+        dataset.versions_before(first[-1]["version"], limit=2) == all_versions[2:0:-1]
+    )
+    assert dataset.versions_before(1) == []
+    assert dataset.versions_before(4, limit=0) == []
+    with pytest.raises(ValueError, match="before_version"):
+        dataset.versions_before(-1)
+    with pytest.raises(ValueError, match="limit"):
+        dataset.versions_before(4, limit=-1)
+
+    latest.tags.create("keep", 1)
+    latest.expire_versions(before_version=5, error_if_tagged_old_versions=False)
+    assert dataset.versions_before(4) == all_versions[:1]
+
 
 def test_version_id(tmp_path: Path):
     table1 = pa.Table.from_pylist([{"a": 1, "b": 2}, {"a": 10, "b": 20}])
@@ -17651,6 +17669,8 @@ class TestLanceScannerTake:
 
         with pytest.raises(ValueError):
             scanner.take([-1])
+        with pytest.raises(ValueError, match="non-negative"):
+            scanner.take(np.array([1, -1], dtype=np.int32))
 
     def test_take_respects_scanner_projection(self, tmp_path):
         table = pa.table(
@@ -17713,6 +17733,7 @@ class TestLanceScannerTake:
         ds = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=4)
         scanner = ds.scanner(columns=[], filter="id % 2 = 0", limit=5)
         result = scanner.take([4, 0, 4])
+        assert scanner.take(np.array([4, 0, 4])).shape == (3, 0)
         assert result.shape == (3, 0)
         assert result.schema.equals(scanner.projected_schema, check_metadata=True)
         with pytest.raises(IndexError):

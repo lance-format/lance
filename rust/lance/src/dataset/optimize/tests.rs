@@ -14,6 +14,7 @@ mod index_remap;
 mod lineage;
 mod overlays;
 mod planning;
+mod progress;
 mod repack;
 pub mod undeferrable_withdrawal;
 mod vector;

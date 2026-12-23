@@ -1747,13 +1747,15 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     let q_arr = Float32Array::from(q_vals);
 
     // Pre-warm ONLY Wave-1's top partitions around +e_0 with an unfiltered query so
-    // `cold_min_probes == 0` on the filtered query below: this GUARANTEES Tier 1 declines,
-    // Wave 1 genuinely executes (`parts == warm_parts > 0`) and finds < k matches, and
+    // `cold_min_probes == 0` on the filtered query below. The filter passes 24 of 2,048
+    // rows, so Wave 1 probes what an unfiltered query for 2,048 / 24 times as many
+    // neighbors probes. This GUARANTEES Tier 1 declines,
+    // Wave 1 genuinely executes (`0 < parts <= warm_parts`) and finds < k matches, and
     // Post-Wave-1 Tier 2 alone fires (`direct_rows == 24`), discards Wave 1, and returns
     // exact flat top-10!
     let mut warm_scan = ds_tier2.scan();
     warm_scan
-        .nearest("vec", &q_arr, 10)
+        .nearest("vec", &q_arr, 10 * 2048 / 24)
         .unwrap()
         .distance_metric(DistanceType::Cosine);
     let warm_plan = warm_scan.create_plan().await.unwrap();
@@ -1779,8 +1781,8 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         None,
     )
     .await;
-    assert_eq!(
-        parts, warm_parts,
+    assert!(
+        parts > 0 && parts <= warm_parts,
         "Wave 1 must execute (Tier 1 declines when Wave 1 is warm) and Tier 2 must bypass late-wave storm (searched {parts} vs wave1 {warm_parts}, direct_rows {direct_rows})"
     );
     assert_eq!(
@@ -1821,7 +1823,8 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     .unwrap();
     // Random training can put 15 of 16 centroids per segment in Wave 1, making
     // Tier 1 choose direct take. An exact +e_0 centroid keeps automatic probing
-    // at its minimum (8 per segment). All tenant 77 rows route to -e_0, the
+    // at its minimum, 8 per segment for up to 100 unfiltered neighbors. k = 4 stays
+    // below that when 48 of 1,024 rows pass. All tenant 77 rows route to -e_0, the
     // last partition, so only late search can return them.
     let mut centers = vec![0.0f32; 16 * dim];
     centers[0] = 1.0;
@@ -1873,7 +1876,7 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         &cold_ds2,
         &q_arr,
         "tenant = 77",
-        10,
+        4,
         DistanceType::Cosine,
         None,
         None,
@@ -1884,7 +1887,7 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         parts2 > 2 * 8,
         "late search must probe beyond Wave 1 across both segments, got {parts2} probes"
     );
-    assert_eq!(ann2.len(), 10);
+    assert_eq!(ann2.len(), 4);
     for (row_id, distance) in ann2 {
         assert!(RowAddress::from(row_id).row_offset() < 24);
         assert!(distance.is_finite());

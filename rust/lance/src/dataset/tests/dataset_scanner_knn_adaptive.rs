@@ -58,24 +58,37 @@ async fn adaptive_batch_dataset(
     is_multi_delta: bool,
     metric: MetricType,
 ) -> Dataset {
+    adaptive_dataset(index_type, is_multi_delta, metric, 2_000, 16).await
+}
+
+/// `num_rows` random vectors over 4 fragments with an index of `num_partitions`.
+/// With `is_multi_delta`, 500 more rows are appended and indexed as a second
+/// delta.
+async fn adaptive_dataset(
+    index_type: &str,
+    is_multi_delta: bool,
+    metric: MetricType,
+    num_rows: u32,
+    num_partitions: usize,
+) -> Dataset {
     let mut dataset = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
             "vec",
             array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
         )
-        .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+        .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(num_rows / 4))
         .await
         .unwrap();
     let params = match index_type {
-        "IVF_FLAT" => VectorIndexParams::ivf_flat(16, metric),
-        "IVF_PQ" => VectorIndexParams::ivf_pq(16, 8, 4, metric, 10),
+        "IVF_FLAT" => VectorIndexParams::ivf_flat(num_partitions, metric),
+        "IVF_PQ" => VectorIndexParams::ivf_pq(num_partitions, 8, 4, metric, 10),
         "IVF_SQ" => VectorIndexParams::with_ivf_sq_params(
             metric,
-            IvfBuildParams::new(16),
+            IvfBuildParams::new(num_partitions),
             SQBuildParams::default(),
         ),
-        "IVF_RQ" => VectorIndexParams::ivf_rq(16, 8, metric),
+        "IVF_RQ" => VectorIndexParams::ivf_rq(num_partitions, 8, metric),
         other => panic!("unsupported index type {other}"),
     };
     dataset
@@ -90,7 +103,7 @@ async fn adaptive_batch_dataset(
         .unwrap();
     if is_multi_delta {
         let extra = gen_batch()
-            .col("i", array::step_custom::<Int32Type>(2000, 1))
+            .col("i", array::step_custom::<Int32Type>(num_rows as i32, 1))
             .col(
                 "vec",
                 array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
@@ -1083,6 +1096,65 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
                 "{filter:?}: fixed-probe RQ row count"
             );
         }
+    }
+}
+
+/// A filter that passes few rows spreads the nearest matches over more
+/// partitions than an unfiltered search of the same `k` reads. Recall is relative
+/// to searching every partition of the same index, so it measures the choice of
+/// partitions alone.
+#[rstest]
+#[tokio::test]
+async fn test_adaptive_nprobes_selective_filter_recall(
+    #[values("IVF_FLAT", "IVF_PQ", "IVF_SQ", "IVF_RQ")] index_type: &str,
+    #[values(false, true)] is_multi_delta: bool,
+) {
+    let num_partitions = 64;
+    let k = 10;
+    let filter = Some("i % 50 = 0");
+    let dataset = adaptive_dataset(
+        index_type,
+        is_multi_delta,
+        MetricType::L2,
+        4_000,
+        num_partitions,
+    )
+    .await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(adaptive_batch_queries(&dataset).await),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut exhaustive_scan = dataset.scan();
+    configure_adaptive_scan(&mut exhaustive_scan, &queries, k, filter, None, true);
+    exhaustive_scan
+        .minimum_nprobes(num_partitions)
+        .maximum_nprobes(num_partitions);
+    let exhaustive = exhaustive_scan.try_into_batch().await.unwrap();
+
+    let mut single_hits = 0;
+    let mut batch_hits = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let nearest = rows_for_query(&exhaustive, query_index);
+        let nearest = nearest["i"].as_primitive::<Int32Type>().values();
+        assert_eq!(nearest.len(), k);
+        let count_hits = |found: &RecordBatch| {
+            let found = found["i"].as_primitive::<Int32Type>().values();
+            nearest.iter().filter(|id| found.contains(id)).count()
+        };
+        let query = queries.value(query_index);
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, filter, None, true);
+        single_hits += count_hits(&single_scan.try_into_batch().await.unwrap());
+        batch_hits += count_hits(&rows_for_query(&batch, query_index));
+    }
+    for (search, hits) in [("single", single_hits), ("batch", batch_hits)] {
+        let recall = hits as f32 / (ADAPTIVE_QUERIES * k) as f32;
+        assert!(recall >= 0.7, "{search} recall {recall} below 0.7");
     }
 }
 

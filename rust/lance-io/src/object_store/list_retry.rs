@@ -178,6 +178,147 @@ impl Stream for ListRetryStream {
     }
 }
 
+/// [`StorageBackend`](crate::storage::StorageBackend) equivalent of [`ListRetryStream`].
+#[allow(dead_code)]
+pub struct BackendListRetryStream {
+    backend: Arc<dyn crate::storage::StorageBackend>,
+    current_stream: BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>>,
+    prefix: Option<crate::storage::Path>,
+    last_successful_key: Option<crate::storage::Path>,
+    is_lexically_ordered: bool,
+    is_done: bool,
+    max_retries: usize,
+    current_retries: usize,
+    retry_sleep: Option<Pin<Box<Sleep>>>,
+    base_retry_delay: Duration,
+    max_retry_delay: Duration,
+}
+
+#[allow(dead_code)]
+impl BackendListRetryStream {
+    pub fn new(
+        backend: Arc<dyn crate::storage::StorageBackend>,
+        prefix: Option<crate::storage::Path>,
+        max_retries: usize,
+    ) -> Self {
+        let current_stream = backend.list(prefix.as_ref());
+        Self::with_initial_stream(backend, prefix, max_retries, current_stream)
+    }
+
+    pub(super) fn with_initial_stream(
+        backend: Arc<dyn crate::storage::StorageBackend>,
+        prefix: Option<crate::storage::Path>,
+        max_retries: usize,
+        current_stream: BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>>,
+    ) -> Self {
+        Self {
+            backend,
+            current_stream,
+            prefix,
+            last_successful_key: None,
+            is_lexically_ordered: false,
+            is_done: false,
+            max_retries,
+            current_retries: 0,
+            retry_sleep: None,
+            base_retry_delay: DEFAULT_BASE_RETRY_DELAY,
+            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
+        }
+    }
+
+    pub fn with_lexical_ordering(mut self, is_lexically_ordered: bool) -> Self {
+        self.is_lexically_ordered = is_lexically_ordered;
+        self
+    }
+
+    fn is_retryable(error: &crate::storage::Error) -> bool {
+        !crate::object_store::hf_throttle::is_storage_huggingface_rate_limited(error)
+            && !matches!(
+                error,
+                crate::storage::Error::NotFound { .. }
+                    | crate::storage::Error::InvalidPath { .. }
+                    | crate::storage::Error::InvalidInput { .. }
+                    | crate::storage::Error::NotSupported { .. }
+            )
+    }
+
+    fn retry_delay(&self) -> Duration {
+        let exponent = self.current_retries.saturating_sub(1).min(16) as u32;
+        let base_ms = self.base_retry_delay.as_millis().max(1);
+        let max_ms = self.max_retry_delay.as_millis().max(base_ms);
+        let cap_ms = base_ms.saturating_mul(1_u128 << exponent).min(max_ms);
+        let min_ms = (cap_ms / 2).max(1);
+        let delay_ms = if cap_ms > min_ms {
+            rand::rng().random_range(min_ms..=cap_ms)
+        } else {
+            cap_ms
+        };
+        Duration::from_millis(delay_ms.min(u64::MAX as u128) as u64)
+    }
+
+    fn recreate_stream(&mut self) {
+        self.current_stream = if let Some(offset) = self.last_successful_key.as_ref() {
+            self.backend.list_with_offset(self.prefix.as_ref(), offset)
+        } else {
+            self.backend.list(self.prefix.as_ref())
+        };
+    }
+}
+
+impl Stream for BackendListRetryStream {
+    type Item = crate::storage::Result<crate::storage::ObjectMeta>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.is_done {
+            return Poll::Ready(None);
+        }
+        loop {
+            if let Some(sleep) = this.retry_sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        this.retry_sleep = None;
+                        this.recreate_stream();
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            match this.current_stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(meta))) => {
+                    this.last_successful_key = Some(meta.location.clone());
+                    return Poll::Ready(Some(Ok(meta)));
+                }
+                Poll::Ready(None) => {
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(error))) if Self::is_retryable(&error) => {
+                    if !this.is_lexically_ordered && this.last_successful_key.is_some() {
+                        this.is_done = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    if this.current_retries < this.max_retries {
+                        this.current_retries += 1;
+                        this.retry_sleep = Some(Box::pin(tokio::time::sleep(this.retry_delay())));
+                        continue;
+                    } else {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +640,45 @@ mod tests {
         } else {
             assert_eq!(items[0].as_ref().unwrap().location, Path::from("prefix/a"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_backend_list_retry_stream_lists_and_rejects_non_retryable() {
+        assert_send::<BackendListRetryStream>();
+        assert!(!BackendListRetryStream::is_retryable(
+            &crate::storage::Error::InvalidInput {
+                source: "bad".into()
+            }
+        ));
+        assert!(!BackendListRetryStream::is_retryable(
+            &crate::storage::Error::NotSupported {
+                source: "unsupported".into()
+            }
+        ));
+        let backend =
+            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()));
+        backend
+            .put(
+                &crate::storage::Path::from("prefix/a"),
+                crate::storage::PutPayload::from_static(b"a"),
+            )
+            .await
+            .unwrap();
+        backend
+            .put(
+                &crate::storage::Path::from("prefix/b"),
+                crate::storage::PutPayload::from_static(b"b"),
+            )
+            .await
+            .unwrap();
+        let items: Vec<_> =
+            BackendListRetryStream::new(backend, Some(crate::storage::Path::from("prefix")), 3)
+                .with_lexical_ordering(true)
+                .try_collect()
+                .await
+                .unwrap();
+        let mut names: Vec<_> = items.into_iter().map(|m| m.location.to_string()).collect();
+        names.sort();
+        assert_eq!(names, vec!["prefix/a", "prefix/b"]);
     }
 }

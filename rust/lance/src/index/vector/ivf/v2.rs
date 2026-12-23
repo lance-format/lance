@@ -58,8 +58,8 @@ use lance_index::prefilter::NoFilter;
 use lance_index::vector::VectorIndexCacheEntry;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
-use lance_index::vector::bq::partition_codes::PartitionCodesKey;
-use lance_index::vector::bq::planes::EntryColumns;
+use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
+use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::scan_stats;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
@@ -108,7 +108,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use super::search_memory::{
-    PartitionReservation, partition_memory, search_memory, with_partition_holder,
+    PartitionInputs, PartitionReservation, partition_memory, search_memory, with_partition_holder,
     with_partition_memory,
 };
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
@@ -1305,6 +1305,10 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
         &self,
     ) -> Option<lance_index::vector::bq::storage::RabitQuantizationMetadata>;
 
+    fn query_summary(&self) -> Result<super::VectorQuerySummary>;
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo>;
+
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
     fn has_quantizer(&self) -> bool;
@@ -1586,6 +1590,64 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
             .cloned()
     }
 
+    fn query_summary(&self) -> Result<super::VectorQuerySummary> {
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else if let Some(quantizer) = &self.quantizer {
+            super::quantizer_dimension(quantizer)
+        } else {
+            let quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+            super::quantizer_dimension(&quantizer)
+        };
+        Ok(super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: self.quantization_type,
+        })
+    }
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo> {
+        let owned_quantizer;
+        let quantizer = match &self.quantizer {
+            Some(quantizer) => quantizer,
+            None => {
+                owned_quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+                &owned_quantizer
+            }
+        };
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else {
+            super::quantizer_dimension(quantizer)
+        };
+        let query = super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: quantizer.quantization_type(),
+        };
+        let type_id = match self.sub_index_type {
+            SubIndexType::Flat => std::any::TypeId::of::<IVFIndex<FlatIndex, Q>>(),
+            SubIndexType::Hnsw => std::any::TypeId::of::<IVFIndex<HNSW, Q>>(),
+        };
+        let model = super::VectorSegmentModelRef::from_parts(
+            type_id,
+            index_version,
+            false,
+            query,
+            self.ivf.centroids_array(),
+            quantizer,
+        );
+        Ok(super::VectorSegmentPlanningInfo {
+            model,
+            num_partitions: self.ivf.num_partitions(),
+            partition_lengths: self.aux_ivf.lengths.clone(),
+        })
+    }
+
     #[cfg(test)]
     fn has_quantizer(&self) -> bool {
         self.quantizer.is_some()
@@ -1747,9 +1809,8 @@ async fn open_reader_cached(
     }
 }
 
-/// Keeps `reservation` with the partition search that loaded it, so its
-/// query holds it until the partition is scored; outside a partition search
-/// it is released at once.
+/// Keep the read charge through scoring when the active search has no task
+/// charge. Outside a partition search the read charge ends with the load.
 fn hold_for_scoring(reservation: Option<Reservation>) {
     if let (Some(reservation), Some(partition)) = (reservation, partition_memory()) {
         partition.hold_read(reservation);
@@ -3185,7 +3246,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// `LANCE_RQ_ENTRY_COLUMNS`. [`EntryColumns::Codes`] only for an index
     /// whose small columns are resident: its sign and ex plane entries,
     /// or a native flat index's partition entries, which
-    /// are then [`PartitionCodes`](lance_index::vector::bq::partition_codes::PartitionCodes).
+    /// are then [`PartitionCodes`].
     /// A native index with a graph caches whole partitions.
     pub fn entry_columns(&self) -> EntryColumns {
         if self.uses_rabit_plane_cache() || self.caches_partition_codes() {
@@ -3315,6 +3376,58 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             hold_for_scoring(reservation);
             Ok(Arc::new(entry))
         }
+    }
+
+    fn compact_row_id_batch(batch: RecordBatch) -> Result<RecordBatch> {
+        // Arrow IPC slices report their backing allocation's capacity.
+        // A row ID slice can keep the omitted vectors alive.
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
+        let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+        let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
+        if row_ids.get_buffer_memory_size() > logical_bytes {
+            return Ok(batch.shrink_to_fit()?);
+        }
+        Ok(batch)
+    }
+
+    fn project_partition_stream(
+        store: &Q::Storage,
+        with_vector: bool,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = if with_vector {
+            store.schema().clone()
+        } else {
+            let schema = store.schema();
+            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
+        };
+        let batches = if !with_vector
+            && S::name() == HNSW::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
+            // Export only row IDs. Serializing the vector store would repack
+            // row-major RaBitQ graph signs just to discard them.
+            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
+            vec![Ok(batch)]
+        } else {
+            store
+                .to_batches()?
+                .map(|batch| {
+                    let batch = batch.project_by_schema(&schema)?;
+                    if with_vector {
+                        return Ok(batch);
+                    }
+                    Self::compact_row_id_batch(batch).map_err(Into::into)
+                })
+                .collect()
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(batches),
+        )))
     }
 
     /// A native flat partition read through its code-only entry, which is
@@ -3543,6 +3656,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             bytes += estimate.total_bytes();
         }
         Ok(bytes)
+    }
+
+    /// Use the readers' row estimates when no per-partition payload is
+    /// available, for example when a page spans partitions.
+    async fn whole_partition_load_bytes(&self, partition_id: usize) -> Result<u64> {
+        if let Some(bytes) = self
+            .payload_bytes()?
+            .and_then(|bytes| bytes.get(partition_id).copied())
+        {
+            return Ok(bytes);
+        }
+        self.estimate_partition_load(partition_id).await
     }
 
     async fn load_partition_entry(
@@ -3928,6 +4053,36 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             quantizer: self.storage.retained_quantizer().cloned(),
         }))
     }
+    fn build_sub_index_statistics(&self) -> Result<serde_json::Value> {
+        super::statistics::build_v2_sub_index_statistics(
+            &self.sub_index_metadata,
+            serde_json::to_value(self.storage.metadata())?,
+            S::name(),
+            Q::quantization_type(),
+            self.distance_type,
+        )
+    }
+
+    pub(super) fn write_statistics_json(&self, out: &mut Vec<u8>) -> Result<String> {
+        let (sub_index_type, quantization_type) = self.sub_index_type();
+        super::statistics::write_v2_statistics_json(
+            super::statistics::V2IvfStatisticsInput {
+                index_type: index_type_string(sub_index_type, quantization_type),
+                uuid: self.uuid.to_string(),
+                uri: self.uri.clone(),
+                distance_type: self.distance_type,
+                num_partitions: self.ivf.num_partitions(),
+                sub_index_metadata: &self.sub_index_metadata,
+                store_metadata: self.storage.metadata(),
+                sub_index_name: S::name(),
+                quantization_type: Q::quantization_type(),
+                centroids: self.ivf.centroids.as_ref().unwrap(),
+                loss: self.ivf.loss(),
+            },
+            |part_id| self.storage.partition_size(part_id) as u32,
+            out,
+        )
+    }
 }
 
 #[async_trait]
@@ -4022,45 +4177,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
 
         let (sub_index_type, quantization_type) = self.sub_index_type();
         let index_type = index_type_string(sub_index_type, quantization_type);
-        let mut sub_index_stats: serde_json::Map<String, serde_json::Value> =
-            if let Some(metadata) = self.sub_index_metadata.iter().find(|m| !m.is_empty()) {
-                serde_json::from_str(metadata)?
-            } else {
-                serde_json::map::Map::new()
-            };
-        let mut store_stats = serde_json::to_value(self.storage.metadata())?;
-        let store_stats = store_stats.as_object_mut().ok_or(Error::internal(
-            "failed to get storage metadata".to_string(),
-        ))?;
-
-        sub_index_stats.append(store_stats);
-        if S::name() == "FLAT" {
-            let qt_label = match Q::quantization_type() {
-                // FlatBin is the Hamming variant of Flat; report as "FLAT".
-                QuantizationType::FlatBin => "FLAT".to_string(),
-                other => other.to_string(),
-            };
-            sub_index_stats.insert("index_type".to_string(), qt_label.into());
-        } else {
-            sub_index_stats.insert("index_type".to_string(), S::name().into());
-        }
-
-        let sub_index_distance_type = if matches!(Q::quantization_type(), QuantizationType::Product)
-            && self.distance_type == DistanceType::Cosine
-        {
-            DistanceType::L2
-        } else {
-            self.distance_type
-        };
-        sub_index_stats.insert(
-            "metric_type".to_string(),
-            sub_index_distance_type.to_string().into(),
-        );
-
-        // we need to drop some stats from the metadata
-        sub_index_stats.remove("codebook_position");
-        sub_index_stats.remove("codebook");
-        sub_index_stats.remove("codebook_tensor");
+        let sub_index = self.build_sub_index_statistics()?;
 
         Ok(serde_json::to_value(IvfIndexStatistics {
             index_type,
@@ -4068,7 +4185,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             uri: self.uri.clone(),
             metric_type: self.distance_type.to_string(),
             num_partitions: self.ivf.num_partitions(),
-            sub_index: serde_json::Value::Object(sub_index_stats),
+            sub_index,
             partitions: partitions_statistics,
             centroids: centroid_vecs,
             loss: self.ivf.loss(),
@@ -4819,53 +4936,67 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         with_vector: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<SendableRecordBatchStream> {
+        if !with_vector {
+            let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+            self.validate_partition_id(partition_id)?;
+            if Q::quantization_type() == QuantizationType::Product {
+                let pq_schema =
+                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        ROW_ID,
+                        DataType::UInt64,
+                        false,
+                    )]));
+                let cache_key = PqPartitionKey::<S>::new(partition_id);
+                let batch =
+                    if let Some(entry) = self.index_cache.get_resident_with_key(&cache_key).await {
+                        metrics.record_index_cache_hit();
+                        let row_ids = entry.row_id_column()?;
+                        let batch = RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?;
+                        Self::compact_row_id_batch(batch)?
+                    } else {
+                        let batch = self
+                            .storage
+                            .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                            .await?;
+                        let row_ids = batch
+                            .column_by_name(ROW_ID)
+                            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?
+                            .clone();
+                        RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?
+                    };
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    pq_schema,
+                    stream::iter([Ok(batch)]),
+                )));
+            }
+            if !self.caches_partition_codes() {
+                let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
+                if let Some(partition) = self.index_cache.get_resident_with_key(&cache_key).await {
+                    metrics.record_index_cache_hit();
+                    return Self::project_partition_stream(&partition.storage, false);
+                }
+            }
+            let batch = self
+                .storage
+                .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                .await?;
+            let schema = batch.schema();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::iter([Ok(batch)]),
+            )));
+        }
         // The stream leaves the index: its caller may hold the batches after
         // the index, and its lease on the resident store, are gone, where a
         // view of the store would keep a whole store column alive, uncharged.
         let partition = self
             .load_partition_attached(partition_id, false, ResidentAttach::Copy, metrics)
             .await?;
-        let store = &partition.storage;
-        let schema = if with_vector {
-            store.schema().clone()
-        } else {
-            let schema = store.schema();
-            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
-        };
-        let batches = if !with_vector
-            && S::name() == HNSW::name()
-            && Q::quantization_type() == QuantizationType::Rabit
-        {
-            // Export only row IDs. Serializing the vector store would repack
-            // row-major RaBitQ graph signs just to discard them.
-            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
-            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
-            vec![Ok(batch)]
-        } else {
-            store
-                .to_batches()?
-                .map(|batch| {
-                    let batch = batch.project_by_schema(&schema)?;
-                    if with_vector {
-                        return Ok(batch);
-                    }
-                    // Arrow IPC slices report their backing allocation's capacity.
-                    // A row ID slice can keep the omitted vectors alive.
-                    let row_ids = batch
-                        .column_by_name(ROW_ID)
-                        .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
-                    let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
-                    let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
-                    if row_ids.get_buffer_memory_size() > logical_bytes {
-                        return Ok(batch.shrink_to_fit()?);
-                    }
-                    Ok(batch)
-                })
-                .collect()
-        };
+        Self::project_partition_stream(&partition.storage, true)
+    }
 
-        let stream = RecordBatchStreamAdapter::new(schema, stream::iter(batches));
-        Ok(Box::pin(stream))
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        true
     }
 
     async fn partition_storage_batches(&self, partition_id: usize) -> Result<Vec<RecordBatch>> {
@@ -4975,13 +5106,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 return Ok(Some(0));
             }
         }
-        if let Some(bytes) = self
-            .payload_bytes()?
-            .and_then(|bytes| bytes.get(partition_id).copied())
-        {
-            return Ok(Some(bytes));
-        }
-        self.estimate_partition_load(partition_id).await.map(Some)
+        self.whole_partition_load_bytes(partition_id)
+            .await
+            .map(Some)
     }
 
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
@@ -5026,8 +5153,7 @@ pub(crate) trait SharedQuantizedPartition: Send + Sync {
     async fn search(&self, query: &Query) -> Result<RecordBatch>;
 }
 
-/// A shared partition with the holder that keeps the read reservations of
-/// what it loaded until every query sharing it is scored.
+/// Keep the partition's task or read reservations alive across all scorers.
 struct HeldQuantizedPartition<'a> {
     partition: Box<dyn SharedQuantizedPartition + 'a>,
     holder: Arc<PartitionReservation>,
@@ -5042,21 +5168,25 @@ impl SharedQuantizedPartition for HeldQuantizedPartition<'_> {
     }
 }
 
+/// Use the same holder for loading and scoring so uncached data keeps its
+/// read charge when the task pool reserved no bytes.
 pub(crate) async fn load_shared_quantized_partition<'a>(
     index: &'a dyn VectorIndex,
     partition_id: usize,
     pre_filter: Arc<dyn PreFilter>,
     metrics: &'a dyn MetricsCollector,
     candidate_limit: Option<usize>,
+    reservation: Option<Arc<PartitionReservation>>,
 ) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
-    let (partition, holder) = with_partition_holder(load_unheld_quantized_partition(
-        index,
-        partition_id,
-        pre_filter,
-        metrics,
-        candidate_limit,
-    ))
-    .await;
+    let load =
+        load_unheld_quantized_partition(index, partition_id, pre_filter, metrics, candidate_limit);
+    let (partition, holder) = match reservation {
+        Some(holder) => (
+            with_partition_memory(Some(holder.clone()), load).await,
+            holder,
+        ),
+        None => with_partition_holder(load).await,
+    };
     Ok(Box::new(HeldQuantizedPartition {
         partition: partition?,
         holder,
@@ -5087,6 +5217,31 @@ async fn load_unheld_quantized_partition<'a>(
         "shared quantized refinement requires flat IVF_RQ or IVF_SQ, got {}",
         index.index_type()
     )))
+}
+
+/// Pin all inputs for [`load_shared_quantized_partition`] or estimate the
+/// load in bytes. Returns `None` for unsupported index types.
+pub(crate) async fn quantized_partition_inputs(
+    index: &dyn VectorIndex,
+    partition: usize,
+    is_reranking: bool,
+) -> Result<Option<PartitionInputs>> {
+    if let Some(index) = index.as_any().downcast_ref::<RabitIndex>() {
+        index
+            .quantized_batch_inputs(partition, is_reranking)
+            .await
+            .map(Some)
+    } else if let Some(index) = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, ScalarQuantizer>>()
+    {
+        index
+            .quantized_batch_inputs(partition, false)
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Predict whether the shared quantized loader must fetch partition data.
@@ -5197,7 +5352,113 @@ impl<Q: Quantization + 'static> SharedQuantizedPartition for QuantizedBatchParti
     }
 }
 
+/// The cache entries a quantized batch search builds one partition from.
+enum ResidentPartition<Q: Quantization + 'static> {
+    Entry(Arc<PartitionEntry<FlatIndex, Q>>),
+    Codes(Arc<PartitionCodes>),
+    /// In [`RABIT_PARTITION_PLANES`] order.
+    Planes(Vec<Arc<PlaneBatch>>),
+}
+
+impl<Q: Quantization + 'static> From<ResidentPartition<Q>> for PartitionInputs {
+    fn from(resident: ResidentPartition<Q>) -> Self {
+        Self::Resident(Arc::new(resident))
+    }
+}
+
+/// Skip the counted lookup on a known miss. Only an acquired entry can
+/// back a zero-byte admission.
+async fn resident_entry<K>(cache: &WeakLanceCache, key: &K) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if !is_resident(cache, key).await {
+        return None;
+    }
+    cache.get_resident_with_key(key).await
+}
+
 impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
+    /// Match the cache keys used by [`Self::load_quantized_batch_partition`].
+    /// RaBitQ reranking bypasses the plane cache and uses codes or a whole entry.
+    async fn quantized_batch_inputs(
+        &self,
+        partition_id: usize,
+        is_reranking: bool,
+    ) -> Result<PartitionInputs> {
+        self.validate_partition_id(partition_id)?;
+        if !is_reranking && self.uses_rabit_plane_cache() {
+            let mut planes = Vec::with_capacity(RABIT_PARTITION_PLANES.len());
+            for plane in RABIT_PARTITION_PLANES {
+                let key = self.storage.plane_key(partition_id, plane);
+                planes.extend(resident_entry(&self.raw_cache, &key).await);
+            }
+            if planes.len() == RABIT_PARTITION_PLANES.len() {
+                return Ok(ResidentPartition::<Q>::Planes(planes).into());
+            }
+            // A partial hit pins neither plane for the load. Charge both in
+            // case the cached plane is evicted before loading.
+            let mut bytes = 0;
+            for plane in RABIT_PARTITION_PLANES {
+                bytes += self.storage.estimate_plane(partition_id, plane).await?;
+            }
+            return Ok(PartitionInputs::Load(bytes));
+        }
+        if self.caches_partition_codes() {
+            let key = PartitionCodesKey {
+                partition: partition_id,
+            };
+            if let Some(codes) = resident_entry(&self.raw_cache, &key).await {
+                return Ok(ResidentPartition::<Q>::Codes(codes).into());
+            }
+            let bytes = self.storage.estimate_partition_codes(partition_id).await?;
+            return Ok(PartitionInputs::Load(bytes));
+        }
+        let key = IVFPartitionKey::<FlatIndex, Q>::new(partition_id);
+        if let Some(entry) = resident_entry(&self.index_cache, &key).await {
+            return Ok(ResidentPartition::Entry(entry).into());
+        }
+        let bytes = self.whole_partition_load_bytes(partition_id).await?;
+        Ok(PartitionInputs::Load(bytes))
+    }
+
+    async fn load_resident_partition(
+        &self,
+        partition_id: usize,
+        resident: &ResidentPartition<Q>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<PartitionEntry<FlatIndex, Q>>> {
+        let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+        let io_stats = metrics.io_stats();
+        let storage = match resident {
+            ResidentPartition::Entry(entry) => {
+                metrics.record_index_cache_hit();
+                return Ok(entry.clone());
+            }
+            ResidentPartition::Codes(codes) => {
+                metrics.record_index_cache_hit();
+                self.storage
+                    .partition_from_codes(
+                        partition_id,
+                        codes,
+                        self.resident_attach(),
+                        io_stats.as_ref(),
+                    )
+                    .await?
+            }
+            ResidentPartition::Planes(planes) => {
+                self.storage
+                    .rabit_partition_from_planes(partition_id, planes, io_stats.as_ref())
+                    .await?
+            }
+        };
+        let index = self.load_sub_index(partition_id, io_stats).await?;
+        let mut entry = PartitionEntry::new(index, storage);
+        entry.cache_whole_partition = false;
+        Ok(Arc::new(entry))
+    }
+
     async fn load_quantized_batch_partition<'a>(
         &'a self,
         partition_id: usize,
@@ -5205,7 +5466,12 @@ impl<Q: Quantization + 'static> IVFIndex<FlatIndex, Q> {
         metrics: &'a dyn MetricsCollector,
         candidate_limit: Option<usize>,
     ) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
-        let entry = if candidate_limit.is_some() {
+        let resident =
+            partition_memory().and_then(|holder| holder.resident::<ResidentPartition<Q>>());
+        let entry = if let Some(resident) = resident {
+            self.load_resident_partition(partition_id, &resident, metrics)
+                .await?
+        } else if candidate_limit.is_some() {
             self.load_partition(partition_id, true, metrics).await?
         } else {
             self.load_query_partition(partition_id, metrics).await?

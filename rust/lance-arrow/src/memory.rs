@@ -1,53 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
+use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
+use arrow_schema::DataType;
 
-/// Counts memory used by buffers of Arrow arrays and RecordBatches.
+/// Counts distinct bytes in the buffer ranges Arrow reports for live arrays and batches.
 ///
-/// This is meant to capture how much memory is being used by the Arrow data
-/// structures as they are. It does not represent the memory used if the data
-/// were to be serialized and then deserialized. In particular:
-///
-/// * This does not double count memory used by buffers shared by multiple
-///   arrays or batches. Round-tripped data may use more memory because of this.
-/// * This counts the **total** size of the buffers, even if the array is a slice.
-///   Round-tripped data may use less memory because of this.
+/// Native slices share their backing buffer's full capacity. Imports through the Arrow C Data
+/// Interface can expose overlapping parts of a larger allocation. Only exposed bytes count.
+/// Keep the recorded buffers alive while accumulating so their addresses cannot be reused.
 #[derive(Default)]
 pub struct MemoryAccumulator {
-    seen: HashSet<usize>,
+    /// Each start maps to its exclusive end. Overlapping and adjacent ranges are merged.
+    ranges: BTreeMap<usize, usize>,
     total: usize,
 }
 
 impl MemoryAccumulator {
     pub fn record_array(&mut self, array: &dyn Array) {
-        let data = array.to_data();
-        self.record_array_data(&data);
+        visit_buffers(array, &mut |address, size| self.record_range(address, size));
     }
 
-    fn record_array_data(&mut self, data: &ArrayData) {
-        for buffer in data.buffers() {
-            // Slices have different data addresses but retain the same allocation.
-            let ptr = buffer.data_ptr().as_ptr();
-            if self.seen.insert(ptr as usize) {
-                self.total += buffer.capacity();
+    fn record_range(&mut self, mut start: usize, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let mut end = start + size;
+        let mut already_counted = 0;
+        while let Some((&other_start, &other_end)) = self.ranges.range(..=end).next_back() {
+            if other_end < start {
+                break;
             }
+            self.ranges.remove(&other_start);
+            already_counted += other_end - other_start;
+            start = start.min(other_start);
+            end = end.max(other_end);
         }
-
-        if let Some(nulls) = data.nulls() {
-            let null_buf = nulls.inner().inner();
-            let ptr = null_buf.data_ptr().as_ptr();
-            if self.seen.insert(ptr as usize) {
-                self.total += null_buf.capacity();
-            }
-        }
-
-        for child in data.child_data() {
-            self.record_array_data(child);
-        }
+        self.ranges.insert(start, end);
+        self.total += end - start - already_counted;
     }
 
     pub fn record_batch(&mut self, batch: &RecordBatch) {
@@ -61,15 +56,87 @@ impl MemoryAccumulator {
     }
 }
 
+/// Visits data and validity buffers recursively. Shared buffers can be visited more than once.
+fn visit_buffers(array: &dyn Array, visit: &mut impl FnMut(usize, usize)) {
+    let mut visit = |buffer: &Buffer| {
+        // Slicing a Buffer advances `as_ptr()` but preserves `data_ptr()` and `capacity()`.
+        visit(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+    };
+    visit_data_buffers(&array.to_data(), &mut visit);
+    visit_validity_buffers(array, &mut visit);
+}
+
+fn visit_data_buffers(data: &ArrayData, visit: &mut impl FnMut(&Buffer)) {
+    data.buffers().iter().for_each(&mut *visit);
+    for child in data.child_data() {
+        visit_data_buffers(child, visit);
+    }
+}
+
+/// Converting to `ArrayData` can discard an all-valid bitmap that a slice still holds.
+fn visit_validity_buffers(array: &dyn Array, visit: &mut impl FnMut(&Buffer)) {
+    if let Some(nulls) = array.nulls() {
+        visit(nulls.buffer());
+    }
+    match array.data_type() {
+        DataType::Struct(_) => {
+            for column in array.as_struct().columns() {
+                visit_validity_buffers(column, visit);
+            }
+        }
+        DataType::List(_) => visit_validity_buffers(array.as_list::<i32>().values(), visit),
+        DataType::LargeList(_) => visit_validity_buffers(array.as_list::<i64>().values(), visit),
+        DataType::ListView(_) => {
+            visit_validity_buffers(array.as_list_view::<i32>().values(), visit)
+        }
+        DataType::LargeListView(_) => {
+            visit_validity_buffers(array.as_list_view::<i64>().values(), visit)
+        }
+        DataType::FixedSizeList(_, _) => {
+            visit_validity_buffers(array.as_fixed_size_list().values(), visit)
+        }
+        DataType::Map(_, _) => visit_validity_buffers(array.as_map().entries(), visit),
+        DataType::Dictionary(_, _) => {
+            visit_validity_buffers(array.as_any_dictionary().values(), visit)
+        }
+        DataType::RunEndEncoded(_, _) => visit_validity_buffers(array.as_any_ree().values(), visit),
+        DataType::Union(fields, _) => {
+            for (type_id, _) in fields.iter() {
+                visit_validity_buffers(array.as_union().child(type_id), visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int32Array, StructArray, record_batch};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        ArrayRef, DictionaryArray, FixedSizeListArray, Int32Array, ListArray, ListViewArray,
+        MapArray, RunArray, StructArray, UnionArray, record_batch,
+    };
+    use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::same_start(&[(0..1, 1), (0..8, 8), (0..4, 8)])]
+    #[case::partial_overlap(&[(2..6, 4), (0..4, 6), (4..8, 8)])]
+    #[case::bridge_gap(&[(6..8, 2), (0..2, 4), (1..7, 8)])]
+    #[case::empty(&[(0..0, 0), (2..4, 2), (3..3, 2)])]
+    fn test_memory_accumulator_range_union(#[case] steps: &[(Range<usize>, usize)]) {
+        let mut acc = MemoryAccumulator::default();
+        for (range, expected) in steps {
+            acc.record_range(range.start, range.len());
+            assert_eq!(acc.total(), *expected, "after adding {range:?}");
+        }
+    }
 
     #[test]
     fn test_memory_accumulator() {
@@ -133,6 +200,78 @@ mod tests {
             assert_eq!(acc.total(), expected);
         }
         acc.record_array(array.as_ref());
+        assert_eq!(acc.total(), expected);
+    }
+
+    #[rstest]
+    fn test_memory_accumulator_counts_all_valid_bitmaps(
+        #[values(
+            "primitive",
+            "struct",
+            "list",
+            "list_view",
+            "fixed_size_list",
+            "map",
+            "dictionary",
+            "run_end",
+            "union"
+        )]
+        layout: &str,
+    ) {
+        const ROWS: usize = 2;
+        let unsliced: ArrayRef = Arc::new(Int32Array::from(vec![None, Some(1), Some(2)]));
+        let bitmap_bytes = unsliced.nulls().unwrap().buffer().capacity();
+        let values = unsliced.slice(1, ROWS);
+
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let ordinals = Int32Array::from_iter_values(0..ROWS as i32);
+        let array: ArrayRef = match layout {
+            "primitive" => values,
+            "struct" => Arc::new(StructArray::from(vec![(item, values)])),
+            "list" => {
+                let offsets = OffsetBuffer::from_lengths([ROWS]);
+                Arc::new(ListArray::new(item, offsets, values, None))
+            }
+            "list_view" => Arc::new(ListViewArray::new(
+                item,
+                vec![0].into(),
+                vec![ROWS as i32].into(),
+                values,
+                None,
+            )),
+            "fixed_size_list" => Arc::new(FixedSizeListArray::new(item, ROWS as i32, values, None)),
+            "map" => {
+                let key = Arc::new(Field::new("key", DataType::Int32, false));
+                let entries =
+                    StructArray::from(vec![(key, Arc::new(ordinals) as ArrayRef), (item, values)]);
+                let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+                let offsets = OffsetBuffer::from_lengths([ROWS]);
+                Arc::new(MapArray::new(field, offsets, entries, None, false))
+            }
+            "dictionary" => Arc::new(DictionaryArray::new(ordinals, values)),
+            "run_end" => {
+                let run_ends = Int32Array::from_iter_values(1..=ROWS as i32);
+                // `try_new` converts values to ArrayData, which drops the all-valid bitmap.
+                let array = RunArray::<Int32Type>::try_new(&run_ends, &ordinals).unwrap();
+                Arc::new(array.with_values(values))
+            }
+            "union" => {
+                // Slice the sparse union after construction so its child retains the bitmap.
+                let fields = [(3, item)].into_iter().collect();
+                let type_ids = vec![3; ROWS + 1].into();
+                let array = UnionArray::try_new(fields, type_ids, None, vec![unsliced]).unwrap();
+                Arc::new(array.slice(1, ROWS))
+            }
+            _ => unreachable!(),
+        };
+        let expected = array.get_buffer_memory_size();
+        assert_eq!(
+            expected,
+            array.to_data().get_buffer_memory_size() + bitmap_bytes
+        );
+
+        let mut acc = MemoryAccumulator::default();
+        acc.record_array(&array);
         assert_eq!(acc.total(), expected);
     }
 
