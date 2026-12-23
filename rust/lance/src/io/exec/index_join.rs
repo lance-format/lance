@@ -775,7 +775,6 @@ impl UncoveredRows {
             self.reservation.shrink(reserved - encoded.size());
         }
         self.batch_starts.push(first as u32);
-        self.keys.push(encoded);
         self.row_ids.extend_from_slice(row_ids.values());
         self.row_addrs.extend_from_slice(row_addrs.values());
         for row in 0..row_ids.len() {
@@ -785,10 +784,11 @@ impl UncoveredRows {
                 self.next.push(END_OF_CHAIN);
                 continue;
             }
-            let hash = FxBuildHasher.hash_one(self.key(entry).as_ref());
+            let hash = FxBuildHasher.hash_one(encoded.row(row).as_ref());
             let previous = self.heads.insert(hash, entry).unwrap_or(END_OF_CHAIN);
             self.next.push(previous);
         }
+        self.keys.push(encoded);
         Ok(())
     }
 

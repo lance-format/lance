@@ -147,9 +147,9 @@ fn table_scan(plan: &LogicalPlan) -> Option<&TableScan> {
     }
 }
 
-/// Whether `a` and `b` are the same version of the same table.
+/// A recreated table can reuse both the URI and numeric version.
 fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
-    a.uri() == b.uri() && a.manifest.version == b.manifest.version
+    a.uri() == b.uri() && crate::io::exec::column_width::same_snapshot(a, b)
 }
 
 /// Rewrites a join with a Lance table on either side into an [`IndexJoinNode`].
@@ -437,6 +437,20 @@ mod tests {
     async fn index_join_rule(dataset: &Arc<Dataset>, column: &str, limit: u64) -> IndexJoinRule {
         let key = load_lookup_index(dataset, column).await.unwrap().unwrap();
         IndexJoinRule::new(dataset.clone(), Arc::new(key), limit)
+    }
+
+    #[tokio::test]
+    async fn test_same_version_different_snapshot() {
+        let dataset = lance_datagen::gen_batch()
+            .col("id", array::step::<arrow_array::types::Int64Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1))
+            .await
+            .unwrap();
+        let mut recreated = dataset.clone();
+        assert!(same_dataset(&dataset, &recreated));
+        Arc::make_mut(&mut recreated.manifest).transaction_file =
+            Some(format!("0-{}.txn", uuid::Uuid::new_v4()));
+        assert!(!same_dataset(&dataset, &recreated));
     }
 
     /// The rule joins through the index only while the estimated map of the
@@ -794,8 +808,8 @@ mod tests {
             )
             .await
             .unwrap();
-        // Exercise both indexed and uncovered matches in each orientation.
-        let appended = arrow_array::record_batch!(("id", Int64, [11])).unwrap();
+        // Key 1 must match through both the index and the uncovered map.
+        let appended = arrow_array::record_batch!(("id", Int64, [1, 11])).unwrap();
         let schema = appended.schema();
         dataset
             .append(
@@ -833,7 +847,10 @@ mod tests {
             source.join(target, join_type, &["customer_id"], &["id"], None)
         }
         .unwrap()
-        .sort(vec![col("payload").sort(true, true)])
+        .sort(vec![
+            col("payload").sort(true, true),
+            col(ROW_ADDR).sort(true, true),
+        ])
         .unwrap()
         .into_parts();
 
