@@ -1198,6 +1198,7 @@ fn plan_add_columns_concurrency(
         return AddColumnsConcurrencyPlan::serial();
     };
     let mut max_frag_rows = 0u64;
+    let mut any_deletion_files = false;
     for fragment in fragments {
         let meta = fragment.metadata();
         let Some(rows) = meta.physical_rows else {
@@ -1209,6 +1210,7 @@ fn plan_add_columns_concurrency(
         {
             return AddColumnsConcurrencyPlan::serial();
         }
+        any_deletion_files |= meta.deletion_file.is_some();
         max_frag_rows = max_frag_rows.max(rows as u64);
     }
 
@@ -1217,14 +1219,34 @@ fn plan_add_columns_concurrency(
     }))
     .max(1)
     .min(max_frag_rows.max(1));
-    let input_batch_bytes = effective_batch_rows
-        .saturating_mul(input_row_bytes)
-        .saturating_mul(2);
-    let output_batch_bytes = effective_batch_rows
-        .saturating_mul(output_row_bytes)
-        .saturating_mul(2);
-    let max_frag_output_bytes = max_frag_rows.saturating_mul(output_row_bytes);
-    let est_file_bytes = max_frag_output_bytes.saturating_add(64 * 1024);
+    // Account for retained decoded and encoded input pages across the fragment,
+    // not just the row batch delivered to the mapper.
+    let Some(retained_input_bytes) = max_frag_rows
+        .checked_mul(input_row_bytes)
+        .and_then(|bytes| bytes.checked_mul(2))
+    else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
+    let deletion_state_bytes = if any_deletion_files {
+        let Some(bytes) = max_frag_rows.checked_mul(4) else {
+            return AddColumnsConcurrencyPlan::serial();
+        };
+        bytes
+    } else {
+        0
+    };
+    let Some(output_batch_bytes) = effective_batch_rows
+        .checked_mul(output_row_bytes)
+        .and_then(|bytes| bytes.checked_mul(2))
+    else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
+    let Some(max_frag_output_bytes) = max_frag_rows.checked_mul(output_row_bytes) else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
+    let Some(est_file_bytes) = max_frag_output_bytes.checked_add(64 * 1024) else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
     let initial_upload = lance_io::object_writer::initial_upload_size() as u64;
     let upload_bytes = if est_file_bytes <= initial_upload {
         est_file_bytes
@@ -1232,14 +1254,20 @@ fn plan_add_columns_concurrency(
         lance_io::object_writer::upload_memory_bound_bytes(est_file_bytes, false)
             .min(est_file_bytes)
     };
-    let base_per_updater = ADD_COLUMNS_MIN_UPDATER_OVERHEAD_BYTES
-        .saturating_add(input_batch_bytes)
-        .saturating_add(output_batch_bytes)
-        .saturating_add(upload_bytes);
+    let Some(base_per_updater) = ADD_COLUMNS_MIN_UPDATER_OVERHEAD_BYTES
+        .checked_add(retained_input_bytes)
+        .and_then(|bytes| bytes.checked_add(deletion_state_bytes))
+        .and_then(|bytes| bytes.checked_add(output_batch_bytes))
+        .and_then(|bytes| bytes.checked_add(upload_bytes))
+    else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
     let default_writer_cache = writer_default_data_cache_bytes(write_version, write_schema);
     let min_encoder_cache = default_writer_cache
         .min(output_batch_bytes.max(max_frag_output_bytes.min(ADD_COLUMNS_MIN_WRITER_CACHE_BYTES)));
-    let per_updater_floor = base_per_updater.saturating_add(min_encoder_cache);
+    let Some(per_updater_floor) = base_per_updater.checked_add(min_encoder_cache) else {
+        return AddColumnsConcurrencyPlan::serial();
+    };
     if per_updater_floor == 0 {
         return AddColumnsConcurrencyPlan::serial();
     }
@@ -1308,7 +1336,17 @@ async fn add_columns_impl(
         let read_schema = if let Some(columns) = read_columns_ref {
             let schema = dataset.schema();
             let parents = schema.project_or_drop(columns)?.top_level_field_ids();
-            ArrowSchema::from(&schema.project_by_ids(&parents, true))
+            let mut fields = ArrowSchema::from(&schema.project_by_ids(&parents, true))
+                .fields()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            for sys_col in [ROW_ID, lance_core::ROW_ADDR, lance_core::ROW_OFFSET] {
+                if columns.iter().any(|c| c == sys_col) {
+                    fields.push(Arc::new(ArrowField::new(sys_col, DataType::UInt64, false)));
+                }
+            }
+            ArrowSchema::new(fields)
         } else {
             ArrowSchema::from(dataset.schema())
         };
@@ -10319,5 +10357,61 @@ mod test {
                 .is_some(),
             "expected data_cache_bytes cap for multi-column concurrent updates"
         );
+
+        let (_vec_dir, vec_frags) = make_memory_plan_fragments(64, 1_024).await;
+        let vec_2048_read = ArrowSchema::new(vec![ArrowField::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, false)),
+                2_048,
+            ),
+            false,
+        )]);
+        let plan = plan_add_columns_concurrency(
+            64,
+            ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
+            ConcreteFileVersion::V2_1,
+            &vec_frags,
+            &vec_2048_read,
+            Some(&fixed_out),
+            Some(&fixed_write),
+            Some(8),
+        );
+        assert_eq!(plan.parallelism, 3);
+        assert!(plan.file_writer_options.is_some());
+
+        let plan = plan_add_columns_concurrency(
+            64,
+            add_columns_memory_budget_bytes(Some(256 * 1024 * 1024)),
+            ConcreteFileVersion::V2_1,
+            &vec_frags,
+            &vec_2048_read,
+            Some(&fixed_out),
+            Some(&fixed_write),
+            Some(8),
+        );
+        assert_eq!(plan.parallelism, 1);
+        assert!(plan.file_writer_options.is_none());
+
+        let vec_8192_read = ArrowSchema::new(vec![ArrowField::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, false)),
+                8_192,
+            ),
+            false,
+        )]);
+        let plan = plan_add_columns_concurrency(
+            64,
+            ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
+            ConcreteFileVersion::V2_1,
+            &vec_frags,
+            &vec_8192_read,
+            Some(&fixed_out),
+            Some(&fixed_write),
+            Some(8),
+        );
+        assert_eq!(plan.parallelism, 1);
+        assert!(plan.file_writer_options.is_none());
     }
 }

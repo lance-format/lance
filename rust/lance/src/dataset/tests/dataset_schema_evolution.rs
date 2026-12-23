@@ -2731,3 +2731,104 @@ async fn add_columns_wide_fixed_width_output_bounds_concurrency_below_io_paralle
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn add_columns_wide_fixed_width_input_bounds_concurrency_below_io_parallelism()
+-> crate::Result<()> {
+    const NUM_FRAGMENTS: usize = 12;
+    const ROWS_PER_FRAGMENT: usize = 1_024;
+    const DIM: i32 = 2_048;
+
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    let item = Arc::new(Field::new("item", DataType::Float32, false));
+    let input_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "vector",
+        DataType::FixedSizeList(item.clone(), DIM),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        input_schema.clone(),
+        vec![Arc::new(FixedSizeListArray::try_new(
+            item,
+            DIM,
+            Arc::new(arrow_array::Float32Array::from(vec![
+                1.0_f32;
+                ROWS_PER_FRAGMENT
+                    * DIM as usize
+            ])),
+            None,
+        )?)],
+    )?;
+    let written = Dataset::write(
+        RecordBatchIterator::new(
+            std::iter::repeat_n(batch, NUM_FRAGMENTS).map(Ok),
+            input_schema,
+        ),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert_eq!(written.get_fragments().len(), NUM_FRAGMENTS);
+    drop(written);
+
+    let reads = Arc::new(DelayedDeletionReads::new_for_data(Duration::from_millis(
+        20,
+    )));
+    let mut dataset = DatasetBuilder::from_uri(&uri)
+        .with_store_params(ObjectStoreParams {
+            io_parallelism: Some(8),
+            backend_wrappers: vec![reads.clone()],
+            ..Default::default()
+        })
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await?;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "answer",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let vector = batch["vector"].as_fixed_size_list();
+            let values = vector
+                .values()
+                .as_primitive::<arrow_array::types::Float32Type>();
+            assert_eq!(values.value(0), 1.0_f32);
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![42; batch.num_rows()]))],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(8))
+        .await?;
+
+    assert!(
+        reads.peak() <= 3,
+        "wide fixed-width input peak {} must stay bounded below io_parallelism=8",
+        reads.peak()
+    );
+    assert_eq!(
+        dataset.count_rows(None).await?,
+        NUM_FRAGMENTS * ROWS_PER_FRAGMENT
+    );
+    let out = dataset
+        .scan()
+        .project(&["answer"])?
+        .try_into_batch()
+        .await?;
+    let answers = out["answer"].as_primitive::<Int32Type>();
+    assert_eq!(answers.len(), NUM_FRAGMENTS * ROWS_PER_FRAGMENT);
+    assert!(answers.iter().all(|v| v == Some(42)));
+    Ok(())
+}
