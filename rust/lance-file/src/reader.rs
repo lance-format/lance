@@ -31,8 +31,8 @@ use lance_encoding::{
     },
     encoder::EncodedBatch,
 };
+use lance_io::storage::Path;
 use log::debug;
-use object_store::path::Path;
 use prost::Message;
 
 use lance_core::{

@@ -27,9 +27,9 @@ use lance_index::{
     metrics::NoOpMetricsCollector, scalar::inverted::tokenizer::InvertedIndexParams,
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
-use object_store::path::Path;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rand_distr::Zipf;
 

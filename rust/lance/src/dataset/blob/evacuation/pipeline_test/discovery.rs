@@ -13,7 +13,7 @@ async fn evacuation_serializes_reference_lists_at_io_limit_one() {
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
             }),
             ..Default::default()
@@ -189,7 +189,7 @@ async fn mixed_store_prefetch_shares_primary_budget_with_pack_rotation() {
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
             }),
             ..Default::default()
@@ -198,7 +198,7 @@ async fn mixed_store_prefetch_shares_primary_budget_with_pack_rotation() {
             &base_uri,
             ObjectStoreParams {
                 io_parallelism: Some(4),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(base_probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(base_probe.clone()))],
                 ..Default::default()
             },
         )

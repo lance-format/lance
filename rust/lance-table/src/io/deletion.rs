@@ -14,7 +14,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tracing::{AUDIT_MODE_CREATE, AUDIT_TYPE_DELETION, TRACE_FILE_AUDIT};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use rand::Rng;
 use roaring::bitmap::RoaringBitmap;
 use snafu::ResultExt;

@@ -57,6 +57,7 @@ pub fn mark_huggingface_rate_limited(error: object_store::Error) -> object_store
 }
 
 /// Whether `error` came from a Hugging Face 429 that OpenDAL already handled.
+#[cfg(test)]
 pub fn is_huggingface_rate_limited(error: &object_store::Error) -> bool {
     matches!(
         error,
@@ -66,7 +67,6 @@ pub fn is_huggingface_rate_limited(error: &object_store::Error) -> bool {
 }
 
 /// Whether a Lance storage error came from a Hugging Face 429 that OpenDAL already handled.
-#[allow(dead_code)]
 pub fn is_storage_huggingface_rate_limited(error: &crate::storage::Error) -> bool {
     matches!(
         error,

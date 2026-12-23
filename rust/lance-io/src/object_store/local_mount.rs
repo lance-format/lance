@@ -269,8 +269,12 @@ mod tests {
         let plain_versions = plain_base.join("_versions");
         let alias_versions = alias_base.join("_versions");
         let native = LocalFileSystem::new();
+        let to_os_path =
+            |p: &crate::storage::Path| crate::storage::backend::object_store::to_path(p).unwrap();
         let staging = native
-            .path_to_filesystem(&plain_versions.clone().join("1.manifest-stage"))
+            .path_to_filesystem(&to_os_path(
+                &plain_versions.clone().join("1.manifest-stage"),
+            ))
             .unwrap();
         fs::write(&staging, b"complete manifest").unwrap();
         assert!(super::supports_local_manifest_lock(&File::open(&staging).unwrap()).unwrap());
@@ -279,10 +283,10 @@ mod tests {
 
         let lock_name = ".lancedb_v1.lock";
         let lock = native
-            .path_to_filesystem(&plain_versions.clone().join(lock_name))
+            .path_to_filesystem(&to_os_path(&plain_versions.clone().join(lock_name)))
             .unwrap();
         let alias_lock = native
-            .path_to_filesystem(&alias_versions.clone().join(lock_name))
+            .path_to_filesystem(&to_os_path(&alias_versions.clone().join(lock_name)))
             .unwrap();
         let holder = File::create(&lock).unwrap();
         holder.lock().unwrap();
@@ -290,10 +294,10 @@ mod tests {
         assert!(matches!(waiter.try_lock(), Err(TryLockError::WouldBlock)));
 
         let final_alias = native
-            .path_to_filesystem(&alias_versions.join("1.manifest"))
+            .path_to_filesystem(&to_os_path(&alias_versions.join("1.manifest")))
             .unwrap();
         let final_plain = native
-            .path_to_filesystem(&plain_versions.join("1.manifest"))
+            .path_to_filesystem(&to_os_path(&plain_versions.join("1.manifest")))
             .unwrap();
         fs::hard_link(staging, &final_alias).unwrap();
 

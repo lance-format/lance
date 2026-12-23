@@ -22,10 +22,10 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, canonical_storage_scheme,
     is_same_registered_base_authority, uri_to_url,
 };
+use lance_io::storage::Path;
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
@@ -829,8 +829,6 @@ pub(super) const ADOPTED_PRIMARY_BASE_META_KEY: &str = "lance:blob_v2_adopted_pr
 enum StoreIdentity {
     /// Built-in local filesystem schemes (`file`, `file-object-store`, `file+uring`, `file+direct`).
     Local,
-    /// Deprecated caller-injected `params.object_store`, matched by `Arc` pointer identity.
-    CustomStore { store_ptr: usize },
     /// Instance-local (`memory://`) or custom scheme; requires `Arc::ptr_eq` on resolved stores.
     InstanceLocal { scheme: String },
     /// Built-in remote store matched by backend kind, prefix, location options, and provider ID.
@@ -844,8 +842,6 @@ enum StoreIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CandidateVerification {
-    /// Deprecated `params.object_store`: pointer and wrapper identity already verified.
-    ExactCustomStore,
     /// Local match: `Arc::ptr_eq` or proven built-in local provenance with compatible prefixes.
     BuiltinLocal,
     /// Remote match: `Arc::ptr_eq` or proven built-in remote provenance with matching `store_prefix`.
@@ -860,7 +856,6 @@ enum CandidateVerification {
 impl StoreIdentity {
     fn verification(&self) -> CandidateVerification {
         match self {
-            Self::CustomStore { .. } => CandidateVerification::ExactCustomStore,
             Self::Local => CandidateVerification::BuiltinLocal,
             Self::Remote {
                 kind, store_prefix, ..
@@ -876,11 +871,11 @@ impl StoreIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BaseLocationKey {
     store: StoreIdentity,
-    /// `Arc` identity of `object_store_wrapper` (wrappers like `PrefixStore` can rewrite paths).
-    wrapper_ptr: Option<usize>,
-    /// `Arc` identity of `http_connector` (can route requests to distinct endpoints).
-    http_connector_ptr: Option<usize>,
-    /// Store prefix passed to `WrappingObjectStore::wrap` when `wrapper_ptr` is set.
+    /// `Arc` identities of `backend_wrappers` (wrappers like `PrefixStore` can rewrite paths).
+    wrapper_ptrs: Vec<usize>,
+    /// `Arc` identity of `http_client_wrapper` (can route requests to distinct endpoints).
+    http_client_wrapper_ptr: Option<usize>,
+    /// Store prefix passed to `BackendWrapper::wrap` when `wrapper_ptrs` is non-empty.
     wrapper_store_prefix: Option<String>,
     path: Path,
 }
@@ -958,12 +953,6 @@ fn store_identity_for_uri(
     scheme: &str,
     params: &ObjectStoreParams,
 ) -> Option<StoreIdentity> {
-    #[allow(deprecated)]
-    if let Some((custom_store, _)) = &params.object_store {
-        return Some(StoreIdentity::CustomStore {
-            store_ptr: Arc::as_ptr(custom_store) as *const () as usize,
-        });
-    }
     if is_local_scheme(scheme) {
         return Some(StoreIdentity::Local);
     }
@@ -1001,11 +990,12 @@ fn build_location_key(
     path: Path,
 ) -> Option<BaseLocationKey> {
     let store = store_identity_for_uri(registry, uri, scheme, params)?;
-    let wrapper_ptr = params
-        .object_store_wrapper
-        .as_ref()
-        .map(|w| Arc::as_ptr(w) as *const () as usize);
-    let wrapper_store_prefix = if wrapper_ptr.is_some() {
+    let wrapper_ptrs: Vec<usize> = params
+        .backend_wrappers
+        .iter()
+        .map(|w| Arc::as_ptr(w) as *const () as usize)
+        .collect();
+    let wrapper_store_prefix = if !wrapper_ptrs.is_empty() {
         let scoped = params.scoped_to_base(None);
         Some(
             registry
@@ -1016,16 +1006,16 @@ fn build_location_key(
         None
     };
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    let http_connector_ptr = params
-        .http_connector
+    let http_client_wrapper_ptr = params
+        .http_client_wrapper
         .as_ref()
         .map(|c| Arc::as_ptr(c) as *const () as usize);
     #[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
-    let http_connector_ptr = None;
+    let http_client_wrapper_ptr = None;
     Some(BaseLocationKey {
         store,
-        wrapper_ptr,
-        http_connector_ptr,
+        wrapper_ptrs,
+        http_client_wrapper_ptr,
         wrapper_store_prefix,
         path,
     })
@@ -1145,16 +1135,12 @@ impl TargetBaseMapping {
         })?;
         let mut src_store: Option<Arc<ObjectStore>> = None;
         for candidate in candidates {
-            if candidate.verification == CandidateVerification::ExactCustomStore {
-                verified_cache.insert(source_base_id, candidate.target_base_id);
-                return Ok(candidate.target_base_id);
-            }
             let src = match &src_store {
                 Some(store) => store,
                 None => src_store.insert(source.object_store(source_base_id).await?),
             };
             let tgt = self.target.object_store(candidate.target_base_id).await?;
-            if Arc::ptr_eq(src, &tgt) || Arc::ptr_eq(&src.inner, &tgt.inner) {
+            if Arc::ptr_eq(src, &tgt) || src.same_backend(&tgt) {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
                 return Ok(candidate.target_base_id);
             }
@@ -1171,9 +1157,7 @@ impl TargetBaseMapping {
                         && src.store_prefix == *store_prefix
                         && tgt.store_prefix == *store_prefix
                 }
-                CandidateVerification::StorePtrEq | CandidateVerification::ExactCustomStore => {
-                    false
-                }
+                CandidateVerification::StorePtrEq => false,
             };
             if matches_builtin {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
@@ -1505,7 +1489,7 @@ async fn find_primary_base_id(dataset: &Table) -> Option<u32> {
 /// `primary`: it shares the primary store's backend, or both come from the
 /// same built-in provider. The caller has already matched the store prefix.
 fn reaches_same_backend(store: &ObjectStore, primary: &ObjectStore) -> bool {
-    Arc::ptr_eq(&store.inner, &primary.inner)
+    store.same_backend(primary)
         || store
             .builtin_physical_store_kind()
             .is_some_and(|kind| primary.builtin_physical_store_kind() == Some(kind))
@@ -1571,10 +1555,8 @@ mod tests {
     use lance_core::utils::tempfile::TempDir;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider;
-    use lance_io::object_store::{
-        ObjectStoreProvider, StorageOptionsAccessor, WrappingObjectStore,
-    };
-    use object_store::ObjectStore as OSObjectStore;
+    use lance_io::object_store::{ObjectStoreProvider, StorageOptionsAccessor};
+    use lance_io::storage::{BackendConfig, BackendWrapper, StorageBackend};
     use rstest::rstest;
     use url::Url;
 
@@ -1657,21 +1639,13 @@ mod tests {
     #[derive(Debug)]
     struct PassThroughWrapper;
 
-    impl WrappingObjectStore for PassThroughWrapper {
+    impl BackendWrapper for PassThroughWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn OSObjectStore>,
-        ) -> Arc<dyn OSObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             original
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
         }
     }
 
@@ -1699,7 +1673,7 @@ mod tests {
         let params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             store_params: is_wrapped.then(|| ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(PassThroughWrapper)),
+                backend_wrappers: vec![Arc::new(PassThroughWrapper)],
                 ..Default::default()
             }),
             session: is_shared_session.then(|| Arc::new(crate::TableSession::default())),
@@ -1759,7 +1733,7 @@ mod tests {
             .await
             .unwrap();
         let store = table.object_store(Some(1)).await.unwrap();
-        assert!(!Arc::ptr_eq(&store.inner, &table.state.object_store.inner));
+        assert!(!store.same_backend(&table.state.object_store));
         let prepared = preserve_row0(&table, &field, 2).await.unwrap();
         assert_eq!(blob_id(&prepared), 1);
         assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
@@ -1773,16 +1747,16 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl ObjectStoreProvider for PathOnlyProvider {
-        async fn new_store(
+        async fn new_backend(
             &self,
             base_path: Url,
             params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
+        ) -> Result<BackendConfig> {
             let shared = Url::parse(&format!("shared-memory://pathonly{}", base_path.path()))
                 .map_err(|err| Error::invalid_input(err.to_string()))?;
-            let mut store = self.0.new_store(shared, params).await?;
-            store.store_prefix = "pathonly".to_string();
-            Ok(store)
+            let mut config = self.0.new_backend(shared, params).await?;
+            config.store_prefix = Some("pathonly".to_string());
+            Ok(config)
         }
 
         fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -1848,7 +1822,7 @@ mod tests {
 
         let (field, batch) = blob_input();
         let store_params = is_wrapped.then(|| ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(PassThroughWrapper)),
+            backend_wrappers: vec![Arc::new(PassThroughWrapper)],
             ..Default::default()
         });
         let params = WriteParams {

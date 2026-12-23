@@ -22,7 +22,7 @@ use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 
 #[cfg(feature = "test-util")]
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 #[cfg(feature = "test-util")]
 use std::sync::{Arc, Mutex};
 
@@ -396,7 +396,7 @@ impl OSObjectStore for OpendalStore {
                                     // RetryLayer marks final denials as persistent.
                                     && !denial.is_temporary()
                                 {
-                                    return super::delete_permission_denied(&location, error);
+                                    return super::delete_permission_denied_os(&location, error);
                                 }
                                 error
                             })?;
@@ -489,15 +489,14 @@ impl OSObjectStore for OpendalStore {
 
 #[cfg(feature = "test-util")]
 impl super::ObjectStore {
-    /// Create a Lance store backed by OpenDAL memory with strict path parts.
+    /// Create a backend config backed by OpenDAL memory with strict path parts.
     #[doc(hidden)]
-    pub fn opendal_memory_for_test() -> Self {
-        let mut store = Self::memory();
+    pub fn opendal_memory_backend_for_test() -> crate::storage::BackendConfig {
         let operator = Operator::new(opendal::services::Memory::default())
             .expect("in-memory OpenDAL operator");
         // Exercise the next adapter version's path restriction while running
         // against the current version, which silently decodes encoded slashes.
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy(
             "reject encoded slash",
             Arc::new(|_, path| {
@@ -509,11 +508,25 @@ impl super::ObjectStore {
                 Ok(())
             }),
         );
-        store.inner = Arc::new(ProxyObjectStore::new(
-            Arc::new(OpendalStore::new(operator)),
-            Arc::new(Mutex::new(policy)),
+        let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+            OpendalStore::new(operator),
         ));
-        store.set_opendal_path_encoding(true);
+        let mut config = crate::storage::BackendConfig::new(
+            Arc::new(ProxyBackend::new(backend, Arc::new(Mutex::new(policy)))),
+            "memory",
+        );
+        config.opendal_path_encoding = true;
+        config.prefers_lite_scheduler = true;
+        config
+    }
+
+    /// Create a Lance store backed by OpenDAL memory with strict path parts.
+    #[doc(hidden)]
+    pub fn opendal_memory_for_test() -> Self {
+        let mut store = Self::memory();
+        let config = Self::opendal_memory_backend_for_test();
+        store.inner = config.backend;
+        store.opendal_path_encoding = config.opendal_path_encoding;
         store
     }
 }
@@ -604,10 +617,10 @@ mod tests {
             store = Arc::new(PrefixStore::new(store, Path::parse(mount).unwrap()));
         }
         let store = ObjectStore {
-            inner: store,
+            inner: crate::storage::backend::object_store::from_object_store(store),
             ..ObjectStore::memory()
         };
-        let base = Path::from_url_path(base_url).unwrap();
+        let base = crate::storage::Path::from_url_path(base_url).unwrap();
         let report = base.clone().join("July%20report.json");
         store.put(&report, b"monthly totals").await.unwrap();
 

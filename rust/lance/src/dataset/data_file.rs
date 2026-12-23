@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use lance_core::{Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
-use lance_table_runtime::write::DataFileTarget as RuntimeDataFileTarget;
 #[cfg(test)]
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_table_runtime::write::DataFileTarget as RuntimeDataFileTarget;
 use serde::{Deserialize, Serialize};
 
 use super::Dataset;

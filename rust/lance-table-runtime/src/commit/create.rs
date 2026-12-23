@@ -8,6 +8,7 @@ use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
@@ -21,7 +22,6 @@ use lance_table::system_index::mem_wal::{
     new_mem_wal_index_meta,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
-use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 
@@ -211,7 +211,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             source.state.manifest_location.clone()
         } else {
             source_commit_handler
-                .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
+                .resolve_version_location(&source_base_path, *ref_version, &source_store)
                 .await?
         };
         let source_manifest = Table::load_manifest(

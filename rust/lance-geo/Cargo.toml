@@ -43,7 +43,6 @@ serde_json.workspace = true
 bytes.workspace = true
 criterion.workspace = true
 lance-testing.workspace = true
-object_store.workspace = true
 rand.workspace = true
 rstest.workspace = true
 serial_test.workspace = true

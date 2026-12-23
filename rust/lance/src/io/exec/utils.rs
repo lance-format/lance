@@ -2146,7 +2146,7 @@ mod tests {
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
                     store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(io.clone()),
+                        backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),
                     ..Default::default()

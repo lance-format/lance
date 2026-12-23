@@ -11,8 +11,8 @@ use url::Url;
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
-    ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreProvider,
+    StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
@@ -117,7 +117,11 @@ impl ObjectStoreProvider for TosStoreProvider {
             super::BuiltinPhysicalStoreKind::Tos,
         ))
     }
-    async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
@@ -149,57 +153,20 @@ impl ObjectStoreProvider for TosStoreProvider {
             url.set_path(&format!("{}/", url.path()));
         }
 
-        Ok(ObjectStore {
-            scheme: "tos".to_string(),
-            opendal_path_encoding: Some(Arc::downgrade(&inner)),
-            directory_store: Some((directory_store, Arc::downgrade(&inner))),
-            builtin_physical_store: Some((
-                super::BuiltinPhysicalStoreKind::Tos,
-                Arc::downgrade(&inner),
-            )),
-            inner,
-            external_blob_inner: None,
-            mutation_backend: None,
-            _external_blob_origin: None,
-            local_dir_operations: None,
-            local_fsync: false,
-            block_size,
-            has_explicit_block_size: params.block_size.is_some(),
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts: params.use_constant_size_upload_parts,
-            list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
-            download_retry_count: storage_options.download_retry_count(),
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
-            // Listed in full: no paginated lister covers OpenDAL yet.
-            paginated_lister: None,
-            native_s3_lister_backend: None,
-            commit_handler_type: None,
-        })
-    }
-
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<super::BackendConfig> {
-        let store = self.new_store(base_path, params).await?;
         let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(store.inner.clone()),
-            store.scheme,
+            crate::storage::backend::object_store::from_object_store(inner),
+            "tos",
         );
-        config.directory_backend = store
-            .directory_store
-            .map(|(dir, _)| crate::storage::backend::object_store::from_object_store(dir));
-        config.store_prefix = Some(store.store_prefix);
-        config.block_size = store.block_size;
-        config.has_explicit_block_size = store.has_explicit_block_size;
-        config.max_iop_size = store.max_iop_size;
+        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
+            directory_store,
+        ));
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&url, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
-        config.use_constant_size_upload_parts = store.use_constant_size_upload_parts;
-        config.list_is_lexically_ordered = store.list_is_lexically_ordered;
+        config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
         config.opendal_path_encoding = true;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tos);
         Ok(config)
@@ -208,9 +175,10 @@ impl ObjectStoreProvider for TosStoreProvider {
 
 #[cfg(test)]
 mod tests {
+    use crate::object_store::test_utils::prefix::PrefixWrapper;
+    use crate::storage::Path;
     use futures::TryStreamExt;
     use http::{Method, Request, Response};
-    use object_store::path::Path;
     use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator};
     use rstest::rstest;
@@ -380,8 +348,10 @@ mod tests {
         let directories = Arc::new(native.directory_view());
         let (mut store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
-        store_mut.inner = native;
-        store_mut.set_directory_store(Some(directories));
+        store_mut.inner = crate::storage::backend::object_store::from_object_store(native);
+        store_mut.directory_backend = Some(
+            crate::storage::backend::object_store::from_object_store(directories),
+        );
         store
     }
 
@@ -411,12 +381,21 @@ mod tests {
             },
         );
         let paths = store
-            .list_with_offset(Some(&Path::from("data")), &Path::from("data/a"))
+            .list_with_offset(
+                Some(&object_store::path::Path::from("data")),
+                &object_store::path::Path::from("data/a"),
+            )
             .map_ok(|meta| meta.location)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(paths, [Path::from("data/b"), Path::from("data/c")]);
+        assert_eq!(
+            paths,
+            [
+                object_store::path::Path::from("data/b"),
+                object_store::path::Path::from("data/c")
+            ]
+        );
     }
 
     #[rstest]
@@ -429,12 +408,15 @@ mod tests {
             ..Default::default()
         });
         let paths = store
-            .list_with_offset(Some(&Path::from("data")), &Path::from(offset))
+            .list_with_offset(
+                Some(&object_store::path::Path::from("data")),
+                &object_store::path::Path::from(offset),
+            )
             .map_ok(|meta| meta.location)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(paths, [Path::from(key)]);
+        assert_eq!(paths, [object_store::path::Path::from(key)]);
     }
 
     #[rstest]
@@ -588,13 +570,20 @@ mod tests {
         let mut store = hierarchical_store(mock.clone()).await;
         let wrapped = Arc::new(InMemory::new());
         wrapped
-            .put(&Path::from("dataset/visible"), bytes::Bytes::new().into())
+            .put(
+                &object_store::path::Path::from("dataset/visible"),
+                bytes::Bytes::new().into(),
+            )
             .await
             .unwrap();
-        Arc::get_mut(&mut store).unwrap().inner = wrapped.clone();
+        let store_mut = Arc::get_mut(&mut store).unwrap();
+        store_mut.inner = crate::storage::backend::object_store::from_object_store(wrapped.clone());
+        store_mut.directory_backend = None;
         store.remove_dir_all("dataset").await.unwrap();
         assert!(matches!(
-            wrapped.head(&Path::from("dataset/visible")).await,
+            wrapped
+                .head(&object_store::path::Path::from("dataset/visible"))
+                .await,
             Err(object_store::Error::NotFound { .. })
         ));
         assert!(mock.deleted.lock().unwrap().is_empty());
@@ -614,16 +603,9 @@ mod tests {
             ..Default::default()
         };
         let mut store = hierarchical_store(mock.clone()).await;
-        let store_mut = Arc::get_mut(&mut store).unwrap();
-        let directories = store_mut.selected_directory_store().unwrap();
-        store_mut.inner = Arc::new(object_store::prefix::PrefixStore::new(
-            store_mut.inner.clone(),
-            "tenant",
-        ));
-        store_mut.set_directory_store(Some(Arc::new(object_store::prefix::PrefixStore::new(
-            directories,
-            "tenant",
-        ))));
+        Arc::get_mut(&mut store)
+            .unwrap()
+            .apply_wrapper(&PrefixWrapper);
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(
             *mock.keys.lock().unwrap(),

@@ -13,13 +13,13 @@ use arrow_array::types::Int32Type;
 use arrow_array::{RecordBatchIterator, record_batch};
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as OSResult, StorageBackend,
 };
+use lance_table::io::deletion::{DELETIONS_DIR, relative_deletion_file_path};
 use rstest::rstest;
 
 use super::dataset_io::file_object_store_uri;
@@ -62,31 +62,22 @@ impl DelayedDeletionReads {
     }
 }
 
-impl WrappingObjectStore for DelayedDeletionReads {
+impl BackendWrapper for DelayedDeletionReads {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(DelayedDeletionReadStore {
             target: original,
             probe: self.clone(),
         })
     }
-
-    // Deletion-file loads never list, so the pushed-down listing path can stay.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct DelayedDeletionReadStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn StorageBackend>,
     probe: DelayedDeletionReads,
 }
 
@@ -110,7 +101,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for DelayedDeletionReadStore {
+impl StorageBackend for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -161,6 +152,14 @@ impl object_store::ObjectStore for DelayedDeletionReadStore {
         self.target.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.target.copy_opts(from, to, opts).await
     }
@@ -191,7 +190,7 @@ async fn open_dataset(uri: &str, parallelism: usize, reads: Arc<DelayedDeletionR
     DatasetBuilder::from_uri(uri)
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(parallelism),
-            object_store_wrapper: Some(reads),
+            backend_wrappers: vec![reads],
             ..Default::default()
         })
         .with_session(Arc::new(Session::default()))

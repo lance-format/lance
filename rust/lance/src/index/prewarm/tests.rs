@@ -26,9 +26,8 @@ use lance_index::scalar::registry::ScalarIndexCacheKey;
 use lance_index::scalar::{
     FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams, inverted::InvertedIndex,
 };
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
-};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::BackendWrapper;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
@@ -137,7 +136,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
     let mut requests = Vec::with_capacity(2);
     for (generation, wrapper) in [("a", &wrapper_a), ("b", &wrapper_b)] {
         let request = if request_wrappers {
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn WrappingObjectStore>])
+            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>])
         } else {
             let store_params = ObjectStoreParams {
                 storage_options_accessor: Some(Arc::new(
@@ -146,7 +145,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
                         format!("secret-generation-{generation}"),
                     )])),
                 )),
-                object_store_wrapper: Some(wrapper.clone()),
+                backend_wrappers: vec![wrapper.clone()],
                 ..Default::default()
             };
             let (store, _) = ObjectStore::from_uri_and_params(
@@ -166,10 +165,12 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
         &dataset_a.table_state.object_store,
         &dataset_b.table_state.object_store
     ));
-    assert!(!Arc::ptr_eq(
-        &dataset_a.table_state.object_store.inner,
-        &dataset_b.table_state.object_store.inner
-    ));
+    assert!(
+        !dataset_a
+            .table_state
+            .object_store
+            .same_backend(&dataset_b.table_state.object_store)
+    );
 
     let initial_metrics = LocalMetricsCollector::default();
     let initial = dataset_a
@@ -313,7 +314,7 @@ async fn test_request_wrappers_reload_legacy_fts_fixture() {
     for _ in 0..2 {
         let wrapper = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
         let request =
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn WrappingObjectStore>]);
+            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>]);
         let metrics = LocalMetricsCollector::default();
         let index = request
             .open_scalar_index("text", &uuid, &metrics)
@@ -481,8 +482,7 @@ async fn test_request_wrappers_reuse_cached_scalar_index(
     };
     let request = |dataset: &Dataset| {
         let io = Arc::new(IOTracker::default());
-        let request =
-            dataset.with_object_store_wrappers([io.clone() as Arc<dyn WrappingObjectStore>]);
+        let request = dataset.with_object_store_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
         (request, io)
     };
     let index_dir = format!("_indices/{uuid}");
@@ -606,7 +606,7 @@ async fn test_reused_scalar_index_reads_through_current_store(
     let [(request_a, store_a), (request_b, store_b)] = [(); 2].map(|_| {
         let store = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
         let request =
-            dataset.with_object_store_wrappers([store.clone() as Arc<dyn WrappingObjectStore>]);
+            dataset.with_object_store_wrappers([store.clone() as Arc<dyn BackendWrapper>]);
         (request, store)
     });
     let expected = query(request_a).await;
@@ -692,8 +692,7 @@ async fn test_request_wrappers_reuse_remapped_scalar_index(
     let mut index_reads = Vec::new();
     for _ in 0..3 {
         let io = Arc::new(IOTracker::default());
-        let request =
-            dataset.with_object_store_wrappers([io.clone() as Arc<dyn WrappingObjectStore>]);
+        let request = dataset.with_object_store_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
         let metrics = LocalMetricsCollector::default();
         request
             .open_scalar_index("value", &uuid, &metrics)
@@ -939,11 +938,10 @@ mod concurrent_scoped_prewarm {
     use futures::stream::BoxStream;
     use lance_core::cache::QuickCacheBackend;
     use lance_derive::async_trait;
-    use object_store::path::Path;
-    use object_store::{
+    use lance_io::storage::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as OsObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as OSResult,
+        PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, Result as OSResult, StorageBackend,
     };
 
     fn parse_segment_uuid(location: &Path) -> Option<Uuid> {
@@ -1004,12 +1002,12 @@ mod concurrent_scoped_prewarm {
         }
     }
 
-    impl WrappingObjectStore for DelayedSegmentWrapper {
+    impl BackendWrapper for DelayedSegmentWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn OsObjectStore>,
-        ) -> Arc<dyn OsObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(DelayedSegmentStore {
                 inner: original,
                 delay: self.delay,
@@ -1019,19 +1017,11 @@ mod concurrent_scoped_prewarm {
                 peak_distinct_segments: self.peak_distinct_segments.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
     }
 
     #[derive(Debug)]
     struct DelayedSegmentStore {
-        inner: Arc<dyn OsObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         delay: Duration,
         in_flight: Arc<AtomicUsize>,
         peak_in_flight: Arc<AtomicUsize>,
@@ -1070,7 +1060,7 @@ mod concurrent_scoped_prewarm {
     }
 
     #[async_trait]
-    impl OsObjectStore for DelayedSegmentStore {
+    impl StorageBackend for DelayedSegmentStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -1117,6 +1107,22 @@ mod concurrent_scoped_prewarm {
             self.inner.list(prefix)
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
@@ -1129,7 +1135,7 @@ mod concurrent_scoped_prewarm {
             &self,
             from: &Path,
             to: &Path,
-            options: object_store::RenameOptions,
+            options: lance_io::storage::RenameOptions,
         ) -> OSResult<()> {
             self.inner.rename_opts(from, to, options).await
         }
@@ -1187,7 +1193,7 @@ mod concurrent_scoped_prewarm {
             .with_index_cache_backend(backend)
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(io_cap),
-                object_store_wrapper: Some(wrapper.clone()),
+                backend_wrappers: vec![wrapper.clone()],
                 ..Default::default()
             })
             .load()

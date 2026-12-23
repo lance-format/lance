@@ -7,10 +7,10 @@ use arrow_array::RecordBatch;
 use lance_core::datatypes::Schema;
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::feature_flags::apply_feature_flags;
 use lance_table::format::{DataFile, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
-use object_store::path::Path;
 
 use crate::paths::DATA_DIR;
 

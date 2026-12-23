@@ -15,13 +15,13 @@ use lance_file::versions::reader_projection_from_field_ids;
 use lance_file::versions::v1::reader::FileReader as LegacyFileReader;
 use lance_io::ReadBatchParams;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_io::utils::read_struct_from_buf;
 use lance_table::format::{
     DataFile, Fragment, Manifest, pb, populate_manifest_schema_dictionaries,
 };
 use lance_table::io::commit::commit_handler_from_url_and_store;
 use lance_table::io::deletion::{deletion_file_path, read_deletion_file};
-use object_store::path::Path;
 
 use super::metadata::{CountFileMetadata, StagedTail, read_current, read_exact};
 use super::page::{CountBatch, CountPageCache, read_projected_batch};

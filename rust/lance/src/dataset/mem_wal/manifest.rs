@@ -39,7 +39,6 @@
 //! its write collides. Pruning deletes oldest first, so the versions left are
 //! always contiguous and a lookup from any of them reaches the latest.
 
-use object_store::ObjectStoreExt;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -51,9 +50,9 @@ use futures::stream::FuturesUnordered;
 use lance_core::{Error, Result};
 use lance_index::mem_wal::{ShardManifest, ShardStatus};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::pb;
 use log::{info, warn};
-use object_store::path::Path;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -348,8 +347,8 @@ impl ShardManifestStore {
             .map_err(|error| {
                 if matches!(
                     error,
-                    object_store::Error::AlreadyExists { .. }
-                        | object_store::Error::Precondition { .. }
+                    lance_io::storage::Error::AlreadyExists { .. }
+                        | lance_io::storage::Error::Precondition { .. }
                 ) {
                     self.version_taken(version)
                 } else {
@@ -425,7 +424,7 @@ impl ShardManifestStore {
 
         match self.object_store.stat(&path).await {
             Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(Error::io(format!(
                 "HEAD request failed for version {}: {}",
                 version, e
@@ -441,7 +440,7 @@ impl ShardManifestStore {
         let read = async { self.object_store.read_object(&path).await?.bytes().await };
         let bytes = match read.await {
             Ok(bytes) => bytes,
-            Err(object_store::Error::NotFound { .. }) => return None,
+            Err(lance_io::storage::Error::NotFound { .. }) => return None,
             Err(e) => {
                 warn!(
                     "Failed to read version hint for shard {}: {}",
@@ -544,8 +543,8 @@ impl ShardManifestStore {
             .collect();
         let count = pruned.len();
         for path in pruned {
-            match self.object_store.inner.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            match self.object_store.delete(&path).await {
+                Ok(()) | Err(Error::NotFound { .. }) => {}
                 Err(e) => {
                     return Err(Error::io(format!(
                         "Failed to prune manifest version {path} for shard {}: {e}",
@@ -848,7 +847,7 @@ impl ShardManifestStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
     use std::sync::Mutex;
     use tempfile::TempDir;
 
@@ -1401,12 +1400,12 @@ mod tests {
         method: &'static str,
         fails: impl Fn(&Path) -> bool + Send + Sync + 'static,
     ) -> Arc<ObjectStore> {
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
             method,
             Arc::new(move |called: &str, path: &Path| {
                 if called == method && fails(path) {
-                    return Err(object_store::Error::Generic {
+                    return Err(lance_io::storage::Error::Generic {
                         store: "test",
                         source: format!("{method} refused").into(),
                     }
@@ -1416,7 +1415,9 @@ mod tests {
             }),
         );
         let mut proxied = store.clone();
-        proxied.inner = Arc::new(ProxyObjectStore::new(store.inner.clone(), policy));
+        proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+            move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
+        ));
         Arc::new(proxied)
     }
 
@@ -1437,7 +1438,6 @@ mod tests {
         assert_eq!(reader.refresh_latest().await.unwrap().unwrap().version, 20);
 
         store
-            .inner
             .delete(&hint_path(&base_path, &shard_id))
             .await
             .unwrap();
@@ -1524,7 +1524,6 @@ mod tests {
         let writer = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
         write_versions(&writer, shard_id, 3).await;
         store
-            .inner
             .delete(&hint_path(&base_path, &shard_id))
             .await
             .unwrap();
@@ -1620,13 +1619,13 @@ mod tests {
             .unwrap();
 
         // A store whose HEAD on v3 gets a transient 503.
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         let v3_file = manifest_filename(3);
         policy.lock().unwrap().set_before_policy(
             "503",
             Arc::new(move |method: &str, path: &Path| {
                 if method == "get_opts" && path.as_ref().ends_with(v3_file.as_str()) {
-                    return Err(object_store::Error::Generic {
+                    return Err(lance_io::storage::Error::Generic {
                         store: "test",
                         source: "503 slow down".into(),
                     }
@@ -1636,7 +1635,10 @@ mod tests {
             }),
         );
         let mut proxied = (*store).clone();
-        proxied.inner = Arc::new(ProxyObjectStore::new(store.inner.clone(), policy.clone()));
+        let policy_for_wrap = policy.clone();
+        proxied.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+            move |inner| Arc::new(ProxyBackend::new(inner, policy_for_wrap.clone())),
+        ));
         let ours = ShardManifestStore::new(Arc::new(proxied), &base_path, "", shard_id, 2);
 
         let err = ours.refresh_latest().await.unwrap_err();

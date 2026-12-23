@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use futures::stream::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
-use object_store::path::PathPart;
+use lance_io::storage::PathPart;
 
 use super::{TagContents, Tags, base_tags_path, select_ref_page, tag_name_from_selector, tag_path};
 

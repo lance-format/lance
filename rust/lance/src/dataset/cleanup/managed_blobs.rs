@@ -11,9 +11,9 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_table::format::{Fragment, Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-use object_store::path::Path;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::Debug;
 use std::future;
@@ -358,7 +358,7 @@ fn summary_bytes(columns: &lance_file::blob_ref_summary::PhysicalBlobRefSummary)
 
 impl PartialEq for DescriptorStore {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0.inner, &other.0.inner)
+        self.0.same_backend(&other.0)
     }
 }
 
@@ -366,7 +366,7 @@ impl Eq for DescriptorStore {}
 
 impl std::hash::Hash for DescriptorStore {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.0.inner).cast::<()>().hash(state);
+        self.0.backend_identity().addr().hash(state);
     }
 }
 
@@ -658,9 +658,12 @@ impl<'a> CleanupTask<'a> {
         // A file-local cell outlives every projection, even if neither shared
         // cache admits the summary. Limit the number of active files.
         tasks.sort_unstable_by(|a, b| {
-            Arc::as_ptr(&a.key.store.0.inner)
-                .cast::<()>()
-                .cmp(&Arc::as_ptr(&b.key.store.0.inner).cast::<()>())
+            a.key
+                .store
+                .0
+                .backend_identity()
+                .addr()
+                .cmp(&b.key.store.0.backend_identity().addr())
                 .then_with(|| a.key.file.cmp(&b.key.file))
         });
         let groups = tasks.chunk_by(|a, b| a.key.store == b.key.store && a.key.file == b.key.file);

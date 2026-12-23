@@ -25,8 +25,12 @@ use lance::dataset::cleanup::{CleanupPolicy, CleanupPolicyBuilder, PayloadMergeC
 use lance::dataset::{WriteMode, WriteParams};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::pb::{ExternalFile, fragment_reuse_index_details as pb_fri};
@@ -36,12 +40,6 @@ use lance_table::io::commit::{
 };
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table_runtime::frag_reuse::encode_length_delimited_field;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as OSResult,
-};
 use prost::Message;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
@@ -172,26 +170,18 @@ impl Drop for InFlightGuard<'_> {
 #[derive(Debug)]
 struct SharedProbe(Arc<ConcurrencyProbe>);
 
-impl WrappingObjectStore for SharedProbe {
-    fn wrap(&self, _store_prefix: &str, inner: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
+impl BackendWrapper for SharedProbe {
+    fn wrap(&self, _store_prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ConcurrencyProbeStore {
             inner,
             probe: Arc::clone(&self.0),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct ConcurrencyProbeStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     probe: Arc<ConcurrencyProbe>,
 }
 
@@ -202,7 +192,7 @@ impl fmt::Display for ConcurrencyProbeStore {
 }
 
 #[async_trait]
-impl OSObjectStore for ConcurrencyProbeStore {
+impl StorageBackend for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -240,7 +230,7 @@ impl OSObjectStore for ConcurrencyProbeStore {
                 tokio::time::sleep(rule.delay).await;
             }
             if let Some(FailureKind::Generic) = rule.fail {
-                return Err(object_store::Error::Generic {
+                return Err(StorageError::Generic {
                     store: "ConcurrencyProbeStore",
                     source: format!("injected failure for {path_str}").into(),
                 });
@@ -261,6 +251,14 @@ impl OSObjectStore for ConcurrencyProbeStore {
         self.inner.get_opts(location, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
@@ -278,7 +276,7 @@ impl OSObjectStore for ConcurrencyProbeStore {
             let mut items: Vec<ObjectMeta> = listing.try_collect().await?;
             // V2 filenames invert version numbers, so ascending order is newest-first.
             items.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
-            Ok::<_, object_store::Error>(stream::iter(items.into_iter().map(Ok)))
+            Ok::<_, StorageError>(stream::iter(items.into_iter().map(Ok)))
         })
         .try_flatten()
         .boxed()
@@ -296,8 +294,20 @@ impl OSObjectStore for ConcurrencyProbeStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -476,7 +486,7 @@ async fn open_with_probe(
     DatasetBuilder::from_uri(uri)
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(io_parallelism),
-            object_store_wrapper: Some(Arc::new(SharedProbe(probe))),
+            backend_wrappers: vec![Arc::new(SharedProbe(probe))],
             ..Default::default()
         })
         .load()
@@ -673,7 +683,7 @@ async fn test_resolve_frag_reuse_map_ids_respects_tighter_remote_base_cap() {
             base_dir.as_str(),
             ObjectStoreParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(SharedProbe(Arc::clone(&base_probe)))),
+                backend_wrappers: vec![Arc::new(SharedProbe(Arc::clone(&base_probe)))],
                 ..Default::default()
             },
         )

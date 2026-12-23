@@ -32,7 +32,6 @@ moka.workspace = true
 metrics = { workspace = true, optional = true }
 quick_cache = "0.6"
 num_cpus = "1.0"
-object_store = { workspace = true }
 pin-project.workspace = true
 prost.workspace = true
 rand.workspace = true

@@ -300,7 +300,7 @@ mod tests {
     use std::str::FromStr;
 
     use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
 
     use super::*;
 

@@ -543,8 +543,8 @@ mod tests {
         use bytes::Bytes;
         use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Path;
         use lance_io::utils::CachedFileSize;
-        use object_store::path::Path;
 
         let store = Arc::new(ObjectStore::memory());
         let path = Path::from("hundred_bytes");
@@ -581,8 +581,8 @@ mod tests {
         use futures::future::BoxFuture;
         use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Path;
         use lance_io::traits::Reader;
-        use object_store::path::Path;
 
         #[derive(Debug)]
         struct AlwaysHitSyncReader {
@@ -607,14 +607,14 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
                 let len = self.data.len();
                 Box::pin(async move { Ok(len) })
             }
             fn try_get_range_sync(
                 &self,
                 range: std::ops::Range<u64>,
-            ) -> Option<object_store::Result<Bytes>> {
+            ) -> Option<lance_io::storage::Result<Bytes>> {
                 Some(Ok(self
                     .data
                     .slice(range.start as usize..range.end as usize)))
@@ -622,12 +622,12 @@ mod tests {
             fn get_range(
                 &self,
                 range: std::ops::Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
                 self.async_reads.fetch_add(1, Ordering::AcqRel);
                 let bytes = self.data.slice(range);
                 Box::pin(async move { Ok(bytes) })
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -693,10 +693,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_lance_encodings_io_enables_cloud_burst_coalescing() {
-        use lance_io::object_store::{ObjectStore, uri_to_url};
+        use lance_io::object_store::{
+            ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
+            providers::memory::MemoryStoreProvider,
+        };
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-        use object_store::path::Path;
+        use lance_io::storage::{BackendConfig, Path};
         use std::ops::Range;
+
+        #[derive(Debug)]
+        struct CloudMemoryProvider;
+
+        #[async_trait::async_trait]
+        impl ObjectStoreProvider for CloudMemoryProvider {
+            async fn new_backend(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> lance_core::Result<BackendConfig> {
+                let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+                config.scheme = "s3".to_string();
+                config.is_local = false;
+                config.is_remote = true;
+                config.block_size = 64 * 1024;
+                config.io_parallelism = 4;
+                config.list_is_lexically_ordered = true;
+                Ok(config)
+            }
+        }
 
         let num_ranges = 24usize;
         let range_len = 32 * 1024u64;
@@ -709,22 +733,18 @@ mod tests {
             .collect();
         let path = Path::from("encodings_burst_test.bin");
 
-        let mem = Arc::new(object_store::memory::InMemory::new());
-        let cloud_store = Arc::new(
-            ObjectStore::new(
-                mem,
-                uri_to_url("s3://test-bucket/").unwrap(),
-                None,
-                None,
-                false,
-                true,
-                4,
-                1,
-                None,
-            )
-            .with_io_parallelism(4)
-            .unwrap(),
-        );
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("s3", Arc::new(CloudMemoryProvider));
+        let (cloud_store, _) = ObjectStore::from_uri_and_params(
+            registry,
+            "s3://test-bucket/",
+            &ObjectStoreParams {
+                io_parallelism: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         cloud_store.put(&path, &payload).await.unwrap();
 
         let scheduler = ScanScheduler::new(
