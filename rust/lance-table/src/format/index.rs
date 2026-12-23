@@ -1372,13 +1372,21 @@ mod tests {
         assert!(err.to_string().contains("created_at"), "got: {err}");
     }
 
-    #[test]
-    fn test_index_metadata_rejects_index_feature_flags() {
-        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+    #[rstest]
+    #[case::unknown_coverage(None)]
+    #[case::withdrawn_coverage(Some(RoaringBitmap::new()))]
+    fn test_index_metadata_rejects_index_feature_flags(#[case] coverage: Option<RoaringBitmap>) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.fragment_bitmap = coverage;
+        let mut proto = pb::IndexMetadata::from(&metadata);
         assert_eq!(proto.index_feature_flags, 0);
         proto.index_feature_flags = 1;
         let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded.index_feature_flags, 1);
+        assert_eq!(decoded, proto);
+        assert_eq!(
+            decoded.fragment_bitmap.is_empty(),
+            metadata.fragment_bitmap.is_none()
+        );
 
         let err = IndexMetadata::try_from(decoded).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");

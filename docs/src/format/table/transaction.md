@@ -843,10 +843,8 @@ operation. An optional facet of `AlterField` could be silently ignored.
 The read version must already use non-reusable field IDs. Require a
 committed reference to the same live top-level field with the same logical
 type at read and at apply, including decimal width, precision and scale.
-Reject local or reserved references and missing fields. A further decimal
-precision increase must exceed the current precision and preserve the
-original `source_logical_type` in the manifest. A second promotion of the
-same field in one operation fails the read-version check.
+Reject local or reserved references and missing fields. A second promotion
+of the same field in one operation fails the read-version check.
 
 On each commit attempt, resolve the field in the target snapshot as
 modified by preceding actions. Apply the [table's promotion rules](schema.md#publishing-a-promotion)

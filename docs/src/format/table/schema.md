@@ -421,8 +421,10 @@ outside this table.
 
 Both decimal types must meet the [decimal rules](#decimal-types),
 including the version and flag requirements for Decimal32 and Decimal64.
-All conversions preserve nulls. They produce no row changes. A promotion
-does not advance the field ID allocator or change row versions.
+All conversions preserve nulls. Converting through a supported intermediate
+type must give the same logical result as converting directly to the target.
+A promotion produces no row changes, does not advance the field ID allocator
+and does not change row versions.
 
 Changing timestamp resolution is not a promotion. Finer units can
 overflow the timestamp's integer range and coarser units can lose precision.
@@ -436,17 +438,19 @@ The table must already use [non-reusable field IDs](#field-id-assignment).
 The field's current logical type and the requested target must form a
 [supported pair](#supported-conversions). With no active entry, record
 the current type as `FieldPromotion.source_logical_type`. With an active
-entry, only a further decimal precision increase is allowed. Keep the
-original source type in that entry. For example, after widening
+entry, keep the original source type and require that it also form a
+supported pair with the new target. For example, after widening
 `decimal:64:9:2` to `decimal:64:12:2` and then to `decimal:64:15:2`,
-the entry still records `decimal:64:9:2`. Files at all three precisions
-remain readable.
+the entry still records `decimal:64:9:2`. Files at any precision from 9
+through 15 with the same bit width and scale remain readable.
 
 Check each live binding against the [file mapping and type rules](#reading-and-writing-files)
 using the field's type and any existing entry before the promotion.
 Each binding must select a top-level primitive in a data file of version
 2.1 or later. Without an entry, its stored type must match the current
-type. Files that do not bind the field impose no version requirement.
+type. Each binding carried forward must also satisfy the stored type
+rule for the original source and the new target. Files that do not bind
+the field impose no version requirement.
 
 In one atomic commit, the writer must change the logical type to the
 target, publish the entry in `Manifest.field_promotions`, set
@@ -489,10 +493,10 @@ Track the entry by ID across renames, reordering and rewrites. A writer
 may remove it only after verifying that every live data file binding uses
 the target type and no retained index segment stores narrower keys,
 carried values or statistics for the field. This includes intermediate
-decimal precisions and segments with empty coverage. A
+types and segments with empty coverage. A
 [covering declaration](../index/index.md#serving-carried-columns) alone
 does not imply that the segment stores the field. If the writer cannot
-verify a segment, it must keep the entry or drop the segment.
+verify a retained segment, it must keep the entry.
 
 Removing the entry lifts these writer restrictions for the field.
 The MemWAL restriction ends when the last entry is removed. Both feature
@@ -515,11 +519,11 @@ Apply the following steps to each entry in `Manifest.field_promotions`.
 2. For a bound field, require a data file of version 2.1 or later.
    Reject the binding unless the [field-to-column mapping](index.md#field-to-column-mapping)
    unambiguously selects a top-level primitive.
-3. Accept the source and target types. For a decimal pair, accept any
-   `decimal:W:R:S` with `P <= R <= Q`, including intermediate precisions.
-   Reject any other stored type. Decode each file using its own stored
-   type. Use target values directly and convert all others to the target
-   as specified above. Without an entry, no such widening is permitted.
+3. Accept a stored type `T` if it is the source or the target, or if both
+   `(source, T)` and `(T, target)` are [supported pairs](#supported-conversions).
+   Reject all other types. Decode each file using its stored type and
+   convert directly from that type to the target unless they already
+   match. Without an entry, no such widening is permitted.
 4. Evaluate predicates and return values in the target type. Use file
    statistics for pruning only when their interpretation in the target
    type proves that no matching row can be skipped. Otherwise read the

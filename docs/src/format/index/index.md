@@ -153,22 +153,21 @@ field](#covering-field-contracts). A segment can keep its coverage only
 if the coverage is known, the writer supports its type, version and
 feature flags, and the index format explicitly supports conversion from
 the segment's stored type to the new target. Check this on every promotion,
-including when the segment stores an intermediate decimal precision.
+including when the segment stores an intermediate type.
 The format must define how to identify and interpret the segment's keys,
 carried values and statistics under the target type.
 See [Bitmap](scalar/bitmap.md#promoted-integer-keys) for an example.
 
 Otherwise, withdraw the segment's entire coverage in the promotion commit.
 All its entries were built under the old schema, even for fragments where
-the field was missing. If the writer does not recognize every set bit in
-`index_feature_flags`, it must drop the segment because it cannot modify it.
-Leave unrelated segments unchanged.
+the field was missing. Leave unrelated segments unchanged.
 
 The index definition and configuration live in the segments. If no other
-segment preserves them, keep one of the segments the writer can modify
-with empty coverage for a rebuild. The writer may drop redundant segments.
-For each retained segment whose coverage was withdrawn, store a serialized
-empty Roaring bitmap in `fragment_bitmap`. Zero bytes mean unknown coverage.
+segment preserves them, keep one with empty coverage for a rebuild, even
+if the writer does not recognize all its [feature flags](#client-rules).
+The writer may drop redundant segments. To withdraw coverage from a
+retained segment, replace only `fragment_bitmap` with a serialized empty
+Roaring bitmap. Zero bytes mean unknown coverage.
 
 Never extend or reuse a segment whose coverage was withdrawn, including
 through merges or fragment reuse. Rebuild from the data in the target
@@ -204,9 +203,14 @@ A client that does not recognize every set bit of a segment's `index_feature_fla
 - must not rewrite, merge, or remap it;
 - must not extend its `fragment_bitmap`.
 
-It may carry the segment forward unchanged, and it may drop the segment. A reader that
-skips a segment falls back to scanning the fragments that segment covers, exactly as for
-an unsupported `index_version`.
+It may carry the segment forward unchanged or drop it, subject to the
+[type promotion rules](#type-promotion). On promotion, it may also withdraw
+all coverage. In that case, it may change only `fragment_bitmap` and must
+preserve the segment's files and all other metadata, including
+`index_feature_flags`.
+
+A reader that skips a segment falls back to scanning the fragments that
+segment covers, exactly as for an unsupported `index_version`.
 
 A client that does recognize every set bit must preserve the word on any segment it
 carries forward. A new segment does not inherit the word from the segments it was built

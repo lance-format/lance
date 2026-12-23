@@ -938,9 +938,9 @@ pub struct Manifest {
     /// * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
     ///    fields.
     /// * 1 << 24: paired with the reader bit for IndexMetadata.index_feature_flags.
-    ///    A writer must preserve the word on every segment it carries forward, and
-    ///    must leave alone every segment whose declared flags it does not
-    ///    recognize.
+    ///    A writer must preserve the word on every segment it carries forward
+    ///    and follow the rules on IndexMetadata.index_feature_flags for flags
+    ///    it does not recognize.
     /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
     ///    versions and branches. This bit must never be set in reader_feature_flags.
     /// * 1 << 27: paired with the reader bit for field_promotions. Requires
@@ -1158,7 +1158,7 @@ pub struct FieldPromotion {
     pub field_id: ::core::option::Option<i32>,
     /// Original type in the same encoding as lance.file.Field.logical_type.
     /// Together with the manifest field's current type it must form a supported
-    /// pair. Further decimal widening preserves this lower bound on precision.
+    /// pair. Further promotions preserve this original type.
     #[prost(string, tag = "2")]
     pub source_logical_type: ::prost::alloc::string::String,
 }
@@ -1357,9 +1357,12 @@ pub struct IndexMetadata {
     ///
     /// A client that does not recognize every set bit must not answer queries
     /// from the segment, must not rewrite, merge, or remap it, and must not
-    /// extend its fragment_bitmap. It may carry the segment forward unchanged, or
-    /// drop it. A reader that skips a segment falls back to scanning the
-    /// fragments the segment covers, exactly as for an unsupported index_version.
+    /// extend its fragment_bitmap. It may carry the segment forward unchanged
+    /// or drop it, subject to the type promotion rules. On promotion it may
+    /// also withdraw all coverage by replacing only fragment_bitmap with a
+    /// serialized empty Roaring bitmap. A reader that skips a segment falls
+    /// back to scanning the fragments the segment covers, exactly as for an
+    /// unsupported index_version.
     #[prost(uint64, tag = "15")]
     pub index_feature_flags: u64,
     /// Minor version of this segment's layout within its index_version: a
