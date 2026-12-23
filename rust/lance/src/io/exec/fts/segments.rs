@@ -502,16 +502,49 @@ pub(super) async fn finalize_row_addrs_and_scores(
         .await?;
         return Ok(order.iter().map(|&(index, _)| ranked[index]).unzip());
     }
-    ranked.sort_by(|(left_addr, left_score), (right_addr, right_score)| {
+    sort_and_truncate_row_addrs_and_scores(&mut ranked, limit);
+    Ok(ranked.into_iter().unzip())
+}
+
+/// Sort `(row_addr, score)` pairs by `(score DESC, row_addr ASC)` and apply an
+/// optional `limit` without allocating an auxiliary `O(N)` buffer.
+///
+/// When `0 < limit < len / 2` and no score is `NaN` or `-0.0`, elements that
+/// compare equal under `(score DESC, row_addr ASC)` are bit-for-bit identical,
+/// so unstable partial selection followed by sorting the retained prefix is
+/// bit-exact with full stable sorting. Otherwise we fall back to `sort_by` to
+/// preserve exact ordering semantics for `NaN`, `-0.0`/`+0.0` stability, and
+/// large limits.
+fn sort_and_truncate_row_addrs_and_scores(ranked: &mut Vec<(u64, f32)>, limit: Option<usize>) {
+    const NEG_ZERO_BITS: u32 = (-0.0f32).to_bits();
+    let cmp = |(left_addr, left_score): &(u64, f32), (right_addr, right_score): &(u64, f32)| {
         right_score
             .partial_cmp(left_score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| left_addr.cmp(right_addr))
-    });
+    };
+
+    if let Some(limit) = limit {
+        if limit == 0 {
+            ranked.clear();
+            return;
+        }
+        if limit < ranked.len() / 2
+            && !ranked
+                .iter()
+                .any(|&(_, score)| score.is_nan() || score.to_bits() == NEG_ZERO_BITS)
+        {
+            ranked.select_nth_unstable_by(limit - 1, cmp);
+            ranked.truncate(limit);
+            ranked.sort_unstable_by(cmp);
+            return;
+        }
+    }
+
+    ranked.sort_by(cmp);
     if let Some(limit) = limit {
         ranked.truncate(limit);
     }
-    Ok(ranked.into_iter().unzip())
 }
 
 /// Hard upper bound on committed FTS segments opened concurrently while
@@ -1800,6 +1833,127 @@ mod tests {
                     "operator={operator:?} phrase_slop={phrase_slop:?} use_memory={use_memory}"
                 );
             }
+        }
+    }
+
+    fn oracle_sort_and_truncate(ranked: &mut Vec<(u64, f32)>, limit: Option<usize>) {
+        ranked.sort_by(|(left_addr, left_score), (right_addr, right_score)| {
+            right_score
+                .partial_cmp(left_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left_addr.cmp(right_addr))
+        });
+        if let Some(limit) = limit {
+            ranked.truncate(limit);
+        }
+    }
+
+    fn assert_matches_oracle(input: &[(u64, f32)], limit: Option<usize>, label: &str) {
+        let mut expected = input.to_vec();
+        let mut actual = input.to_vec();
+        oracle_sort_and_truncate(&mut expected, limit);
+        sort_and_truncate_row_addrs_and_scores(&mut actual, limit);
+        let to_bits = |rows: &[(u64, f32)]| {
+            rows.iter()
+                .map(|&(addr, score)| (addr, score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            to_bits(&actual),
+            to_bits(&expected),
+            "mismatch for {label}, limit={limit:?}, len={}",
+            input.len()
+        );
+    }
+
+    #[test]
+    fn sort_and_truncate_matches_oracle_across_limits_and_ties() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let len = 64usize;
+        let random: Vec<(u64, f32)> = (0..len)
+            .map(|_| (next() % 1000, ((next() % 500) as f32) / 10.0))
+            .collect();
+        let heavy_ties: Vec<(u64, f32)> = (0..len)
+            .map(|_| (next() % 6, ((next() % 3) as f32) * 1.5))
+            .collect();
+
+        let limits = [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(17),
+            Some(len / 2 - 1),
+            Some(len / 2),
+            Some(len - 1),
+            Some(len),
+            Some(len + 10),
+        ];
+
+        for &limit in &limits {
+            assert_matches_oracle(&[], limit, "empty");
+            assert_matches_oracle(&[(42, 1.0)], limit, "single");
+            assert_matches_oracle(&random, limit, "random");
+            assert_matches_oracle(&heavy_ties, limit, "heavy_ties");
+        }
+    }
+
+    #[test]
+    fn sort_and_truncate_preserves_special_floats_and_signed_zero_order() {
+        let limits = [None, Some(0), Some(1), Some(2), Some(3), Some(5), Some(12)];
+
+        let infs: Vec<(u64, f32)> = vec![
+            (5, 1.0),
+            (2, f32::INFINITY),
+            (1, f32::NEG_INFINITY),
+            (4, f32::INFINITY),
+            (3, 1.0),
+            (0, f32::NEG_INFINITY),
+            (6, 2.0),
+            (7, 0.0),
+            (8, 100.0),
+            (9, -100.0),
+        ];
+
+        let signed_zeros: Vec<(u64, f32)> = vec![
+            (1, -0.0),
+            (1, 0.0),
+            (2, 0.0),
+            (1, -0.0),
+            (1, 0.0),
+            (0, 1.0),
+            (3, -1.0),
+            (1, 0.0),
+            (1, -0.0),
+            (4, 2.0),
+        ];
+
+        let nan_payload_1 = f32::from_bits(0x7fc0_0001);
+        let nan_payload_2 = f32::from_bits(0xffc0_1234);
+        let nans: Vec<(u64, f32)> = vec![
+            (4, 1.0),
+            (1, nan_payload_1),
+            (2, f32::NAN),
+            (3, 5.0),
+            (1, nan_payload_2),
+            (0, -1.0),
+            (5, 2.0),
+            (6, 0.0),
+            (7, 3.0),
+            (8, 4.0),
+        ];
+
+        for &limit in &limits {
+            assert_matches_oracle(&infs, limit, "infs");
+            assert_matches_oracle(&signed_zeros, limit, "signed_zeros");
+            assert_matches_oracle(&nans, limit, "nans");
         }
     }
 }
