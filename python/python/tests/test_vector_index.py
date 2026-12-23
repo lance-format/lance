@@ -5109,6 +5109,47 @@ def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter)
     assert sorted(result["id"].to_pylist()) == sorted(expected)
 
 
+@pytest.mark.parametrize("prefilter", [True, False])
+@pytest.mark.parametrize("index_type", [None, "IVF_HNSW_SQ"])
+def test_vector_search_filter_rejects_partial_multivector_query(
+    tmp_path, index_type, prefilter
+):
+    # A flat query whose length is not a multiple of the vector width must be
+    # rejected, as `nearest` rejects it, instead of dropping the trailing values.
+    rng = np.random.default_rng(13)
+    docs = [rng.standard_normal((1 + i % 3, 2)).astype("float32") for i in range(300)]
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(300), pa.int64()),
+                "vector": pa.array(
+                    [doc.tolist() for doc in docs],
+                    pa.list_(pa.list_(pa.float32(), 2)),
+                ),
+                "text": ["match"] * 300,
+            }
+        ),
+        tmp_path / "ds",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+    if index_type is not None:
+        ds = ds.create_index("vector", index_type, metric="cosine", num_partitions=2)
+
+    query = [1.0, 0.0, 999.0]
+    with pytest.raises(ValueError, match="size 3"):
+        ds.to_table(
+            columns=["id"],
+            nearest={"column": "vector", "q": query, "k": 5, "metric": "cosine"},
+        )
+    with pytest.raises(ValueError, match="positive multiple"):
+        ds.to_table(
+            columns=["id"],
+            filter=VectorSearchQuery("vector", query, k=5, metric="cosine"),
+            full_text_query=MatchQuery("match", column="text"),
+            prefilter=prefilter,
+        )
+
+
 def test_scanner_rejects_unknown_index_segments(tmp_path):
     tbl = create_table()
     dataset = lance.write_dataset(tbl, tmp_path)

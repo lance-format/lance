@@ -1451,6 +1451,40 @@ def test_managed_tag_retention_rebound_table(
     assert fresh.to_table()["id"].to_pylist() == [99]
 
 
+def test_versions_before_managed_history(managed_tag_history, monkeypatch):
+    namespace, table, dataset = managed_tag_history
+    request = DescribeTableVersionRequest(id=table["table_id"], version=4)
+    head = namespace._inner.describe_table_version(request)
+    canonical = Path("/") / head.version.manifest_path
+    nested = canonical.parent / "0" / canonical.name
+    nested.parent.mkdir()
+    canonical.rename(nested)
+    head.version.manifest_path = nested.as_posix().lstrip("/")
+
+    # Only the head is registered. Older versions predate registration.
+    monkeypatch.setattr(
+        namespace,
+        "list_table_versions",
+        lambda _: ListTableVersionsResponse(versions=[head.version]),
+    )
+    monkeypatch.setattr(namespace, "describe_table_version", lambda _: head)
+    backup = canonical.with_name("3.backup.manifest")
+    shutil.copyfile(nested, backup)
+    assert dataset.count_versions() == 5
+    page = dataset.versions_before(5, limit=2)
+    assert [v["version"] for v in page] == [4, 3]
+    assert [v["version"] for v in dataset.versions_before(3)] == [2, 1]
+    backup.unlink()
+
+    # A maintenance pass must retain the registered head and its data.
+    assert dataset.cleanup_old_versions(older_than=timedelta(days=1)).old_versions == 0
+    assert lance.dataset(**table, version=4).to_table()["id"].to_pylist() == [4]
+    nested.unlink()
+    assert [v["version"] for v in dataset.versions_before(4, limit=1)] == [3]
+    with pytest.raises(ValueError, match="Not found"):
+        dataset.versions_before(5, limit=1)
+
+
 def _register_manifest(namespace, table, monkeypatch, version):
     # Detached versions have no directory catalog record. Locate their
     # manifest next to the latest attached one.
@@ -1623,6 +1657,63 @@ def test_dataset_namespace_open_does_not_pass_version_to_describe_table():
         assert version_one.version == 1
         assert ns_client.describe_versions
         assert all(version is None for version in ns_client.describe_versions)
+
+
+def test_dataset_namespace_requests_vended_credentials(tmp_path):
+    """Opening and writing a namespace table ask the namespace for credentials.
+
+    The spec lets a namespace skip vended credentials when ``vend_credentials``
+    is unset, so a server that vends only when asked must still hand them to
+    ``lance.dataset`` and ``lance.write_dataset``.
+    """
+
+    class VendOnRequestNamespace(CustomNamespace):
+        def __init__(self, inner: lance.namespace.DirectoryNamespace):
+            super().__init__(inner)
+            self.requests = []
+
+        def _vend(self, operation, request, response):
+            self.requests.append((operation, request.vend_credentials))
+            response.storage_options = (
+                {"test_credential": "vended"} if request.vend_credentials else None
+            )
+            return response
+
+        def declare_table(self, request: DeclareTableRequest) -> DeclareTableResponse:
+            return self._vend("declare_table", request, super().declare_table(request))
+
+        def describe_table(
+            self, request: DescribeTableRequest
+        ) -> DescribeTableResponse:
+            return self._vend(
+                "describe_table", request, super().describe_table(request)
+            )
+
+    ns_client = VendOnRequestNamespace(
+        lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    )
+    table_id = ["test_table"]
+
+    def assert_vended(ds):
+        accessor = ds.storage_options_accessor
+        assert accessor is not None and accessor.has_provider()
+        assert accessor.get_storage_options()["test_credential"] == "vended"
+
+    for mode in ["create", "append", "overwrite"]:
+        ds = lance.write_dataset(
+            pa.table({"a": [1, 2]}),
+            namespace_client=ns_client,
+            table_id=table_id,
+            mode=mode,
+        )
+        assert_vended(ds)
+
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert_vended(ds)
+    assert ds.to_table() == pa.table({"a": [1, 2]})
+
+    assert ns_client.requests[0] == ("declare_table", True)
+    assert all(vend is True for _, vend in ns_client.requests), ns_client.requests
 
 
 @pytest.mark.skipif(

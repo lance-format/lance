@@ -165,7 +165,7 @@ Vector and MinHash searches remain approximate. Full-text search scores need not
 
 ### Compaction and Rebuilding
 
-Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance.
+Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance: scalar and full-text indexes still store row addresses, while vector indexes store stable row IDs by default. See [Relationship to Indexes and Compaction](row_ids.md#relationship-to-indexes-and-compaction).
 
 See [Table Maintenance](read_and_write.md#table-maintenance), [Compaction Algorithm](compaction.md), and [Performance Guide](performance.md) for compaction, remapping, memory, and cache details.
 

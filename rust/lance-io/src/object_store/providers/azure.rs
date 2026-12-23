@@ -347,6 +347,95 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
         })
     }
 
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let scheme = base_path.scheme().to_string();
+        if scheme != "az" && scheme != "abfss" {
+            return Err(Error::invalid_input(format!(
+                "Unsupported Azure scheme '{}', expected 'az' or 'abfss'",
+                scheme
+            )));
+        }
+
+        let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
+        let mut storage_options =
+            StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
+        storage_options.with_env_azure();
+
+        let use_opendal = storage_options
+            .0
+            .get("use_opendal")
+            .map(|v| str_is_truthy(v.as_str()))
+            .unwrap_or(false);
+
+        let accessor = params.get_accessor();
+        let store_prefix =
+            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
+
+        let (backend, directory_backend) = if use_opendal {
+            reject_http_connector_for_opendal(params)?;
+            let store = self
+                .build_opendal_azure_store(&base_path, &storage_options)
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.clone(),
+            )
+                as Arc<dyn OSObjectStore>);
+            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
+                store.directory_view(),
+            )
+                as Arc<dyn OSObjectStore>);
+            (backend, Some(dir))
+        } else {
+            let store = self
+                .build_microsoft_azure_store(
+                    &base_path,
+                    &storage_options,
+                    accessor,
+                    throttle_state.as_ref(),
+                    Transport::new(params.http_connector.as_ref()),
+                )
+                .await?;
+            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
+                store.clone() as Arc<dyn OSObjectStore>,
+                store as Arc<dyn PaginatedListStore>,
+            );
+            (backend, None)
+        };
+
+        let directory_backend = directory_backend.map(|dir| {
+            crate::object_store::throttle::with_backend_throttling(
+                throttle_state.clone(),
+                false,
+                dir,
+            )
+        });
+        let backend = crate::object_store::throttle::with_backend_throttling(
+            throttle_state,
+            !use_opendal,
+            backend,
+        );
+
+        let mut backend_config = super::BackendConfig::new(backend, scheme);
+        backend_config.directory_backend = directory_backend;
+        backend_config.store_prefix = Some(store_prefix);
+        backend_config.block_size = block_size;
+        backend_config.has_explicit_block_size = params.block_size.is_some();
+        backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.list_is_lexically_ordered = true;
+        backend_config.mutation_backend = (!use_opendal && params.http_connector.is_none())
+            .then_some(crate::object_store::MutationBackend::SinglePutGeneration {
+                use_version_id: false,
+            });
+        backend_config.opendal_path_encoding = use_opendal;
+        backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
+        Ok(backend_config)
+    }
+
     fn calculate_object_store_prefix(
         &self,
         url: &Url,

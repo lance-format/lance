@@ -43,7 +43,8 @@ pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,
     blob_v2_descriptor_schema, materialize_blob_v2_binary_batch,
     materialize_blob_v2_binary_batch_with_admission, materialize_blob_v2_binary_batch_with_context,
-    public_blob_v2_binary_output_schema, schema_has_blob_v2_binary_view, split_batch_by_bytes,
+    materialize_blob_v2_binary_batches_with_admission, public_blob_v2_binary_output_schema,
+    schema_has_blob_v2_binary_view, split_batch_by_bytes,
 };
 pub(crate) use materialize::{
     collect_batch_buffers, split_and_dictionary_memory_size, split_batch_by_bytes_with_observer,

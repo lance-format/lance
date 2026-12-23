@@ -6,6 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use crate::object_store::{
     DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_MAX_IOP_SIZE, MutationBackend,
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    providers::{BackendConfig, LocalIo},
 };
 use lance_core::error::Result;
 use object_store::{memory::InMemory, path::Path};
@@ -55,12 +56,45 @@ impl MemoryStoreProvider {
             commit_handler_type: None,
         })
     }
+
+    pub(super) fn new_backend_with_in_memory(
+        &self,
+        base_path: &Url,
+        params: &ObjectStoreParams,
+        backend: Arc<InMemory>,
+    ) -> Result<BackendConfig> {
+        let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(backend),
+            "memory",
+        );
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(base_path, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.list_is_lexically_ordered = true;
+        config.local_io = LocalIo::Backend;
+        config.is_local = false;
+        config.is_remote = false;
+        config.prefers_lite_scheduler = true;
+        config.mutation_backend = Some(MutationBackend::Memory);
+        Ok(config)
+    }
 }
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))
+    }
+
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        self.new_backend_with_in_memory(&base_path, params, Arc::new(InMemory::new()))
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -107,5 +141,37 @@ mod tests {
                 .calculate_object_store_prefix(&Url::parse("memory://etc").unwrap(), None)
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_memory_new_backend_round_trip() {
+        let provider = MemoryStoreProvider;
+        let config = provider
+            .new_backend(
+                Url::parse("memory://bucket/path").unwrap(),
+                &ObjectStoreParams::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(config.scheme, "memory");
+        assert!(!config.is_local);
+        assert!(!config.is_remote);
+        assert!(config.prefers_lite_scheduler);
+        assert!(config.list_is_lexically_ordered);
+        let path = crate::storage::Path::from("k");
+        config
+            .backend
+            .put(&path, crate::storage::PutPayload::from_static(b"v"))
+            .await
+            .unwrap();
+        let bytes = config
+            .backend
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"v");
     }
 }

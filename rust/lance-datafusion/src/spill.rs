@@ -215,9 +215,9 @@ impl MaterializedStream {
 
 /// Fully materializes a stream into replayable memory or managed spill storage.
 ///
-/// Up to `memory_limit` bytes are retained in memory. Larger inputs are written once to a
-/// DataFusion-managed spill file and can subsequently be replayed without evaluating the source
-/// again. The returned metrics describe the materialization write, not later reads.
+/// When the distinct buffer bytes reported by [`MemoryAccumulator`] exceed `memory_limit`,
+/// the entire input goes to a DataFusion-managed spill file. The returned metrics cover
+/// the materialization write and exclude subsequent reads.
 ///
 /// # Examples
 ///
@@ -1053,7 +1053,8 @@ impl AsyncStreamReader {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int32Array, record_batch};
+    use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+    use arrow_array::{Int32Array, RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field};
     use datafusion::execution::{disk_manager::DiskManagerBuilder, runtime_env::RuntimeEnvBuilder};
     use futures::{StreamExt, TryStreamExt, poll};
@@ -1063,6 +1064,7 @@ mod tests {
 
     use super::*;
     use crate::exec::provider_to_stream;
+    use crate::utils::reader_to_stream;
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 
@@ -1165,6 +1167,43 @@ mod tests {
             0
         );
         assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap(), vec![batch]);
+    }
+
+    #[rstest]
+    #[case::whole_last(&[(0, 1), (1, 1), (0, 2)], 2, false)]
+    #[case::whole_first(&[(0, 2), (1, 1), (0, 1)], 2, false)]
+    #[case::growing_prefix(&[(0, 1), (0, 2)], 1, true)]
+    #[tokio::test]
+    async fn test_materialize_stream_overlapping_imports(
+        #[case] slices: &[(usize, usize)],
+        #[case] memory_limit: usize,
+        #[case] should_spill: bool,
+    ) {
+        let batch = record_batch!(("a", UInt8, vec![1, 2])).unwrap();
+        let batches = slices
+            .iter()
+            .map(|&(offset, len)| batch.slice(offset, len))
+            .collect::<Vec<_>>();
+        let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), batch.schema());
+        let imported =
+            ArrowArrayStreamReader::try_new(FFI_ArrowArrayStream::new(Box::new(reader))).unwrap();
+        let source = reader_to_stream(Box::new(imported));
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+
+        let (materialized, _) = materialize_replayable_stream(
+            source,
+            runtime.clone(),
+            memory_limit,
+            "overlapping imports",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            usize::from(should_spill)
+        );
+        let replayed = materialized.read().unwrap();
+        assert_eq!(replayed.try_collect::<Vec<_>>().await.unwrap(), batches);
     }
 
     #[rstest]

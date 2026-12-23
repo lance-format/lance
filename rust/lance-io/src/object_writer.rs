@@ -1201,12 +1201,20 @@ impl LocalWriter {
                     ))
                 })?;
 
-                temp_path.persist(&local_path).map_err(|e| {
+                let persist_error = |e| {
                     Error::io(format!(
                         "failed to persist temp file to {}: {}",
-                        local_path, e.error
+                        local_path, e
                     ))
-                })?;
+                };
+                #[cfg(windows)]
+                let persist_path = crate::local::tempfile_path(std::path::Path::new(&local_path))
+                    .map_err(persist_error)?;
+                #[cfg(not(windows))]
+                let persist_path = std::path::Path::new(&local_path);
+                temp_path
+                    .persist(persist_path)
+                    .map_err(|e| persist_error(e.error))?;
 
                 #[cfg(unix)]
                 if fsync {

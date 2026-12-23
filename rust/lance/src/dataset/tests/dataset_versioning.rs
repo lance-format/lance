@@ -865,6 +865,21 @@ async fn test_versions_with_options(
         .read_iops;
     assert_eq!(full_reads - page_reads, 3);
 
+    let page = dataset.versions_before(4, Some(2)).await.unwrap();
+    assert_eq!(version_ids(&page), vec![3, 2]);
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops,
+        page_reads
+    );
+    assert_eq!(page[0].manifest_size, full[2].manifest_size);
+    assert_eq!(page[0].timestamp, full[2].timestamp);
+    assert_eq!(page[0].metadata, full[2].metadata);
+    assert!(dataset.versions_before(0, None).await.unwrap().is_empty());
+
     let latest = dataset
         .versions_with_options(0, Some(1), true)
         .await
@@ -874,6 +889,126 @@ async fn test_versions_with_options(
     assert_eq!(latest[0].metadata, full[4].metadata);
     assert_eq!(latest[0].manifest_size, full[4].manifest_size);
     assert!(latest[0].manifest_size.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn test_versions_before_rejects_recreated_branch() {
+    let mut root = write_versions("memory://", 1, true).await;
+    let mut branch = root.create_branch("exp", 1, None).await.unwrap();
+    branch.append(id_rows(1, 1), None).await.unwrap();
+    let first = branch
+        .versions_with_options(0, Some(1), true)
+        .await
+        .unwrap();
+    assert_eq!(version_ids(&first), vec![2]);
+    root.delete_branch("exp").await.unwrap();
+    let new_branch = root.create_branch("exp", 1, None).await.unwrap();
+    let error = branch
+        .versions_before(first[0].version, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(
+        error.to_string().contains("deleted and recreated"),
+        "{error}"
+    );
+    assert_eq!(
+        version_ids(&new_branch.versions_before(2, None).await.unwrap()),
+        vec![1]
+    );
+}
+
+#[rstest]
+#[case::different(true, true)]
+#[case::removed(true, false)]
+#[case::added(false, true)]
+#[tokio::test]
+async fn test_versions_before_rejects_changed_table_uuid(
+    #[case] original: bool,
+    #[case] replacement: bool,
+) {
+    let dir = TempDir::default();
+    let path = dir.std_path().join("table");
+    let write = |enable_table_uuid| {
+        Dataset::write(
+            id_rows(0, 1),
+            path.to_str().unwrap(),
+            Some(WriteParams {
+                enable_table_uuid,
+                ..Default::default()
+            }),
+        )
+    };
+    let dataset = write(original).await.unwrap();
+    assert_eq!(
+        version_ids(&dataset.versions_before(2, None).await.unwrap()),
+        vec![1]
+    );
+    std::fs::rename(&path, dir.std_path().join("old")).unwrap();
+    let new = write(replacement).await.unwrap();
+    assert_ne!(dataset.uuid(), new.uuid());
+    let error = dataset.versions_before(2, None).await.unwrap_err();
+    assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+    assert!(error.to_string().contains("expected table UUID"), "{error}");
+}
+
+#[tokio::test]
+async fn test_versions_before_rejects_sibling_manifest() {
+    let mut root = Dataset::write(
+        id_rows(0, 1),
+        "memory://",
+        Some(WriteParams {
+            enable_table_uuid: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let left = root.create_branch("left", 1, None).await.unwrap();
+    let right = root.create_branch("right", 1, None).await.unwrap();
+    assert_eq!(left.uuid(), right.uuid());
+    root.table_state
+        .object_store
+        .inner
+        .copy(
+            &right.manifest_location().path,
+            &left.manifest_location().path,
+        )
+        .await
+        .unwrap();
+    let error = left.versions_before(2, None).await.unwrap_err();
+    assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+    assert!(error.to_string().contains("expected branch"), "{error}");
+}
+
+#[tokio::test]
+async fn test_versions_before_ignores_noncanonical_manifests() {
+    let dataset = write_versions("memory://", 4, false).await;
+    let base = &dataset.table_state.base;
+    let path = ManifestNamingScheme::V1.manifest_path(base, 3);
+    for alias in [
+        "3.backup.manifest",
+        "nested/3.manifest",
+        "000/18446744073709551612.manifest",
+    ] {
+        let dest = Path::parse(format!("{base}/_versions/{alias}")).unwrap();
+        dataset
+            .table_state
+            .object_store
+            .inner
+            .copy(&path, &dest)
+            .await
+            .unwrap();
+    }
+    let page = dataset.versions_before(4, Some(2)).await.unwrap();
+    assert_eq!(version_ids(&page), vec![3, 2]);
+    let rest = dataset
+        .versions_before(page[1].version, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(version_ids(&rest), vec![1]);
+    // The full storage inventory still sees all three noncanonical objects.
+    assert_eq!(dataset.count_versions().await.unwrap(), 7);
 }
 
 #[tokio::test]
@@ -903,6 +1038,8 @@ async fn test_versions_with_options_excludes_detached() {
     assert_ne!(detached.version().version, dataset.version().version);
 
     let page = dataset.versions_with_options(0, None, true).await.unwrap();
+    let history = dataset.versions_before(u64::MAX, None).await.unwrap();
+    assert_eq!(version_ids(&history), vec![1]);
     assert_eq!(page.iter().map(|v| v.version).collect::<Vec<_>>(), vec![1]);
     assert_eq!(dataset.count_versions().await.unwrap(), 1);
 }
@@ -7697,8 +7834,20 @@ async fn test_versions_descending_page_stops_listing_early() {
         "a descending page of 2 at offset 1 should stop after 3 manifest entries"
     );
 
+    probe.listed_manifests.store(0, AtomicOrdering::SeqCst);
+    let page = dataset.versions_before(4, Some(2)).await.unwrap();
+    assert_eq!(version_ids(&page), vec![3, 2]);
+    assert_eq!(probe.listed_manifests.load(AtomicOrdering::SeqCst), 4);
+
     // A zero limit returns without listing at all.
     probe.listed_manifests.store(0, AtomicOrdering::SeqCst);
+    assert!(
+        dataset
+            .versions_before(4, Some(0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         dataset
             .versions_with_options(0, Some(0), true)

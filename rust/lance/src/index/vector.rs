@@ -14,7 +14,7 @@ use std::{
     fmt::Display,
 };
 
-mod bounded_partition_stream;
+pub(crate) mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
@@ -2775,7 +2775,7 @@ pub(crate) async fn build_empty_vector_index(
 
 #[instrument(level = "debug", skip_all, fields(old_uuid = old_uuid.to_string(), new_uuid = new_uuid.to_string()))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn remap_vector_index_with_opened(
+pub(crate) async fn remap_vector_index_with_opened_and_budget(
     dataset: Arc<Dataset>,
     column: &str,
     old_uuid: &Uuid,
@@ -2784,6 +2784,7 @@ pub(crate) async fn remap_vector_index_with_opened(
     old_index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
     if let Some(ivf_index) = old_index.as_any().downcast_ref::<IVFIndex>() {
         let file = remap_index_file(
@@ -2804,13 +2805,14 @@ pub(crate) async fn remap_vector_index_with_opened(
         Ok(vec![file])
     } else {
         // it's v3 index
-        let files = remap_index_file_v3(
+        let files = remap_index_file_v3_with_budget(
             dataset.as_ref(),
             new_uuid,
             old_index,
             mapping,
             column.to_string(),
             owned_fragments,
+            shared_budget,
         )
         .await?;
         Ok(files)

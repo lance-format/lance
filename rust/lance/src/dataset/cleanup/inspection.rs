@@ -10,6 +10,7 @@ use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
 use crate::dataset::TRANSACTIONS_DIR;
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
@@ -411,6 +412,22 @@ pub(super) async fn read_listed_manifest(
     }
 }
 
+impl CleanupInspection {
+    fn expire_manifest(&mut self, mut location: ManifestLocation) {
+        if let Some(identity) = location.identity.take() {
+            self.retired_records.insert(location.version, identity);
+        }
+        self.old_manifests.insert(
+            location.path.clone(),
+            ExpiredManifest {
+                version: location.version,
+                size_bytes: location.size,
+                cache_location: Some(location),
+            },
+        );
+    }
+}
+
 impl<'a> CleanupTask<'a> {
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
@@ -469,10 +486,13 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    /// `verification_threshold` is the run's cutoff for deleting files without
+    /// proof that a removed version owned them. `None` reads every expired manifest.
     #[instrument(target = "lance::dataset::cleanup", level = "debug", skip_all)]
     pub(super) async fn process_manifests(
         &'a self,
         expiry: &VersionExpiry,
+        verification_threshold: Option<DateTime<Utc>>,
         inspection: CleanupInspection,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
@@ -491,6 +511,7 @@ impl<'a> CleanupTask<'a> {
                                 location.clone(),
                                 inspection,
                                 expiry,
+                                verification_threshold,
                                 false,
                                 recorded,
                             )
@@ -513,7 +534,12 @@ impl<'a> CleanupTask<'a> {
                     let (inspection, recorded) = (&inspection, &recorded);
                     async move {
                         self.process_manifest_file_into(
-                            location, inspection, expiry, true, recorded,
+                            location,
+                            inspection,
+                            expiry,
+                            verification_threshold,
+                            true,
+                            recorded,
                         )
                         .await
                         .map(|_| ())
@@ -584,6 +610,7 @@ impl<'a> CleanupTask<'a> {
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
         expiry: &VersionExpiry,
+        verification_threshold: Option<DateTime<Utc>>,
         retain_bucket_survivor: bool,
     ) -> Result<Option<ThinningCandidate>> {
         let recorded = RecordedReferences::default();
@@ -592,6 +619,7 @@ impl<'a> CleanupTask<'a> {
                 location,
                 inspection,
                 expiry,
+                verification_threshold,
                 retain_bucket_survivor,
                 &recorded,
             )
@@ -608,6 +636,7 @@ impl<'a> CleanupTask<'a> {
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
         expiry: &VersionExpiry,
+        verification_threshold: Option<DateTime<Utc>>,
         retain_bucket_survivor: bool,
         recorded: &RecordedReferences,
     ) -> Result<Option<ThinningCandidate>> {
@@ -615,6 +644,13 @@ impl<'a> CleanupTask<'a> {
         // that a file came from a version we are deleting. `delete_unverified` says that
         // evidence is not required, so there is nothing left to learn from the read: the
         // path, version, size and store identity all come from the listing.
+        //
+        // Without `delete_unverified`, the evidence is equally unneeded for a manifest
+        // the listing shows was written before the verification threshold: the files it
+        // references were written before it, so the delete phase already treats them as
+        // old enough to delete unverified. Write time alone never proves expiry, which
+        // still comes from the version. The fast path deletes data files only on that
+        // evidence, so it always reads.
         //
         // This is the whole cost on a table that has accumulated versions faster than it
         // cleaned them, where almost every manifest is expired. Retained branch roots
@@ -628,25 +664,19 @@ impl<'a> CleanupTask<'a> {
                 self.action,
                 super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
             );
-        if self.policy.delete_unverified
+        let written_before_threshold = location
+            .last_modified
+            .zip(verification_threshold)
+            .is_some_and(|(written, threshold)| written < threshold);
+        if (self.policy.delete_unverified || (written_before_threshold && !self.fast_path))
             && !validate_managed
             && expiry.is_expired_by_version(location.version)
         {
             let mut inspection = inspection.lock().unwrap();
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version: location.version,
-                    size_bytes: location.size,
-                },
-            );
-            if let Some(identity) = location.identity {
-                inspection
-                    .retired_records
-                    .insert(location.version, identity);
-            }
-            // The commit time stays unknown, which is safe because `delete_unverified`
-            // lists without a cutoff.
+            inspection.expire_manifest(location);
+            // The commit time stays unknown. `delete_unverified` lists without a cutoff,
+            // and otherwise the cutoff is never earlier than the verification threshold,
+            // which this manifest's files predate.
             telemetry::record_manifest("skipped");
             return Ok(None);
         }
@@ -779,8 +809,7 @@ impl<'a> CleanupTask<'a> {
         // that is still accepting writes. An older one with a different
         // `dir_id` belongs to a replaced or removed MemWAL, which can take no
         // new writes because `check_mem_wal_dir_id` rejects commits built for it.
-        let check_mem_wal =
-            !self.fast_path && version > self.read_version && !is_detached_version(version);
+        let check_mem_wal = version > self.read_version && !is_detached_version(version);
         Self::process_manifest(
             version,
             &indexes,
@@ -789,18 +818,10 @@ impl<'a> CleanupTask<'a> {
             &mut inspection,
         )?;
         if !in_working_set {
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version,
-                    // Carried from the listing so the delete phase need not HEAD
-                    // every manifest just to report bytes removed.
-                    size_bytes: location.size,
-                },
-            );
-            if let Some(identity) = location.identity.clone() {
-                inspection.retired_records.insert(version, identity);
-            }
+            inspection.expire_manifest(ManifestLocation {
+                version,
+                ..location
+            });
             match inspection.latest_deleted_manifest_time {
                 Some(ts) if commit_ts <= ts => {}
                 _ => inspection.latest_deleted_manifest_time = Some(commit_ts),
