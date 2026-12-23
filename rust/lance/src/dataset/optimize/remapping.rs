@@ -76,6 +76,7 @@ impl IndexRemapperOptions for IgnoreRemap {
 /// Remap a given index using the fragment reuse index if possible.
 /// If the frag reuse index does not exist, the operation fails with [Error::NotSupported]
 /// If the frag reuse index exists but is empty, the operation succeeds without a commit.
+#[cfg(test)]
 async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     let indices = dataset.load_indices().await?;
     let frag_reuse_index_meta = match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {

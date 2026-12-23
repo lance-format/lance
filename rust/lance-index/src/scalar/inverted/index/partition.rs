@@ -1940,6 +1940,7 @@ impl InvertedPartition {
     /// partition. Peak memory is bounded by `DocSet + TokenSet +
     /// max(read_chunk, largest_single_token_posting) +
     /// 2 * largest_single_token_remap + write_batch + write_buffer`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) async fn stream_filter_rewrite_to(
         self,
@@ -2102,6 +2103,8 @@ impl InvertedPartition {
                 strict_memory_limit,
                 #[cfg(test)]
                 on_oversized_entered: None,
+                #[cfg(test)]
+                on_batch_emitted: None,
             };
             let outcome = posting_remap::stream_remap_posting_file(
                 &self.inverted_list,

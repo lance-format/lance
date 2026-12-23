@@ -470,6 +470,44 @@ impl DocSet {
         block_max_scores
     }
 
+    pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
+        let mut fields = vec![
+            arrow_schema::Field::new(identity_column, DataType::UInt64, false),
+            arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+        ];
+        for rank in 0..self.doc_indices.len() {
+            fields.push(arrow_schema::Field::new(
+                doc_index_storage_column(rank),
+                DataType::UInt32,
+                false,
+            ));
+        }
+        Arc::new(arrow_schema::Schema::new(fields))
+    }
+
+    pub(crate) fn to_batch_range(
+        &self,
+        identity_column: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<RecordBatch> {
+        let schema = self.batch_schema(identity_column);
+        let row_id_col = UInt64Array::from_iter_values(self.row_ids[range.clone()].iter().copied());
+        let num_tokens_col =
+            UInt32Array::from_iter_values(self.num_tokens[range.clone()].iter().copied());
+
+        let mut columns = Vec::with_capacity(2 + self.doc_indices.len());
+        columns.push(Arc::new(row_id_col) as ArrayRef);
+        columns.push(Arc::new(num_tokens_col) as ArrayRef);
+        for coordinates in &self.doc_indices {
+            columns.push(Arc::new(UInt32Array::from_iter_values(
+                coordinates[range.clone()].iter().copied(),
+            )) as ArrayRef);
+        }
+
+        let batch = RecordBatch::try_new(schema, columns)?;
+        Ok(batch)
+    }
+
     /// `identity_column` names the column the documents' identities are
     /// written under: [`ROW_ADDR`](lance_core::ROW_ADDR) from
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION)
@@ -478,31 +516,7 @@ impl DocSet {
     /// The name has to match the version the segment will be labelled with --
     /// see `docs_identity_column_of`.
     pub fn to_batch(&self, identity_column: &str) -> Result<RecordBatch> {
-        let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().copied());
-        let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().copied());
-
-        let mut fields = vec![
-            arrow_schema::Field::new(identity_column, DataType::UInt64, false),
-            arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
-        ];
-        let mut columns = vec![
-            Arc::new(row_id_col) as ArrayRef,
-            Arc::new(num_tokens_col) as ArrayRef,
-        ];
-        for (rank, coordinates) in self.doc_indices.iter().enumerate() {
-            fields.push(arrow_schema::Field::new(
-                doc_index_storage_column(rank),
-                DataType::UInt32,
-                false,
-            ));
-            columns.push(
-                Arc::new(UInt32Array::from_iter_values(coordinates.iter().copied())) as ArrayRef,
-            );
-        }
-        let schema = arrow_schema::Schema::new(fields);
-
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
-        Ok(batch)
+        self.to_batch_range(identity_column, 0..self.len())
     }
 
     // Compaction and legacy queries can need the entire scoring DocSet.

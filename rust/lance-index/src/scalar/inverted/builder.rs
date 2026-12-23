@@ -661,6 +661,18 @@ impl InvertedIndexBuilder {
                         let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
                             || self.params.memory_limit_mb.is_some()
                             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+                        let stream_write_buffer_bytes = {
+                            let explicit = self.params.memory_limit_mb.map(|mb| {
+                                let limit = (mb << 20).max(1 << 20);
+                                (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
+                            });
+                            match (policy.write_buffer_bytes, explicit) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            }
+                        };
                         if let Some(rewritten_files) = partition
                             .stream_filter_rewrite_to_with_budget(
                                 dest_store.as_ref(),
@@ -674,7 +686,7 @@ impl InvertedIndexBuilder {
                                 *LANCE_FTS_POSTING_BATCH_ROWS,
                                 read_chunk_target_bytes,
                                 Some(stream_budget_bytes),
-                                policy.write_buffer_bytes,
+                                stream_write_buffer_bytes,
                                 stream_strict_limit,
                             )
                             .await?
@@ -1169,12 +1181,16 @@ impl InvertedIndexBuilder {
             policy.covering_read_bytes
         };
         let (write_store, applied_write_buffer_bytes) = {
-            let requested_write_buffer = policy.write_buffer_bytes.or_else(|| {
-                self.params.memory_limit_mb.map(|mb| {
-                    let limit = (mb << 20).max(1 << 20);
-                    (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
-                })
+            let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
+                let limit = (mb << 20).max(1 << 20);
+                (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
             });
+            let requested_write_buffer = match (policy.write_buffer_bytes, explicit_write_buffer) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let mut applied = None;
             let store = if let Some(bytes) = requested_write_buffer {
                 match dest_store.with_write_buffer_size(bytes.max(1)) {
@@ -1348,7 +1364,10 @@ impl InvertedIndexBuilder {
                 let token_phase_bytes = existing_token_set
                     .as_ref()
                     .map(|t| t.deep_size_of().saturating_mul(2))
-                    .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4));
+                    .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
+                    .saturating_add(writer_retained_bytes);
+                let doc_write_phase_bytes =
+                    doc_load_chunk_bytes.saturating_add(writer_retained_bytes);
                 let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
                 let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
 
@@ -1382,7 +1401,11 @@ impl InvertedIndexBuilder {
                             doc_resident_bytes
                                 .saturating_add(removed_docs_bytes)
                                 .saturating_add(removed_tokens_bytes)
-                                .saturating_add(stream_phase.max(token_phase_bytes))
+                                .saturating_add(
+                                    stream_phase
+                                        .max(token_phase_bytes)
+                                        .max(doc_write_phase_bytes),
+                                )
                                 .saturating_add(covering_bytes),
                         )
                     } else {
@@ -1636,6 +1659,8 @@ impl InvertedIndexBuilder {
                         strict_memory_limit,
                         #[cfg(test)]
                         on_oversized_entered: None,
+                        #[cfg(test)]
+                        on_batch_emitted: None,
                     };
                     let outcome = posting_remap::stream_remap_posting_file(
                         &posting_list_reader,
@@ -1693,9 +1718,9 @@ impl InvertedIndexBuilder {
                         removed: removed_arc.as_slice(),
                         batch_bytes: covering_read_bytes,
                     });
-                    let (token_file, doc_file) = tokio::try_join!(
-                        write_tokens,
-                        InnerBuilder::write_docs_inner(
+                    let (token_file, doc_file) = if strict_memory_limit {
+                        let token_file = write_tokens.await?;
+                        let doc_file = InnerBuilder::write_docs_inner(
                             part_id,
                             docs_arc.identity_column(),
                             write_store,
@@ -1703,8 +1728,23 @@ impl InvertedIndexBuilder {
                             &doc_src,
                             carried,
                             None,
-                        ),
-                    )?;
+                        )
+                        .await?;
+                        (token_file, doc_file)
+                    } else {
+                        tokio::try_join!(
+                            write_tokens,
+                            InnerBuilder::write_docs_inner(
+                                part_id,
+                                docs_arc.identity_column(),
+                                write_store,
+                                docs_arc.as_ref(),
+                                &doc_src,
+                                carried,
+                                None,
+                            ),
+                        )?
+                    };
                     return Result::Ok(PartitionRemapResult::Done(vec![
                         posting_file,
                         token_file,
@@ -2772,30 +2812,39 @@ impl InnerBuilder {
         carried: Option<RemappedColumns<'_>>,
         mut max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<IndexFile> {
+        const DOC_WRITE_WINDOW_ROWS: usize = 65_536;
+
         log::info!("writing docs of partition {}", id);
-        let batch = docs.to_batch(identity_column)?;
         if let Some(carried) = carried {
-            return write_remapped_docs(store, path, batch, docs.total_tokens_num(), carried).await;
+            return write_remapped_docs(store, path, docs, identity_column, carried).await;
         }
+        let base_schema = docs.batch_schema(identity_column);
         let columns = document_columns(store);
         let schema = columns
-            .map(|(columns, _)| columns.schema(&batch.schema()))
-            .unwrap_or_else(|| batch.schema());
+            .map(|(columns, _)| columns.schema(&base_schema))
+            .unwrap_or_else(|| base_schema.clone());
         let mut writer = store.new_index_file(path, schema.clone()).await?;
         if let Some((columns, budget)) = columns {
             let batch_rows = memory::covering_batch_rows(&schema, budget);
-            for offset in (0..batch.num_rows()).step_by(batch_rows) {
-                let rows = (batch.num_rows() - offset).min(batch_rows);
-                let enriched = columns
-                    .append(batch.slice(offset, rows), schema.clone())
-                    .await?;
+            for offset in (0..docs.len()).step_by(batch_rows) {
+                let end = (offset + batch_rows).min(docs.len());
+                let slice = docs.to_batch_range(identity_column, offset..end)?;
+                let enriched = columns.append(slice, schema.clone()).await?;
                 if let Some(bound) = max_covering_row_bytes.as_deref_mut() {
                     *bound = (*bound).max(memory::max_covering_row_bytes(&enriched));
                 }
                 writer.write_record_batch(enriched).await?;
             }
+        } else if docs.is_empty() {
+            writer
+                .write_record_batch(docs.to_batch_range(identity_column, 0..0)?)
+                .await?;
         } else {
-            writer.write_record_batch(batch).await?;
+            for offset in (0..docs.len()).step_by(DOC_WRITE_WINDOW_ROWS) {
+                let end = (offset + DOC_WRITE_WINDOW_ROWS).min(docs.len());
+                let batch = docs.to_batch_range(identity_column, offset..end)?;
+                writer.write_record_batch(batch).await?;
+            }
         }
         writer
             .finish_with_metadata(HashMap::from([(
@@ -2942,8 +2991,8 @@ pub(super) struct RemappedColumns<'a> {
 async fn write_remapped_docs(
     store: &dyn IndexStore,
     path: &str,
-    docs: RecordBatch,
-    total_tokens: u64,
+    docs: &DocSet,
+    identity_column: &'static str,
     carried: RemappedColumns<'_>,
 ) -> Result<IndexFile> {
     let RemappedColumns {
@@ -2952,13 +3001,15 @@ async fn write_remapped_docs(
         fields,
         batch_bytes,
     } = carried;
-    if reader.num_rows() != docs.num_rows() + removed.len() {
+    if reader.num_rows() != docs.len() + removed.len() {
         return Err(Error::index(
             "FTS remap document and posting populations differ",
         ));
     }
+    let total_tokens = docs.total_tokens_num();
+    let base_schema = docs.batch_schema(identity_column);
     let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
-    let mut out_fields = docs.schema().fields.to_vec();
+    let mut out_fields = base_schema.fields.to_vec();
     let mut present = Vec::new();
     let mut names = Vec::new();
     for id in fields {
@@ -2968,7 +3019,7 @@ async fn write_remapped_docs(
             names.push(field.name.as_str());
         }
     }
-    let mut metadata = docs.schema().metadata.clone();
+    let mut metadata = base_schema.metadata.clone();
     if !present.is_empty() {
         metadata.insert("covering_field_ids".to_string(), present.join(","));
         if let Some(source) = reader.schema().metadata.get(super::COVERING_SOURCE) {
@@ -2989,7 +3040,10 @@ async fn write_remapped_docs(
         if count == 0 {
             continue;
         }
-        let mut columns = docs.slice(output_offset, count).columns().to_vec();
+        let mut columns = docs
+            .to_batch_range(identity_column, output_offset..output_offset + count)?
+            .columns()
+            .to_vec();
         if !names.is_empty() {
             let values = reader.read_range(start..end, Some(&names)).await?;
             for name in &names {

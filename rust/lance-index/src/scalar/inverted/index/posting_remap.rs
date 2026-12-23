@@ -80,6 +80,10 @@ pub(in crate::scalar::inverted) struct StreamRemapConfig {
     #[cfg(test)]
     pub(in crate::scalar::inverted) on_oversized_entered:
         Option<Arc<dyn Fn(u32) -> BoxFuture<'static, ()> + Send + Sync>>,
+    /// Optional test hook invoked right before enqueueing a finished
+    /// `RecordBatch` to the bounded writer channel, passing its Arrow memory size.
+    #[cfg(test)]
+    pub(in crate::scalar::inverted) on_batch_emitted: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 /// Statistics returned from a completed streaming posting remap.
@@ -1544,6 +1548,7 @@ enum OversizedPlanSource {
 /// decoding blocks `0..B-1`: `offsets[B-1]` is the exact byte length of blocks
 /// `0..B-1`, and only the final block `B-1` is decoded for `sum(freqs) * 5`.
 /// Returns `(prefix_bytes, last_block_upper_bytes, largest_known_block_bytes)`.
+#[allow(clippy::too_many_arguments)]
 fn estimate_row_position_upper_bound(
     posting_blocks: &LargeBinaryArray,
     orig_len: usize,
@@ -1663,18 +1668,37 @@ async fn plan_posting_chunks(
     Ok(chunks)
 }
 
+async fn send_batch_to_writer(
+    batch: RecordBatch,
+    tx: &mpsc::Sender<WriterCommand>,
+    #[cfg(test)] on_batch_emitted: Option<&Arc<dyn Fn(usize) + Send + Sync>>,
+) -> Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = on_batch_emitted {
+        hook(batch.get_array_memory_size());
+    }
+    tx.send(WriterCommand::Batch(batch))
+        .await
+        .map_err(|_| Error::internal("FTS remap posting writer task terminated early"))?;
+    Ok(())
+}
+
 async fn flush_builder_to_writer(
     batch_builder: &mut PostingListBatchBuilder,
     tx: &mpsc::Sender<WriterCommand>,
+    #[cfg(test)] on_batch_emitted: Option<&Arc<dyn Fn(usize) + Send + Sync>>,
 ) -> Result<()> {
     if batch_builder.is_empty() {
         return Ok(());
     }
     let batch = batch_builder.finish()?;
-    tx.send(WriterCommand::Batch(batch))
-        .await
-        .map_err(|_| Error::internal("FTS remap posting writer task terminated early"))?;
-    Ok(())
+    send_batch_to_writer(
+        batch,
+        tx,
+        #[cfg(test)]
+        on_batch_emitted,
+    )
+    .await
 }
 
 async fn drain_writer(tx: &mpsc::Sender<WriterCommand>) -> Result<()> {
@@ -2172,9 +2196,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                             total_blocks_processed += sub_blocks;
 
                             if let Some(batch) = ready_batch {
-                                tx.send(WriterCommand::Batch(batch)).await.map_err(|_| {
-                                    Error::internal("FTS remap posting writer task terminated early")
-                                })?;
+                                send_batch_to_writer(
+                                    batch,
+                                    &tx,
+                                    #[cfg(test)]
+                                    config.on_batch_emitted.as_ref(),
+                                )
+                                .await?;
                             }
                         }
                         let _ = sub_start;
@@ -2209,7 +2237,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                     || bb.allocated_bytes().saturating_add(est_row_output_bytes)
                                         > config.posting_batch_bytes)
                             {
-                                flush_builder_to_writer(bb, &tx).await?;
+                                flush_builder_to_writer(
+                                    bb,
+                                    &tx,
+                                    #[cfg(test)]
+                                    config.on_batch_emitted.as_ref(),
+                                )
+                                .await?;
                             }
                         }
                         let token_id = (tok_start + local_idx) as u32;
@@ -2279,9 +2313,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                             removed_token_ids.push(token_id);
                         }
                         if let Some(batch) = ready_batch {
-                            tx.send(WriterCommand::Batch(batch)).await.map_err(|_| {
-                                Error::internal("FTS remap posting writer task terminated early")
-                            })?;
+                            send_batch_to_writer(
+                                batch,
+                                &tx,
+                                #[cfg(test)]
+                                config.on_batch_emitted.as_ref(),
+                            )
+                            .await?;
                         }
                         plan_idx += 1;
                     }
@@ -2301,7 +2339,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
 
                         // Flush normal builder BEFORE acquiring oversized_gate
                         // and drain own writer so 0 other output batches are live.
-                        flush_builder_to_writer(batch_builder.as_mut().unwrap(), &tx).await?;
+                        flush_builder_to_writer(
+                            batch_builder.as_mut().unwrap(),
+                            &tx,
+                            #[cfg(test)]
+                            config.on_batch_emitted.as_ref(),
+                        )
+                        .await?;
                         drain_writer(&tx).await?;
 
                         // Strict lock hierarchy: `oversized_gate` is strictly
@@ -2414,9 +2458,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
 
                         match singleton_batch {
                             Some(batch) => {
-                                tx.send(WriterCommand::Batch(batch)).await.map_err(|_| {
-                                    Error::internal("FTS remap posting writer task terminated early")
-                                })?;
+                                send_batch_to_writer(
+                                    batch,
+                                    &tx,
+                                    #[cfg(test)]
+                                    config.on_batch_emitted.as_ref(),
+                                )
+                                .await?;
                                 // Wait for writer to write AND drop the
                                 // singleton batch BEFORE releasing oversized_gate.
                                 drain_writer(&tx).await?;
@@ -2433,7 +2481,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
             }
         }
 
-        flush_builder_to_writer(batch_builder.as_mut().unwrap(), &tx).await?;
+        flush_builder_to_writer(
+            batch_builder.as_mut().unwrap(),
+            &tx,
+            #[cfg(test)]
+            config.on_batch_emitted.as_ref(),
+        )
+        .await?;
         tx.send(WriterCommand::Finish)
             .await
             .map_err(|_| Error::internal("FTS remap posting writer task terminated early"))?;
@@ -2612,6 +2666,12 @@ mod tests {
         total_rows_written: AtomicUsize,
         max_batch_rows: AtomicUsize,
         peak_batch_memory_bytes: AtomicUsize,
+        emitted_batches: AtomicUsize,
+        live_batches: AtomicUsize,
+        peak_live_batches: AtomicUsize,
+        live_bytes: AtomicUsize,
+        peak_live_bytes: AtomicUsize,
+        track_live: bool,
         finish_called: AtomicUsize,
         fail_write_at_batch: Option<usize>,
         fail_on_finish: bool,
@@ -2627,6 +2687,7 @@ mod tests {
     impl crate::scalar::IndexWriter for ObservableWriter {
         async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
             let idx = self.observer.batches_written.fetch_add(1, Ordering::SeqCst);
+            let batch_bytes = batch.get_array_memory_size();
             self.observer
                 .total_rows_written
                 .fetch_add(batch.num_rows(), Ordering::SeqCst);
@@ -2635,7 +2696,7 @@ mod tests {
                 .fetch_max(batch.num_rows(), Ordering::SeqCst);
             self.observer
                 .peak_batch_memory_bytes
-                .fetch_max(batch.get_array_memory_size(), Ordering::SeqCst);
+                .fetch_max(batch_bytes, Ordering::SeqCst);
             if idx == 0
                 && let Some((entered, release)) = &self.observer.stall_first_batch
             {
@@ -2647,7 +2708,14 @@ mod tests {
                     "injected primary write_record_batch failure at batch {idx}"
                 )));
             }
-            self.inner.write_record_batch(batch).await
+            let res = self.inner.write_record_batch(batch).await;
+            if self.observer.track_live {
+                self.observer.live_batches.fetch_sub(1, Ordering::SeqCst);
+                self.observer
+                    .live_bytes
+                    .fetch_sub(batch_bytes, Ordering::SeqCst);
+            }
+            res
         }
 
         async fn finish(&mut self) -> Result<IndexFile> {
@@ -2808,6 +2876,7 @@ mod tests {
                     exclusive_mode: true,
                     strict_memory_limit: false,
                     on_oversized_entered: None,
+                    on_batch_emitted: None,
                 };
                 let outcome = stream_remap_posting_file(
                     &posting_reader,
@@ -2985,6 +3054,7 @@ mod tests {
             exclusive_mode: true,
             strict_memory_limit: false,
             on_oversized_entered: None,
+            on_batch_emitted: None,
         };
         let err = stream_remap_posting_file(
             &posting_reader,
@@ -3047,6 +3117,7 @@ mod tests {
                     c.fetch_add(1, Ordering::SeqCst);
                 })
             })),
+            on_batch_emitted: None,
         };
         let StreamRemapOutcome::Completed(stats) = stream_remap_posting_file(
             &posting_reader,
@@ -3110,6 +3181,7 @@ mod tests {
                     c.fetch_add(1, Ordering::SeqCst);
                 })
             })),
+            on_batch_emitted: None,
         };
         let StreamRemapOutcome::Completed(pstats) = stream_remap_posting_file(
             &pos_reader,
@@ -3158,9 +3230,18 @@ mod tests {
             }
         }
         exp_pb.add(1, PositionRecorder::Position(doc1_pos.into()));
+        // Add a second distinct surviving token so V2.2 encodes COMPRESSED_POSITION_COL
+        // with non-constant MiniBlockLayout rather than ConstantLayout (single-row
+        // pages trigger ConstantLayout and return None from try_prepare_binary_value).
+        let mut exp_filler = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            true,
+            InvertedListFormatVersion::V2.posting_tail_codec(),
+            128,
+        );
+        exp_filler.add(1, PositionRecorder::Position(vec![7, 19, 31].into()));
         let (_estore, exp_reader) = build_single_partition_posting_store(
             &exp_docs,
-            vec![exp_pb],
+            vec![exp_pb, exp_filler],
             InvertedListFormatVersion::V2,
             128,
             true,
@@ -3206,6 +3287,7 @@ mod tests {
                     c.fetch_add(1, Ordering::SeqCst);
                 })
             })),
+            on_batch_emitted: None,
         };
         let StreamRemapOutcome::Completed(estats) = stream_remap_posting_file(
             &exp_reader,
@@ -3283,6 +3365,7 @@ mod tests {
             exclusive_mode: false,
             strict_memory_limit: true,
             on_oversized_entered: None,
+            on_batch_emitted: None,
         };
         let outcome = stream_remap_posting_file(
             &posting_reader,
@@ -3319,6 +3402,7 @@ mod tests {
             exclusive_mode: true,
             strict_memory_limit: true,
             on_oversized_entered: None,
+            on_batch_emitted: None,
         };
         let err = stream_remap_posting_file(
             &posting_reader,
@@ -3352,6 +3436,7 @@ mod tests {
             exclusive_mode: false,
             strict_memory_limit: true,
             on_oversized_entered: None,
+            on_batch_emitted: None,
         };
         let err3 = stream_remap_posting_file(
             &posting_reader,
@@ -3370,7 +3455,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_two_partitions_simultaneous_oversized_deadlock_freedom() {
-        let make_pos_posting = || {
+        let make_pos_postings = || {
             let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 true,
                 InvertedListFormatVersion::V2.posting_tail_codec(),
@@ -3383,14 +3468,22 @@ mod tests {
                     PositionRecorder::Position(vec![base, base + 3, base + 9, base + 17].into()),
                 );
             }
-            pb
+            // Second distinct surviving token ensures non-constant V2.2 MiniBlockLayout
+            // so `reader1` exercises the real `Windowed` binary reader path.
+            let mut filler = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                true,
+                InvertedListFormatVersion::V2.posting_tail_codec(),
+                128,
+            );
+            filler.add(1, PositionRecorder::Position(vec![5, 11, 29].into()));
+            vec![pb, filler]
         };
         let docs = make_doc_set(512);
         // Partition 0 uses Windowed binary reader (`try_prepare_binary_value` -> Some);
         // Partition 1 uses `NoBinaryProbeReader` (`ArrowFallback` path).
         let (_s1, reader1) = build_single_partition_posting_store(
             &docs,
-            vec![make_pos_posting()],
+            make_pos_postings(),
             InvertedListFormatVersion::V2,
             128,
             true,
@@ -3398,7 +3491,7 @@ mod tests {
         .await;
         let (s2, _raw_reader2) = build_single_partition_posting_store(
             &docs,
-            vec![make_pos_posting()],
+            make_pos_postings(),
             InvertedListFormatVersion::V2,
             128,
             true,
@@ -3476,6 +3569,7 @@ mod tests {
                     exclusive_mode: false,
                     strict_memory_limit: true,
                     on_oversized_entered: None,
+                    on_batch_emitted: None,
                 };
                 let outcome = stream_remap_posting_file(
                     &reader,
@@ -3495,12 +3589,13 @@ mod tests {
                     .open_index_file(&posting_file_path(part))
                     .await
                     .unwrap();
-                assert_eq!(out_reader.num_rows(), 1);
-                let batch = out_reader.read_range(0..1, None).await.unwrap();
+                assert_eq!(out_reader.num_rows(), 2);
+                let batch = out_reader.read_range(0..2, None).await.unwrap();
                 assert_eq!(
                     batch[LENGTH_COL].as_primitive::<UInt32Type>().value(0),
                     512 - 4
                 );
+                assert_eq!(batch[LENGTH_COL].as_primitive::<UInt32Type>().value(1), 1);
             }
         };
 
@@ -3569,7 +3664,7 @@ mod tests {
     async fn test_r5_2_preflight_flush_stalled_writer_queue_bound_and_error_propagation() {
         let docs = make_doc_set(256);
         let mut postings = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..32 {
             let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 true,
                 InvertedListFormatVersion::V2.posting_tail_codec(),
@@ -3590,12 +3685,15 @@ mod tests {
         .await;
         let posting_reader = Arc::new(posting_reader);
 
-        // Part A: Preflight flush splits 16 tokens into multiple bounded batches
-        // AND stalling batch 0 holds the producer behind the bounded channel
-        // (`write_queue_size = 1`), keeping live batches <= queue + 2.
+        // Part A: Preflight flush splits 32 tokens into >= 6 bounded batches
+        // AND stalling batch 0 backpressures the producer behind the bounded
+        // channel (`write_queue_size = 1`), keeping simultaneously live
+        // producer + queued + writer-held batches <= write_queue_size + 2 (3)
+        // and aggregate live Arrow memory within the R5-2 envelope.
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let obs = Arc::new(WriterObserver {
+            track_live: true,
             stall_first_batch: Some((entered.clone(), release.clone())),
             ..Default::default()
         });
@@ -3606,12 +3704,16 @@ mod tests {
         let reader_clone = posting_reader.clone();
         let docs_arc = Arc::new(docs.clone());
         let store_clone = store.clone();
+        let obs_emit = obs.clone();
+        let posting_batch_bytes = 4 * 1024;
+        let posting_batch_rows = 32;
+        let write_queue_size = 1;
         let handle = tokio::spawn(async move {
             let cfg = StreamRemapConfig {
                 format_version: InvertedListFormatVersion::V2,
-                posting_batch_bytes: 6 * 1024,
-                posting_batch_rows: 1024,
-                write_queue_size: 1,
+                posting_batch_bytes,
+                posting_batch_rows,
+                write_queue_size,
                 target_chunk_bytes: 16 * 1024 * 1024,
                 max_chunk_tokens: 1024,
                 oversized_gate: Arc::new(Mutex::new(())),
@@ -3621,6 +3723,16 @@ mod tests {
                 exclusive_mode: true,
                 strict_memory_limit: false,
                 on_oversized_entered: None,
+                on_batch_emitted: Some(Arc::new(move |batch_bytes| {
+                    obs_emit.emitted_batches.fetch_add(1, Ordering::SeqCst);
+                    let live_n = obs_emit.live_batches.fetch_add(1, Ordering::SeqCst) + 1;
+                    obs_emit
+                        .peak_live_batches
+                        .fetch_max(live_n, Ordering::SeqCst);
+                    let live_b =
+                        obs_emit.live_bytes.fetch_add(batch_bytes, Ordering::SeqCst) + batch_bytes;
+                    obs_emit.peak_live_bytes.fetch_max(live_b, Ordering::SeqCst);
+                })),
             };
             stream_remap_posting_file(
                 reader_clone.as_ref(),
@@ -3634,11 +3746,30 @@ mod tests {
             .await
         });
 
-        // Wait until writer stalls on batch 0; producer can queue at most
-        // `write_queue_size` (1) additional batch, so writer has observed only 1.
+        // Wait until writer stalls on batch 0; producer can fill at most
+        // `write_queue_size` (1) queued batch + 1 blocked send = 3 live batches
+        // (an unbounded queue would emit all >= 6 batches during this stall).
         entered.notified().await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let max_live_batches = write_queue_size + 2;
+        let max_expected_batch_bytes = (posting_batch_bytes + posting_batch_rows * 64) * 2;
+        let max_aggregate_live_bytes = max_expected_batch_bytes * max_live_batches;
         assert_eq!(obs.batches_written.load(Ordering::SeqCst), 1);
+        assert!(
+            obs.emitted_batches.load(Ordering::SeqCst) <= max_live_batches,
+            "stalled writer must bound emitted batches to <= write_queue_size + 2 ({max_live_batches}), got {}",
+            obs.emitted_batches.load(Ordering::SeqCst)
+        );
+        assert!(
+            obs.peak_live_batches.load(Ordering::SeqCst) <= max_live_batches,
+            "simultaneously live batches exceeded bound: {}",
+            obs.peak_live_batches.load(Ordering::SeqCst)
+        );
+        assert!(
+            obs.peak_live_bytes.load(Ordering::SeqCst) <= max_aggregate_live_bytes,
+            "simultaneous live bytes exceeded R5-2 envelope: {} > {max_aggregate_live_bytes}",
+            obs.peak_live_bytes.load(Ordering::SeqCst)
+        );
         assert!(
             !handle.is_finished(),
             "stalled writer must backpressure producer"
@@ -3647,17 +3778,29 @@ mod tests {
 
         let outcome = handle.await.unwrap().unwrap();
         assert!(matches!(outcome, StreamRemapOutcome::Completed(_)));
-        assert_eq!(obs.total_rows_written.load(Ordering::SeqCst), 16);
+        assert_eq!(obs.total_rows_written.load(Ordering::SeqCst), 32);
+        let total_batches = obs.batches_written.load(Ordering::SeqCst);
         assert!(
-            obs.batches_written.load(Ordering::SeqCst) > 1,
-            "preflight flush must split tokens into multiple batches under tight posting_batch_bytes"
+            total_batches >= 6,
+            "preflight flush must split 32 tokens into >= 6 batches so <= {max_live_batches} during stall proves real backpressure, got {total_batches}"
         );
-        assert!(obs.max_batch_rows.load(Ordering::SeqCst) <= 1024);
+        assert_eq!(obs.live_batches.load(Ordering::SeqCst), 0);
+        assert_eq!(obs.live_bytes.load(Ordering::SeqCst), 0);
+        assert!(obs.max_batch_rows.load(Ordering::SeqCst) <= posting_batch_rows);
+        assert!(
+            obs.peak_live_batches.load(Ordering::SeqCst) <= max_live_batches,
+            "aggregate live batches across full run exceeded {max_live_batches}: {}",
+            obs.peak_live_batches.load(Ordering::SeqCst)
+        );
         let peak_batch_bytes = obs.peak_batch_memory_bytes.load(Ordering::SeqCst);
-        let max_expected_batch_bytes = (6 * 1024 + 1024 * 64) * 2;
         assert!(
             peak_batch_bytes > 0 && peak_batch_bytes <= max_expected_batch_bytes,
             "each emitted batch must stay within R5-2 retained-capacity envelope: peak={peak_batch_bytes}, bound={max_expected_batch_bytes}"
+        );
+        let peak_live_bytes = obs.peak_live_bytes.load(Ordering::SeqCst);
+        assert!(
+            peak_live_bytes >= peak_batch_bytes && peak_live_bytes <= max_aggregate_live_bytes,
+            "aggregate live bytes across producer + queue + writer must stay within R5-2 envelope: peak={peak_live_bytes}, bound={max_aggregate_live_bytes}"
         );
         assert_eq!(obs.finish_called.load(Ordering::SeqCst), 1);
 
@@ -3692,6 +3835,7 @@ mod tests {
                 exclusive_mode: true,
                 strict_memory_limit: false,
                 on_oversized_entered: None,
+                on_batch_emitted: None,
             },
         )
         .await
@@ -3734,6 +3878,7 @@ mod tests {
                 exclusive_mode: true,
                 strict_memory_limit: false,
                 on_oversized_entered: None,
+                on_batch_emitted: None,
             },
         )
         .await
