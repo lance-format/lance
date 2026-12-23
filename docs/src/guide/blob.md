@@ -387,6 +387,15 @@ write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.
 
+In Rust, a payload produced incrementally or too large to hold in memory can
+be streamed with `write_blob_from_async_read`. It reads a `tokio::io::AsyncRead`
+to its end, stages at most 64 KiB of it at a time, and records one descriptor,
+so it mixes freely with `write_blob` and `write_blobs` in the same object. An
+empty reader records a zero-length value rather than a null. Because the length
+is not declared, a source that ends early looks like a shorter value; compare
+the returned byte count with the expected size. A failed or cancelled stream
+makes the writer unusable, so no partial value is ever published.
+
 ## Blob v2: Write Patterns
 
 Use `blob_field` and `blob_array` to build blob v2 columns.
