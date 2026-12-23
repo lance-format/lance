@@ -958,6 +958,9 @@ pub(super) struct MaterializedScorer {
     block_bounds: Box<[ScoreBounds]>,
     global_score_upper_bound: f32,
     index: Option<usize>,
+    /// Keeps `index == None` after the last row distinct from the initial state,
+    /// so later calls cannot restart from the first row.
+    exhausted: bool,
     shallow: Option<ShallowRange>,
     min_competitive_score: f32,
     scores_non_negative: bool,
@@ -991,6 +994,7 @@ impl MaterializedScorer {
             block_bounds,
             global_score_upper_bound,
             index: None,
+            exhausted: false,
             shallow: None,
             min_competitive_score: f32::NEG_INFINITY,
             scores_non_negative,
@@ -1083,6 +1087,7 @@ impl MaterializedScorer {
             return Ok(Some(self.rows[index].row_id));
         }
         self.index = None;
+        self.exhausted = true;
         self.shallow = None;
         Ok(None)
     }
@@ -1094,10 +1099,16 @@ impl ComposableScorer for MaterializedScorer {
     }
 
     fn next(&mut self) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         self.position_at(self.index.map_or(0, |index| index + 1))
     }
 
     fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         if self.doc().is_some_and(|doc| doc >= target) {
             return Ok(self.doc());
         }
@@ -6706,6 +6717,35 @@ mod tests {
         .unwrap();
         let results = TopKCollector::new(2).collect(&mut dismax).unwrap();
         assert_eq!(results, rows(&[(1, 4.0), (2, 4.0)]));
+    }
+
+    #[test]
+    fn exhausted_nested_must_not_does_not_exclude_later_rows() {
+        // The nested MUST_NOT cancels every nested match, so the nested clause
+        // excludes nothing. It runs out while the outer scorer is on row 1.
+        let values = [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)];
+        let nested = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![materialized(&values)],
+        )
+        .unwrap();
+        let mut boolean = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![Box::new(nested)],
+        )
+        .unwrap();
+        let results = TopKCollector::new(10).collect(&mut boolean).unwrap();
+        assert_eq!(results, rows(&values));
+    }
+
+    #[test]
+    fn materialized_scorer_stays_exhausted() {
+        let mut scorer = materialized(&[(1, 1.0), (2, 1.0)]);
+        assert_eq!(scorer.advance(3).unwrap(), None);
+        assert_eq!(scorer.next().unwrap(), None);
+        assert_eq!(scorer.advance(1).unwrap(), None);
     }
 
     #[test]
