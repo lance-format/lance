@@ -1,26 +1,81 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Property test of conflict resolution: a transaction may land over commits it
-//! did not see exactly when planning it again on the latest version would do
-//! the same thing.
+//! Property test: rebasing a transaction over concurrent commits must do what
+//! planning it again on the latest version would do.
+//!
+//! Each case has a *pending* transaction and 1 to 3 *committed* ones. All are
+//! random lists of steps: append, delete, update, or change a column.
 //!
 //! ```text
-//! base ---- 1 to 3 committed scripts ----> latest
-//!   |                                        |
-//!   | plan the pending script                | plan the same steps again
-//!   v                                        v
-//! actions -- pin, footprint, apply -->  same table?   (it landed)
-//!                                       same choices? (it conflicted)
+//! base version --- committed transactions ---> latest version
+//!      |                                            |
+//!      | plan the pending steps                     | plan the same steps again
+//!      v                                            v
+//!   actions --- rebase: conflict check, apply --> compare with this result
 //! ```
 //!
-//! The expected answer never looks at footprints. It follows columns by their
-//! *origin*, a label each field carries in its metadata from the step that
-//! created it, so a reused field id or name cannot pass for the original. Data
-//! files are fake: a file's path lists the origins of the columns in it.
+//! - *Plan*: resolve the names in each step to fields of one version, and turn
+//!   the steps into actions ([`StagedChanges`]).
+//! - *Rebase*: what the commit loop does with those actions when the table has
+//!   moved on. It checks them for conflicts ([`Footprint::check`]), then applies
+//!   them to the latest version.
+//! - The rebase *lands* if it gives a new version, and *conflicts* if either
+//!   part rejects it.
 //!
-//! NOT COVERED: no step changes values in place, so a guard that only such a
-//! write can break is not tested.
+//! # What is checked
+//!
+//! 1. **If the rebase lands, planning again must give the same table.** If
+//!    not, the commit lost or corrupted a change, and the test fails.
+//!
+//!    Example: the pending update moves all 100 rows of fragment 0 to a new
+//!    fragment, and a committed delete removes one of them. Landing would give
+//!    a new fragment of 100 rows, but planning again gives 99. The deleted row
+//!    would come back, so the update must conflict.
+//!
+//! 2. **If the rebase conflicts, planning again must fail or resolve to
+//!    different fields.** If not, the conflict was not needed: a *false
+//!    conflict*. The test fails unless its cause is on the list in [`Outcome`].
+//!
+//!    Example of a needed conflict: a pending update of `a` copies `b`, `c` and
+//!    `s` to the new fragment, and a commit drops `c`. Planning again copies
+//!    only `b` and `s`.
+//!
+//!    Example of a false conflict: the pending transaction drops `b`, and a
+//!    commit renames `b` to `e`. Planning again drops the same column.
+//!
+//! 3. **In both of the tables compared, a column has only values written for
+//!    that column, and a required column has values in every fragment.**
+//!
+//! An append is the one exception to resolving to the same fields: it lands
+//! without the columns that were dropped.
+//!
+//! [`Outcome`] also lists the known bugs, which break property 1.
+//!
+//! # How two tables are compared
+//!
+//! There is no real data. [`TableState`] lists what a reader would see: the
+//! columns, and for each fragment its row count, its deletion file, and which
+//! step wrote the values of each column. Two tables are the same if these are
+//! equal. Field and fragment ids are not compared.
+//!
+//! # How a column is identified
+//!
+//! Lance identifies a column by its field id. That is not enough to check the
+//! result here, because by default the id of a dropped column can be given to a
+//! new one, and mistaking one for the other is a bug this test looks for. So
+//! the test gives every column a *column tag*: a string in the field's metadata
+//! that is set when the column is created, survives a rename, and is never
+//! reused. Only the test reads it. The conflict check does not.
+//!
+//! For example, `c` has field id 5 and tag `c`. After a commit drops `c` and
+//! adds a new column `c`, the new one also has field id 5, but its tag is
+//! `commit0.1`: step 1 of committed transaction 0.
+//!
+//! # Not covered
+//!
+//! Merge insert, indices, type changes, steps that change values in place, and
+//! steps that change nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -37,21 +92,21 @@ use rstest::rstest;
 
 use super::{RowChangePlan, RowChanges, StagedChanges};
 use crate::format::{
-    ColumnAlteration, DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment,
-    Manifest, ManifestBuildConfig,
+    ColumnAlteration, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest,
+    ManifestBuildConfig,
 };
 use crate::transaction::action::{
     Collision, ConflictCause, FieldRef, Footprint, Part, Ref, Verdict, Window,
 };
 use crate::transaction::{Operation, ReadVersionState, Transaction};
 
-/// Metadata key holding a field's origin.
-const ORIGIN: &str = "origin";
+/// Metadata key holding a field's column tag (see the module docs).
+const COLUMN_TAG: &str = "column_tag";
 /// Rows in each fragment that is not written by an update.
 const ROWS: usize = 100;
 
-/// One step of a script. As generated it holds column names, which
-/// [`Step::resolve`] replaces with origins.
+/// One step of a transaction. A generated step holds column names, which
+/// [`Step::resolve`] replaces with column tags.
 #[derive(Debug, Clone)]
 enum Step {
     Append(Vec<String>),
@@ -74,27 +129,28 @@ enum Step {
     AddNull(&'static str),
 }
 
-type Script = Vec<Step>;
+/// The steps of one transaction.
+type Steps = Vec<Step>;
 
-fn origin(field: &Field) -> &str {
-    &field.metadata[ORIGIN]
+fn column_tag(field: &Field) -> &str {
+    &field.metadata[COLUMN_TAG]
 }
 
 /// Whether a column is the struct `s` or a field in it.
-fn in_struct(origin: &str) -> bool {
-    origin == "s" || origin.starts_with("s.")
+fn in_struct(tag: &str) -> bool {
+    tag == "s" || tag.starts_with("s.")
 }
 
-fn find_origin<'a>(schema: &'a Schema, wanted: &str) -> Option<&'a Field> {
+fn field_by_tag<'a>(schema: &'a Schema, tag: &str) -> Option<&'a Field> {
     schema
         .fields_pre_order()
-        .find(|field| origin(field) == wanted)
+        .find(|field| column_tag(field) == tag)
 }
 
-/// Origins of the leaves in `field`.
+/// Column tags of the leaves in `field`.
 fn leaves(field: &Field) -> Vec<String> {
     if field.children.is_empty() {
-        return vec![origin(field).to_string()];
+        return vec![column_tag(field).to_string()];
     }
     field.children.iter().flat_map(leaves).collect()
 }
@@ -103,9 +159,9 @@ fn leaves(field: &Field) -> Vec<String> {
 /// no data for `b`. Only `a` is required. `c` has the highest field id, so a column
 /// added after `c` is dropped reuses that id.
 fn base_table() -> Arc<Manifest> {
-    let int = |name: &str, origin: &str, nullable| {
+    let int = |name: &str, tag: &str, nullable| {
         ArrowField::new(name, DataType::Int32, nullable)
-            .with_metadata(HashMap::from([(ORIGIN.into(), origin.into())]))
+            .with_metadata(HashMap::from([(COLUMN_TAG.into(), tag.into())]))
     };
     let children = vec![int("x", "s.x", true), int("y", "s.y", true)];
     let mut schema = Schema::try_from(&ArrowSchema::new(vec![
@@ -132,11 +188,14 @@ fn base_table() -> Arc<Manifest> {
     ))
 }
 
+/// A fragment with one made-up data file, `<label>/<column tags>`. The path
+/// records which step wrote it and which columns it has: `pending.0/a,b` was
+/// written by step 0 of the pending transaction, with values for `a` and `b`.
 fn new_fragment(label: &str, rows: usize, written: &Schema) -> Fragment {
     let fields: Vec<_> = written.fields_pre_order().collect();
-    let origins: Vec<_> = fields.iter().map(|field| origin(field)).collect();
+    let tags: Vec<_> = fields.iter().map(|field| column_tag(field)).collect();
     let mut fragment = Fragment::new(0).with_file(
-        format!("{label}/{}", origins.join(",")),
+        format!("{label}/{}", tags.join(",")),
         fields.iter().map(|field| field.id).collect(),
         (0..fields.len() as i32).collect(),
         ConcreteFileVersion::V2_0,
@@ -202,11 +261,11 @@ fn update(filter: &str, set: &str, from: Ref, all: bool) -> Step {
 }
 
 impl Step {
-    /// Turn names into origins, once. `None` if the step names a column that
+    /// Turn names into column tags, once. `None` if the step names a column that
     /// does not exist.
     fn resolve(&self, schema: &Schema) -> Option<Self> {
         let resolve = |name: &mut String| {
-            *name = origin(schema.field(name)?).to_string();
+            *name = column_tag(schema.field(name)?).to_string();
             Some(())
         };
         let mut step = self.clone();
@@ -243,9 +302,9 @@ impl Step {
     fn stage(&self, label: &str, changes: &mut StagedChanges) -> Result<()> {
         let fragments = live_fragments(changes);
         let schema = changes.working_manifest().schema().clone();
-        let path = |origin: &str| {
-            let field = find_origin(&schema, origin)
-                .ok_or_else(|| Error::invalid_input(format!("column {origin} is gone")))?;
+        let path = |tag: &str| {
+            let field = field_by_tag(&schema, tag)
+                .ok_or_else(|| Error::invalid_input(format!("column {tag} is gone")))?;
             schema.field_path(field.id)
         };
         let fragment = |target: Ref| {
@@ -259,7 +318,7 @@ impl Step {
                 // An append leaves out the columns that were dropped.
                 let ids: Vec<_> = columns
                     .iter()
-                    .filter_map(|column| Some(find_origin(&schema, column)?.id))
+                    .filter_map(|column| Some(field_by_tag(&schema, column)?.id))
                     .collect();
                 let written = schema.project_by_ids(&ids, false);
                 changes.stage_append(&written, vec![new_fragment(label, ROWS, &written)])
@@ -280,13 +339,13 @@ impl Step {
                 let read = filter.split('.').next().unwrap();
                 let plan = RowChangePlan::update(&schema, [&*filter], [&*set_path], [read])?;
                 // A column with no data in the source is null, so not copied.
-                let assigned = leaves(find_origin(&schema, set).unwrap());
+                let assigned = leaves(field_by_tag(&schema, set).unwrap());
                 let stored = source.files.iter().flat_map(|file| file.fields.iter());
                 let written: Vec<_> = schema
                     .fields_pre_order()
                     .filter(|field| field.children.is_empty())
                     .filter(|field| {
-                        assigned.iter().any(|leaf| leaf == origin(field))
+                        assigned.iter().any(|leaf| leaf == column_tag(field))
                             || stored.clone().any(|id| *id == field.id)
                     })
                     .map(|field| field.id)
@@ -311,7 +370,7 @@ impl Step {
             }
             Self::AddNull(name) => {
                 let column = ArrowField::new(*name, DataType::Int32, true)
-                    .with_metadata(HashMap::from([(ORIGIN.into(), label.into())]));
+                    .with_metadata(HashMap::from([(COLUMN_TAG.into(), label.into())]));
                 changes.stage_add_null_column(Field::try_from(&column)?)
             }
         }
@@ -322,11 +381,12 @@ fn staged_on(read: &Arc<Manifest>) -> StagedChanges {
     StagedChanges::new(read.clone(), Vec::new(), &ManifestBuildConfig::default()).unwrap()
 }
 
-/// Plan `script` on `read`, leaving out the steps that cannot be planned there.
-fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Script {
+/// Resolve `steps` on `read`, leaving out those that cannot be planned there.
+/// `writer` is `pending`, or `commit0` for the first committed transaction.
+fn plan(steps: &Steps, writer: &str, read: &Arc<Manifest>) -> Steps {
     let mut changes = staged_on(read);
     let mut planned = Vec::new();
-    for step in script {
+    for step in steps {
         let Some(step) = step.resolve(changes.working_manifest().schema()) else {
             continue;
         };
@@ -356,7 +416,7 @@ fn plan(script: &Script, writer: &str, read: &Arc<Manifest>) -> Script {
     planned
 }
 
-/// Stage on `read` the steps that `writer` planned, on whatever version.
+/// Stage on `read` the `steps` that `writer` planned, here or on an older version.
 fn stage_all(steps: &[Step], writer: &str, read: &Arc<Manifest>) -> Result<StagedChanges> {
     let mut changes = staged_on(read);
     for (index, step) in steps.iter().enumerate() {
@@ -365,11 +425,13 @@ fn stage_all(steps: &[Step], writer: &str, read: &Arc<Manifest>) -> Result<Stage
     Ok(changes)
 }
 
-/// What each step resolved, by origin. Names are left out, because a rename
-/// changes no decision.
+/// The fields each step resolved to ([`StepDecisions`](super::decisions::StepDecisions)),
+/// by column tag. For example, `UPDATE SET a = b` gives `SetTarget a`, `Read b`,
+/// and the columns it copies. Names are left out, because a rename does not
+/// change which column a step uses.
 fn decisions(changes: &StagedChanges, read: &Manifest) -> Vec<BTreeSet<String>> {
     let show = |field: &FieldRef| match field {
-        FieldRef::Committed(id) => origin(read.schema.field_by_id(*id).unwrap()).to_string(),
+        FieldRef::Committed(id) => column_tag(read.schema.field_by_id(*id).unwrap()).to_string(),
         FieldRef::Local(token) => format!("new column {token}"),
     };
     let steps = changes.decisions().iter();
@@ -387,8 +449,8 @@ fn decisions(changes: &StagedChanges, read: &Manifest) -> Vec<BTreeSet<String>> 
         .collect()
 }
 
-/// Whether planning again chose the same fields. An append may lose columns
-/// that were dropped, but an update that copies fewer columns chose differently.
+/// Whether planning again resolved to the same fields. An append may leave out
+/// columns that were dropped, but an update that copies fewer columns differs.
 fn same_decisions(steps: &[Step], before: &[BTreeSet<String>], after: &[BTreeSet<String>]) -> bool {
     let mut pairs = steps.iter().zip(before.iter().zip(after));
     pairs.all(|(step, (before, after))| match step {
@@ -397,46 +459,75 @@ fn same_decisions(steps: &[Step], before: &[BTreeSet<String>], after: &[BTreeSet
     })
 }
 
-/// What a reader sees, without the ids: a line for each column, then for each
-/// fragment. Checks what must hold for every table: a column shows only data
-/// written for it, and a required column has data everywhere.
-fn contents(manifest: &Manifest) -> Vec<String> {
-    let schema = &manifest.schema;
-    let columns = schema.fields_pre_order().map(|field| {
-        let path = schema.field_path(field.id).unwrap();
-        format!(
-            "{path}: nullable {}, origin {}",
-            field.nullable,
-            origin(field)
-        )
-    });
-    let leaf = |id: &i32| {
-        let field = schema.field_by_id(*id)?;
-        field.children.is_empty().then_some(field)
-    };
-    let read_file = |file: &DataFile| -> Vec<(String, String)> {
-        let (label, written) = file.path.split_once('/').unwrap();
-        let written: Vec<_> = written.split(',').collect();
-        let bound = file.fields.iter().zip(file.column_indices.iter());
-        bound
-            .filter_map(|(id, index)| Some((leaf(id)?, written[*index as usize])))
-            .map(|(field, written)| {
-                assert_eq!(origin(field), written, "a column shows another's data");
-                (written.to_string(), label.to_string())
-            })
-            .collect()
-    };
-    let read_fragment = |fragment: &Fragment| {
-        let written_by: BTreeMap<_, _> = fragment.files.iter().flat_map(read_file).collect();
-        for field in schema.fields.iter().filter(|field| !field.nullable) {
-            let has_data = written_by.contains_key(origin(field));
-            assert!(has_data, "null in required {}", field.name);
+/// What a reader of a table would see. Holds no ids, since a table planned again
+/// may assign different ones.
+#[derive(Debug, PartialEq)]
+struct TableState {
+    columns: Vec<ColumnState>,
+    fragments: Vec<FragmentState>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ColumnState {
+    path: String,
+    nullable: bool,
+    tag: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct FragmentState {
+    physical_rows: Option<usize>,
+    deletion_file: Option<DeletionFile>,
+    /// For each column with values here, by tag, the step that wrote them. An
+    /// update of `b` gives `{"a": "pending.0", "b": "pending.0"}`: it wrote the
+    /// new values of `b` and copied `a`. A column that is not listed is null.
+    values_written_by: BTreeMap<String, String>,
+}
+
+impl TableState {
+    /// Panics if a column has another column's values, or a required column has
+    /// none in some fragment.
+    fn of(manifest: &Manifest) -> Self {
+        let schema = &manifest.schema;
+        let columns = schema.fields_pre_order().map(|field| ColumnState {
+            path: schema.field_path(field.id).unwrap(),
+            nullable: field.nullable,
+            tag: column_tag(field).to_string(),
+        });
+        let fragments = manifest.fragments.iter().map(|fragment| FragmentState {
+            physical_rows: fragment.physical_rows,
+            deletion_file: fragment.deletion_file.clone(),
+            values_written_by: values_written_by(schema, fragment),
+        });
+        Self {
+            columns: columns.collect(),
+            fragments: fragments.collect(),
         }
-        let (rows, deleted) = (fragment.physical_rows, &fragment.deletion_file);
-        format!("{rows:?} rows, deleted {deleted:?}, written by {written_by:?}")
-    };
-    let fragments = manifest.fragments.iter().map(read_fragment);
-    columns.chain(fragments).collect()
+    }
+}
+
+/// See [`FragmentState::values_written_by`].
+fn values_written_by(schema: &Schema, fragment: &Fragment) -> BTreeMap<String, String> {
+    let mut written_by = BTreeMap::new();
+    for file in fragment.files.iter() {
+        let (step, tags) = file.path.split_once('/').unwrap();
+        let tags: Vec<_> = tags.split(',').collect();
+        for (id, index) in file.fields.iter().zip(file.column_indices.iter()) {
+            let Some(field) = schema.field_by_id(*id) else {
+                continue;
+            };
+            if field.children.is_empty() {
+                let tag = tags[*index as usize];
+                assert_eq!(column_tag(field), tag, "a column has another's values");
+                written_by.insert(tag.to_string(), step.to_string());
+            }
+        }
+    }
+    for field in schema.fields.iter().filter(|field| !field.nullable) {
+        let has_values = written_by.contains_key(column_tag(field));
+        assert!(has_values, "null in required column {}", field.name);
+    }
+    written_by
 }
 
 /// Why the pending transaction did not land.
@@ -447,8 +538,9 @@ enum Blocked {
     Apply(#[expect(dead_code, reason = "shown when a test fails")] String),
 }
 
-/// Commit `pending`, planned on the first of `versions`, the way the commit loop
-/// does when each attempt finds `per_attempt` more of the `committed`.
+/// Rebase `pending`, planned on the first of `versions`, over `committed` as the
+/// commit loop does: check the version pin, check the footprints, then apply.
+/// Each attempt finds `per_attempt` more commits.
 fn rebase(
     pinned: bool,
     mut pending: Transaction,
@@ -486,13 +578,17 @@ fn rebase(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
-    /// The pending script or every committed one staged nothing.
+    // What the property allows.
+    /// The pending transaction, or every committed one, changed nothing.
     Empty,
+    /// Landed, and planning again gives the same table.
     Lands,
+    /// Conflicted, and planning again fails or resolves to different fields.
     TrueConflict,
 
     // FIXME(#12643): known bugs. These land, but must conflict. Each matches one
-    // shape, so any other wrong landing fails the test. Remove each with its fix.
+    // kind of case, so any other wrong landing fails the test. Remove each with
+    // its fix.
     /// An update whose WHERE or SET names an unpacked struct, or a field in
     /// one, lands over a drop of it. The guards leave unpacked structs out.
     UpdateNamesDroppedStruct,
@@ -502,10 +598,11 @@ enum Outcome {
     /// Two transactions that each drop some of the columns drop all of them.
     NoColumnsLeft,
 
-    // Conflicts that planning again shows were not needed. Each matches one
-    // cause, so any other false conflict fails the test.
-    /// Both sides deleted rows of one fragment. Whether they were the same rows
-    /// is not modeled until such deletes can merge (#10479).
+    // Known false conflicts: planning again resolves to the same fields. Each
+    // matches one cause, so any other false conflict fails the test.
+    /// Both transactions deleted rows of one fragment. The test does not know
+    /// whether they were the same rows, so it cannot say if this was needed.
+    /// Such deletes always conflict until #10479.
     DeletesInOneFragment,
     /// A cell guard cannot name an unpacked struct, so a delete that reads one,
     /// or a field in one, pins the base version and conflicts with every commit.
@@ -513,7 +610,7 @@ enum Outcome {
     /// A cell guard also covers the column's name and nullability, neither of
     /// which changes a value.
     GuardedColumnAltered,
-    /// A drop, rename or relaxation conflicts with any other change to the
+    /// Dropping a column, renaming it or making it nullable conflicts with any other change to the
     /// field's name, nullability or children, even one it does not depend on.
     AlteredColumnAltered,
     /// A later commit reused a dropped field's id, so its old data looks live.
@@ -529,14 +626,14 @@ enum Outcome {
 fn known_false_conflict(
     blocked: &Blocked,
     pending: &[Step],
-    window: &[Script],
+    window: &[Steps],
     base: &Manifest,
     latest: &Manifest,
 ) -> Option<Outcome> {
     use Outcome::*;
     // Dropping a struct drops its fields, and dropping a field may drop its struct.
     let covers = |column: &String, id: i32| {
-        let is_column = |field: &Field| origin(field) == column;
+        let is_column = |field: &Field| column_tag(field) == column;
         let ancestry = base.schema.field_ancestry_by_id(id).unwrap_or_default();
         ancestry.iter().any(|field| is_column(field))
             || ancestry
@@ -558,7 +655,7 @@ fn known_false_conflict(
             .then_some(PinnedByStructPredicate),
         Blocked::Footprint(ConflictCause::Changed(Part::FieldDefinition(id))) => {
             let was = base.schema.field_by_id(*id)?;
-            let now = find_origin(&latest.schema, origin(was))?;
+            let now = field_by_tag(&latest.schema, column_tag(was))?;
             if (&was.name, was.nullable, leaves(was)) == (&now.name, now.nullable, leaves(now)) {
                 return None;
             }
@@ -566,13 +663,13 @@ fn known_false_conflict(
                 let (blocked, known) = match step {
                     Step::Drop(column) => (covers(column, *id), AlteredColumnAltered),
                     Step::Rename(column, _) | Step::MakeNullable(column) => {
-                        (column == origin(was), AlteredColumnAltered)
+                        (column == column_tag(was), AlteredColumnAltered)
                     }
                     Step::Delete {
                         filter,
                         from: Ref::Committed(_),
                         ..
-                    } => (filter == origin(was), GuardedColumnAltered),
+                    } => (filter == column_tag(was), GuardedColumnAltered),
                     // An update guards every top-level column but structs.
                     Step::Update {
                         from: Ref::Committed(_),
@@ -599,7 +696,7 @@ fn known_false_conflict(
             .fields_pre_order()
             .any(|was| {
                 let now = latest.schema.field_by_id(was.id);
-                now.is_some_and(|now| origin(now) != origin(was))
+                now.is_some_and(|now| column_tag(now) != column_tag(was))
             })
             .then_some(FieldIdReused),
         Blocked::Footprint(ConflictCause::Collision(Collision::ValuesWritten(id))) => {
@@ -617,16 +714,17 @@ fn known_false_conflict(
     }
 }
 
-/// Commit `window`, then land `pending`, planned before it, and judge the
-/// verdict. Panics on a wrong landing or an unknown false conflict.
-fn judge(pending: &Script, window: &[Script]) -> Outcome {
+/// Plan `pending` on the base version, commit each transaction in `window`, then
+/// rebase `pending` over them and compare with planning it again. Panics if a
+/// property in the module docs does not hold.
+fn check_case(pending: &Steps, window: &[Steps]) -> Outcome {
     let base = base_table();
     let mut versions = vec![base.clone()];
     let (mut committed, mut committed_steps) = (Vec::new(), Vec::new());
-    for (index, script) in window.iter().enumerate() {
+    for (index, steps) in window.iter().enumerate() {
         let latest = &versions[versions.len() - 1];
         let writer = format!("commit{index}");
-        let steps = plan(script, &writer, latest);
+        let steps = plan(steps, &writer, latest);
         let changes = stage_all(&steps, &writer, latest).unwrap();
         if let Some(tx) = changes.into_transaction("commit", None, None) {
             let config = ManifestBuildConfig::default();
@@ -650,26 +748,31 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
 
     let latest = &versions[committed.len()];
     let landed = rebase(pinned, tx.clone(), &versions, &committed, committed.len());
-    let retried = rebase(pinned, tx, &versions, &committed, 1);
+    let one_at_a_time = rebase(pinned, tx, &versions, &committed, 1);
     let replanned = stage_all(&steps, "pending", latest).and_then(|mut changes| {
         let same = same_decisions(&steps, &planned, &decisions(&changes, latest));
-        Ok((contents(&changes.built_manifest()?.0), same))
+        Ok((TableState::of(&changes.built_manifest()?.0), same))
     });
-    let judge_landing = |landed: &Manifest| match &replanned {
+    let check_landed = |landed: &Manifest| match &replanned {
         Ok((expected, _)) => {
-            assert_eq!(&contents(landed), expected, "wrong landing");
+            assert_eq!(
+                &TableState::of(landed),
+                expected,
+                "landed, but planning again gives another table"
+            );
             Outcome::Lands
         }
         Err(error) => known_bug(&steps, latest, landed)
-            .unwrap_or_else(|| panic!("wrong landing, planning again fails: {error}")),
+            .unwrap_or_else(|| panic!("landed, but planning again fails: {error}")),
     };
-    // Only a landing of the retry is judged. It may conflict where one attempt
-    // lands, because it sees a change that a later commit undid.
-    if let Ok(retried) = &retried {
-        judge_landing(retried);
+    // The commit loop may also rebase over one commit at a time. That may
+    // conflict where rebasing over all of them lands, because it sees a change
+    // that a later commit undid, so it is checked only if it lands.
+    if let Ok(landed) = &one_at_a_time {
+        check_landed(landed);
     }
     match (landed, &replanned) {
-        (Ok(landed), _) => judge_landing(&landed),
+        (Ok(landed), _) => check_landed(&landed),
         (Err(_), Err(_)) | (Err(_), Ok((_, false))) => Outcome::TrueConflict,
         (Err(blocked), Ok(_)) => {
             known_false_conflict(&blocked, &steps, &committed_steps, &base, latest)
@@ -683,7 +786,7 @@ fn known_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<O
         return Some(Outcome::NoColumnsLeft);
     }
     let gone = |column: &String| {
-        !column.starts_with("pending") && find_origin(&latest.schema, column).is_none()
+        !column.starts_with("pending") && field_by_tag(&latest.schema, column).is_none()
     };
     pending.iter().find_map(|step| {
         let (named, updates) = match step {
@@ -702,7 +805,7 @@ fn known_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<O
     })
 }
 
-fn script() -> impl Strategy<Value = Script> {
+fn random_steps() -> impl Strategy<Value = Steps> {
     // `c` comes up more often, so that its id gets reused.
     let column =
         || select(vec!["a", "b", "c", "c", "c", "s", "s.x", "s.y", "d"]).prop_map(String::from);
@@ -732,11 +835,11 @@ fn script() -> impl Strategy<Value = Script> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
     #[test]
-    fn test_rebasing_agrees_with_planning_again(
-        pending in script(),
-        window in prop::collection::vec(script(), 1..=3),
+    fn test_rebase_matches_planning_again(
+        pending in random_steps(),
+        window in prop::collection::vec(random_steps(), 1..=3),
     ) {
-        judge(&pending, &window);
+        check_case(&pending, &window);
     }
 }
 
@@ -817,22 +920,22 @@ proptest! {
     Outcome::NoColumnsLeft
 )]
 fn test_minimal_example_of_each_outcome(
-    #[case] pending: Script,
-    #[case] window: Vec<Script>,
+    #[case] pending: Steps,
+    #[case] window: Vec<Steps>,
     #[case] expected: Outcome,
 ) {
-    assert_eq!(judge(&pending, &window), expected);
+    assert_eq!(check_case(&pending, &window), expected);
 }
 
-/// Guards against a generator that mostly makes scripts the oracle cannot judge.
+/// Guards against a generator that mostly makes cases that check nothing.
 #[test]
 fn test_generator_reaches_both_verdicts() {
     let mut runner = TestRunner::deterministic();
-    let cases = (script(), prop::collection::vec(script(), 1..=3));
+    let cases = (random_steps(), prop::collection::vec(random_steps(), 1..=3));
     let mut counts = BTreeMap::new();
     for _ in 0..500 {
         let (pending, window) = cases.new_tree(&mut runner).unwrap().current();
-        *counts.entry(judge(&pending, &window)).or_insert(0) += 1;
+        *counts.entry(check_case(&pending, &window)).or_insert(0) += 1;
     }
     let count = |outcome| counts.get(&outcome).copied().unwrap_or(0);
     assert!(count(Outcome::Lands) > 150, "{counts:?}");
