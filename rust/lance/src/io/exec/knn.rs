@@ -42,7 +42,9 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     physical_plan::metrics::MetricsSet,
 };
-use datafusion_physical_expr::{Distribution, EquivalenceProperties};
+use datafusion_physical_expr::{
+    Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalSortExpr,
+};
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
@@ -80,6 +82,7 @@ use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{
     PartitionSearchMemory, SegmentSearchMemory, admit_partitions, with_partition_memory,
@@ -1868,6 +1871,12 @@ struct ANNIvfEarlySearchResults {
     /// if the searches applied the bound.
     deferred_upper_bound: Option<f32>,
     initial_ids: Mutex<Vec<u64>>,
+    /// The rows counted so far, when the index can return a row more than once.
+    ///
+    /// A multivector index stores one entry per vector of a row, all under that
+    /// row's id, so its hits have to be counted by distinct row: `k` hits can be
+    /// far fewer than `k` rows. `None` when each row has a single entry.
+    distinct_rows: Option<Mutex<HashSet<u64>>>,
     num_results_found: AtomicUsize,
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
@@ -1881,6 +1890,7 @@ impl ANNIvfEarlySearchResults {
             deferred_upper_bound: None,
             // k can exceed the number of indexed rows. Allocate as results arrive.
             initial_ids: Mutex::new(Vec::new()),
+            distinct_rows: None,
             num_results_found: AtomicUsize::new(0),
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
@@ -1890,6 +1900,12 @@ impl ANNIvfEarlySearchResults {
 
     fn with_deferred_upper_bound(mut self, upper_bound: Option<f32>) -> Self {
         self.deferred_upper_bound = upper_bound;
+        self
+    }
+
+    /// Count each row once however many of its vectors are found.
+    fn with_multivector_rows(mut self) -> Self {
+        self.distinct_rows = Some(Mutex::new(HashSet::new()));
         self
     }
 
@@ -1907,6 +1923,18 @@ impl ANNIvfEarlySearchResults {
 
     fn record_batch(&self, batch: &RecordBatch) {
         let mut initial_ids = self.initial_ids.lock().unwrap();
+        if let Some(distinct_rows) = &self.distinct_rows {
+            let mut distinct_rows = distinct_rows.lock().unwrap();
+            for id in self.found_ids(batch) {
+                if initial_ids.len() == self.k {
+                    break;
+                }
+                if distinct_rows.insert(id) {
+                    initial_ids.push(id);
+                }
+            }
+            return;
+        }
         let ids_to_record = self.k - initial_ids.len();
         initial_ids.extend(self.found_ids(batch).take(ids_to_record));
     }
@@ -1914,10 +1942,15 @@ impl ANNIvfEarlySearchResults {
     /// Count the hits of a late partition search, restricted to the rows
     /// `seg_mask` selects when the batch still holds rows of other segments.
     fn record_late_batch(&self, batch: &RecordBatch, seg_mask: Option<&RowAddrMask>) {
-        let num_rows = self
+        let selected = self
             .found_ids(batch)
-            .filter(|&id| seg_mask.is_none_or(|mask| mask.selected(id)))
-            .count();
+            .filter(|&id| seg_mask.is_none_or(|mask| mask.selected(id)));
+        let num_rows = if let Some(distinct_rows) = &self.distinct_rows {
+            let mut distinct_rows = distinct_rows.lock().unwrap();
+            selected.filter(|&id| distinct_rows.insert(id)).count()
+        } else {
+            selected.count()
+        };
         self.num_results_found
             .fetch_add(num_rows, Ordering::Relaxed);
     }
@@ -2007,31 +2040,10 @@ async fn retain_rows_with_vectors(
     if identifiers.is_empty() {
         return Ok(identifiers);
     }
-    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
-    let batch = if address_domain {
-        let dataset = Arc::new(dataset.clone());
-        let projection = Arc::new(
-            ProjectionRequest::try_from_columns([column], dataset.schema())?
-                .into_projection_plan(dataset.clone())?,
-        );
-        TakeBuilder::try_new_from_addresses(dataset, identifiers.clone(), projection)?
-            .with_row_address(true)
-            .execute()
-            .await?
-    } else {
-        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
-        dataset.take_rows(&identifiers, projection).await?
-    };
+    let (returned, batch) =
+        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
     // Join on the returned identity: a take may omit or reorder rows.
-    let returned = batch
-        .column_by_name(identity)
-        .ok_or_else(|| {
-            Error::internal(format!(
-                "take of unseen prefilter rows is missing {identity}"
-            ))
-        })?
-        .as_primitive::<UInt64Type>();
     let with_vectors = returned
         .values()
         .iter()
@@ -2043,6 +2055,84 @@ async fn retain_rows_with_vectors(
         .into_iter()
         .filter(|identifier| with_vectors.contains(identifier))
         .collect())
+}
+
+/// Read `column` for `identifiers`, returning the identifier of each row read
+/// along with the batch holding its vectors.
+///
+/// See [`retain_rows_with_vectors`] for the domain of the identifiers.
+async fn take_unseen_vectors(
+    dataset: &Dataset,
+    column: &str,
+    identifiers: &[u64],
+    address_domain: bool,
+) -> Result<(UInt64Array, RecordBatch)> {
+    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
+    let batch = if address_domain {
+        let dataset = Arc::new(dataset.clone());
+        let projection = Arc::new(
+            ProjectionRequest::try_from_columns([column], dataset.schema())?
+                .into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, identifiers.to_vec(), projection)?
+            .with_row_address(true)
+            .execute()
+            .await?
+    } else {
+        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+        dataset.take_rows(identifiers, projection).await?
+    };
+    let returned = batch
+        .column_by_name(identity)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "take of unseen prefilter rows is missing {identity}"
+            ))
+        })?
+        .as_primitive::<UInt64Type>()
+        .clone();
+    Ok((returned, batch))
+}
+
+/// Score the multivector rows that the fewer-than-k shortcut found unprobed.
+///
+/// This search is for one query vector, and its distances are summed with those
+/// of the query's other vectors into the distance of a row. An unscored row
+/// would turn that sum infinite whatever the other vectors found, so these rows
+/// get their real distance, on the scale `index` reports its own distances in.
+/// Rows without a vector are dropped.
+async fn score_unseen_multivectors(
+    dataset: &Dataset,
+    column: &str,
+    identifiers: Vec<u64>,
+    address_domain: bool,
+    index: &dyn VectorIndex,
+    query: &Query,
+) -> Result<RecordBatch> {
+    if identifiers.is_empty() {
+        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
+    }
+    let (returned, batch) =
+        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
+    let metric = index.metric_type();
+    let (native_scale, _) = vector_index_distance_scales(metric, [index.index_type()], []);
+    let scored = compute_distance(query.key.clone(), metric, column, batch).await?;
+    let (distances, row_ids): (Vec<_>, Vec<_>) = scored[DIST_COL]
+        .as_primitive::<Float32Type>()
+        .iter()
+        .zip(returned.values())
+        .filter_map(|(distance, row_id)| {
+            let distance = distance.filter(|distance| !distance.is_nan())?;
+            Some((distance * native_scale, *row_id))
+        })
+        .unzip();
+    Ok(RecordBatch::try_new(
+        KNN_INDEX_SCHEMA.clone(),
+        vec![
+            Arc::new(Float32Array::from(distances)),
+            Arc::new(UInt64Array::from(row_ids)),
+        ],
+    )?)
 }
 
 /// Whether an index segment can still produce rows. A segment whose fragments all
@@ -3339,6 +3429,21 @@ impl ANNIvfSubIndexExec {
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
                             })
                             .collect::<Vec<_>>();
+                        if state.distinct_rows.is_some()
+                            && let Some((dataset, column)) = &vector_column
+                        {
+                            let scored = score_unseen_multivectors(
+                                dataset,
+                                column,
+                                not_found_addrs,
+                                address_domain,
+                                index.as_ref(),
+                                &query,
+                            )
+                            .await
+                            .map_err(DataFusionError::from);
+                            return stream::once(async move { scored }).boxed();
+                        }
                         if let Some((dataset, column)) = &vector_column {
                             not_found_addrs = match retain_rows_with_vectors(
                                 dataset,
@@ -4014,10 +4119,15 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 .collect::<HashMap<_, _>>(),
         );
 
-        let state = Arc::new(
-            ANNIvfEarlySearchResults::new(indices.len(), query.k)
-                .with_deferred_upper_bound(deferred_upper_bound),
-        );
+        let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k)
+            .with_deferred_upper_bound(deferred_upper_bound);
+        if matches!(
+            get_vector_type(ds.schema(), &query.column),
+            Ok((DataType::List(_), _))
+        ) {
+            state = state.with_multivector_rows();
+        }
+        let state = Arc::new(state);
         let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
         let opened_indices = self.opened_indices.clone();
 
@@ -4912,10 +5022,21 @@ pub struct MultivectorScoringExec {
     // the inputs are sorted ANN search results
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     query: Query,
+    /// The most distinct rows read from each input, `None` to read them all.
+    rows_per_input: Option<usize>,
     properties: Arc<PlanProperties>,
 }
 
 impl MultivectorScoringExec {
+    /// Score only the first `rows` distinct rows of each sorted input.
+    ///
+    /// The index stores one entry per vector of a row, so a limit on the
+    /// entries of an input could hold the vectors of only a few rows.
+    pub fn with_rows_per_input(mut self, rows: usize) -> Self {
+        self.rows_per_input = Some(rows);
+        self
+    }
+
     pub fn try_new(inputs: Vec<Arc<dyn ExecutionPlan>>, query: Query) -> Result<Self> {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(KNN_INDEX_SCHEMA.clone()),
@@ -4927,6 +5048,7 @@ impl MultivectorScoringExec {
         Ok(Self {
             inputs,
             query,
+            rows_per_input: None,
             properties,
         })
     }
@@ -4972,6 +5094,33 @@ impl ExecutionPlan for MultivectorScoringExec {
             .collect()
     }
 
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        // Each input must arrive closest first: reading stops after the first
+        // `rows_per_input` distinct rows, and the last distance read is taken
+        // as the input's worst one. Without this requirement the optimizer may
+        // drop the sort below this node.
+        self.inputs
+            .iter()
+            .map(|input| {
+                let schema = input.schema();
+                let sort_exprs = [DIST_COL, ROW_ID]
+                    .into_iter()
+                    .map(|name| {
+                        let index = schema.index_of(name).ok()?;
+                        Some(PhysicalSortExpr {
+                            expr: Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>,
+                            options: arrow_schema::SortOptions {
+                                descending: false,
+                                nulls_first: false,
+                            },
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                LexOrdering::new(sort_exprs).map(OrderingRequirements::from)
+            })
+            .collect()
+    }
+
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
@@ -4983,7 +5132,8 @@ impl ExecutionPlan for MultivectorScoringExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let plan = Self::try_new(children, self.query.clone())?;
+        let mut plan = Self::try_new(children, self.query.clone())?;
+        plan.rows_per_input = self.rows_per_input;
         Ok(Arc::new(plan))
     }
 
@@ -5004,28 +5154,31 @@ impl ExecutionPlan for MultivectorScoringExec {
         //
         // Reduce each stream as a whole: its sort splits the output into
         // batches of the session batch size, and the index stores one entry per
-        // sub-vector, so a row id can show up in more than one batch.
+        // sub-vector, so a row id can show up in more than one batch. The
+        // stream is sorted by distance, so the last entry read is the worst, and
+        // with `rows_per_input` reading stops before the first row past it.
+        let rows_per_input = self.rows_per_input;
         let reduced_futures = inputs
             .into_iter()
             .map(|mut stream| async move {
                 let mut query_results: HashMap<u64, f32> = HashMap::new();
                 let mut min_sim = 0.0;
-                while let Some(batch) = stream.try_next().await? {
+                'read: while let Some(batch) = stream.try_next().await? {
                     let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
                     let dists = batch[DIST_COL].as_primitive::<Float32Type>();
                     debug_assert_eq!(dists.null_count(), 0);
 
-                    // the results are sorted by distance, so the last row is the worst
-                    if let Some(&worst_dist) = dists.values().last() {
-                        min_sim = 1.0 - worst_dist;
-                    }
                     for (&row_id, &dist) in row_ids.values().iter().zip(dists.values().iter()) {
                         // it's cosine distance, so we need to convert it to similarity
                         let sim = 1.0 - dist;
-                        query_results
-                            .entry(row_id)
-                            .and_modify(|best| *best = best.max(sim))
-                            .or_insert(sim);
+                        if let Some(best) = query_results.get_mut(&row_id) {
+                            *best = best.max(sim);
+                        } else if rows_per_input.is_some_and(|rows| query_results.len() >= rows) {
+                            break 'read;
+                        } else {
+                            query_results.insert(row_id, sim);
+                        }
+                        min_sim = sim;
                     }
                 }
                 Ok::<_, DataFusionError>((min_sim, query_results))
@@ -7926,6 +8079,59 @@ mod tests {
         assert_eq!(bounded_plan.query().k, bounded_query.k);
         assert_eq!(bounded_plan.query().lower_bound, Some(0.25));
         assert_eq!(bounded_plan.query().upper_bound, Some(0.75));
+    }
+
+    /// The scorer keeps only the first distinct rows of each input, so the sort
+    /// below it must survive DataFusion's physical optimizer.
+    #[tokio::test]
+    async fn test_multivector_scoring_keeps_input_sort_after_optimization() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let batch = RecordBatch::try_new(
+            KNN_INDEX_SCHEMA.clone(),
+            vec![
+                Arc::new(Float32Array::from(vec![0.9, 0.8, 0.2, 0.1])),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let ordering = [DIST_COL, ROW_ID].map(|name| PhysicalSortExpr {
+            expr: datafusion::physical_plan::expressions::col(name, KNN_INDEX_SCHEMA.as_ref())
+                .unwrap(),
+            options: arrow_schema::SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        });
+        let input = Arc::new(SortExec::new(
+            ordering.into(),
+            Arc::new(TestingExec::new(vec![batch])),
+        ));
+        let scorer: Arc<dyn ExecutionPlan> = Arc::new(
+            MultivectorScoringExec::try_new(vec![input], base_query())
+                .unwrap()
+                .with_rows_per_input(2),
+        );
+
+        let optimized = EnsureRequirements::new()
+            .optimize(scorer.clone(), &Default::default())
+            .unwrap();
+        for plan in [scorer, optimized] {
+            let batches = plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut row_ids = batches
+                .iter()
+                .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+                .collect::<Vec<_>>();
+            row_ids.sort_unstable();
+            assert_eq!(row_ids, vec![2, 3]);
+        }
     }
 
     /// A test dataset for testing the nprobes parameter.
