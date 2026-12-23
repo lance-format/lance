@@ -9,6 +9,7 @@ use crate::object_store::{
     CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
     DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, ObjectStore, ObjectStoreParams,
     ObjectStoreProvider, StorageOptions,
+    providers::{BackendConfig, LocalIo},
 };
 use lance_core::Error;
 use lance_core::error::Result;
@@ -220,6 +221,75 @@ impl ObjectStoreProvider for FileStoreProvider {
             // so there is no request for a page to be pushed into.
             paginated_lister: None,
         })
+    }
+
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
+        let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
+        let local_fsync = storage_options.local_bool("local_fsync")?;
+        let external_tag_coordination =
+            storage_options.local_bool("local_tag_external_coordination")?;
+
+        #[cfg(windows)]
+        let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
+            Some(unc_path) => {
+                let inner =
+                    LocalFileSystem::new_with_prefix(unc_path.root)?.with_fsync(local_fsync);
+                let operations = FileSystemDirOperations {
+                    local_file_system: inner.clone(),
+                };
+                (
+                    inner,
+                    Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
+                )
+            }
+            None => (LocalFileSystem::new().with_fsync(local_fsync), None),
+        };
+        #[cfg(not(windows))]
+        let inner = LocalFileSystem::new().with_fsync(local_fsync);
+        #[cfg(not(windows))]
+        let local_dir_operations = None;
+
+        let scheme = base_path.scheme().to_owned();
+        let local_io = match scheme.as_str() {
+            "file+uring" => LocalIo::Uring,
+            "file+direct" => LocalIo::DirectIo,
+            "file-object-store" => LocalIo::Backend,
+            _ => LocalIo::Direct,
+        };
+        let max_iop_size = if scheme == "file+direct" {
+            (*DEFAULT_MAX_IOP_SIZE).max(DIRECT_IO_MIN_IOP_SIZE)
+        } else {
+            *DEFAULT_MAX_IOP_SIZE
+        };
+        let mut config = BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(inner)),
+            scheme.clone(),
+        );
+        config.store_prefix =
+            Some(self.calculate_object_store_prefix(&base_path, params.storage_options())?);
+        config.block_size = block_size;
+        config.has_explicit_block_size = params.block_size.is_some();
+        config.max_iop_size = max_iop_size;
+        config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
+        config.list_is_lexically_ordered = false;
+        config.local_dir_operations = local_dir_operations;
+        config.local_fsync = local_fsync;
+        config.direct_local_io = true;
+        config.local_io = local_io;
+        config.is_local = scheme != "file-object-store";
+        config.is_remote = scheme == "file-object-store";
+        config.prefers_lite_scheduler = scheme == "file+uring";
+        config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
+        config.mutation_backend = Some(MutationBackend::Local {
+            external_tag_coordination,
+        });
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        Ok(config)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -562,5 +632,46 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_file_new_backend_preserves_scheme_policies() {
+        let provider = FileStoreProvider;
+        let params = ObjectStoreParams::default();
+
+        let file = provider
+            .new_backend(Url::parse("file:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(file.local_io, LocalIo::Direct);
+        assert!(file.is_local);
+        assert!(!file.is_remote);
+        assert!(!file.prefers_lite_scheduler);
+
+        let uring = provider
+            .new_backend(Url::parse("file+uring:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(uring.local_io, LocalIo::Uring);
+        assert!(uring.is_local);
+        assert!(!uring.is_remote);
+        assert!(uring.prefers_lite_scheduler);
+
+        let direct = provider
+            .new_backend(Url::parse("file+direct:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(direct.local_io, LocalIo::DirectIo);
+        assert!(direct.is_local);
+        assert!(!direct.is_remote);
+        assert!(direct.max_iop_size >= DIRECT_IO_MIN_IOP_SIZE);
+
+        let object_store_scheme = provider
+            .new_backend(Url::parse("file-object-store:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(object_store_scheme.local_io, LocalIo::Backend);
+        assert!(!object_store_scheme.is_local);
+        assert!(object_store_scheme.is_remote);
     }
 }

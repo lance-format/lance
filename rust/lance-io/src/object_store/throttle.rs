@@ -70,31 +70,59 @@ const DELETE_CONCURRENCY: usize = 10;
 /// `RetryError` adds it to every error that was retried, including 5xx responses
 /// and transport timeouts. Treating those as throttles would cut the rate and
 /// restart the retry loop without any evidence of throttling.
+fn is_generic_throttle_source(source: &(dyn std::error::Error + 'static)) -> bool {
+    let is_service_unavailable = source.source().is_some_and(|cause| {
+        cause
+            .to_string()
+            .starts_with("Server returned non-2xx status code: 503 ")
+    });
+    let message = source.to_string();
+    let lowercase = message.to_ascii_lowercase();
+    is_service_unavailable
+        || lowercase.contains("serverbusy")
+        || lowercase.contains("server busy")
+        || lowercase.contains("egress is over the account limit")
+        || lowercase.contains("http 429")
+        || lowercase.contains("status code: 429")
+        || lowercase.contains("429 too many requests")
+        || lowercase.contains("too many requests")
+        || lowercase.contains("slowdown")
+        || lowercase.contains("please reduce your request rate")
+        || lowercase.contains("rate limit")
+        || lowercase.contains("throttling")
+        || lowercase.contains("throttled")
+}
+
 pub fn is_throttle_error(err: &object_store::Error) -> bool {
     // Only Generic errors can carry throttle responses
     if let object_store::Error::Generic { source, .. } = err {
-        let is_service_unavailable = source.source().is_some_and(|cause| {
-            cause
-                .to_string()
-                .starts_with("Server returned non-2xx status code: 503 ")
-        });
-        let message = source.to_string();
-        let lowercase = message.to_ascii_lowercase();
-        is_service_unavailable
-            || lowercase.contains("serverbusy")
-            || lowercase.contains("server busy")
-            || lowercase.contains("egress is over the account limit")
-            || lowercase.contains("http 429")
-            || lowercase.contains("status code: 429")
-            || lowercase.contains("429 too many requests")
-            || lowercase.contains("too many requests")
-            || lowercase.contains("slowdown")
-            || lowercase.contains("please reduce your request rate")
-            || lowercase.contains("rate limit")
-            || lowercase.contains("throttling")
-            || lowercase.contains("throttled")
+        is_generic_throttle_source(source.as_ref())
     } else {
         false
+    }
+}
+
+pub fn is_storage_throttle_error(err: &crate::storage::Error) -> bool {
+    if let crate::storage::Error::Generic { source, .. } = err {
+        is_generic_throttle_source(source.as_ref())
+    } else {
+        false
+    }
+}
+
+trait ThrottleError: std::fmt::Display {
+    fn is_throttle(&self) -> bool;
+}
+
+impl ThrottleError for object_store::Error {
+    fn is_throttle(&self) -> bool {
+        is_throttle_error(self)
+    }
+}
+
+impl ThrottleError for crate::storage::Error {
+    fn is_throttle(&self) -> bool {
+        is_storage_throttle_error(self)
     }
 }
 
@@ -542,10 +570,10 @@ impl OperationThrottle {
     /// acquiring a token. Uses `try_lock` for the bucket update so that if the
     /// bucket lock is contended the rate update is deferred to the next
     /// `throttled()` call.
-    fn observe_outcome<T>(&self, result: &OSResult<T>) {
+    fn observe_outcome<T, E: ThrottleError>(&self, result: &std::result::Result<T, E>) {
         let outcome = match result {
             Ok(_) => RequestOutcome::Success,
-            Err(err) if is_throttle_error(err) => {
+            Err(err) if err.is_throttle() => {
                 debug!(
                     target: TRACE_OBJECT_STORE_THROTTLE,
                     error = %err,
@@ -616,25 +644,31 @@ impl OperationThrottle {
     /// Execute an operation with throttling: acquire token, run, classify result.
     /// On throttle errors, retries up to `max_retries` times with a random
     /// backoff sampled by `compute_backoff` between attempts.
-    async fn throttled<T, F, Fut>(&self, f: F) -> OSResult<T>
+    async fn throttled<T, E, F, Fut>(&self, f: F) -> std::result::Result<T, E>
     where
+        E: ThrottleError,
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = OSResult<T>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
     {
         self.throttled_with_retries(f, self.max_retries).await
     }
 
-    async fn throttled_with_retries<T, F, Fut>(&self, f: F, max_retries: usize) -> OSResult<T>
+    async fn throttled_with_retries<T, E, F, Fut>(
+        &self,
+        f: F,
+        max_retries: usize,
+    ) -> std::result::Result<T, E>
     where
+        E: ThrottleError,
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = OSResult<T>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
     {
         for attempt in 0..=max_retries {
             self.acquire_token().await;
             let result = f().await;
             let outcome = match &result {
                 Ok(_) => RequestOutcome::Success,
-                Err(err) if is_throttle_error(err) => {
+                Err(err) if err.is_throttle() => {
                     debug!(
                         target: TRACE_OBJECT_STORE_THROTTLE,
                         error = %err,
@@ -652,7 +686,7 @@ impl OperationThrottle {
             self.update_bucket_rate(new_rate).await;
 
             match &result {
-                Err(err) if is_throttle_error(err) && attempt < max_retries => {
+                Err(err) if err.is_throttle() && attempt < max_retries => {
                     let backoff_ms = self.compute_backoff(attempt);
                     debug!(
                         target: TRACE_OBJECT_STORE_THROTTLE,
@@ -1699,6 +1733,370 @@ impl ObjectStore for AimdThrottledStore {
 
                 // Best-effort cleanup of the source. Failure here does not change
                 // the outcome of the rename, so do not propagate the error.
+                if let Err(err) = self.delete.throttled(|| self.target.delete(from)).await {
+                    warn!(
+                        target: TRACE_OBJECT_STORE_THROTTLE,
+                        source = %from,
+                        destination = %to,
+                        error = %err,
+                        "rename_if_not_exists source cleanup failed after destination was created"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ThrottledBackendMultipartUpload {
+    target: Box<dyn crate::storage::MultipartUpload>,
+    write: Arc<OperationThrottle>,
+    requests_throttled_at_http: bool,
+}
+
+#[lance_derive::async_trait]
+impl crate::storage::MultipartUpload for ThrottledBackendMultipartUpload {
+    fn put_part(&mut self, data: crate::storage::PutPayload) -> crate::storage::UploadPart {
+        let fut = self.target.put_part(data);
+        if self.requests_throttled_at_http {
+            return fut;
+        }
+        let write = Arc::clone(&self.write);
+        Box::pin(async move {
+            write.acquire_token().await;
+            let result = fut.await;
+            write.observe_outcome(&result);
+            result
+        })
+    }
+
+    async fn complete(&mut self) -> crate::storage::Result<crate::storage::PutResult> {
+        if self.requests_throttled_at_http {
+            return self.target.complete().await;
+        }
+        self.write.acquire_token().await;
+        let result = self.target.complete().await;
+        self.write.observe_outcome(&result);
+        result
+    }
+
+    async fn abort(&mut self) -> crate::storage::Result<()> {
+        let target = &mut self.target;
+        for attempt in 0..=self.write.max_retries {
+            self.write.acquire_token().await;
+            let result = target.abort().await;
+            self.write.observe_outcome(&result);
+
+            match &result {
+                Err(err) if is_storage_throttle_error(err) && attempt < self.write.max_retries => {
+                    let backoff_ms = self.write.compute_backoff(attempt);
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    continue;
+                }
+                _ => return result,
+            }
+        }
+        unreachable!()
+    }
+}
+
+/// [`StorageBackend`](crate::storage::StorageBackend) wrapper that applies
+/// per-category AIMD throttling, including `list_paginated`.
+pub struct AimdThrottledBackend {
+    target: Arc<dyn crate::storage::StorageBackend>,
+    read: Arc<OperationThrottle>,
+    write: Arc<OperationThrottle>,
+    delete: Arc<OperationThrottle>,
+    list: Arc<OperationThrottle>,
+    native_http_throttling: bool,
+}
+
+impl Debug for AimdThrottledBackend {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AimdThrottledBackend")
+            .field("target", &self.target)
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .field("delete", &self.delete)
+            .field("list", &self.list)
+            .field("native_http_throttling", &self.native_http_throttling)
+            .finish()
+    }
+}
+
+impl Display for AimdThrottledBackend {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AimdThrottledBackend({})", self.target)
+    }
+}
+
+impl AimdThrottledBackend {
+    pub fn new(
+        target: Arc<dyn crate::storage::StorageBackend>,
+        config: AimdThrottleConfig,
+    ) -> lance_core::Result<Self> {
+        Ok(Self::new_with_state(
+            target,
+            AimdThrottleState::new(config)?,
+            false,
+        ))
+    }
+
+    pub(crate) fn new_with_state(
+        target: Arc<dyn crate::storage::StorageBackend>,
+        state: AimdThrottleState,
+        native_http_throttling: bool,
+    ) -> Self {
+        Self {
+            target,
+            read: state.read,
+            write: state.write,
+            delete: state.delete,
+            list: state.list,
+            native_http_throttling,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn with_backend_throttling(
+    state: Option<AimdThrottleState>,
+    native_http_throttling: bool,
+    backend: Arc<dyn crate::storage::StorageBackend>,
+) -> Arc<dyn crate::storage::StorageBackend> {
+    let Some(state) = state else {
+        return backend;
+    };
+    Arc::new(AimdThrottledBackend::new_with_state(
+        backend,
+        state,
+        native_http_throttling,
+    ))
+}
+
+#[lance_derive::async_trait]
+#[deny(clippy::missing_trait_methods)]
+impl crate::storage::StorageBackend for AimdThrottledBackend {
+    async fn put_opts(
+        &self,
+        location: &crate::storage::Path,
+        bytes: crate::storage::PutPayload,
+        opts: crate::storage::PutOptions,
+    ) -> crate::storage::Result<crate::storage::PutResult> {
+        let max_retries = self.write.max_retries;
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        let max_retries = if opts.extensions.get::<GenerationPut>().is_some() {
+            0
+        } else {
+            max_retries
+        };
+        #[cfg(feature = "aws")]
+        let max_retries = if opts
+            .extensions
+            .get::<super::providers::aws::ConditionalUpdate>()
+            .is_some()
+        {
+            0
+        } else {
+            max_retries
+        };
+        self.write
+            .throttled_with_retries(
+                || self.target.put_opts(location, bytes.clone(), opts.clone()),
+                max_retries,
+            )
+            .await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &crate::storage::Path,
+        opts: crate::storage::PutMultipartOptions,
+    ) -> crate::storage::Result<Box<dyn crate::storage::MultipartUpload>> {
+        let target = self
+            .write
+            .throttled(|| self.target.put_multipart_opts(location, opts.clone()))
+            .await?;
+        Ok(Box::new(ThrottledBackendMultipartUpload {
+            target,
+            write: Arc::clone(&self.write),
+            requests_throttled_at_http: self.native_http_throttling,
+        }))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &crate::storage::Path,
+        options: crate::storage::GetOptions,
+    ) -> crate::storage::Result<crate::storage::GetResult> {
+        self.read
+            .throttled(|| self.target.get_opts(location, options.clone()))
+            .await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &crate::storage::Path,
+        ranges: &[Range<u64>],
+    ) -> crate::storage::Result<Vec<Bytes>> {
+        self.read
+            .throttled(|| self.target.get_ranges(location, ranges))
+            .await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, crate::storage::Result<crate::storage::Path>>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::Path>> {
+        if self.native_http_throttling {
+            let delete = Arc::clone(&self.delete);
+            return self
+                .target
+                .delete_stream(locations)
+                .map(move |item| {
+                    let is_unobserved_throttle = item.as_ref().err().is_some_and(|error| {
+                        let crate::storage::Error::Generic { source, .. } = error else {
+                            return false;
+                        };
+                        let is_parsed_response = source.source().is_none_or(|cause| {
+                            cause
+                                .to_string()
+                                .starts_with("Server returned error response:")
+                        });
+                        is_parsed_response && is_storage_throttle_error(error)
+                    });
+                    if is_unobserved_throttle {
+                        delete.observe_outcome(&item);
+                    }
+                    item
+                })
+                .boxed();
+        }
+
+        let target = Arc::clone(&self.target);
+        let delete = Arc::clone(&self.delete);
+        locations
+            .map(move |location| {
+                let target = Arc::clone(&target);
+                let delete = Arc::clone(&delete);
+                async move {
+                    let location = location?;
+                    delete.throttled(|| target.delete(&location)).await?;
+                    Ok(location)
+                }
+            })
+            .buffered(DELETE_CONCURRENCY)
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        let throttle = Arc::clone(&self.list);
+        let throttle_for_start = Arc::clone(&throttle);
+        let target = Arc::clone(&self.target);
+        let prefix = prefix.cloned();
+        futures::stream::once(async move {
+            throttle_for_start.acquire_token().await;
+            target.list(prefix.as_ref())
+        })
+        .flatten()
+        .map(move |item| {
+            throttle.observe_outcome(&item);
+            item
+        })
+        .boxed()
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+        offset: &crate::storage::Path,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
+        let throttle = Arc::clone(&self.list);
+        let throttle_for_start = Arc::clone(&throttle);
+        let target = Arc::clone(&self.target);
+        let prefix = prefix.cloned();
+        let offset = offset.clone();
+        futures::stream::once(async move {
+            throttle_for_start.acquire_token().await;
+            target.list_with_offset(prefix.as_ref(), &offset)
+        })
+        .flatten()
+        .map(move |item| {
+            throttle.observe_outcome(&item);
+            item
+        })
+        .boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> crate::storage::Result<crate::storage::ListResult> {
+        self.list
+            .throttled(|| self.target.list_with_delimiter(prefix))
+            .await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: crate::storage::PaginatedListOptions,
+    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
+        self.list
+            .throttled(|| self.target.list_paginated(prefix, options.clone()))
+            .await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::CopyOptions,
+    ) -> crate::storage::Result<()> {
+        self.write
+            .throttled(|| self.target.copy_opts(from, to, opts.clone()))
+            .await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::RenameOptions,
+    ) -> crate::storage::Result<()> {
+        let crate::storage::RenameOptions {
+            target_mode,
+            extensions,
+        } = opts;
+
+        match target_mode {
+            crate::storage::RenameTargetMode::Overwrite => {
+                self.write
+                    .throttled(|| {
+                        self.target.rename_opts(
+                            from,
+                            to,
+                            crate::storage::RenameOptions {
+                                target_mode,
+                                extensions: extensions.clone(),
+                            },
+                        )
+                    })
+                    .await
+            }
+            crate::storage::RenameTargetMode::Create => {
+                let copy_options = crate::storage::CopyOptions {
+                    mode: crate::storage::CopyMode::Create,
+                    extensions: extensions.clone(),
+                };
+                self.write
+                    .throttled(|| self.target.copy_opts(from, to, copy_options.clone()))
+                    .await?;
+
                 if let Err(err) = self.delete.throttled(|| self.target.delete(from)).await {
                     warn!(
                         target: TRACE_OBJECT_STORE_THROTTLE,
@@ -4551,5 +4949,30 @@ mod tests {
         // Source was not cleaned up because delete kept failing.
         let bytes = throttled.get(&from).await.unwrap().bytes().await.unwrap();
         assert_eq!(bytes.as_ref(), b"payload");
+    }
+
+    #[tokio::test]
+    async fn test_aimd_throttled_backend_put_get_and_list_paginated() {
+        let base =
+            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()));
+        let throttled: Arc<dyn crate::storage::StorageBackend> =
+            Arc::new(AimdThrottledBackend::new(base, AimdThrottleConfig::default()).unwrap());
+        let path = crate::storage::Path::from("throttled/item.bin");
+
+        throttled
+            .put(&path, crate::storage::PutPayload::from_static(b"hello"))
+            .await
+            .unwrap();
+        let bytes = throttled.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), b"hello");
+
+        let err = throttled
+            .list_paginated(
+                Some("throttled"),
+                crate::storage::PaginatedListOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
     }
 }

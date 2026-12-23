@@ -108,7 +108,8 @@ impl Output<'_> {
             } => {
                 let _phase = telemetry::PhaseTimer::start("manifest_sweep");
                 let inspection = Mutex::new(state);
-                task.process_manifest_file(location.clone(), &inspection, &expiry, survivor)
+                // `DistributedScan` always reads every expired manifest.
+                task.process_manifest_file(location.clone(), &inspection, &expiry, None, survivor)
                     .await?;
                 if task.fast_path {
                     task.scan_partition_columns(&inspection).await?;

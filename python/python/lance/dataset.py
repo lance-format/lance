@@ -3791,6 +3791,41 @@ class LanceDataset(pa.dataset.Dataset):
             _convert_version_timestamp(v)
         return versions
 
+    def versions_before(
+        self, before_version: int, *, limit: Optional[int] = None
+    ) -> List[Version]:
+        """Read retained versions strictly below a version number, newest first.
+
+        Pass the last version of a descending page on the same dataset handle.
+        New commits do not shift the next page. The boundary need not exist.
+        The number does not identify a branch across reopens. Cleanup may remove
+        versions or cause a read error during the call.
+
+        Each call starts a new listing and can revisit newer entries. Only the
+        selected manifests are read. By default all matching versions are
+        returned. A zero limit performs no I/O.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"x": [1]}), "memory://")
+        >>> ds = lance.write_dataset(pa.table({"x": [2]}), ds, mode="append")
+        >>> first = ds.versions_before(ds.version + 1, limit=1)
+        >>> [v["version"] for v in ds.versions_before(first[-1]["version"], limit=1)]
+        [1]
+        """
+        if before_version < 0:
+            raise ValueError(
+                f"before_version must be non-negative, got {before_version}"
+            )
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be non-negative, got {limit}")
+        versions = self._ds.versions_before(before_version, limit)
+        for v in versions:
+            _convert_version_timestamp(v)
+        return versions
+
     def count_versions(self) -> int:
         """
         Return the number of versions in this dataset.
@@ -7911,12 +7946,18 @@ def write_dataset(
             DescribeTableRequest,
         )
 
-        # Determine which namespace method to call based on mode
+        # Determine which namespace method to call based on mode. Some servers
+        # vend credentials only when asked, and the write needs them to reach
+        # the table's storage.
         if mode == "create":
-            declare_request = DeclareTableRequest(id=table_id, location=None)
+            declare_request = DeclareTableRequest(
+                id=table_id, location=None, vend_credentials=True
+            )
             response = namespace_client.declare_table(declare_request)
         elif mode in ("append", "overwrite"):
-            request = DescribeTableRequest(id=table_id, version=None)
+            request = DescribeTableRequest(
+                id=table_id, version=None, vend_credentials=True
+            )
             response = namespace_client.describe_table(request)
         else:
             raise ValueError(f"Invalid mode: {mode}")

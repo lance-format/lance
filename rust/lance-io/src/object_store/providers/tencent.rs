@@ -201,6 +201,32 @@ impl ObjectStoreProvider for TencentStoreProvider {
             paginated_lister: None,
         })
     }
+
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let store = self.new_store(base_path, params).await?;
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(store.inner.clone()),
+            store.scheme,
+        );
+        config.directory_backend = store
+            .directory_store
+            .map(|(dir, _)| crate::storage::backend::object_store::from_object_store(dir));
+        config.store_prefix = Some(store.store_prefix);
+        config.block_size = store.block_size;
+        config.has_explicit_block_size = store.has_explicit_block_size;
+        config.max_iop_size = store.max_iop_size;
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = store.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = store.list_is_lexically_ordered;
+        config.commit_handler_type = Some(CommitHandlerType::TencentCos);
+        config.opendal_path_encoding = true;
+        config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tencent);
+        Ok(config)
+    }
 }
 
 #[cfg(test)]

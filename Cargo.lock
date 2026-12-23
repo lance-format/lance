@@ -5196,6 +5196,7 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "tracing-mock",
  "twox-hash",
  "uuid",
 ]
@@ -5252,6 +5253,7 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http 1.6.0",
+ "http-body-util",
  "io-uring",
  "lance-core",
  "lance-derive",

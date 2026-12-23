@@ -336,6 +336,47 @@ async fn open_sibling_index_reader(
     ))
 }
 
+fn read_rq_shard_metadata(
+    schema_metadata: &std::collections::HashMap<String, String>,
+) -> Result<RabitQuantizationMetadata> {
+    let parse = |json: &str| {
+        serde_json::from_str::<RabitQuantizationMetadata>(json)
+            .map_err(|e| Error::index(format!("RQ metadata parse error: {}", e)))
+    };
+    if let Some(rq_json) = schema_metadata.get(RABIT_METADATA_KEY) {
+        return parse(rq_json);
+    }
+    let Some(storage_meta_json) = schema_metadata.get(STORAGE_METADATA_KEY) else {
+        return Err(Error::index("RQ metadata missing".to_string()));
+    };
+    let storage_metadata_vec: Vec<String> = serde_json::from_str(storage_meta_json)
+        .map_err(|e| Error::index(format!("Failed to parse storage metadata: {}", e)))?;
+    storage_metadata_vec
+        .first()
+        .and_then(|first_meta| serde_json::from_str(first_meta).ok())
+        .ok_or_else(|| Error::index("RQ metadata missing in storage metadata".to_string()))
+}
+
+/// Whether the RQ shard at `aux_path` stores row-major codes, as a
+/// distributed build writes them before a merge packs them. A file without
+/// readable RQ metadata is not such a shard.
+#[doc(hidden)]
+pub async fn rq_shard_stores_row_major_codes(
+    object_store: &lance_io::object_store::ObjectStore,
+    aux_path: &object_store::path::Path,
+    size_bytes: u64,
+) -> Result<bool> {
+    let sched = ScanScheduler::new(
+        Arc::new(object_store.clone()),
+        SchedulerConfig::max_bandwidth(object_store),
+    );
+    let file = sched
+        .open_file(aux_path, &CachedFileSize::new(size_bytes))
+        .await?;
+    let schema = V2Reader::read_schema(&file).await?;
+    Ok(read_rq_shard_metadata(&schema.metadata).is_ok_and(|metadata| !metadata.packed))
+}
+
 /// Initialize schema-level metadata on a writer for a given storage.
 ///
 /// It writes the distance type and the storage metadata (as a vector payload),
@@ -1576,43 +1617,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
             }
             SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq => {
-                let rq_json = if let Some(rq_json) = reader
-                    .metadata()
-                    .file_schema
-                    .metadata
-                    .get(RABIT_METADATA_KEY)
-                {
-                    rq_json.clone()
-                } else if let Some(storage_meta_json) = reader
-                    .metadata()
-                    .file_schema
-                    .metadata
-                    .get(STORAGE_METADATA_KEY)
-                {
-                    let storage_metadata_vec: Vec<String> = serde_json::from_str(storage_meta_json)
-                        .map_err(|e| {
-                            Error::index(format!("Failed to parse storage metadata: {}", e))
-                        })?;
-                    if let Some(first_meta) = storage_metadata_vec.first() {
-                        if let Ok(_rq_meta) =
-                            serde_json::from_str::<RabitQuantizationMetadata>(first_meta)
-                        {
-                            first_meta.clone()
-                        } else {
-                            return Err(Error::index(
-                                "RQ metadata missing in storage metadata".to_string(),
-                            ));
-                        }
-                    } else {
-                        return Err(Error::index(
-                            "RQ metadata missing in storage metadata".to_string(),
-                        ));
-                    }
-                } else {
-                    return Err(Error::index("RQ metadata missing".to_string()));
-                };
-                let mut rq_meta_parsed: RabitQuantizationMetadata = serde_json::from_str(&rq_json)
-                    .map_err(|e| Error::index(format!("RQ metadata parse error: {}", e)))?;
+                let mut rq_meta_parsed =
+                    read_rq_shard_metadata(&reader.metadata().file_schema.metadata)?;
                 if rq_meta_parsed.rotation_type == crate::vector::bq::RQRotationType::Matrix
                     && rq_meta_parsed.rotate_mat.is_none()
                     && let Some(buf_idx) = rq_meta_parsed.buffer_index()

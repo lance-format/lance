@@ -21,6 +21,8 @@
 //! Beyond the last calibrated k, probe counts follow the growth of the final
 //! two calibrated caps. Within the final calibration interval, a countable
 //! filter scales additional demand by its segment-local pass rate.
+//! For smaller k, [`FilteredProbeBudget`] raises the initial budget after the
+//! prefilter is ready, so that filtered queries keep the routing target too.
 //! Hamming retains its own heuristic and ignores these overrides.
 //! Dot uses the magnitude of the best centroid inner product to scale its gap,
 //! rather than the signed `1 - dot` distance. Corpus and query norms are preserved.
@@ -47,15 +49,26 @@ const LAST_CALIBRATED_K: usize = 100_000;
 // The top two calibration endpoints define the measured growth in the cap.
 const PREVIOUS_CALIBRATED_K: usize = 10_000;
 const L2_PREVIOUS_CAP: usize = 238;
+/// Largest k of each calibrated profile, where that profile was measured.
+const PROFILE_ENDPOINTS: [usize; 8] = [
+    1,
+    10,
+    100,
+    200,
+    500,
+    1_000,
+    PREVIOUS_CALIBRATED_K,
+    LAST_CALIBRATED_K,
+];
 const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
 
-/// Metadata-only prefilter summary used by adaptive probing when `k > 10_000`.
+/// Metadata-only prefilter summary used by adaptive probing.
 ///
 /// Mirrors `AutoProbePolicy::from_env` without requiring an opened
 /// [`VectorIndex`], allowing distributed coordinators to share Lance's exact
-/// initial probe policy.
+/// initial probe policy. Filtered queries need it for every `k`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AutoProbePrefilterContext {
     /// Physical indexed rows in this segment (`VectorIndex::num_rows()`).
@@ -108,6 +121,12 @@ impl AutoProbeGeometry {
     pub const fn with_mean_centroid_sim(mut self, mean_centroid_sim: Option<f64>) -> Self {
         self.mean_centroid_sim = mean_centroid_sim;
         self
+    }
+
+    /// Extract geometry hints from an opened [`VectorIndex`].
+    fn from_index(index: &dyn VectorIndex) -> Self {
+        Self::new(index.is_certified_unit_norm_dot())
+            .with_mean_centroid_sim(index.vector_norm_stats().and_then(|s| s.mean_centroid_sim))
     }
 
     /// Return the validated `mean_centroid_sim` if and only if unit-norm `Dot`
@@ -167,6 +186,11 @@ pub fn compute_auto_probe_nprobes_with_geometry(
     }
     let mut effective = query.clone();
     policy.apply(&mut effective, centroid_distances, metric);
+    if let Some(prefilter) = prefilter
+        && let Some(budget) = FilteredProbeBudget::try_new(query, metric, prefilter, geometry)?
+    {
+        budget.apply(&mut effective, centroid_distances, metric);
+    }
     let upper = centroid_distances.len().min(
         effective
             .maximum_nprobes
@@ -200,8 +224,7 @@ impl AutoProbePolicy {
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Self> {
         let metric = index.metric_type();
-        let geometry = AutoProbeGeometry::new(index.is_certified_unit_norm_dot())
-            .with_mean_centroid_sim(index.vector_norm_stats().and_then(|s| s.mean_centroid_sim));
+        let geometry = AutoProbeGeometry::from_index(index);
         let prefilter_ctx = if query.k > PREVIOUS_CALIBRATED_K
             && query.maximum_nprobes != Some(query.minimum_nprobes)
             && metric != DistanceType::Hamming
@@ -241,11 +264,7 @@ impl AutoProbePolicy {
             prefilter,
             geometry,
             AutoProbeConfig::from_env,
-            || {
-                [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
-                    .iter()
-                    .all(|key| env::var_os(key).is_none())
-            },
+            uses_calibrated_profiles,
         )
     }
 
@@ -303,9 +322,7 @@ impl AutoProbePolicy {
         Self::select_with_metric_and_geometry(
             query,
             index.metric_type(),
-            AutoProbeGeometry::new(index.is_certified_unit_norm_dot()).with_mean_centroid_sim(
-                index.vector_norm_stats().and_then(|s| s.mean_centroid_sim),
-            ),
+            AutoProbeGeometry::from_index(index),
             true,
             &mut read_config,
         )
@@ -437,6 +454,143 @@ impl AutoProbePolicy {
         } else {
             interpolate_budget(effort, (0.5, auto), (1.0, upper))
         };
+    }
+}
+
+/// Whether the profiles apply as calibrated, without an environment override.
+fn uses_calibrated_profiles() -> bool {
+    [MARGIN_ENV, MIN_INITIAL_NPROBES_ENV, MAX_INITIAL_NPROBES_ENV]
+        .iter()
+        .all(|key| env::var_os(key).is_none())
+}
+
+/// Initial probe budget of a query whose prefilter is ready and countable.
+///
+/// The profiles are calibrated without a filter: they cover the partitions of
+/// the `k` nearest rows. When a filter passes a fraction `p` of the rows, the
+/// `k` nearest matches are spread over the `k / p` nearest rows, so covering
+/// them equally well takes the budget of an unfiltered search for `k / p`
+/// neighbors. This holds on average for a filter that is independent of the
+/// vectors. Matches that lie away from the query can need more.
+///
+/// The budget interpolates between the two profiles whose calibrated k surround
+/// `k / p`, because the profiles jump where one ends and the next begins. It
+/// stops growing at the largest calibrated k. An environment override picks the
+/// initial budget itself, so it turns this off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FilteredProbeBudget {
+    /// `k / p`, at most the largest calibrated k.
+    demand: f64,
+    lower: (usize, AutoProbePolicy),
+    upper: (usize, AutoProbePolicy),
+}
+
+impl FilteredProbeBudget {
+    /// Wait for the prefilter and return the budget it asks for, or `None` when
+    /// the budget [`AutoProbePolicy`] selected without it stands.
+    pub(super) async fn from_prefilter(
+        query: &Query,
+        index: &dyn VectorIndex,
+        prefilter: &dyn PreFilter,
+        segment_prefilter: &dyn PreFilter,
+    ) -> DataFusionResult<Option<Self>> {
+        if prefilter.is_empty() || !Self::is_supported(query, index.metric_type()) {
+            return Ok(None);
+        }
+        prefilter.wait_for_ready().await?;
+        segment_prefilter.wait_for_ready().await?;
+        let context = AutoProbePrefilterContext {
+            index_rows: index.num_rows(),
+            filter_active: true,
+            deletions_only: prefilter.deletions_only(),
+            global_allowed: prefilter.mask().max_len(),
+            segment_allowed: segment_prefilter.mask().max_len(),
+        };
+        Self::try_new(
+            query,
+            index.metric_type(),
+            context,
+            AutoProbeGeometry::from_index(index),
+        )
+    }
+
+    /// Larger k already scale with the pass rate in [`AutoProbePolicy::from_env`].
+    fn is_supported(query: &Query, metric: DistanceType) -> bool {
+        (1..=PREVIOUS_CALIBRATED_K).contains(&query.k)
+            && query.maximum_nprobes != Some(query.minimum_nprobes)
+            && matches!(
+                metric,
+                DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
+            )
+            && uses_calibrated_profiles()
+    }
+
+    fn try_new(
+        query: &Query,
+        metric: DistanceType,
+        prefilter: AutoProbePrefilterContext,
+        geometry: AutoProbeGeometry,
+    ) -> DataFusionResult<Option<Self>> {
+        // Late search returns every match when the filter allows at most k rows.
+        if !Self::is_supported(query, metric)
+            || !prefilter.filter_active
+            || prefilter
+                .global_allowed
+                .is_some_and(|rows| rows <= query.k as u64)
+        {
+            return Ok(None);
+        }
+        let Some(allowed) = prefilter
+            .segment_allowed
+            .filter(|rows| (1..prefilter.index_rows).contains(rows))
+        else {
+            return Ok(None);
+        };
+        let demand = (query.k as f64 * prefilter.index_rows as f64 / allowed as f64)
+            .min(LAST_CALIBRATED_K as f64);
+        // The demand exceeds 1, the first endpoint, unless it rounds down to it.
+        let upper = PROFILE_ENDPOINTS
+            .partition_point(|&k| (k as f64) < demand)
+            .max(1);
+        let policy_at = |endpoint: usize| {
+            let mut profile_query = query.clone();
+            profile_query.k = PROFILE_ENDPOINTS[endpoint];
+            // The caller minimum is applied to the interpolated budget.
+            profile_query.minimum_nprobes = 1;
+            let policy = AutoProbePolicy::from_env_with_context_and_geometry(
+                &profile_query,
+                metric,
+                None,
+                geometry,
+            )?;
+            Ok::<_, DataFusionError>((profile_query.k, policy))
+        };
+        Ok(Some(Self {
+            demand,
+            lower: policy_at(upper - 1)?,
+            upper: policy_at(upper)?,
+        }))
+    }
+
+    /// Raise `query.minimum_nprobes`, which holds the budget selected without
+    /// the filter, to the filtered budget. Caller bounds still apply.
+    pub(super) fn apply(&self, query: &mut Query, distances: &[f32], metric: DistanceType) {
+        let budget_of = |(k, policy): (usize, AutoProbePolicy)| {
+            let mut profile_query = query.clone();
+            profile_query.k = k;
+            profile_query.minimum_nprobes = 1;
+            policy.apply(&mut profile_query, distances, metric);
+            profile_query.minimum_nprobes
+        };
+        let lower = budget_of(self.lower);
+        // Neighboring profiles can cross for a single query.
+        let upper = budget_of(self.upper).max(lower);
+        let budget = interpolate_budget(
+            self.demand.ln(),
+            ((self.lower.0 as f64).ln(), lower),
+            ((self.upper.0 as f64).ln(), upper),
+        );
+        query.minimum_nprobes = query.minimum_nprobes.max(budget);
     }
 }
 
@@ -660,16 +814,9 @@ impl AutoProbeConfig {
         ) {
             return Ok(Some(Self::default()));
         }
-        let bucket = match query.k {
-            ..=1 => 0,
-            2..=10 => 1,
-            11..=100 => 2,
-            101..=200 => 3,
-            201..=500 => 4,
-            501..=1000 => 5,
-            1001..=PREVIOUS_CALIBRATED_K => 6,
-            _ => 7,
-        };
+        let bucket = PROFILE_ENDPOINTS
+            .partition_point(|&k| k < query.k)
+            .min(PROFILE_ENDPOINTS.len() - 1);
         // Profiles depend only on metric and k; every index uses the same values.
         // Larger-k buckets are calibrated at their upper endpoints on separate
         // queries from the native evaluation (benchmarks/auto-ivf-large-k).
@@ -2047,6 +2194,140 @@ mod tests {
         }
     }
 
+    fn selective_filter(index_rows: u64, allowed: u64) -> AutoProbePrefilterContext {
+        AutoProbePrefilterContext {
+            index_rows,
+            filter_active: true,
+            deletions_only: false,
+            global_allowed: Some(allowed),
+            segment_allowed: Some(allowed),
+        }
+    }
+
+    /// Equal centroid distances make every profile select its cap, so a budget
+    /// identifies the profile it came from.
+    #[rstest]
+    #[case::l2_10_to_100(DistanceType::L2, 10, 10, 38)]
+    #[case::l2_10_to_1_000(DistanceType::L2, 10, 100, 93)]
+    #[case::l2_10_to_10_000(DistanceType::L2, 10, 1_000, 238)]
+    #[case::l2_10_to_100_000(DistanceType::L2, 10, 10_000, 704)]
+    #[case::l2_100_to_10_000(DistanceType::L2, 100, 100, 238)]
+    #[case::l2_10_000_to_100_000(DistanceType::L2, 10_000, 10, 704)]
+    #[case::l2_stops_at_the_last_profile(DistanceType::L2, 10, 100_000, 704)]
+    #[case::cosine_10_to_10_000(DistanceType::Cosine, 10, 1_000, 447)]
+    #[case::dot_10_to_10_000(DistanceType::Dot, 10, 1_000, 1_824)]
+    // 19 * (24 / 19)^(ln 2 / ln 10), between the profiles of 1 and 10.
+    #[case::l2_1_to_2(DistanceType::L2, 1, 2, 21)]
+    // 56 * (81 / 56)^(ln 1.5 / ln 2.5), between the profiles of 200 and 500.
+    #[case::l2_10_to_300(DistanceType::L2, 10, 30, 66)]
+    fn test_filtered_budget_matches_unfiltered_k(
+        #[case] metric: DistanceType,
+        #[case] k: usize,
+        #[case] rows_per_match: u64,
+        #[case] expected: usize,
+    ) {
+        let mut query = query();
+        query.k = k;
+        let filter = selective_filter(rows_per_match * 1_000_000, 1_000_000);
+        assert_eq!(
+            compute_auto_probe_nprobes(&query, &[1.0; 4096], metric, Some(filter)).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn test_filtered_budget_grows_with_selectivity(
+        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+        #[values(1, 10, 300, 10_000)] k: usize,
+        #[values(0.0, 0.1, 0.5, 1.0)] effort: f64,
+        #[values(None, Some(50))] maximum: Option<usize>,
+    ) {
+        let distances: Vec<f32> = if metric == DistanceType::Dot {
+            (0..4096).map(|i| -2.5 + i as f32 * 0.0005).collect()
+        } else {
+            (0..4096).map(|i| 1.0 + i as f32 * 0.002).collect()
+        };
+        let budget = |k, filter| {
+            let mut query = query();
+            query.k = k;
+            query.search_effort = effort;
+            query.maximum_nprobes = maximum;
+            compute_auto_probe_nprobes(&query, &distances, metric, filter).unwrap()
+        };
+        let index_rows = 100_000_000;
+        let largest = budget(LAST_CALIBRATED_K, None);
+        let mut previous = budget(k, None);
+        let mut allowed = index_rows;
+        while allowed > k as u64 {
+            let filtered = budget(k, Some(selective_filter(index_rows, allowed)));
+            assert!(
+                (previous..=largest).contains(&filtered),
+                "{allowed} rows pass: {filtered} not in {previous}..={largest}"
+            );
+            previous = filtered;
+            allowed = allowed * 2 / 3;
+        }
+        assert_eq!(previous, largest, "the filter reaches the last profile");
+    }
+
+    #[rstest]
+    #[case::fixed_nprobes(DistanceType::L2, 10, Some(1), selective_filter(1_000_000, 1_000))]
+    #[case::hamming(DistanceType::Hamming, 10, None, selective_filter(1_000_000, 1_000))]
+    #[case::k_above_10_000(DistanceType::L2, 10_001, None, selective_filter(1_000_000, 20_000))]
+    #[case::at_most_k_matches(DistanceType::L2, 10, None, selective_filter(1_000_000, 10))]
+    #[case::every_row_passes(DistanceType::L2, 10, None, selective_filter(1_000, 1_000))]
+    #[case::segment_without_matches(DistanceType::L2, 10, None, AutoProbePrefilterContext {
+        segment_allowed: Some(0),
+        ..selective_filter(1_000_000, 1_000)
+    })]
+    #[case::uncountable_mask(DistanceType::L2, 10, None, AutoProbePrefilterContext {
+        global_allowed: None,
+        segment_allowed: None,
+        ..selective_filter(1_000_000, 1_000)
+    })]
+    #[case::no_filter(DistanceType::L2, 10, None, AutoProbePrefilterContext {
+        filter_active: false,
+        ..selective_filter(1_000_000, 1_000)
+    })]
+    fn test_filter_without_probe_budget(
+        #[case] metric: DistanceType,
+        #[case] k: usize,
+        #[case] maximum: Option<usize>,
+        #[case] filter: AutoProbePrefilterContext,
+    ) {
+        let mut query = query();
+        query.k = k;
+        query.maximum_nprobes = maximum;
+        assert_eq!(
+            FilteredProbeBudget::try_new(&query, metric, filter, AutoProbeGeometry::default())
+                .unwrap(),
+            None
+        );
+    }
+
+    /// The initial cap of 30 lies below the floor of the profiles for larger k,
+    /// so combining the two would reject the query.
+    #[rstest]
+    #[case::margin(MARGIN_ENV, "0.0", 6)]
+    #[case::minimum(MIN_INITIAL_NPROBES_ENV, "20", 24)]
+    #[case::maximum(MAX_INITIAL_NPROBES_ENV, "30", 30)]
+    fn test_env_override_ignores_filter(
+        #[case] name: &str,
+        #[case] value: &str,
+        #[case] expected: usize,
+    ) {
+        if crate::utils::test::rerun_in_child_process(&[(name, Some(value))]) {
+            return;
+        }
+        let distances: Vec<f32> = (0..4096).map(|i| 1.0 + i as f32 * 0.002).collect();
+        let filter = selective_filter(1_000_000, 1_000);
+        assert_eq!(
+            compute_auto_probe_nprobes(&query(), &distances, DistanceType::L2, Some(filter))
+                .unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn test_select_with_context_env_overrides_and_original_k_semantics() {
         let mut q = query();
@@ -2599,6 +2880,149 @@ mod tests {
             let uncertified =
                 compute_auto_probe_nprobes(&q, &dists, DistanceType::Dot, None).unwrap();
             assert_eq!(got, uncertified);
+        }
+    }
+
+    #[test]
+    fn test_unit_norm_dot_filtered_small_k_composes_with_filtered_probe_budget() {
+        // Equal distances select profile caps: at k=10 with 0.1% filter (demand=10_000),
+        // certified unit-norm Dot must align to Cosine (447) instead of falling back to
+        // uncertified Dot (1,824).
+        let filter_01pct = selective_filter(1_000_000_000, 1_000_000);
+        let mut q_cap = query();
+        q_cap.k = 10;
+        q_cap.key = Arc::new(Float32Array::from(vec![1.0_f32, 0.0]));
+        let geom_r1 = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0));
+        assert_eq!(
+            compute_auto_probe_nprobes_with_geometry(
+                &q_cap,
+                &[1.0; 4096],
+                DistanceType::Dot,
+                Some(filter_01pct),
+                geom_r1,
+            )
+            .unwrap(),
+            447
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&q_cap, &[1.0; 4096], DistanceType::Dot, Some(filter_01pct))
+                .unwrap(),
+            1_824
+        );
+
+        // Non-trivial distance curves across r_bar, selectivity, effort, and query scale:
+        // certified unit-norm Dot must match Cosine's exact L2-centroid filtered budget.
+        let cos_vals: Vec<f64> = (0..2048).map(|i| 0.85 - (i as f64) * 0.0005).collect();
+        for r_bar in [1.0_f64, 0.65_f64] {
+            let cos_l2_dists: Vec<f32> = cos_vals
+                .iter()
+                .map(|&c| (1.0 + r_bar * r_bar - 2.0 * r_bar * c) as f32)
+                .collect();
+            let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(r_bar));
+            for (rows_per_match, effort) in [(100_u64, 0.5_f64), (1_000, 0.5), (1_000, 0.25)] {
+                let filter = selective_filter(rows_per_match * 1_000_000, 1_000_000);
+                let mut q_cos = query();
+                q_cos.k = 10;
+                q_cos.search_effort = effort;
+                let expected_cos = compute_auto_probe_nprobes(
+                    &q_cos,
+                    &cos_l2_dists,
+                    DistanceType::Cosine,
+                    Some(filter),
+                )
+                .unwrap();
+                let raw_dot_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+                let shipped_dot = compute_auto_probe_nprobes(
+                    &q_cos,
+                    &raw_dot_dists,
+                    DistanceType::Dot,
+                    Some(filter),
+                )
+                .unwrap();
+                assert_ne!(expected_cos, shipped_dot);
+
+                for lambda in [0.5_f32, 1.0, 10.0] {
+                    let mut q_dot = q_cos.clone();
+                    q_dot.key = Arc::new(Float32Array::from(vec![lambda * 0.6, lambda * 0.8]));
+                    let dot_dists: Vec<f32> = cos_vals
+                        .iter()
+                        .map(|&c| (1.0 - f64::from(lambda) * c) as f32)
+                        .collect();
+                    let got = compute_auto_probe_nprobes_with_geometry(
+                        &q_dot,
+                        &dot_dists,
+                        DistanceType::Dot,
+                        Some(filter),
+                        geom,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        got, expected_cos,
+                        "r_bar={r_bar} rows_per_match={rows_per_match} effort={effort} lambda={lambda}"
+                    );
+                }
+
+                // Invalid query norm or missing r_bar must fail closed to shipped Dot filtered budget.
+                let mut q_zero = q_cos.clone();
+                q_zero.key = Arc::new(Float32Array::from(vec![0.0_f32, 0.0]));
+                assert_eq!(
+                    compute_auto_probe_nprobes_with_geometry(
+                        &q_zero,
+                        &raw_dot_dists,
+                        DistanceType::Dot,
+                        Some(filter),
+                        geom,
+                    )
+                    .unwrap(),
+                    shipped_dot
+                );
+                assert_eq!(
+                    compute_auto_probe_nprobes_with_geometry(
+                        &q_cos,
+                        &raw_dot_dists,
+                        DistanceType::Dot,
+                        Some(filter),
+                        AutoProbeGeometry::new(true),
+                    )
+                    .unwrap(),
+                    shipped_dot
+                );
+            }
+        }
+
+        // Batch slicing: FilteredProbeBudget built once on concatenated [q0, q1] with
+        // ||q0|| = 0.5 and ||q1|| = 10.0 must apply each slice's own norm.
+        let dim = 2;
+        let batch_key = Arc::new(Float32Array::from(vec![0.3_f32, 0.4, 6.0, 8.0]));
+        let mut batch_q = query();
+        batch_q.k = 10;
+        batch_q.key = batch_key.clone();
+        let filter = selective_filter(100_000_000, 1_000_000);
+        let policy = AutoProbePolicy::from_env_with_context_and_geometry(
+            &batch_q,
+            DistanceType::Dot,
+            None,
+            geom_r1,
+        )
+        .unwrap();
+        let filtered_budget =
+            FilteredProbeBudget::try_new(&batch_q, DistanceType::Dot, filter, geom_r1)
+                .unwrap()
+                .expect("selective filter must produce FilteredProbeBudget");
+        let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+        let expected_cos =
+            compute_auto_probe_nprobes(&batch_q, &cos_dists, DistanceType::Cosine, Some(filter))
+                .unwrap();
+        for (qi, &norm) in [0.5_f64, 10.0_f64].iter().enumerate() {
+            let mut single = batch_q.clone();
+            single.key = Arc::new(batch_key.slice(qi * dim, dim));
+            let dot_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - norm * c) as f32).collect();
+            policy.apply(&mut single, &dot_dists, DistanceType::Dot);
+            filtered_budget.apply(&mut single, &dot_dists, DistanceType::Dot);
+            assert_eq!(
+                single.minimum_nprobes, expected_cos,
+                "batch filtered slice {qi} (||q||={norm}) must match Cosine filtered budget"
+            );
         }
     }
 }

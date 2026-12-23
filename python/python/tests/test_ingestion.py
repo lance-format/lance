@@ -168,12 +168,22 @@ def test_write_sliced_nested_struct(tmp_path, column):
     assert dataset.to_table().to_pylist() == expected.to_pylist()
 
 
-def test_write_nested_struct_reader_with_small_batches(tmp_path):
-    expected = _nested_struct_table()
+@pytest.mark.parametrize(
+    "columns", [["id", "nested"], ["nested", "id", "deep", "pair"]]
+)
+def test_write_nested_struct_reader_with_small_batches(tmp_path, columns):
+    expected = _nested_struct_table().select(columns)
+    index = columns.index("nested")
+    field = expected.field(index).with_metadata({"source": "features"})
+    expected = expected.set_column(index, field, expected.column(index))
     reader = pa.RecordBatchReader.from_batches(
         expected.schema, expected.to_batches(max_chunksize=5)
     )
-    dataset = lance.write_dataset(reader, tmp_path / "t", data_storage_version="2.2")
+    dataset = lance.write_dataset(
+        reader, tmp_path / "t", data_storage_version="2.2", max_rows_per_file=6
+    )
+    assert len(dataset.get_fragments()) == 2
+    assert dataset.schema.field("nested").metadata == field.metadata
     assert dataset.to_table().to_pylist() == expected.to_pylist()
 
 
