@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! A commit replayed over concurrent writes must not re-read table history on
+//! every attempt: on a busy table a walk can take longer than new versions
+//! take to land, so the commit never wins the race. Paths that build every
+//! segment from their own read snapshot prove coverage from it and never walk;
+//! the rest walk at most once per commit. A new segment-committing path
+//! belongs in [`SegmentCommitPath`].
+
+use std::sync::Arc;
+
+use arrow_array::{
+    FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+};
+use arrow_schema::{DataType, Field, Schema};
+use lance_arrow::FixedSizeListArrayExt;
+use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
+use lance_linalg::distance::MetricType;
+use rstest::rstest;
+use tracing_subscriber::layer::SubscriberExt;
+
+use crate::Dataset;
+use crate::dataset::optimize::remapping::remap_column_index;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::{UpdateBuilder, WriteParams};
+use crate::index::DatasetIndexExt;
+use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
+use crate::index::vector::VectorIndexParams;
+use crate::utils::test::captured_warnings::CapturedWarnings;
+use lance_index::vector::ivf::IvfBuildParams;
+
+const HISTORY_WALK: &str = "Verifying index coverage by reading every table version";
+const DIM: i32 = 4;
+const ROWS: i32 = 32;
+const ROWS_PER_FILE: usize = 4;
+const CONCURRENT_APPENDS: [i32; 3] = [100, 200, 300];
+/// A key in the first fragment, which every index covers.
+const REWRITTEN_KEY: i32 = 1;
+const REWRITTEN_TO: i32 = 9_999;
+
+#[derive(Clone, Copy, Debug)]
+enum SegmentCommitPath {
+    CreateIndex,
+    OptimizeAppend,
+    /// Planned, executed and committed as separate steps, as a distributed
+    /// incremental build, a consolidation or an SPFresh merge does.
+    DistributedOptimize,
+    DistributedBuild,
+    DistributedMerge,
+    Remap,
+}
+
+impl SegmentCommitPath {
+    /// Whether every segment the path commits is built from its own read
+    /// snapshot, which proves its coverage. An optimize can carry forward
+    /// older segment content, so its commit still verifies the history since
+    /// its read snapshot -- once per commit, however many retries it takes.
+    fn proven_by_read_snapshot(self) -> bool {
+        !matches!(self, Self::OptimizeAppend | Self::DistributedOptimize)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IndexKind {
+    BTree,
+    Inverted,
+    IvfFlat,
+}
+
+impl IndexKind {
+    fn column(self) -> &'static str {
+        match self {
+            Self::BTree => "i",
+            Self::Inverted => "text",
+            Self::IvfFlat => "vec",
+        }
+    }
+
+    fn index_name(self) -> String {
+        format!("{}_idx", self.column())
+    }
+}
+
+fn rows(start: i32, count: i32) -> RecordBatch {
+    let ids: Vec<i32> = (start..start + count).collect();
+    let vectors = Float32Array::from_iter_values(
+        ids.iter()
+            .flat_map(|id| (0..DIM).map(move |d| (*id * DIM + d) as f32)),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+            false,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.clone())),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|id| format!("term{id} shared")),
+            )),
+            Arc::new(FixedSizeListArray::try_new_from_values(vectors, DIM).unwrap()),
+        ],
+    )
+    .unwrap()
+}
+
+/// Shards of one distributed vector build must share their centroids; with
+/// one partition any centroid does.
+fn shared_ivf_flat_params() -> VectorIndexParams {
+    let centroid = Float32Array::from(vec![0.0; DIM as usize]);
+    let centroids = Arc::new(FixedSizeListArray::try_new_from_values(centroid, DIM).unwrap());
+    VectorIndexParams::with_ivf_flat_params(
+        MetricType::L2,
+        IvfBuildParams::try_with_centroids(1, centroids).unwrap(),
+    )
+}
+
+async fn append(dataset: &mut Dataset, start: i32, count: i32) {
+    let batch = rows(start, count);
+    let schema = batch.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+}
+
+async fn create(dataset: &mut Dataset, kind: IndexKind, name: &str) {
+    let column = kind.column();
+    let name = Some(name.to_owned());
+    match kind {
+        IndexKind::BTree => dataset
+            .create_index(
+                &[column],
+                IndexType::BTree,
+                name,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+        IndexKind::Inverted => dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                name,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+        IndexKind::IvfFlat => dataset
+            .create_index(
+                &[column],
+                IndexType::Vector,
+                name,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                true,
+            )
+            .await
+            .unwrap(),
+    };
+}
+
+/// A table of small fragments, set up so that `path` has work to do: indexed
+/// with rows left to index, or, for a remap, compacted with the remap
+/// deferred.
+async fn prepared(path: SegmentCommitPath, kind: IndexKind) -> Dataset {
+    let batch = rows(0, ROWS);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FILE,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    match path {
+        SegmentCommitPath::CreateIndex
+        | SegmentCommitPath::DistributedBuild
+        | SegmentCommitPath::DistributedMerge => {}
+        SegmentCommitPath::OptimizeAppend | SegmentCommitPath::DistributedOptimize => {
+            create(&mut dataset, kind, &kind.index_name()).await;
+            append(&mut dataset, ROWS, ROWS_PER_FILE as i32).await;
+        }
+        SegmentCommitPath::Remap => {
+            create(&mut dataset, kind, &kind.index_name()).await;
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    dataset
+}
+
+/// Runs `path` on `stale`, which was read before the concurrent writes.
+async fn run(path: SegmentCommitPath, kind: IndexKind, stale: &mut Dataset) -> crate::Result<()> {
+    let column = kind.column();
+    let name = kind.index_name();
+    match path {
+        SegmentCommitPath::CreateIndex => {
+            create(stale, kind, &name).await;
+            Ok(())
+        }
+        SegmentCommitPath::OptimizeAppend => {
+            stale.optimize_indices(&OptimizeOptions::append()).await
+        }
+        SegmentCommitPath::DistributedOptimize => {
+            let options = OptimizeOptions::append();
+            let plan = plan_optimize_indices(stale, &options).await?;
+            let mut built = Vec::new();
+            for task in &plan.tasks {
+                built.extend(task.execute(stale).await?);
+            }
+            let mut merged = Vec::new();
+            for merge in &plan.merges {
+                merged.extend(merge.execute(stale, &built).await?);
+            }
+            assert!(!merged.is_empty(), "the optimize has work to commit");
+            commit_optimize_indices(stale, merged, &options).await
+        }
+        SegmentCommitPath::DistributedBuild | SegmentCommitPath::DistributedMerge => {
+            let fragments: Vec<u32> = stale
+                .get_fragments()
+                .iter()
+                .map(|f| f.id() as u32)
+                .collect();
+            let groups: Vec<Vec<u32>> = match path {
+                SegmentCommitPath::DistributedBuild => vec![fragments],
+                _ => fragments
+                    .chunks(fragments.len() / 2)
+                    .map(<[u32]>::to_vec)
+                    .collect(),
+            };
+            let mut segments = Vec::new();
+            for group in groups {
+                let segment = match kind {
+                    IndexKind::BTree => {
+                        stale
+                            .create_index_builder(
+                                &[column],
+                                IndexType::BTree,
+                                &ScalarIndexParams::default(),
+                            )
+                            .name(name.clone())
+                            .fragments(group)
+                            .execute_uncommitted()
+                            .await?
+                    }
+                    IndexKind::Inverted => {
+                        stale
+                            .create_index_builder(
+                                &[column],
+                                IndexType::Inverted,
+                                &InvertedIndexParams::default(),
+                            )
+                            .name(name.clone())
+                            .fragments(group)
+                            .execute_uncommitted()
+                            .await?
+                    }
+                    IndexKind::IvfFlat => {
+                        stale
+                            .create_index_builder(
+                                &[column],
+                                IndexType::Vector,
+                                &shared_ivf_flat_params(),
+                            )
+                            .name(name.clone())
+                            .fragments(group)
+                            .execute_uncommitted()
+                            .await?
+                    }
+                };
+                segments.push(segment);
+            }
+            if matches!(path, SegmentCommitPath::DistributedMerge) {
+                segments = vec![stale.merge_existing_index_segments(segments).await?];
+            }
+            stale
+                .commit_existing_index_segments(&name, column, segments)
+                .await
+        }
+        SegmentCommitPath::Remap => remap_column_index(stale, &[column], None).await,
+    }
+}
+
+async fn run_capturing(
+    path: SegmentCommitPath,
+    kind: IndexKind,
+    stale: &mut Dataset,
+) -> (crate::Result<()>, CapturedWarnings) {
+    let warnings = CapturedWarnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let result = run(path, kind, stale).await;
+    (result, warnings)
+}
+
+async fn matching_ids(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i32> {
+    let mut scanner = dataset.scan();
+    scanner.filter(filter).unwrap().use_index(use_index);
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut ids = batch["i"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest]
+#[tokio::test]
+async fn replayed_segment_commits_do_not_walk_table_history(
+    #[values(
+        SegmentCommitPath::CreateIndex,
+        SegmentCommitPath::OptimizeAppend,
+        SegmentCommitPath::DistributedOptimize,
+        SegmentCommitPath::DistributedBuild,
+        SegmentCommitPath::DistributedMerge,
+        SegmentCommitPath::Remap
+    )]
+    path: SegmentCommitPath,
+    #[values(IndexKind::BTree, IndexKind::Inverted, IndexKind::IvfFlat)] kind: IndexKind,
+) {
+    let mut dataset = prepared(path, kind).await;
+    let mut stale = dataset.clone();
+    let read_version = stale.manifest.version;
+    for start in CONCURRENT_APPENDS {
+        append(&mut dataset, start, ROWS_PER_FILE as i32).await;
+    }
+
+    let (result, warnings) = run_capturing(path, kind, &mut stale).await;
+    result.unwrap();
+
+    let walks = warnings
+        .messages()
+        .iter()
+        .filter(|message| message.contains(HISTORY_WALK))
+        .count();
+    let allowed = usize::from(!path.proven_by_read_snapshot());
+    assert!(
+        walks <= allowed,
+        "{path:?} on {kind:?} walked table history {walks} times on a replayed commit \
+         (allowed {allowed}): {:?}",
+        warnings.messages()
+    );
+    assert!(
+        stale.manifest.version > read_version + CONCURRENT_APPENDS.len() as u64,
+        "{path:?} on {kind:?} committed over the concurrent appends"
+    );
+}
+
+/// Proving coverage from the read snapshot must not hide a value rewritten
+/// after it: the commit either refuses, or the committed index still serves
+/// the current value.
+#[rstest]
+#[tokio::test]
+async fn replayed_segment_commits_serve_values_rewritten_concurrently(
+    #[values(
+        SegmentCommitPath::CreateIndex,
+        SegmentCommitPath::OptimizeAppend,
+        SegmentCommitPath::DistributedOptimize,
+        SegmentCommitPath::DistributedBuild,
+        SegmentCommitPath::DistributedMerge,
+        SegmentCommitPath::Remap
+    )]
+    path: SegmentCommitPath,
+) {
+    let kind = IndexKind::BTree;
+    let dataset = prepared(path, kind).await;
+    let mut stale = dataset.clone();
+    UpdateBuilder::new(Arc::new(dataset))
+        .update_where(&format!("i = {REWRITTEN_KEY}"))
+        .unwrap()
+        .set("i", &REWRITTEN_TO.to_string())
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+
+    if run(path, kind, &mut stale).await.is_err() {
+        return;
+    }
+
+    for key in [REWRITTEN_KEY, REWRITTEN_TO] {
+        let filter = format!("i = {key}");
+        assert_eq!(
+            matching_ids(&stale, &filter, true).await,
+            matching_ids(&stale, &filter, false).await,
+            "{path:?}: indexed and unindexed results differ for {filter}"
+        );
+    }
+}
