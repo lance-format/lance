@@ -1939,7 +1939,7 @@ impl Scanner {
                 new_query.upper_bound = None;
                 new_query
             });
-        let mut ann_nodes = Vec::with_capacity(new_queries.len());
+        let mut ann_nodes: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(new_queries.len());
         for query in new_queries {
             // this produces `nprobes * k * over_fetch_factor * num_indices` candidates
             let ann_node = new_knn_exec(
@@ -1951,6 +1951,9 @@ impl Scanner {
                 self.external_row_mask.clone(),
                 None,
             )?;
+            // The scoring reads its inputs closest first. Rescale below the sort: a
+            // projection above it may run in parallel and lose that order.
+            let ann_node = scale_distance(ann_node, ann_score_scale)?;
             let sort_expr = PhysicalSortExpr {
                 expr: expressions::col(DIST_COL, ann_node.schema().as_ref())?,
                 options: SortOptions {
@@ -1971,7 +1974,6 @@ impl Scanner {
                 [sort_expr, sort_expr_row_id].into(),
                 ann_node,
             ));
-            let ann_node = scale_distance(ann_node, ann_score_scale)?;
             ann_nodes.push(ann_node);
         }
 
