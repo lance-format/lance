@@ -580,11 +580,12 @@ mod tests {
     use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-    use object_store::path::Path as ObjectPath;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::{
+        BackendConfig, BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjectPath,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StorageResult, StorageBackend,
     };
 
     use crate::dataset::ReadParams;
@@ -604,7 +605,7 @@ mod tests {
 
     #[derive(Debug)]
     struct ConcurrencyTrackingStore {
-        inner: Arc<dyn object_store::ObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         delay: Duration,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
@@ -634,13 +635,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl object_store::ObjectStore for ConcurrencyTrackingStore {
+    impl StorageBackend for ConcurrencyTrackingStore {
         async fn put_opts(
             &self,
             location: &ObjectPath,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -648,7 +649,7 @@ mod tests {
             &self,
             location: &ObjectPath,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
 
@@ -656,7 +657,7 @@ mod tests {
             &self,
             location: &ObjectPath,
             options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        ) -> StorageResult<GetResult> {
             let is_zm = location.as_ref().ends_with(ZONEMAP_INDEX_FILENAME);
             if is_zm {
                 self.record_enter(location);
@@ -669,25 +670,49 @@ mod tests {
             res
         }
 
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StorageResult<Vec<bytes::Bytes>> {
+            self.inner.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
-            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
-        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            locations: BoxStream<'static, StorageResult<ObjectPath>>,
+        ) -> BoxStream<'static, StorageResult<ObjectPath>> {
             self.inner.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&ObjectPath>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<ListResult> {
+        ) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
@@ -695,8 +720,17 @@ mod tests {
             from: &ObjectPath,
             to: &ObjectPath,
             options: CopyOptions,
-        ) -> object_store::Result<()> {
+        ) -> StorageResult<()> {
             self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -708,12 +742,12 @@ mod tests {
         zonemap_gets: Arc<AtomicUsize>,
     }
 
-    impl WrappingObjectStore for ConcurrencyTrackingWrapper {
+    impl BackendWrapper for ConcurrencyTrackingWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(ConcurrencyTrackingStore {
                 inner: original,
                 delay: self.delay,
@@ -721,14 +755,6 @@ mod tests {
                 max_in_flight: self.max_in_flight.clone(),
                 zonemap_gets: self.zonemap_gets.clone(),
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
         }
     }
 
@@ -894,7 +920,7 @@ mod tests {
         };
         let base_params = ObjectStoreParams {
             io_parallelism: Some(1),
-            object_store_wrapper: Some(wrapper.clone()),
+            backend_wrappers: vec![wrapper.clone()],
             ..Default::default()
         };
         let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
@@ -940,7 +966,7 @@ mod tests {
                 source_uri,
                 ObjectStoreParams {
                     io_parallelism: Some(1),
-                    object_store_wrapper: Some(wrapper),
+                    backend_wrappers: vec![wrapper],
                     ..Default::default()
                 },
             )
@@ -975,7 +1001,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_seed_writers_for_shallow_clone_transient_base_lookup_falls_back_to_serial() {
-        use lance_io::object_store::{ObjectStore, ObjectStoreProvider, ObjectStoreRegistry};
+        use lance_io::object_store::{ObjectStoreProvider, ObjectStoreRegistry};
         use url::Url;
 
         #[derive(Debug)]
@@ -987,11 +1013,11 @@ mod tests {
 
         #[async_trait]
         impl ObjectStoreProvider for FailOnceBaseProvider {
-            async fn new_store(
+            async fn new_backend(
                 &self,
                 base_path: Url,
                 params: &ObjectStoreParams,
-            ) -> Result<ObjectStore> {
+            ) -> Result<BackendConfig> {
                 let target_str = self.target_url.as_str();
                 let base_str = base_path.as_str();
                 if base_path.scheme() == "file"
@@ -1005,7 +1031,7 @@ mod tests {
                         ));
                     }
                 }
-                self.inner.new_store(base_path, params).await
+                self.inner.new_backend(base_path, params).await
             }
         }
 
@@ -1080,7 +1106,7 @@ mod tests {
                 source_uri,
                 ObjectStoreParams {
                     io_parallelism: Some(1),
-                    object_store_wrapper: Some(wrapper),
+                    backend_wrappers: vec![wrapper],
                     ..Default::default()
                 },
             )
@@ -1152,7 +1178,7 @@ mod tests {
         let read_params = ReadParams {
             store_options: Some(ObjectStoreParams {
                 io_parallelism: Some(io_limit),
-                object_store_wrapper: Some(wrapper),
+                backend_wrappers: vec![wrapper],
                 ..Default::default()
             }),
             ..Default::default()
