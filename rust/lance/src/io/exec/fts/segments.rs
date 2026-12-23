@@ -697,7 +697,8 @@ pub async fn open_fts_segment_without_coverage_shared(
     schedulers: &IndexReadSchedulers,
 ) -> Result<Arc<InvertedIndex>> {
     let index =
-        open_scalar_index_for_pruning(dataset, column, segment, stored, Some(schedulers)).await?;
+        open_scalar_index_for_pruning(dataset, column, segment, stored, None, Some(schedulers))
+            .await?;
     let inverted = index
         .as_any()
         .downcast_ref::<InvertedIndex>()
