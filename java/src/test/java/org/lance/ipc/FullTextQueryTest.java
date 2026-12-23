@@ -78,6 +78,7 @@ public class FullTextQueryTest {
     assertEquals("exact match", q.getQueryText());
     assertEquals("content", q.getColumn());
     assertEquals(0, q.getSlop());
+    assertFalse(q.isRecheckText());
     assertEquals(Optional.empty(), q.getDocumentGranularity());
   }
 
@@ -249,6 +250,14 @@ public class FullTextQueryTest {
     FullTextQuery a = FullTextQuery.phrase("hello world", "body", 1);
     FullTextQuery b = FullTextQuery.phrase("hello world", "body", 2);
     assertFalse(a.equals(b), "PhraseQuery instances with different slop must not be equal");
+  }
+
+  @Test
+  void testPhraseQueryRecheckText() {
+    FullTextQuery a = FullTextQuery.phrase("hello world", "body", 1, true);
+    assertTrue(((FullTextQuery.PhraseQuery) a).isRecheckText());
+    assertEquals(a, FullTextQuery.phrase("hello world", "body", 1, true));
+    assertFalse(a.equals(FullTextQuery.phrase("hello world", "body", 1)));
   }
 
   @Test

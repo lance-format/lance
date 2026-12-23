@@ -468,7 +468,7 @@ Phrase queries require an index built with `with_position=True`:
     }
     ```
 
-For an occasional phrase query on an index without positions, set `recheck_text=True` on the `PhraseQuery` (`with_recheck_text(true)` in Rust). Lance then confirms the phrase on the text of each candidate row, which finds the same matches but is much slower. A phrase query inside a Boolean or Boost query always requires positions, and so do list-element documents and the ngram and JSON tokenizers.
+For an occasional phrase query on an index without positions, set `recheck_text=True` on the `PhraseQuery` (`with_recheck_text(true)` in Rust, the `recheckText` argument of `FullTextQuery.phrase` in Java). Lance then confirms the phrase on the text of each candidate row, which finds the same matches but is much slower. A phrase query inside a Boolean or Boost query always requires positions, and so do list-element documents and the ngram and JSON tokenizers.
 
 Stop words affect phrase positions. If phrases must contain stop words, build the index with `remove_stop_words=False`; otherwise those words are absent from the indexed positions and the exact phrase may not match.
 

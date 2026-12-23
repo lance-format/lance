@@ -193,13 +193,13 @@ pub(super) async fn load_physical_fts_details(
 /// or Boost query needs positions, even when each leaf gets its own plan.
 pub(super) fn phrase_needs_positions(index_name: &str, standalone: bool) -> Error {
     let hint = if standalone {
-        ", or set recheck_text on the phrase query to confirm it on the text of each candidate row"
+        ", or set recheck_text=True on the phrase query to check the text of each candidate row"
     } else {
         ""
     };
     Error::invalid_input(format!(
         "position is not found but required for phrase queries, try recreating the index with \
-         positions{hint} (FTS index '{index_name}')"
+         positions (with_position=True){hint} (FTS index '{index_name}')"
     ))
 }
 
@@ -1627,7 +1627,7 @@ impl Scanner {
                         && details.iter().any(|details| !details.with_position)
                     {
                         return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
+                            "position is not found but required for phrase queries, try recreating the index with positions (with_position=True)"
                                 .to_string(),
                         ));
                     }
@@ -1644,7 +1644,7 @@ impl Scanner {
                     let details = load_segment_details(&self.dataset, &column, &segments).await?;
                     if !details.with_position {
                         return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
+                            "position is not found but required for phrase queries, try recreating the index with positions (with_position=True)"
                                 .to_string(),
                         ));
                     }

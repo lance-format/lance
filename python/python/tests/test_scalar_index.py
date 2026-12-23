@@ -5618,8 +5618,7 @@ def test_phrase_without_positions_errors(tmp_path):
     data = pa.table({"text": ["quick brown fox", "brown fox", "quick fox"]})
     ds = lance.write_dataset(data, tmp_path / "simple")
     ds.create_scalar_index("text", "INVERTED", with_position=False)
-    message = "position is not found but required for phrase queries"
-    with pytest.raises(ValueError, match=f"{message}.* set recheck_text .*text_idx"):
+    with pytest.raises(ValueError, match="with_position=True.* set recheck_text=True"):
         ds.to_table(full_text_query=PhraseQuery("brown fox", "text"))
 
     ds = lance.write_dataset(data, tmp_path / "ngram")

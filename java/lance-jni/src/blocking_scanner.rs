@@ -166,11 +166,12 @@ pub(crate) fn build_full_text_search_query<'a>(
             let query_text = env.get_string_from_method(&java_obj, "getQueryText")?;
             let column = env.get_string_from_method(&java_obj, "getColumn")?;
             let slop = env.get_u32_from_method(&java_obj, "getSlop")?;
+            let recheck_text = env.get_boolean_from_method(&java_obj, "isRecheckText")?;
             let document_granularity = get_document_granularity(env, &java_obj)?;
 
             let mut query = FtsPhraseQuery::new(query_text);
             query = query.with_column(Some(column));
-            query = query.with_slop(slop);
+            query = query.with_slop(slop).with_recheck_text(recheck_text);
             if let Some(document_granularity) = document_granularity {
                 query = query.with_document_granularity(document_granularity);
             }

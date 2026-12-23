@@ -376,6 +376,30 @@ class LanceScannerFullTextSearchTest {
   }
 
   @Test
+  void testPhraseQueryWithoutPositions() throws Exception {
+    List<String> documents = Arrays.asList("hello world", "world hello", "hello big world");
+    ScalarIndexParams indexParams = InvertedIndexParams.builder().withPosition(false).build();
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runFtsQuery(
+                    "memory://fts_java_phrase_no_positions",
+                    FullTextQuery.phrase("hello world", "doc"),
+                    1L,
+                    documents,
+                    indexParams));
+    assertTrue(error.getMessage().contains("with_position=True"), error.getMessage());
+
+    runFtsQuery(
+        "memory://fts_java_phrase_recheck_text",
+        FullTextQuery.phrase("hello world", "doc", 0, true),
+        1L,
+        documents,
+        indexParams);
+  }
+
+  @Test
   void testBoostQuery() throws Exception {
     FullTextQuery positive = FullTextQuery.match("hello", "doc");
     FullTextQuery negative = FullTextQuery.match("world", "doc");
