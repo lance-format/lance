@@ -2550,12 +2550,12 @@ impl Dataset {
         versions.iter().map(|v| version_to_py(py, v)).collect()
     }
 
-    fn _version_as_of(
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2566,7 +2566,11 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {

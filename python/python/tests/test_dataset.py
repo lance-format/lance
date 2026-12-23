@@ -1347,6 +1347,119 @@ def test_asof_checkout(tmp_path: Path):
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
 
 
+def test_asof_current_branch(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path, max_rows_per_file=1)
+    dev = main.create_branch("dev")
+    main.tags.create("start", ("dev", 1))
+    dev = lance.write_dataset(pa.table({"id": [2]}), dev, mode="append")
+    main = lance.write_dataset(pa.table({"id": [3]}), main, mode="append")
+    dev = lance.write_dataset(pa.table({"id": [4]}), dev, mode="append")
+    cutoff = dev.get_version()["timestamp"]
+
+    # The same version number on main has different rows.
+    assert main.checkout_asof(cutoff).to_table()["id"].to_pylist() == [0, 1, 3]
+    snapshot = dev.checkout_asof(cutoff)
+    assert snapshot.version == 2
+    assert snapshot.uri == dev.uri
+    assert snapshot.to_table()["id"].to_pylist() == [0, 1, 2]
+    assert dev.version == 3
+
+    # A historical handle selects from the whole branch with its scan defaults.
+    tagged = lance.dataset(
+        tmp_path, version="start", default_scan_options={"filter": "id > 0"}
+    )
+    historical = tagged.checkout_asof(cutoff)
+    assert historical.version == 2
+    assert historical.to_table()["id"].to_pylist() == [1, 2]
+    assert tagged.version == 1
+
+
+@pytest.mark.parametrize("alias", ["3.backup.manifest", "3.manifest"])
+def test_asof_uses_checkout_manifest(tmp_path: Path, alias: str):
+    main = lance.write_dataset(
+        pa.table({"id": [1, 2]}),
+        tmp_path,
+        max_rows_per_file=1,
+        enable_v2_manifest_paths=True,
+    )
+    main = lance.write_dataset(pa.table({"id": [3]}), main, mode="append")
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [4]}), dev, mode="append")
+    versions = Path(dev.uri) / "_versions"
+    saved = (versions / f"{(1 << 64) - 1 - dev.version:020}.manifest").read_bytes()
+    main.branches.delete("dev")
+
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [5]}), dev, mode="append")
+    # An older backup or V1 copy cannot supply the timestamp of V2 version 3.
+    (versions / alias).write_bytes(saved)
+    assert dev.count_versions() == 3
+    before = dev.checkout_asof(dev.get_version()["timestamp"])
+    assert before.version == 2
+    assert before.to_table()["id"].to_pylist() == [1, 2, 3]
+
+
+def test_asof_recreated_branch_during_lookup(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    dev = main.create_branch("dev")
+
+    class Cutoff(datetime):
+        def __gt__(self, other):
+            main.branches.delete("dev")
+            main.create_branch("dev")
+            return True
+
+    with pytest.raises(ValueError, match="deleted and recreated"):
+        dev.checkout_asof(Cutoff(2030, 1, 1))
+
+
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_asof_replaced_main_during_lookup(tmp_path: Path, enable_table_uuid):
+    def write(value):
+        return lance.write_dataset(
+            pa.table({"id": [value]}), tmp_path, enable_table_uuid=enable_table_uuid
+        )
+
+    original = write(1)
+
+    class Cutoff(datetime):
+        def __gt__(self, other):
+            shutil.rmtree(tmp_path)
+            replacement = write(2)
+            assert replacement.version == original.version
+            return super().__gt__(other)
+
+    with pytest.raises(ValueError, match="changed during as-of checkout"):
+        original.checkout_asof(Cutoff.now())
+
+
+def test_asof_replaced_table_before_lookup(tmp_path: Path):
+    old = lance.write_dataset(pa.table({"id": [1]}), tmp_path, enable_table_uuid=True)
+    shutil.rmtree(tmp_path)
+    new = lance.write_dataset(pa.table({"id": [2]}), tmp_path, enable_table_uuid=True)
+    assert old.uuid != new.uuid
+    with pytest.raises(ValueError, match="changed during as-of checkout"):
+        old.checkout_asof(new.get_version()["timestamp"] + timedelta(seconds=1))
+
+
+def test_asof_revalidates_equal_version(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    left = main.create_branch("left")
+    right = main.create_branch("right")
+    left = lance.write_dataset(pa.table({"id": [2]}), left, mode="append")
+    right = lance.write_dataset(pa.table({"id": [3]}), right, mode="append")
+    saved = pickle.dumps(left.create_branch("dev"))
+    main.branches.delete("dev")
+    current = right.create_branch("dev")
+
+    # Unpickling resolves today's location but carries the previous manifest.
+    restored = pickle.loads(saved)
+    assert restored.version == current.version
+    assert restored.to_table()["id"].to_pylist() == [1, 2]
+    cutoff = current.get_version()["timestamp"] + timedelta(seconds=1)
+    assert restored.checkout_asof(cutoff).to_table()["id"].to_pylist() == [1, 3]
+
+
 def test_asof_preserves_default_scan_options(tmp_path: Path):
     first = lance.write_dataset(
         pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2
@@ -1532,7 +1645,7 @@ def test_asof_cutoff_in_repeated_local_hour(
             for version, instant in zip(ds._ds.versions(), instants, strict=True)
         }
         monkeypatch.setattr(
-            lance,
+            importlib.import_module("lance.dataset"),
             "_timestamp_from_nanos",
             lambda nanos: _timestamp_from_nanos(stamps[nanos]),
         )

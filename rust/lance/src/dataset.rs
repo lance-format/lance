@@ -2997,6 +2997,40 @@ impl Dataset {
         Ok(version)
     }
 
+    /// Open the highest retained version matching an embedder's timestamp predicate.
+    /// The table registration must remain stable throughout lookup and checkout.
+    #[doc(hidden)]
+    pub async fn checkout_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<Self>, E>> {
+        let mut selected = None;
+        let version = self
+            .version_as_of_matching(|timestamp| {
+                selected = Some(timestamp);
+                matches_timestamp(timestamp)
+            })
+            .await?;
+        let version = match version {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+
+        // The main branch has no generation identifier. A replacement can
+        // reuse a version number between the comparison and numbered lookup.
+        let snapshot = self.checkout_version(version).await?;
+        if snapshot.uuid() != self.uuid()
+            || snapshot.version_id() != version
+            || Some(snapshot.manifest().timestamp()) != selected
+        {
+            return Err(Error::VersionNotFound {
+                message: format!("version {version} changed during as-of checkout"),
+            });
+        }
+        Ok(Ok(Some(snapshot)))
+    }
+
     /// Get one page of versions in the current version history.
     ///
     /// Versions are ordered ascending by version, or descending when `descending`

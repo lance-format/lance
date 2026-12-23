@@ -79,6 +79,11 @@ impl TableState {
         manifest: &Arc<Manifest>,
         parent: &'a LanceCache,
     ) -> Option<Cow<'a, LanceCache>> {
+        if let Some(scope) = self.supplied_cache_scope() {
+            return self
+                .is_same_manifest(manifest)
+                .then(|| Cow::Owned(parent.with_key_prefix(scope)));
+        }
         match self.selected_manifest(manifest) {
             Some(_) => self.manifest_location.e_tag.as_ref().map(|etag| {
                 Cow::Owned(crate::manifest::TaggedManifest::index_cache(
@@ -153,16 +158,12 @@ impl Table {
         // callers singleflight and record a single cache miss.
         let listing_cache = self.index_listing_cache();
         let key = self.index_metadata_key();
-        let is_same_manifest = self.state.is_same_manifest(&self.manifest);
+        let stored = self.state.is_stored_manifest(&self.manifest);
         let current_backend_epoch = self.index_cache().backend_clear_epoch();
         let current_wrapper_epoch = self.index_cache().wrapper_clear_epoch();
         let current_store_ptr = Arc::as_ptr(&self.state.object_store) as usize;
-        let can_retain_snapshot =
-            is_same_manifest && !self.state.is_manifest_view() && current_backend_epoch.is_some();
-        let retained = if let (true, Some(backend_epoch)) = (
-            is_same_manifest && !self.state.is_manifest_view(),
-            current_backend_epoch,
-        ) {
+        let can_retain_snapshot = stored && current_backend_epoch.is_some();
+        let retained = if let (true, Some(backend_epoch)) = (stored, current_backend_epoch) {
             let guard = self
                 .state
                 .loaded_index_metadata

@@ -31,6 +31,7 @@ use lance_table::transaction::Transaction;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
@@ -92,6 +93,14 @@ pub fn validate_commit_handler(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSource {
+    Storage,
+    // The resolved location need not describe the supplied bytes.
+    Supplied,
+    View,
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -107,8 +116,9 @@ pub struct TableState {
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
-    row_visibility_fingerprint: Arc<OnceLock<String>>,
-    is_manifest_view: bool,
+    // Clones share the bound manifest's visibility fingerprint or private supplied scope.
+    cache_scope: Arc<OnceLock<String>>,
+    pub(crate) manifest_source: ManifestSource,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,
     // Keep the incarnation opened by this handle; the name may later be reused.
@@ -165,8 +175,8 @@ impl TableState {
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
-            row_visibility_fingerprint: Default::default(),
-            is_manifest_view: false,
+            cache_scope: Default::default(),
+            manifest_source: ManifestSource::Storage,
             session,
             index_cache,
             commit_handler,
@@ -242,8 +252,20 @@ impl TableState {
             .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
     }
 
+    pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
+        (self.manifest_source == ManifestSource::Supplied).then(|| {
+            self.cache_scope
+                .get_or_init(|| format!("supplied:{}", Uuid::new_v4()))
+                .as_str()
+        })
+    }
+
     pub(crate) fn is_manifest_view(&self) -> bool {
-        self.is_manifest_view
+        self.manifest_source == ManifestSource::View
+    }
+
+    pub(crate) fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
+        self.manifest_source == ManifestSource::Storage && self.is_same_manifest(manifest)
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -256,7 +278,7 @@ impl TableState {
         self.update_fragment_and_base_state(current, &manifest);
         *current = manifest;
         self.manifest_location = manifest_location;
-        self.is_manifest_view = false;
+        self.manifest_source = ManifestSource::Storage;
     }
 
     fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Arc<Manifest>) {
@@ -268,7 +290,7 @@ impl TableState {
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
         self.clear_loaded_index_metadata();
-        self.row_visibility_fingerprint = Default::default();
+        self.cache_scope = Default::default();
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
@@ -296,14 +318,14 @@ impl TableState {
         // Public handles can replace their manifest independently of the shared
         // state. The weak reference also makes Arc::make_mut detach from this
         // identity before editing a manifest with no other strong owners.
-        let is_same_manifest = self
-            .snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest));
+        if self.is_same_manifest(manifest)
+            && let Some(scope) = self.supplied_cache_scope()
+        {
+            return (Cow::Owned(cache.with_key_prefix(scope)), None);
+        }
         // A managed catch-up can replace the physical manifest with a
         // different registered key. An ETag is only unique within its key.
-        if is_same_manifest
-            && !self.is_manifest_view
+        if self.is_stored_manifest(manifest)
             && (self.catch_up_snapshot.is_none()
                 || self.commit_handler.version_tag_resolver().is_none())
             && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
@@ -343,12 +365,8 @@ impl TableState {
             }
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
-        let fingerprint = if is_same_manifest {
-            Cow::Borrowed(
-                self.row_visibility_fingerprint
-                    .get_or_init(compute_fingerprint)
-                    .as_str(),
-            )
+        let fingerprint = if self.is_same_manifest(manifest) {
+            Cow::Borrowed(self.cache_scope.get_or_init(compute_fingerprint).as_str())
         } else {
             Cow::Owned(compute_fingerprint())
         };
@@ -390,7 +408,7 @@ impl<'a> TableView<'a> {
     pub fn with_manifest_view(&self, manifest: Arc<Manifest>) -> Table {
         let mut state = self.state.clone();
         state.update_fragment_and_base_state(self.manifest, &manifest);
-        state.is_manifest_view = true;
+        state.manifest_source = ManifestSource::View;
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
@@ -399,8 +417,10 @@ impl<'a> TableView<'a> {
         // Comparing the token still prevents reusing this Dataset's manifest
         // after the physical object was replaced, for example by a recent
         // drop/recreate at the same URI and version.
-        self.manifest.branch.as_deref() == branch_name
+        self.state.is_stored_manifest(self.manifest)
+            && self.manifest.branch.as_deref() == branch_name
             && self.manifest.version == location.version
+            && self.state.manifest_location.path == location.path
             && self.state.manifest_location.naming_scheme == location.naming_scheme
             && location.e_tag.as_ref().is_some_and(|e_tag| {
                 self.state
@@ -479,8 +499,7 @@ impl<'a> TableView<'a> {
                 ),
             });
         }
-        // An IPC manifest can carry old bytes paired with the current object's
-        // ETag. A tag on a replaceable branch needs the storage-backed manifest.
+        // A tag on a replaceable branch needs a generation-checked manifest.
         let matches_location =
             self.already_checked_out(&manifest_location, standardized_branch.as_deref());
         if !tagged_branch && matches_location {
@@ -1103,19 +1122,22 @@ impl TableState {
             let lower = next.as_ref().map_or(0, |(version, _)| *version);
             if before.map_or(next.is_none(), |upper| lower + 1 < upper) {
                 let locations = physical.get_or_insert_with(|| {
+                    let mut upper = u64::MAX;
                     if managed {
                         list_canonical_manifests(&self.base, &self.object_store, before)
                     } else {
-                        self.commit_handler.list_manifest_locations(
-                            &self.base,
-                            &self.object_store,
-                            true,
-                        )
+                        self.commit_handler
+                            .list_history_locations(&self.base, &self.object_store)
                     }
-                    .try_filter(|location| {
-                        std::future::ready(!lance_table::format::is_detached_version(
-                            location.version,
-                        ))
+                    // History lists the numbered checkout target first (V2 before
+                    // V1). A shadow copy must never supply its timestamp.
+                    .try_filter(move |location| {
+                        let keep = location.version < upper
+                            && !lance_table::format::is_detached_version(location.version);
+                        if keep {
+                            upper = location.version;
+                        }
+                        std::future::ready(keep)
                     })
                     .peekable()
                 });
