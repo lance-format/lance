@@ -639,8 +639,11 @@ Measure these settings on representative queries before choosing one.</p>
 <p>Effort is continuous in <code>[0, 1]</code>; budgets interpolate between the listed anchors.
 Zero starts at the caller minimum, with at least one available partition.
 For L2, cosine and dot, Auto uses the calibrated profiles through <code>k=100000</code>
-on unfiltered data. Above <code>k=10000</code>, a filter or deletions can increase the
-initial probe budget. When the filter provides a segment-local row count,
+on unfiltered data. Through <code>k=10000</code>, a filter that provides a segment-local
+row count raises the initial probe budget as if <code>k</code> were divided by the eligible
+fraction: when 1% of the rows are eligible, <code>k=10</code> uses the budget of <code>k=1000</code>.
+The budget of <code>k=100000</code> is the limit. Above <code>k=10000</code>, a filter or deletions
+can increase the initial probe budget. When the filter provides a segment-local row count,
 Auto uses the eligible fraction to estimate the work needed for additional
 matches. With deletions alone, L2 also accounts for the query's centroid
 distances. Above <code>k=100000</code>, Auto extrapolates the float-metric probe cap
