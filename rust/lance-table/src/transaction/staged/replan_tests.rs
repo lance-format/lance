@@ -80,6 +80,11 @@ fn origin(field: &Field) -> &str {
     &field.metadata[ORIGIN]
 }
 
+/// Whether a column is the struct `s` or a field in it.
+fn in_struct(origin: &str) -> bool {
+    origin == "s" || origin.starts_with("s.")
+}
+
 fn find_origin<'a>(schema: &'a Schema, wanted: &str) -> Option<&'a Field> {
     schema
         .fields_pre_order()
@@ -172,6 +177,7 @@ fn live_rows(fragment: &Fragment) -> usize {
 
 fn live_fragments(changes: &mut StagedChanges) -> Vec<(Ref, Fragment)> {
     let fragments = changes.working_manifest().live_fragments().unwrap();
+    // Never committed. Only a step can turn a fragment id into a `Ref`.
     let step = changes.step("look up fragments");
     fragments
         .into_iter()
@@ -232,7 +238,7 @@ impl Step {
         }
     }
 
-    /// Plan the step on the version `changes` started from and stage it. The
+    /// Plan the step on top of what `changes` already staged, and stage it. The
     /// same `label` gives the same made-up files.
     fn stage(&self, label: &str, changes: &mut StagedChanges) -> Result<()> {
         let fragments = live_fragments(changes);
@@ -249,7 +255,7 @@ impl Step {
                 .ok_or_else(|| Error::invalid_input(format!("the rows in {target:?} are gone")))
         };
         match self {
-            Step::Append(columns) => {
+            Self::Append(columns) => {
                 // An append leaves out the columns that were dropped.
                 let ids: Vec<_> = columns
                     .iter()
@@ -258,18 +264,19 @@ impl Step {
                 let written = schema.project_by_ids(&ids, false);
                 changes.stage_append(&written, vec![new_fragment(label, ROWS, &written)])
             }
-            Step::Delete { filter, from, all } => {
+            Self::Delete { filter, from, all } => {
                 let plan = RowChangePlan::delete(&schema, [path(filter)?.as_str()]);
                 let change = lose_rows(label, fragment(*from)?, *all);
                 changes.stage_row_changes(plan, vec![change])
             }
-            Step::Update {
+            Self::Update {
                 filter,
                 set,
                 from,
                 all,
             } => {
                 let (filter, set_path, source) = (path(filter)?, path(set)?, fragment(*from)?);
+                // The new value is computed from the filter's column.
                 let read = filter.split('.').next().unwrap();
                 let plan = RowChangePlan::update(&schema, [&*filter], [&*set_path], [read])?;
                 // A column with no data in the source is null, so not copied.
@@ -279,7 +286,7 @@ impl Step {
                     .fields_pre_order()
                     .filter(|field| field.children.is_empty())
                     .filter(|field| {
-                        assigned.iter().any(|set| set == origin(field))
+                        assigned.iter().any(|leaf| leaf == origin(field))
                             || stored.clone().any(|id| *id == field.id)
                     })
                     .map(|field| field.id)
@@ -293,16 +300,16 @@ impl Step {
                 )];
                 changes.stage_row_changes(plan, vec![change])
             }
-            Step::Drop(column) => changes.stage_drop_columns(&[&path(column)?]),
-            Step::Rename(column, to) => {
+            Self::Drop(column) => changes.stage_drop_columns(&[&path(column)?]),
+            Self::Rename(column, to) => {
                 let rename = ColumnAlteration::new(path(column)?).rename(to.to_string());
                 changes.stage_alter_columns(&[rename])
             }
-            Step::MakeNullable(column) => {
+            Self::MakeNullable(column) => {
                 let relax = ColumnAlteration::new(path(column)?).set_nullable(true);
                 changes.stage_alter_columns(&[relax])
             }
-            Step::AddNull(name) => {
+            Self::AddNull(name) => {
                 let column = ArrowField::new(*name, DataType::Int32, true)
                     .with_metadata(HashMap::from([(ORIGIN.into(), label.into())]));
                 changes.stage_add_null_column(Field::try_from(&column)?)
@@ -381,8 +388,7 @@ fn decisions(changes: &StagedChanges, read: &Manifest) -> Vec<BTreeSet<String>> 
 }
 
 /// Whether planning again chose the same fields. An append may lose columns
-/// that were dropped. An update that copies fewer columns chose differently,
-/// though it conflicts today only if the dropped column was not in a struct.
+/// that were dropped, but an update that copies fewer columns chose differently.
 fn same_decisions(steps: &[Step], before: &[BTreeSet<String>], after: &[BTreeSet<String>]) -> bool {
     let mut pairs = steps.iter().zip(before.iter().zip(after));
     pairs.all(|(step, (before, after))| match step {
@@ -442,22 +448,22 @@ enum Blocked {
 }
 
 /// Commit `pending`, planned on the first of `versions`, the way the commit loop
-/// does when each attempt finds `per_attempt` more of the commits in `window`.
+/// does when each attempt finds `per_attempt` more of the `committed`.
 fn rebase(
     pinned: bool,
     mut pending: Transaction,
     versions: &[Arc<Manifest>],
-    window: &[Transaction],
+    committed: &[Transaction],
     per_attempt: usize,
 ) -> std::result::Result<Manifest, Blocked> {
     if pinned {
         return Err(Blocked::Pinned);
     }
-    for (attempt, commits) in window.chunks(per_attempt).enumerate() {
+    for (attempt, commits) in committed.chunks(per_attempt).enumerate() {
         let first = attempt * per_attempt;
         let (since, latest) = (&versions[first], &versions[first + commits.len()]);
-        let committed = commits.iter().map(|tx| Footprint::of(tx, since)).collect();
-        let window = Window::new(since, latest, committed);
+        let footprints = commits.iter().map(|tx| Footprint::of(tx, since)).collect();
+        let window = Window::new(since, latest, footprints);
         let dropped = match Footprint::of(&pending, since).check(&window) {
             Verdict::Compatible(rebase) => rebase.dropped_fields,
             Verdict::Conflict(conflict) => return Err(Blocked::Footprint(conflict.cause)),
@@ -466,7 +472,7 @@ fn rebase(
             operation.forget_dropped_fields(&dropped);
         }
     }
-    let (base, latest) = (&versions[0], &versions[window.len()]);
+    let (base, latest) = (&versions[0], &versions[committed.len()]);
     let read = ReadVersionState {
         manifest: base,
         indices: &[],
@@ -487,8 +493,8 @@ enum Outcome {
 
     // EXCLUDED until settled: wrong landings that look like production bugs.
     // Each matches one shape, so any other wrong landing fails the test.
-    /// An update whose WHERE or SET names an ordinary struct, or a field in
-    /// one, lands over a drop of it. The guards leave ordinary structs out.
+    /// An update whose WHERE or SET names an unpacked struct, or a field in
+    /// one, lands over a drop of it. The guards leave unpacked structs out.
     UpdateNamesDroppedStruct,
     /// A delete or update of rows this transaction inserted lands over a drop
     /// of a column it names. Guards cover only fragments of the base version.
@@ -501,8 +507,8 @@ enum Outcome {
     /// Both sides deleted rows of one fragment. Whether they were the same rows
     /// is not modeled until such deletes can merge (#10479).
     DeletesInOneFragment,
-    /// A cell guard cannot name a field in a struct, so a delete that reads one
-    /// pins the base version and conflicts with every commit.
+    /// A cell guard cannot name an unpacked struct, so a delete that reads one,
+    /// or a field in one, pins the base version and conflicts with every commit.
     PinnedByStructPredicate,
     /// A cell guard also covers the column's name and nullability, neither of
     /// which changes a value.
@@ -528,7 +534,7 @@ fn known_false_conflict(
     latest: &Manifest,
 ) -> Option<Outcome> {
     use Outcome::*;
-    // Dropping a struct drops its fields, and dropping its last field drops it.
+    // Dropping a struct drops its fields, and dropping a field may drop its struct.
     let covers = |column: &String, id: i32| {
         let is_column = |field: &Field| origin(field) == column;
         let ancestry = base.schema.field_ancestry_by_id(id).unwrap_or_default();
@@ -547,7 +553,7 @@ fn known_false_conflict(
             .iter()
             .any(|step| {
                 matches!(step, Step::Delete { filter, from: Ref::Committed(_), .. }
-                    if filter.starts_with('s'))
+                    if in_struct(filter))
             })
             .then_some(PinnedByStructPredicate),
         Blocked::Footprint(ConflictCause::Changed(Part::FieldDefinition(id))) => {
@@ -657,8 +663,8 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
         Err(error) => suspected_bug(&steps, latest, landed)
             .unwrap_or_else(|| panic!("wrong landing, planning again fails: {error}")),
     };
-    // Retrying may conflict where one attempt lands, or the reverse, because
-    // one attempt does not see a change that a later commit undid.
+    // Only a landing of the retry is judged. It may conflict where one attempt
+    // lands, because it sees a change that a later commit undid.
     if let Ok(retried) = &retried {
         judge_landing(retried);
     }
@@ -685,11 +691,12 @@ fn suspected_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Opti
             Step::Update { filter, set, .. } => (vec![filter, set], true),
             _ => return None,
         };
-        let mut gone = named.into_iter().filter(|column| gone(column));
+        let mut dropped = named.into_iter().filter(|column| gone(column));
         if step.target()?.committed().is_none() {
-            gone.next().map(|_| Outcome::OwnRowsNameDroppedColumn)
+            dropped.next().map(|_| Outcome::OwnRowsNameDroppedColumn)
         } else {
-            gone.find(|column| updates && column.starts_with('s'))
+            dropped
+                .find(|column| updates && in_struct(column))
                 .map(|_| Outcome::UpdateNamesDroppedStruct)
         }
     })
@@ -817,9 +824,9 @@ fn test_minimal_example_of_each_outcome(
     assert_eq!(judge(&pending, &window), expected);
 }
 
-/// Guards against a generator that rarely tests anything.
+/// Guards against a generator that mostly makes scripts the oracle cannot judge.
 #[test]
-fn test_most_scripts_are_judged() {
+fn test_generator_reaches_both_verdicts() {
     let mut runner = TestRunner::deterministic();
     let cases = (script(), prop::collection::vec(script(), 1..=3));
     let mut counts = BTreeMap::new();
