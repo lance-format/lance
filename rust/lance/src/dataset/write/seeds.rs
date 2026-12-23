@@ -105,15 +105,40 @@ impl WriteSeedHook for LanceWriteSeedHook {
     }
 }
 
+/// Compute the tightest `io_parallelism` across the distinct object stores
+/// backing `indices`, resolving bases in traversal order.
+///
+/// Unresolvable bases are ignored so metadata discovery never aborts a write;
+/// if none resolve, falls back to the primary dataset store's `io_parallelism`.
+async fn seed_metadata_concurrency(dataset: &Dataset, indices: &[&IndexMetadata]) -> usize {
+    if indices.len() <= 1 {
+        return 1;
+    }
+    let mut seen_bases = Vec::<Option<u32>>::new();
+    let mut min_parallelism = usize::MAX;
+    for idx in indices {
+        if !seen_bases.contains(&idx.base_id) {
+            seen_bases.push(idx.base_id);
+            if let Ok(store) = dataset.object_store_for_index(idx).await {
+                min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+            }
+        }
+    }
+    if min_parallelism == usize::MAX {
+        dataset.table_state.object_store.io_parallelism().max(1)
+    } else {
+        min_parallelism.min(indices.len()).max(1)
+    }
+}
+
 /// Resolves the finest seeded ZoneMap `rows_per_zone` per column across all
 /// usable indices in `indices`, fetching index details with bounded concurrency.
 async fn index_rows_per_zone_for(
     dataset: &Dataset,
     indices: &[IndexMetadata],
 ) -> HashMap<i32, u64> {
-    let concurrency = dataset.table_state.object_store.io_parallelism();
     let schema = dataset.schema();
-    let mut futs = Vec::new();
+    let mut candidates = Vec::new();
     for index in indices.iter().filter(|index| index_is_usable(index)) {
         let Some(field_id) = index.keyed_field() else {
             continue;
@@ -121,6 +146,13 @@ async fn index_rows_per_zone_for(
         let Some(field) = schema.fields.iter().find(|field| field.id == field_id) else {
             continue;
         };
+        candidates.push((index, field_id, field));
+    }
+    let candidate_indices: Vec<&IndexMetadata> =
+        candidates.iter().map(|(idx, _, _)| *idx).collect();
+    let concurrency = seed_metadata_concurrency(dataset, &candidate_indices).await;
+    let mut futs = Vec::with_capacity(candidates.len());
+    for (index, field_id, field) in candidates {
         futs.push(async move {
             let details = fetch_index_details(dataset, &field.name, index)
                 .await
@@ -217,10 +249,7 @@ async fn seed_writers_for(
         },
     }
 
-    let concurrency = dataset.table_state.object_store.io_parallelism();
-    let schedulers = IndexReadSchedulers::default();
-    let schedulers = &schedulers;
-    let mut futs = Vec::new();
+    let mut candidates = Vec::new();
     for index in indices.iter().filter(|index| index_is_usable(index)) {
         // A covered index lists its carried columns in `fields` too; the
         // seed writer keys on the single keyed column. System indices
@@ -234,6 +263,15 @@ async fn seed_writers_for(
         let Some(field) = schema.fields.iter().find(|f| f.id == field_id) else {
             continue;
         };
+        candidates.push((index, field_id, field));
+    }
+    let candidate_indices: Vec<&IndexMetadata> =
+        candidates.iter().map(|(idx, _, _)| *idx).collect();
+    let concurrency = seed_metadata_concurrency(dataset, &candidate_indices).await;
+    let schedulers = IndexReadSchedulers::default();
+    let schedulers = &schedulers;
+    let mut futs = Vec::with_capacity(candidates.len());
+    for (index, field_id, field) in candidates {
         futs.push(async move {
             let Ok(index_details) = fetch_index_details(dataset, &field.name, index).await else {
                 return None;
@@ -856,7 +894,7 @@ mod tests {
         };
         let base_params = ObjectStoreParams {
             io_parallelism: Some(1),
-            object_store_wrapper: Some(wrapper),
+            object_store_wrapper: Some(wrapper.clone()),
             ..Default::default()
         };
         let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
@@ -884,6 +922,54 @@ mod tests {
         assert_eq!(
             peak, 1,
             "expected source base io_parallelism=1 to be respected, got peak {peak}"
+        );
+
+        // Also verify cold opens when optional `files` metadata is absent
+        // (which triggers pre-scheduler `HEAD` / `size` calls on the source store).
+        max_in_flight.store(0, Ordering::SeqCst);
+        zonemap_gets.store(0, Ordering::SeqCst);
+        let cold_clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
+            .with_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    io_parallelism: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .with_base_store_params(
+                source_uri,
+                ObjectStoreParams {
+                    io_parallelism: Some(1),
+                    object_store_wrapper: Some(wrapper),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
+        let mut indices_without_files = (*indices).clone();
+        for idx in &mut indices_without_files {
+            idx.files = None;
+        }
+        let writers = seed_writers_for(
+            &cold_clone,
+            &indices_without_files,
+            cold_clone.schema(),
+            None,
+            ZoneMapSeedVersion::V1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writers.len(), 2);
+        let peak_no_files = max_in_flight.load(Ordering::SeqCst);
+        let gets_no_files = zonemap_gets.load(Ordering::SeqCst);
+        assert!(
+            gets_no_files >= 2,
+            "expected at least 2 zonemap requests without files metadata, got {gets_no_files}"
+        );
+        assert_eq!(
+            peak_no_files, 1,
+            "expected source base io_parallelism=1 to be respected without files metadata, got peak {peak_no_files}"
         );
     }
 
