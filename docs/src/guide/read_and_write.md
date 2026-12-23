@@ -808,6 +808,39 @@ state.
 A group with no limits gets one split per nonempty fragment. Omitting
 all four index-specific limits preserves the original split boundaries.
 
+### Scan splits from a partial table state in Rust
+
+A worker that opens the dataset reads the full manifest, which grows with
+the number of fragments. The experimental
+`Dataset::serialize_partial_state` encodes only the fragments a split
+names. A worker passes the bytes to `scan_partial_state` with a
+`DatasetBuilder` for the URI and storage options and gets a stream.
+
+```rust
+use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::scanner::scan_partial_state;
+
+// On the coordinator:
+let state: Vec<u8> = ds.serialize_partial_state(&split)?;
+
+// On a worker:
+let stream = scan_partial_state(
+    DatasetBuilder::from_uri(uri).with_storage_options(options),
+    &state,
+    &["image"],
+    Some("label = 2"),
+)
+.await?;
+```
+
+The worker sends one request to locate the manifest version but does not
+download the manifest. Any version, branch or tag on the builder is
+replaced by the encoded snapshot. Filters use no scalar indices, the
+session caches are neither read nor filled, and `_rowoffset` is rejected.
+The bytes are not a stable format: use them only with the same Lance
+version and the table they came from. Unpublished datasets and legacy
+storage are rejected, and the fragment slice restrictions above apply.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
