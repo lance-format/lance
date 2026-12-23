@@ -1852,7 +1852,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             .unwrap_or(1)
             .min(tokio::sync::Semaphore::MAX_PERMITS);
         let permits = Arc::new(tokio::sync::Semaphore::new(io_parallelism));
-        let mut segment_stats = stream::iter(indexed_segments.iter().map(|segment| {
+        let mut segment_stats = stream::iter(indexed_segments.iter().cloned().map(|segment| {
             let permits = Arc::clone(&permits);
             let terms = &unique_expanded;
             async move {
