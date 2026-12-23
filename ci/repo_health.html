@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lance repo health</title>
+<!-- Rendered by .github/workflows/repo-metrics.yml next to metrics.json,
+     which ci/repo_metrics.py render builds. See #13036. -->
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600; --series-5: #ee7fac;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05; --series-5: #e24d8b;
+}
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 24px; box-sizing: border-box; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; }
+.controls { display: flex; gap: 8px; margin-bottom: 16px; align-items: center; color: var(--text-secondary); }
+.controls button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
+.controls button[aria-pressed="true"] { font-weight: 600; border-color: var(--text-secondary); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile, .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; }
+.tile .value { font-size: 26px; font-weight: 600; }
+.tile .delta { color: var(--text-secondary); font-size: 12px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 12px; }
+.card h2 { font-size: 14px; margin: 0; }
+.card .note { color: var(--text-secondary); font-size: 12px; margin: 2px 0 8px; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: 220px; overflow: visible; }
+.chart text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,.12); display: none; z-index: 1; }
+.tip .row { display: flex; gap: 6px; align-items: center; }
+.tip .row b { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
+.empty { color: var(--text-secondary); padding: 40px 0; text-align: center; }
+details { margin-top: 16px; }
+table { border-collapse: collapse; font-size: 12px; background: var(--surface-1); }
+th, td { padding: 4px 10px; border-bottom: 1px solid var(--grid); text-align: right; font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+a { color: var(--series-1); }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Lance repo health</h1>
+  <p class="sub">Source size, compile time, test time and CI duration on <code>main</code>.
+    Design and thresholds: <a href="https://github.com/lance-format/lance/issues/13036">lance-format/lance#13036</a>.</p>
+  <div class="controls" role="group" aria-label="Time range">Range:
+    <button data-days="30">30 days</button><button data-days="90">90 days</button>
+    <button data-days="0" aria-pressed="true">All</button>
+  </div>
+  <div class="tiles" id="tiles"></div>
+  <div class="grid" id="charts"></div>
+  <details><summary>Latest values (table)</summary><div id="table"></div></details>
+</div>
+<script>
+const SERIES = [1, 2, 3, 4, 5].map(i => `var(--series-${i})`);
+const MB = 1e6;
+let DATA = [];
+let rangeDays = 0;
+
+const fmt = (v, unit) => v == null ? "–" : unit === "MB" ? `${(v).toFixed(1)} MB` : unit === "s" ? `${v.toFixed(0)} s`
+  : unit === "min" ? `${v.toFixed(1)} min` : unit === "GB" ? `${v.toFixed(1)} GB` : unit === "%" ? `${v.toFixed(0)}%` : v.toFixed(1);
+const libTest = k => k ? k.prod + k.test_inline + k.test_files : null;
+const short = sha => sha.slice(0, 9);
+
+// Each chart: series = [{name, get(commit) -> value or null}]
+function chartDefs(commits) {
+  const latest = [...commits].reverse();
+  const top = (key, value, n) => {
+    const last = latest.find(c => c[key]);
+    if (!last) return [];
+    return Object.keys(last[key]).sort((a, b) => value(last[key][b]) - value(last[key][a])).slice(0, n);
+  };
+  const srcCrates = top("source", libTest, 5);
+  const testCrates = top("tests", t => t.total_s, 5);
+  return [
+    { title: "lance lib-test source by kind", note: "Everything the lance lib-test unit compiles (rust/lance/src), stacked.",
+      unit: "MB", stacked: true, series: [
+        { name: "Production", get: c => c.source?.lance && c.source.lance.prod / MB },
+        { name: "Inline #[cfg(test)] mods", get: c => c.source?.lance && c.source.lance.test_inline / MB },
+        { name: "Test module files", get: c => c.source?.lance && c.source.lance.test_files / MB },
+      ] },
+    { title: "Lib-test source per crate", note: "Five largest crates by src/ bytes (production + unit tests).",
+      unit: "MB", series: srcCrates.map(name => ({ name, get: c => c.source?.[name] && libTest(c.source[name]) / MB })) },
+    { title: "Check time per unit (nightly, cold)", note: "rustc wall time of cargo check --workspace --tests.",
+      unit: "s", series: ["lance lib-test", "lance lib"].map(name => ({ name, get: c => c.units?.[name]?.wall_s })) },
+    { title: "Peak rustc memory per unit (nightly)", note: "Max RSS of the rustc process for the unit.",
+      unit: "GB", series: ["lance lib-test", "lance lib"].map(name => ({ name, get: c => c.units?.[name] && c.units[name].max_rss_mb / 1024 })) },
+    { title: "Rust CI job duration", note: "rust.yml on push to main.",
+      unit: "min", series: ["clippy", "linux-build", "linux-arm"].map(name => ({ name, get: c => c.ci?.[name] && c.ci[name].seconds / 60 })) },
+    { title: "Test time per crate", note: "Sum of test durations from nextest JUnit (linux-build). Tests run in parallel, so this exceeds wall time.",
+      unit: "min", series: testCrates.map(name => ({ name, get: c => c.tests?.[name] && c.tests[name].total_s / 60 })) },
+    { title: "Python wheel size", note: "Linux x86_64 abi3 wheel built by python.yml.",
+      unit: "MB", series: [
+        { name: "Wheel (compressed)", get: c => c.wheel && c.wheel.wheel_bytes / MB },
+        { name: "Native library", get: c => c.wheel && c.wheel.native_lib_bytes / MB },
+      ] },
+  ];
+}
+
+function el(tag, attrs = {}, parent) {
+  const svg = ["svg", "path", "line", "text", "g", "rect", "circle"].includes(tag);
+  const node = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === "text" ? node.textContent = v : node.setAttribute(k, v);
+  if (parent) parent.appendChild(node);
+  return node;
+}
+
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  return [1, 2, 2.5, 5, 10].map(m => m * p).find(m => m >= v);
+}
+
+function drawChart(card, def, commits) {
+  const pts = commits.map(c => ({ c, t: Date.parse(c.date), vs: def.series.map(s => s.get(c) ?? null) }))
+    .filter(p => p.vs.some(v => v != null));
+  const legend = el("div", { class: "legend" }, card);
+  if (def.series.length > 1) def.series.forEach((s, i) =>
+    el("span", {}, legend).innerHTML = `<i style="background:${SERIES[i]}"></i>${s.name}`);
+  const box = el("div", { class: "chart" }, card);
+  if (!pts.length) { el("div", { class: "empty", text: "No data yet." }, box); return; }
+
+  const W = 600, H = 220, L = 44, R = 8, T = 8, B = 22;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", role: "img", "aria-label": def.title }, box);
+  const t0 = pts[0].t, t1 = Math.max(pts.at(-1).t, t0 + 864e5);
+  const stackTop = p => def.stacked ? p.vs.reduce((a, v) => a + (v || 0), 0) : Math.max(...p.vs.map(v => v ?? 0));
+  const yMax = niceMax(Math.max(...pts.map(stackTop)));
+  const x = t => L + (t - t0) / (t1 - t0) * (W - L - R);
+  const y = v => T + (1 - v / yMax) * (H - T - B);
+
+  for (let i = 0; i <= 4; i++) {
+    const v = yMax * i / 4;
+    el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: i ? "var(--grid)" : "var(--axis)", "stroke-width": 1, "vector-effect": "non-scaling-stroke" }, svg);
+    el("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", text: +v.toFixed(1) }, svg);
+  }
+  const ticks = 5;
+  for (let i = 0; i <= ticks; i++) {
+    const t = t0 + (t1 - t0) * i / ticks;
+    el("text", { x: x(t), y: H - 6, "text-anchor": i === 0 ? "start" : i === ticks ? "end" : "middle",
+      text: new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" }) }, svg);
+  }
+
+  if (def.stacked) {
+    let base = pts.map(() => 0);
+    def.series.forEach((s, i) => {
+      const top = pts.map((p, j) => base[j] + (p.vs[i] || 0));
+      const d = pts.map((p, j) => `${j ? "L" : "M"}${x(p.t)},${y(top[j])}`).join("") +
+        [...pts].reverse().map((p, j) => `L${x(p.t)},${y(base[pts.length - 1 - j])}`).join("") + "Z";
+      el("path", { d, fill: SERIES[i], "fill-opacity": 0.85, stroke: "var(--surface-1)", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }, svg);
+      base = top;
+    });
+  } else {
+    def.series.forEach((s, i) => {
+      let d = "", pen = false;
+      pts.forEach(p => {
+        const v = p.vs[i];
+        if (v == null) { pen = false; return; }
+        d += `${pen ? "L" : "M"}${x(p.t)},${y(v)}`; pen = true;
+      });
+      el("path", { d, fill: "none", stroke: SERIES[i], "stroke-width": 2, "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }, svg);
+    });
+  }
+
+  // Crosshair + tooltip: snap to the nearest commit with data.
+  const cross = el("line", { y1: T, y2: H - B, stroke: "var(--axis)", "stroke-width": 1, "vector-effect": "non-scaling-stroke", visibility: "hidden" }, svg);
+  const tip = el("div", { class: "tip" }, box);
+  const hit = el("rect", { x: L, y: 0, width: W - L - R, height: H, fill: "transparent" }, svg);
+  hit.addEventListener("mousemove", ev => {
+    const r = svg.getBoundingClientRect();
+    const t = t0 + ((ev.clientX - r.left) / r.width * W - L) / (W - L - R) * (t1 - t0);
+    const p = pts.reduce((a, b) => Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a);
+    cross.setAttribute("x1", x(p.t)); cross.setAttribute("x2", x(p.t)); cross.setAttribute("visibility", "visible");
+    tip.innerHTML = `<div><b>${new Date(p.t).toLocaleDateString()}</b> · <code>${short(p.c.sha)}</code></div>` +
+      def.series.map((s, i) => `<div class="row"><i style="display:inline-block;width:10px;height:2px;background:${SERIES[i]}"></i>${s.name}<b>${fmt(p.vs[i], def.unit)}</b></div>`).join("");
+    tip.style.display = "block";
+    const px = x(p.t) / W * r.width;
+    tip.style.left = `${Math.min(px + 12, r.width - tip.offsetWidth)}px`;
+    tip.style.top = "8px";
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+  hit.addEventListener("click", () => {
+    const sha = tip.querySelector("code")?.textContent;
+    if (sha) window.open(`https://github.com/lance-format/lance/commit/${pts.find(p => p.c.sha.startsWith(sha)).c.sha}`);
+  });
+}
+
+function tiles(commits) {
+  const host = document.getElementById("tiles");
+  host.innerHTML = "";
+  const latest = key => [...commits].reverse().find(c => c[key]);
+  const first = key => commits.find(c => c[key]);
+  const tile = (label, key, get, unit) => {
+    const a = first(key), b = latest(key);
+    const t = el("div", { class: "tile" }, host);
+    el("div", { class: "label", text: label }, t);
+    el("div", { class: "value", text: b ? fmt(get(b), unit) : "–" }, t);
+    if (a && b && a !== b) el("div", { class: "delta",
+      text: `from ${fmt(get(a), unit)} on ${new Date(a.date).toLocaleDateString()}` }, t);
+  };
+  tile("lance lib-test source", "source", c => libTest(c.source.lance) / MB, "MB");
+  tile("lance unit-test share", "source", c => 100 * (c.source.lance.test_inline + c.source.lance.test_files) / libTest(c.source.lance), "%");
+  tile("lance lib-test check (nightly)", "units", c => c.units["lance lib-test"]?.wall_s, "s");
+  tile("linux-build", "ci", c => c.ci["linux-build"] && c.ci["linux-build"].seconds / 60, "min");
+}
+
+function table(commits) {
+  const c = [...commits].reverse().find(c => c.source);
+  if (!c) return;
+  const rows = Object.entries(c.source).sort((a, b) => libTest(b[1]) - libTest(a[1]));
+  const kinds = ["prod", "test_inline", "test_files", "integration", "benches"];
+  document.getElementById("table").innerHTML =
+    `<p class="note">Source bytes at <code>${short(c.sha)}</code> (${new Date(c.date).toLocaleDateString()}), MB.</p><table><tr><th>Crate</th>` +
+    kinds.map(k => `<th>${k}</th>`).join("") + "</tr>" +
+    rows.map(([name, k]) => `<tr><td>${name}</td>` + kinds.map(kind => `<td>${(k[kind] / MB).toFixed(2)}</td>`).join("") + "</tr>").join("") +
+    "</table>";
+}
+
+function render() {
+  const cutoff = rangeDays ? Date.now() - rangeDays * 864e5 : 0;
+  const commits = DATA.filter(c => Date.parse(c.date) >= cutoff);
+  tiles(commits);
+  const host = document.getElementById("charts");
+  host.innerHTML = "";
+  for (const def of chartDefs(commits)) {
+    const card = el("div", { class: "card" }, host);
+    el("h2", { text: def.title }, card);
+    el("div", { class: "note", text: def.note }, card);
+    drawChart(card, def, commits);
+  }
+  table(commits);
+}
+
+document.querySelectorAll(".controls button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll(".controls button").forEach(o => o.setAttribute("aria-pressed", o === b));
+  rangeDays = +b.dataset.days;
+  render();
+}));
+
+fetch("metrics.json").then(r => r.json()).then(d => { DATA = d; render(); })
+  .catch(e => { document.getElementById("charts").textContent = `Could not load metrics.json: ${e}`; });
+</script>
+</body>
+</html>
