@@ -28,6 +28,7 @@ use crate::dataset::WriteParams;
 use crate::dataset::fragment::write::FragmentCreateBuilder;
 use crate::dataset::transaction::Operation;
 
+pub mod captured_warnings;
 pub mod covering;
 mod failing_store;
 pub mod serializing_cache;
