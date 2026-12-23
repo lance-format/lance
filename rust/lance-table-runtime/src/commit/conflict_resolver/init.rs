@@ -519,6 +519,90 @@ impl<'a> TransactionRebase<'a> {
         }
         Ok(())
     }
+
+    /// Refuse an index commit when an index it creates or removes changed in
+    /// cleaned-up history.
+    ///
+    /// The missing transactions never reach `check_create_index_txn`, so the
+    /// index lists of the read version and of the latest one are compared
+    /// instead; see `index_segments_changed`.
+    pub(crate) async fn check_missing_index_changes(
+        &mut self,
+        missing: &[u64],
+        read: &Table,
+        latest: &Table,
+    ) -> Result<()> {
+        if missing.is_empty()
+            || !matches!(self.transaction.operation, Operation::CreateIndex { .. })
+        {
+            return Ok(());
+        }
+        let read_indices = read.load_index_metadata().await?;
+        let latest_indices = latest.load_index_metadata().await?;
+        if index_segments_changed(&self.transaction.operation, &read_indices, &latest_indices) {
+            let latest_version = latest.manifest.version;
+            return Err(Error::retryable_commit_conflict_source(
+                latest_version,
+                format!(
+                    "versions {missing:?} between transaction read version {} and latest \
+                     version {latest_version} were cleaned up, so {} cannot safely check \
+                     conflicts with changes to the indices it creates or removes; retry the \
+                     operation on the latest version",
+                    self.transaction.read_version, self.transaction.operation
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether an index that `operation` creates or removes has other segments in
+/// `latest` than in `read`, the index lists at the latest version and at the
+/// transaction's read version.
+///
+/// A new segment joins or replaces the segments published under its name, so
+/// those must be the ones the transaction read: a segment added since would
+/// cover the same fragments twice, and one removed since would be put back. A
+/// removed segment that is gone while its index remains was replaced or
+/// remapped, and dropping the old UUID would keep the new one. Removing an
+/// index that is gone altogether stays idempotent, as for two concurrent drops.
+///
+/// The MemWAL index follows the same rule: every change to it mints a new
+/// UUID, and a rewrite built on the entry the transaction read would discard
+/// the compaction progress recorded since. Only the fragment reuse index is
+/// exempt, because the finish checks it against the latest manifest itself.
+pub(super) fn index_segments_changed(
+    operation: &Operation,
+    read: &[IndexMetadata],
+    latest: &[IndexMetadata],
+) -> bool {
+    let Operation::CreateIndex {
+        new_indices,
+        removed_indices,
+    } = operation
+    else {
+        return false;
+    };
+    let segments = |indices: &[IndexMetadata], name: &str| {
+        indices
+            .iter()
+            .filter(|index| index.name == name)
+            .map(|index| index.uuid)
+            .collect::<HashSet<_>>()
+    };
+    new_indices
+        .iter()
+        .chain(removed_indices)
+        .filter(|index| index.name != FRAG_REUSE_INDEX_NAME)
+        .any(|index| {
+            let latest_segments = segments(latest, &index.name);
+            let creates_segment = new_indices
+                .iter()
+                .any(|new_index| new_index.name == index.name);
+            (creates_segment || !latest_segments.is_empty())
+                && latest_segments != segments(read, &index.name)
+        })
 }
 
 /// Whether a schema change hidden in a history gap could be undone or violated
@@ -538,6 +622,34 @@ fn conflicts_with_unseen_schema_change(
         Operation::Project { .. } | Operation::Merge { .. } => return true,
         Operation::Append { fragments } => fragments,
         Operation::Update { new_fragments, .. } => new_fragments,
+        // An index describes the fields it was built on. One that was dropped
+        // or recast in the gap (a cast mints a new field id) would stay
+        // attached to a column that no longer exists.
+        Operation::CreateIndex { new_indices, .. } => {
+            // A MemWAL index commit conflicts with every `Merge` it can see
+            // (`check_create_index_txn`), and a schema that changed in the gap
+            // may be the work of one.
+            if read_schema != latest_schema
+                && new_indices
+                    .iter()
+                    .any(|index| index.name == MEM_WAL_INDEX_NAME)
+            {
+                return true;
+            }
+            return new_indices
+                .iter()
+                .filter(|index| !is_system_index(index))
+                .flat_map(|index| index.dependency_fields().into_owned())
+                .any(|field| {
+                    match (
+                        read_schema.field_by_id(field),
+                        latest_schema.field_by_id(field),
+                    ) {
+                        (Some(read), Some(latest)) => read.data_type() != latest.data_type(),
+                        _ => true,
+                    }
+                });
+        }
         _ => return false,
     };
     if new_fragments.is_empty() {
