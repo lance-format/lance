@@ -168,8 +168,9 @@ pub struct RabitProbeAdmission {
 
 impl RabitProbeAdmission {
     /// Run the preparation of this probe's partition within its reservation.
-    /// Task-local, so call it on the future before spawning it.
-    pub fn scope<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
+    /// Task-local, so call it on the future before spawning it. The returned
+    /// future does not borrow this admission.
+    pub fn scope<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
         with_partition_memory(Some(self.reservation.clone()), work)
     }
 }
@@ -369,7 +370,41 @@ impl RabitScanContext {
     /// `None` means the next probe waits for memory this query holds: score
     /// and drop the partitions prepared so far before polling again, or the
     /// search cannot progress. Without a task memory limit every probe is
-    /// admitted at once.
+    /// admitted at once. Discarding `None`, as `filter_map` does, is safe only
+    /// when each partition is scored and dropped before the next is requested.
+    ///
+    /// A strategy that scores prepared partitions in chunks ends a partial
+    /// chunk at `None`, here also appended to end the last chunk:
+    ///
+    /// ```
+    /// # use std::collections::BinaryHeap;
+    /// # use std::sync::Arc;
+    /// # use futures::{StreamExt, stream};
+    /// # use lance::index::vector::ivf::v2::rabit_scan::RabitScanContext;
+    /// # async fn search(context: Arc<RabitScanContext>) -> lance::Result<()> {
+    /// const CHUNK: usize = 8;
+    /// context.pre_filter.wait_for_ready().await?;
+    /// let (mut heap, mut chunk) = (BinaryHeap::new(), Vec::new());
+    /// let mut admissions = context.admit_probes().chain(stream::iter([None]));
+    /// while let Some(admission) = admissions.next().await {
+    ///     if let Some(admission) = admission {
+    ///         let context = context.clone();
+    ///         let (partition, distance) = (admission.partition_id, admission.centroid_distance);
+    ///         let prepare = async move { context.prepare_partition(partition, distance).await };
+    ///         chunk.push(tokio::spawn(admission.scope(prepare)));
+    ///         if chunk.len() < CHUNK {
+    ///             continue;
+    ///         }
+    ///     }
+    ///     for prepared in chunk.drain(..) {
+    ///         let prepared = prepared.await.expect("preparation panicked")?;
+    ///         context.score_partition(prepared, &mut heap)?;
+    ///     }
+    /// }
+    /// let _batch = context.finish(heap)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn admit_probes(&self) -> BoxStream<'static, Option<RabitProbeAdmission>> {
         let partitions = self.partitions.clone();
         let distances = self.centroid_distances.clone();
@@ -392,14 +427,19 @@ impl RabitScanContext {
     }
 
     /// The holder for a preparation: the enclosing probe admission, if any.
+    /// Under a task memory limit it must be this segment's admission of
+    /// `partition_id`, so a reservation never covers another partition.
     fn partition_holder(&self, partition_id: usize) -> Result<Option<Arc<PartitionReservation>>> {
         let holder = partition_memory();
-        if holder.is_none() && self.memory.is_some() {
-            return Err(Error::internal(format!(
-                "RaBitQ partition {partition_id} was prepared outside a probe admission under a task memory limit"
-            )));
+        let Some(memory) = &self.memory else {
+            return Ok(holder);
+        };
+        match holder {
+            Some(holder) if memory.admitted(&holder, partition_id) => Ok(Some(holder)),
+            _ => Err(Error::internal(format!(
+                "RaBitQ partition {partition_id} was prepared outside a probe admission of it under a task memory limit"
+            ))),
         }
-        Ok(holder)
     }
 
     /// Storage primitives for reading whole planes or selected rows.
@@ -407,7 +447,9 @@ impl RabitScanContext {
     /// Reads made here are not charged to the session's read memory budget;
     /// the preparation and search methods of this context are. Under a task
     /// memory limit, a read is covered only while a value prepared for its
-    /// partition in a [`RabitProbeAdmission::scope`] is held.
+    /// partition in a [`RabitProbeAdmission::scope`] is held, and only by a
+    /// sized admission: when the index files do not attribute bytes to
+    /// partitions, as in 2.0 files, the partition runs alone uncharged.
     pub fn storage(&self) -> &IvfQuantizationStorage<RabitQuantizer> {
         &self.index.storage
     }
