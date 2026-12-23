@@ -154,6 +154,11 @@ def batch_udf(
     not modify the input batch, but instead create a new batch with the new
     columns added.
 
+    Without a ``checkpoint_file``, batches from different fragments may reach the
+    function out of order. Batches within a fragment stay in order, and calls never
+    overlap. Do not rely on state that assumes dataset order, such as a running row
+    counter. To get batches in dataset order, set ``checkpoint_file``.
+
     Parameters
     ----------
     output_schema : Schema, optional
