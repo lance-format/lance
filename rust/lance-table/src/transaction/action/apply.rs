@@ -438,6 +438,9 @@ pub struct WorkingManifest {
     /// the only way an operation can change how a committed field decodes.
     updates_field_metadata: bool,
 
+    /// Whether a [`DropField`](super::DropField) has applied since the last reset.
+    dropped_field: bool,
+
     /// Committed fragments whose values a data-changing action changed in
     /// place, which on a stable row id table leaves their row versions stale,
     /// and the committed fragments a
@@ -617,6 +620,7 @@ impl WorkingManifest {
             adjusted_index_coverage: Default::default(),
             tombstoned_fields: Default::default(),
             updates_field_metadata: false,
+            dropped_field: false,
             value_changed_fragments: Default::default(),
             restamped_fragments: Default::default(),
             removed_fragments: Default::default(),
@@ -862,6 +866,7 @@ impl WorkingManifest {
             zone_write_seeds_version_written,
             index_minor_versions_written,
             updates_field_metadata,
+            dropped_field,
             added_index_segments,
             mem_wal_segments_before,
             removed_mem_wal,
@@ -876,6 +881,14 @@ impl WorkingManifest {
         // whose schema already failed stays committable.
         if check_schema(&current_manifest.schema).is_ok() {
             check_schema(&schema)?;
+        }
+        // Planning refuses to drop every column, but a concurrent drop can leave
+        // only the columns this operation drops. Checked at the end because an
+        // operation can drop its last field and then add one.
+        if dropped_field && schema.fields.is_empty() && !current_manifest.schema.fields.is_empty() {
+            return Err(ApplyError::rejected(
+                "operation drops every field left in the schema",
+            ));
         }
 
         let mut indices = Arc::unwrap_or_clone(indices);
@@ -1417,6 +1430,7 @@ impl WorkingManifest {
     }
 
     pub(super) fn tombstone_dropped_field(&mut self, field_id: i32) -> ApplyResult<()> {
+        self.dropped_field = true;
         self.fragments
             .tombstone_dropped_field(field_id, &self.schema)
     }
@@ -1564,6 +1578,7 @@ impl WorkingManifest {
         self.schema.fields.clear();
         self.schema.metadata.clear();
         self.added_row_ids_without_counter = false;
+        self.dropped_field = false;
         self.unvalidated.changed_schema = true;
         Arc::make_mut(&mut self.promoted_blob_fields).clear();
         self.fragments.clear();

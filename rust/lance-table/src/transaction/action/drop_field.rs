@@ -119,9 +119,10 @@ mod tests {
     use crate::format::Manifest;
     use crate::transaction::action::apply::TOMBSTONED_FIELD;
     use crate::transaction::action::test_support::{
-        added_field, apply, apply_with_indices, backed_manifest,
+        added_field, apply, apply_after_reading, apply_with_indices, backed_manifest,
+        backed_manifest_with_spare_column,
     };
-    use crate::transaction::action::{Action, AddField};
+    use crate::transaction::action::{Action, AddField, ResetTable};
     use crate::transaction::test_support::sample_index_metadata;
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
@@ -132,7 +133,7 @@ mod tests {
     #[test]
     fn test_drop_field_removes_it_and_its_data() {
         let (next, indices) = apply_with_indices(
-            &backed_manifest(),
+            &backed_manifest_with_spare_column(),
             vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
             vec![sample_index_metadata("idx")],
         )
@@ -174,6 +175,9 @@ mod tests {
         let mut schema_field = added_field("keep");
         schema_field.id = 1;
         manifest.schema.fields.push(schema_field);
+        let mut unbacked = added_field("unbacked");
+        unbacked.id = 2;
+        manifest.schema.fields.push(unbacked);
         let mut fragment = manifest.fragments[0].clone();
         fragment.files[0] = file;
         manifest.fragments = Arc::new(vec![fragment]);
@@ -301,6 +305,24 @@ mod tests {
 
         let concurrent = next.fragments.iter().find(|f| f.id == 1).unwrap();
         assert!(concurrent.files.is_empty(), "{:?}", concurrent.files);
+    }
+
+    /// A concurrent drop can leave only the fields this operation drops.
+    #[test]
+    fn test_drop_field_rejects_leaving_no_fields() {
+        let read = backed_manifest_with_spare_column();
+        let latest = apply(&read, vec![drop_field(1)]).unwrap();
+        let error = apply_after_reading(&read, &latest, vec![drop_field(0)]).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("drops every field"), "{error}");
+    }
+
+    #[test]
+    fn test_drop_field_before_a_reset_can_leave_no_fields() {
+        let actions = vec![drop_field(0), Action::ResetTable(ResetTable)];
+        let next = apply(&backed_manifest(), actions).unwrap();
+        assert!(next.schema.fields.is_empty());
     }
 
     #[test]

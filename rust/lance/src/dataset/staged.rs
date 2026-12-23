@@ -3,12 +3,16 @@
 
 //! Experimental staged transactions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::logical_expr::ScalarUDFImpl;
 use datafusion::prelude::Expr;
+use lance_core::datatypes::format_field_path_minimal;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
@@ -352,9 +356,11 @@ impl StagedTransaction {
         filter_scanner.with_row_id();
         filter_scanner.filter(&predicate)?;
         let filter_expr = filter_scanner.get_expr_filter()?;
+        let predicate_columns: BTreeSet<String> =
+            filter_expr.iter().flat_map(field_paths_read).collect();
         let plan = RowChangePlan::delete(
             target.schema(),
-            filter_expr.iter().flat_map(predicate_columns),
+            predicate_columns.iter().map(String::as_str),
         );
 
         let deletion_options = self.deletion_write_options();
@@ -494,16 +500,53 @@ fn append_params() -> WriteParams {
     }
 }
 
-/// The top-level column that each column reference in `expr` starts from.
-pub(super) fn predicate_columns(expr: &Expr) -> impl Iterator<Item = &str> {
-    expr.column_refs()
-        .into_iter()
-        .map(|col| match col.relation.as_ref() {
-            None => col.name.as_str(),
-            Some(datafusion::common::TableReference::Bare { table }) => table.as_ref(),
-            Some(datafusion::common::TableReference::Partial { schema, .. }) => schema.as_ref(),
-            Some(datafusion::common::TableReference::Full { catalog, .. }) => catalog.as_ref(),
+/// The path of each column or nested field that `expr` reads.
+///
+/// `Planner::column_names_in_expr` is not enough here. The optimizer flattens
+/// `s.t.y` into one `get_field(s, 't', 'y')`, which it reports as `s.t`, so a
+/// concurrent drop of only `y` would go unnoticed.
+pub(super) fn field_paths_read(expr: &Expr) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    expr.apply(|node| {
+        Ok(match field_path(node) {
+            Some(segments) => {
+                let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+                paths.insert(format_field_path_minimal(&segments));
+                TreeNodeRecursion::Jump
+            }
+            None => TreeNodeRecursion::Continue,
         })
+    })
+    .expect("the visitor returns no errors");
+    paths
+}
+
+/// The names from the column down, if `expr` only selects a column or a field
+/// nested in one.
+fn field_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Column(column) => {
+            // `col("s.x")` parses `s` as a table name, but there are no tables here.
+            let mut path = match &column.relation {
+                Some(relation) => relation.to_vec(),
+                None => Vec::new(),
+            };
+            path.push(column.name.clone());
+            Some(path)
+        }
+        Expr::ScalarFunction(function) if function.name() == GetFieldFunc::default().name() => {
+            let (source, keys) = function.args.split_first()?;
+            let mut path = field_path(source)?;
+            for key in keys {
+                let Expr::Literal(key, _) = key else {
+                    return None;
+                };
+                path.push(key.try_as_str()??.to_string());
+            }
+            Some(path)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn row_changes(

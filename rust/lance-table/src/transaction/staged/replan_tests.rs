@@ -50,8 +50,6 @@
 //! An append is the one exception to resolving to the same fields: it lands
 //! without the columns that were dropped.
 //!
-//! [`Outcome`] also lists the known bugs, which break property 1.
-//!
 //! # How two tables are compared
 //!
 //! There is no real data. [`TableState`] lists what a reader would see: the
@@ -586,18 +584,6 @@ enum Outcome {
     /// Conflicted, and planning again fails or resolves to different fields.
     TrueConflict,
 
-    // FIXME(#12643): known bugs. These land, but must conflict. Each matches one
-    // kind of case, so any other wrong landing fails the test. Remove each with
-    // its fix.
-    /// An update whose WHERE or SET names an unpacked struct, or a field in
-    /// one, lands over a drop of it. The guards leave unpacked structs out.
-    UpdateNamesDroppedStruct,
-    /// A delete or update of rows this transaction inserted lands over a drop
-    /// of a column it names. Guards cover only fragments of the base version.
-    OwnRowsNameDroppedColumn,
-    /// Two transactions that each drop some of the columns drop all of them.
-    NoColumnsLeft,
-
     // Known false conflicts: planning again resolves to the same fields. Each
     // matches one cause, so any other false conflict fails the test.
     /// Both transactions deleted rows of one fragment. The test does not know
@@ -762,8 +748,7 @@ fn check_case(pending: &Steps, window: &[Steps]) -> Outcome {
             );
             Outcome::Lands
         }
-        Err(error) => known_bug(&steps, latest, landed)
-            .unwrap_or_else(|| panic!("landed, but planning again fails: {error}")),
+        Err(error) => panic!("landed, but planning again fails: {error}"),
     };
     // The commit loop may also rebase over one commit at a time. That may
     // conflict where rebasing over all of them lands, because it sees a change
@@ -779,30 +764,6 @@ fn check_case(pending: &Steps, window: &[Steps]) -> Outcome {
                 .unwrap_or_else(|| panic!("false conflict: {blocked:?}"))
         }
     }
-}
-
-fn known_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<Outcome> {
-    if landed.schema.fields.is_empty() {
-        return Some(Outcome::NoColumnsLeft);
-    }
-    let gone = |column: &String| {
-        !column.starts_with("pending") && field_by_tag(&latest.schema, column).is_none()
-    };
-    pending.iter().find_map(|step| {
-        let (named, updates) = match step {
-            Step::Delete { filter, .. } => (vec![filter], false),
-            Step::Update { filter, set, .. } => (vec![filter, set], true),
-            _ => return None,
-        };
-        let mut dropped = named.into_iter().filter(|column| gone(column));
-        if step.target()?.committed().is_none() {
-            dropped.next().map(|_| Outcome::OwnRowsNameDroppedColumn)
-        } else {
-            dropped
-                .find(|column| updates && in_struct(column))
-                .map(|_| Outcome::UpdateNamesDroppedStruct)
-        }
-    })
 }
 
 fn random_steps() -> impl Strategy<Value = Steps> {
@@ -907,17 +868,17 @@ proptest! {
 #[case::update_names_dropped_struct(
     vec![update("a", "s.x", Ref::Committed(0), false)],
     vec![vec![Step::Drop("s".into())]],
-    Outcome::UpdateNamesDroppedStruct
+    Outcome::TrueConflict
 )]
 #[case::own_rows_name_dropped_column(
     vec![Step::Append(vec!["b".into()]), delete("b", Ref::Local(0), false)],
     vec![vec![Step::Drop("b".into())]],
-    Outcome::OwnRowsNameDroppedColumn
+    Outcome::TrueConflict
 )]
 #[case::no_columns_left(
     vec![Step::Drop("a".into()), Step::Drop("b".into())],
     vec![vec![Step::Drop("c".into()), Step::Drop("s".into())]],
-    Outcome::NoColumnsLeft
+    Outcome::TrueConflict
 )]
 fn test_minimal_example_of_each_outcome(
     #[case] pending: Steps,

@@ -95,6 +95,16 @@ pub(super) fn backed_manifest() -> Manifest {
     manifest
 }
 
+/// `backed_manifest` with a second, unbacked column at id 1, so a test can drop
+/// the first one.
+pub(super) fn backed_manifest_with_spare_column() -> Manifest {
+    let mut manifest = backed_manifest();
+    let mut spare = added_field("spare");
+    spare.id = 1;
+    manifest.schema.fields.push(spare);
+    manifest
+}
+
 /// `backed_manifest` with one base path besides the dataset's own, at id 1,
 /// so an action can name a committed base. A base minted on top of it gets
 /// id 2.
