@@ -208,8 +208,13 @@ Updates and deletes are also compatible with index creation. This is because it 
 Those results will be filtered out after the index search. If an update occurs then the old value will be filtered out and the
 new value will be considered part of the unindexed set.
 
-If two CreateIndex operations are committed concurrently then it is allowed. If the indexes have different names this is no
-problem. If the indexes have the same name then the second operation will win and replace the first.
+Concurrent CreateIndex operations adding ordinary (non-singleton) indices with different names are compatible. If both add
+indices with the same name, the second commit fails with a retryable conflict, even when the name did not exist in either
+transaction's read version. The first committed index remains in place.
+
+Replacement is explicit: `removed_indices` identifies the existing index segments to remove by UUID, and `new_indices`
+contains the replacement segments. To replace the winning index, refresh the table and prepare a new replacement transaction
+from a version containing that index. Retrying the unchanged stale transaction does not provide last-writer-wins behavior.
 
 These operations conflict with index creation:
 
@@ -223,6 +228,7 @@ addresses and the rewrite operation changes the row addresses. However, if a fra
 row ids feature is enable, then the rewrite operation is compatible with index creation. As a result, these are the operations
 that are retryable conflicts with index creation:
 
+- CreateIndex (if both operations add ordinary indices with the same name)
 - Rewrite (only if overlapping fragments, no stable row ids, and no fragment reuse index)
 - DataReplacement (only if the column being replaced is being indexed and `data_change` is not false)
 
