@@ -18,16 +18,17 @@ use chrono::DateTime;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen};
 use jni::sys::{jboolean, jint, jlong};
-use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
     TransactionBuilder, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
+use lance::dataset::{CommitBuilder, ReadSnapshot};
 use lance::io::ObjectStoreParams;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::table::format::key_existence::{FilterType, KeyExistenceFilter};
 use lance::table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance::table::format::{ClusteringDefinition, DataFile, Fragment, IndexFile, IndexMetadata};
+use lance_core::Error as LanceError;
 use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
@@ -1446,6 +1447,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
     append_idempotency_property_obj: JObject,
+    read_snapshot_json_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -1466,6 +1468,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
             commit_timeout_nanos,
             clustering_definitions_obj,
             append_idempotency_property_obj,
+            read_snapshot_json_obj,
         )
     )
 }
@@ -1488,8 +1491,10 @@ fn inner_commit_to_dataset<'local>(
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
     append_idempotency_property_obj: JObject,
+    read_snapshot_json_obj: JObject,
 ) -> Result<JObject<'local>> {
     let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
+    let read_snapshot = import_read_snapshot(env, &read_snapshot_json_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
     let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let write_param = if write_params_obj.is_null() {
@@ -1581,6 +1586,7 @@ fn inner_commit_to_dataset<'local>(
         java_transaction,
         Some(&java_allocator),
         Some(&mut java_blocking_ds),
+        read_snapshot.is_some(),
     )?;
 
     // Set namespace commit handler only if namespace_client_managed_versioning is true
@@ -1619,9 +1625,20 @@ fn inner_commit_to_dataset<'local>(
             commit_timeout,
             clustering_definitions,
             append_idempotency_property,
+            read_snapshot,
         )?
     };
     new_blocking_ds.into_java(env)
+}
+
+/// The snapshot in an `Optional<String>` holding the JSON of an `org.lance.ReadSnapshot`.
+fn import_read_snapshot(env: &mut JNIEnv, json_obj: &JObject) -> Result<Option<ReadSnapshot>> {
+    env.get_string_opt(json_obj)?
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|err| Error::input_error(format!("Could not load ReadSnapshot: {err}")))
+        })
+        .transpose()
 }
 
 /// The complete list of clustering definitions to commit, or `None` when the
@@ -1644,6 +1661,7 @@ fn convert_to_rust_transaction(
     java_transaction: JObject,
     allocator: Option<&JObject>,
     dataset: Option<&mut BlockingDataset>,
+    has_read_snapshot: bool,
 ) -> Result<(Transaction, CommitMetadata)> {
     let read_ver = nonnegative_jlong_to_u64(
         "transaction.readVersion",
@@ -1659,7 +1677,7 @@ fn convert_to_rust_transaction(
             &[],
         )?
         .l()?;
-    let op = convert_to_rust_operation(env, &op, allocator, dataset, read_ver)?;
+    let op = convert_to_rust_operation(env, &op, allocator, dataset, read_ver, has_read_snapshot)?;
 
     let tag = env.get_optional_from_method(&java_transaction, "tag", |env, tag_obj| {
         let tag_str = JString::from(tag_obj);
@@ -2004,12 +2022,24 @@ fn convert_to_rust_operation(
     allocator: Option<&JObject<'_>>,
     dataset: Option<&mut BlockingDataset>,
     read_version: u64,
+    has_read_snapshot: bool,
 ) -> Result<Operation> {
     let op_name = env.get_string_from_method(java_operation, "name")?;
     let read_dataset = if matches!(op_name.as_str(), "Project" | "Overwrite" | "Merge") {
         match dataset {
             Some(dataset) if dataset.inner.version().version != read_version => {
-                Some(dataset.checkout_version(read_version)?)
+                match block_on(dataset.inner.checkout_version(read_version)) {
+                    Ok(inner) => Some(BlockingDataset { inner }),
+                    // The version or branch is gone, so the commit fails too.
+                    // With a snapshot it can tell what was recreated.
+                    Err(
+                        LanceError::DatasetNotFound { .. }
+                        | LanceError::NotFound { .. }
+                        | LanceError::RefNotFound { .. }
+                        | LanceError::VersionNotFound { .. },
+                    ) if has_read_snapshot => Some(dataset.clone()),
+                    Err(err) => return Err(err.into()),
+                }
             }
             Some(dataset) => Some(dataset.clone()),
             None => None,
@@ -2560,6 +2590,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
     append_idempotency_property_obj: JObject,
+    read_snapshot_json_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -2581,6 +2612,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
             commit_timeout_nanos,
             clustering_definitions_obj,
             append_idempotency_property_obj,
+            read_snapshot_json_obj,
         )
     )
 }
@@ -2604,8 +2636,10 @@ fn inner_commit_to_uri<'local>(
     commit_timeout_nanos: jlong,
     clustering_definitions_obj: JObject,
     append_idempotency_property_obj: JObject,
+    read_snapshot_json_obj: JObject,
 ) -> Result<JObject<'local>> {
     let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
+    let read_snapshot = import_read_snapshot(env, &read_snapshot_json_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
     let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let uri_str: String = uri.extract(env)?;
@@ -2699,8 +2733,13 @@ fn inner_commit_to_uri<'local>(
     } else {
         Some(allocator_obj)
     };
-    let (transaction, commit_metadata) =
-        convert_to_rust_transaction(env, java_transaction, allocator_ref.as_ref(), ds.as_mut())?;
+    let (transaction, commit_metadata) = convert_to_rust_transaction(
+        env,
+        java_transaction,
+        allocator_ref.as_ref(),
+        ds.as_mut(),
+        read_snapshot.is_some(),
+    )?;
 
     // Build CommitBuilder with URI
     let mut builder = CommitBuilder::new(&*uri_str)
@@ -2737,6 +2776,9 @@ fn inner_commit_to_uri<'local>(
 
     if let Some(property) = append_idempotency_property {
         builder = builder.with_append_idempotency_property(property);
+    }
+    if let Some(snapshot) = read_snapshot {
+        builder = builder.with_read_snapshot(snapshot);
     }
     let builder = commit_metadata.configure_builder(builder);
     let dataset = block_on(builder.execute(transaction))?;

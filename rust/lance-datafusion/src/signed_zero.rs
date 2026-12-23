@@ -17,7 +17,7 @@ use datafusion::functions_nested::expr_fn::array_has_any;
 use datafusion::logical_expr::expr::{Between, InList, ScalarFunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility, cast,
 };
 use datafusion::prelude::{Expr, lit};
 use datafusion::scalar::ScalarValue::{self, Float16, Float32, Float64};
@@ -246,6 +246,12 @@ fn compare_floats_expr(left: Expr, op: Operator, right: Expr) -> Expr {
 /// through an internal UDF that ignores the sign of zeros and NaNs, preserving
 /// payload bits and evaluating each operand once.
 ///
+/// A dictionary of floats takes the same rewrites. Coercion wraps the literal
+/// it is compared with in the dictionary type, and the rewritten literals keep
+/// that type, so the column is still compared as stored and its scalar index
+/// still applies. The UDF compares plain floats, so a dictionary operand is cast
+/// to its value type for it.
+///
 /// Runs as the last step of [`crate::planner::Planner::optimize_expr`], after
 /// coercion has given the literal the column's type and the simplifier has
 /// expanded `BETWEEN` into two comparisons. Filters, computed output columns and
@@ -349,6 +355,12 @@ fn equivalent_encodings(value: &ScalarValue) -> Option<(ScalarValue, ScalarValue
             Float64(Some(v.copysign(-1.0))),
             Float64(Some(v.copysign(1.0))),
         )),
+        // The literal compared with a dictionary column.
+        ScalarValue::Dictionary(key_type, value) => {
+            let (negative, positive) = equivalent_encodings(value)?;
+            let encoded = |value| ScalarValue::Dictionary(key_type.clone(), Box::new(value));
+            Some((encoded(negative), encoded(positive)))
+        }
         _ => None,
     }
 }
@@ -370,6 +382,7 @@ fn is_nan(value: &ScalarValue) -> bool {
         Float16(Some(v)) => v.is_nan(),
         Float32(Some(v)) => v.is_nan(),
         Float64(Some(v)) => v.is_nan(),
+        ScalarValue::Dictionary(_, value) => is_nan(value),
         _ => false,
     }
 }
@@ -379,6 +392,20 @@ fn negative_infinity(value: &ScalarValue) -> Option<ScalarValue> {
         Float16(Some(_)) => Some(Float16(Some(f16::NEG_INFINITY))),
         Float32(Some(_)) => Some(Float32(Some(f32::NEG_INFINITY))),
         Float64(Some(_)) => Some(Float64(Some(f64::NEG_INFINITY))),
+        ScalarValue::Dictionary(key_type, value) => Some(ScalarValue::Dictionary(
+            key_type.clone(),
+            Box::new(negative_infinity(value)?),
+        )),
+        _ => None,
+    }
+}
+
+/// The float type that values of `data_type` compare as: the type itself, or
+/// the value type of a dictionary of floats.
+fn compared_float_type(data_type: &DataType) -> Option<&DataType> {
+    match data_type {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Some(data_type),
+        DataType::Dictionary(_, value_type) => compared_float_type(value_type),
         _ => None,
     }
 }
@@ -530,8 +557,15 @@ fn rewrite_literal_comparison(
     // A range cannot reorder NaN payloads, and its second comparison would
     // evaluate a volatile operand twice, so compare without the sign instead.
     if is_nan(value) || other.is_volatile() {
+        // The UDF compares plain floats, so decode a dictionary operand for it.
+        let (other, value) = match value {
+            ScalarValue::Dictionary(_, decoded) => {
+                (cast(other.clone(), decoded.data_type()), decoded.as_ref())
+            }
+            _ => (other.clone(), value),
+        };
         return Some(compare_floats_expr(
-            other.clone(),
+            other,
             op,
             Expr::Literal(value.clone(), metadata.cloned()),
         ));
@@ -677,17 +711,26 @@ fn rewrite_node(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
                 (Expr::Literal(value, metadata), _) => {
                     rewrite_literal_comparison(right, op.swap()?, value, metadata.as_ref())
                 }
-                _ if FLOAT_COMPARISONS.contains(op)
-                    && matches!(
-                        left.get_type(schema),
-                        Ok(float @ (DataType::Float16 | DataType::Float32 | DataType::Float64))
-                            if right.get_type(schema).ok().as_ref() == Some(&float)
-                    ) =>
-                {
+                _ if FLOAT_COMPARISONS.contains(op) => {
+                    let left_type = left.get_type(schema).ok()?;
+                    let float = compared_float_type(&left_type)?;
+                    let right_type = right.get_type(schema).ok()?;
+                    if compared_float_type(&right_type)? != float {
+                        return None;
+                    }
+                    // The UDF compares plain floats, so decode a dictionary
+                    // operand for it.
+                    let decoded = |operand: &Expr, data_type: &DataType| {
+                        if data_type == float {
+                            operand.clone()
+                        } else {
+                            cast(operand.clone(), float.clone())
+                        }
+                    };
                     Some(compare_floats_expr(
-                        (**left).clone(),
+                        decoded(left.as_ref(), &left_type),
                         *op,
-                        (**right).clone(),
+                        decoded(right.as_ref(), &right_type),
                     ))
                 }
                 _ => None,
@@ -767,6 +810,10 @@ fn rewrite_node(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
             let [haystack, Expr::Literal(value, metadata)] = args.as_slice() else {
                 return None;
             };
+            // A list of dictionaries is left to compare as it does today.
+            if matches!(value, ScalarValue::Dictionary(..)) {
+                return None;
+            }
             let (negative, positive) = equivalent_encodings(value)?;
             let data_type = negative.data_type();
             let needles = ScalarValue::new_list(&[negative, positive], &data_type, true);
@@ -836,9 +883,24 @@ mod tests {
             Field::new("a", DataType::Float64, true),
             Field::new("b", DataType::Float64, true),
             Field::new_list("l", Field::new_list_field(DataType::Float64, true), true),
+            Field::new("d", dictionary_type(), true),
+            Field::new("e", dictionary_type(), true),
         ]))
         .unwrap();
         rewrite_float_comparisons(expr, &schema).unwrap()
+    }
+
+    fn dictionary_type() -> DataType {
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64))
+    }
+
+    /// The literal coercion builds for a comparison with a dictionary column.
+    fn dictionary(value: f64) -> Expr {
+        Expr::Literal(dictionary_value(value), None)
+    }
+
+    fn dictionary_value(value: f64) -> ScalarValue {
+        ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(Float64(Some(value))))
     }
 
     fn compare(left: Expr, op: Operator, right: Expr) -> Expr {
@@ -1085,6 +1147,49 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_literals_are_rewritten_like_floats() {
+        assert_eq!(
+            rewrite(col("d").eq(dictionary(0.0))),
+            Expr::InList(InList {
+                expr: Box::new(col("d")),
+                list: vec![dictionary(-0.0), dictionary(0.0)],
+                negated: false,
+            })
+        );
+        assert_eq!(
+            rewrite(col("d").in_list(vec![dictionary(-0.0), dictionary(1.0)], true)),
+            col("d").in_list(
+                vec![dictionary(-0.0), dictionary(1.0), dictionary(0.0)],
+                true
+            )
+        );
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::Lt, dictionary(0.0))),
+            expected_ordered("d", Operator::Lt, dictionary_value(-0.0))
+        );
+        // A finite bound gets the range that moves negative NaNs above it.
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::GtEq, dictionary(1.0))),
+            expected_ordered("d", Operator::GtEq, dictionary_value(1.0))
+        );
+    }
+
+    #[test]
+    fn dictionary_operands_are_decoded_for_the_udf() {
+        let decoded = |column: &str| cast(col(column), DataType::Float64);
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::Lt, dictionary(f64::NAN))),
+            compare_floats_expr(decoded("d"), Operator::Lt, lit(f64::NAN))
+        );
+        let rewritten = rewrite(col("d").lt(col("e")));
+        assert_eq!(
+            rewritten,
+            compare_floats_expr(decoded("d"), Operator::Lt, decoded("e"))
+        );
+        assert_eq!(rewrite(rewritten.clone()), rewritten);
+    }
+
+    #[test]
     fn an_in_list_gains_the_missing_encoding() {
         assert_eq!(
             rewrite(Expr::InList(InList {
@@ -1294,10 +1399,18 @@ mod tests {
     #[case::is_distinct_from("value IS DISTINCT FROM 0.0")]
     #[case::simple_case("CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'")]
     #[case::searched_case("CASE WHEN value = 0.0 THEN TRUE END")]
+    #[case::dictionary_eq("encoded = 0.0")]
+    #[case::dictionary_in_list("encoded IN (0.0, 1.0)")]
+    #[case::dictionary_lt("encoded < 0.0")]
+    #[case::dictionary_between("encoded BETWEEN -0.0 AND 1.0")]
+    #[case::dictionary_nan("encoded < CAST('NaN' AS DOUBLE)")]
+    #[case::dictionary_column_comparison("encoded < encoded_other")]
     fn optimizing_twice_changes_nothing(#[case] filter: &str) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("value", DataType::Float64, true),
             Field::new("other", DataType::Float64, true),
+            Field::new("encoded", dictionary_type(), true),
+            Field::new("encoded_other", dictionary_type(), true),
             Field::new_list(
                 "values",
                 Field::new_list_field(DataType::Float64, true),

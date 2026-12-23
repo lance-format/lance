@@ -407,39 +407,13 @@ impl MemWalEligibleVectorsExec {
                 .map_err(|e| DataFusionError::ArrowError(Box::new(e), None));
         }
 
-        let mut doc_keep = Vec::with_capacity(list.len());
-        let mut kept_token_indices = Vec::with_capacity(end_tok - start_tok);
-        let mut new_offsets = Vec::with_capacity(list.len() + 1);
-        new_offsets.push(0i32);
-
-        for row in 0..list.len() {
-            if combined_nulls.as_ref().is_some_and(|n| n.is_null(row)) {
-                doc_keep.push(false);
-                continue;
-            }
-            let row_start = offsets[row] as usize - start_tok;
-            let row_end = offsets[row + 1] as usize - start_tok;
-            let before = kept_token_indices.len();
-            for tok in row_start..row_end {
-                if token_mask
-                    .as_ref()
-                    .is_none_or(|m| m.is_valid(tok) && m.value(tok))
-                {
-                    kept_token_indices.push(tok as u32);
-                }
-            }
-            if kept_token_indices.len() == before {
-                doc_keep.push(false);
-            } else {
-                doc_keep.push(true);
-                let next_off = i32::try_from(kept_token_indices.len()).map_err(|_| {
-                    DataFusionError::Internal(
-                        "MemWalEligibleVectorsExec multivector token offset overflow".to_string(),
-                    )
-                })?;
-                new_offsets.push(next_off);
-            }
-        }
+        let (doc_keep, kept_token_indices, new_offsets) = collect_eligible_multivector_indices(
+            offsets,
+            start_tok,
+            end_tok,
+            combined_nulls.as_ref(),
+            token_mask.as_ref(),
+        )?;
 
         if kept_token_indices.is_empty() {
             return Ok(RecordBatch::new_empty(output_schema.clone()));
@@ -523,6 +497,173 @@ impl MemWalEligibleVectorsExec {
                 .map_err(|e| DataFusionError::ArrowError(Box::new(e), None)),
         }
     }
+}
+
+#[inline]
+fn extend_from_word(kept: &mut Vec<u32>, base: u32, mut word: u64) {
+    if word == u64::MAX {
+        kept.extend(base..base + 64);
+    } else {
+        while word != 0 {
+            kept.push(base + word.trailing_zeros());
+            word &= word - 1;
+        }
+    }
+}
+
+#[inline]
+fn extend_from_bit_chunks(
+    kept: &mut Vec<u32>,
+    values: &arrow_buffer::BooleanBuffer,
+    start: usize,
+    end: usize,
+) {
+    use arrow_buffer::bit_chunk_iterator::BitChunks;
+
+    let len = end - start;
+    let chunks = BitChunks::new(values.values(), values.offset() + start, len);
+    let mut base = start as u32;
+    for word in chunks.iter() {
+        extend_from_word(kept, base, word);
+        base += 64;
+    }
+    extend_from_word(kept, base, chunks.remainder_bits());
+}
+
+#[inline]
+fn extend_from_nullable_bit_chunks(
+    kept: &mut Vec<u32>,
+    values: &arrow_buffer::BooleanBuffer,
+    validity: &arrow_buffer::NullBuffer,
+    start: usize,
+    end: usize,
+) {
+    use arrow_buffer::bit_chunk_iterator::BitChunks;
+
+    let len = end - start;
+    let val_chunks = BitChunks::new(values.values(), values.offset() + start, len);
+    let null_chunks = BitChunks::new(validity.validity(), validity.offset() + start, len);
+    let mut base = start as u32;
+    for (val_word, null_word) in val_chunks.iter().zip(null_chunks.iter()) {
+        extend_from_word(kept, base, val_word & null_word);
+        base += 64;
+    }
+    extend_from_word(
+        kept,
+        base,
+        val_chunks.remainder_bits() & null_chunks.remainder_bits(),
+    );
+}
+
+#[inline]
+fn push_new_offset(new_offsets: &mut Vec<i32>, len: usize) -> datafusion::error::Result<()> {
+    let next_off = i32::try_from(len).map_err(|_| {
+        datafusion::error::DataFusionError::Internal(
+            "MemWalEligibleVectorsExec multivector token offset overflow".to_string(),
+        )
+    })?;
+    new_offsets.push(next_off);
+    Ok(())
+}
+
+fn collect_eligible_multivector_indices(
+    offsets: &[i32],
+    start_tok: usize,
+    end_tok: usize,
+    combined_nulls: Option<&arrow_buffer::NullBuffer>,
+    token_mask: Option<&BooleanArray>,
+) -> datafusion::error::Result<(Vec<bool>, Vec<u32>, Vec<i32>)> {
+    use arrow_array::Array;
+
+    let num_docs = offsets.len().saturating_sub(1);
+    let mut doc_keep = Vec::with_capacity(num_docs);
+    let mut kept_token_indices = Vec::with_capacity(end_tok - start_tok);
+    let mut new_offsets = Vec::with_capacity(num_docs + 1);
+    new_offsets.push(0i32);
+
+    let effective_nulls = combined_nulls.filter(|n| n.null_count() > 0);
+
+    macro_rules! for_each_row {
+        ($nulls:expr, $on_non_empty:expr) => {
+            match $nulls {
+                None => {
+                    for w in offsets.windows(2) {
+                        let row_start = w[0] as usize - start_tok;
+                        let row_end = w[1] as usize - start_tok;
+                        if row_start == row_end {
+                            doc_keep.push(false);
+                        } else {
+                            $on_non_empty(row_start, row_end)?;
+                        }
+                    }
+                }
+                Some(nulls) => {
+                    for (row, w) in offsets.windows(2).enumerate() {
+                        if nulls.is_null(row) {
+                            doc_keep.push(false);
+                            continue;
+                        }
+                        let row_start = w[0] as usize - start_tok;
+                        let row_end = w[1] as usize - start_tok;
+                        if row_start == row_end {
+                            doc_keep.push(false);
+                        } else {
+                            $on_non_empty(row_start, row_end)?;
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    match token_mask {
+        None => {
+            for_each_row!(effective_nulls, |row_start: usize, row_end: usize| {
+                kept_token_indices.extend(row_start as u32..row_end as u32);
+                doc_keep.push(true);
+                push_new_offset(&mut new_offsets, kept_token_indices.len())
+            });
+        }
+        Some(mask) => {
+            let values = mask.values();
+            match mask.nulls().filter(|n| n.null_count() > 0) {
+                None => {
+                    for_each_row!(effective_nulls, |row_start: usize, row_end: usize| {
+                        let before = kept_token_indices.len();
+                        extend_from_bit_chunks(&mut kept_token_indices, values, row_start, row_end);
+                        if kept_token_indices.len() == before {
+                            doc_keep.push(false);
+                            Ok::<(), datafusion::error::DataFusionError>(())
+                        } else {
+                            doc_keep.push(true);
+                            push_new_offset(&mut new_offsets, kept_token_indices.len())
+                        }
+                    });
+                }
+                Some(mask_nulls) => {
+                    for_each_row!(effective_nulls, |row_start: usize, row_end: usize| {
+                        let before = kept_token_indices.len();
+                        extend_from_nullable_bit_chunks(
+                            &mut kept_token_indices,
+                            values,
+                            mask_nulls,
+                            row_start,
+                            row_end,
+                        );
+                        if kept_token_indices.len() == before {
+                            doc_keep.push(false);
+                            Ok::<(), datafusion::error::DataFusionError>(())
+                        } else {
+                            doc_keep.push(true);
+                            push_new_offset(&mut new_offsets, kept_token_indices.len())
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    Ok((doc_keep, kept_token_indices, new_offsets))
 }
 
 impl datafusion::physical_plan::DisplayAs for MemWalEligibleVectorsExec {
@@ -1726,5 +1867,131 @@ mod tests {
                 .unwrap();
             assert_eq!(mt_res.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
         }
+    }
+
+    fn oracle_collect_eligible_multivector_indices(
+        offsets: &[i32],
+        start_tok: usize,
+        combined_nulls: Option<&arrow_buffer::NullBuffer>,
+        token_mask: Option<&arrow_array::BooleanArray>,
+    ) -> (Vec<bool>, Vec<u32>, Vec<i32>) {
+        use arrow_array::Array;
+
+        let num_docs = offsets.len().saturating_sub(1);
+        let mut doc_keep = Vec::with_capacity(num_docs);
+        let mut kept_token_indices = Vec::new();
+        let mut new_offsets = Vec::with_capacity(num_docs + 1);
+        new_offsets.push(0i32);
+
+        for row in 0..num_docs {
+            if combined_nulls.is_some_and(|n| n.is_null(row)) {
+                doc_keep.push(false);
+                continue;
+            }
+            let row_start = offsets[row] as usize - start_tok;
+            let row_end = offsets[row + 1] as usize - start_tok;
+            let before = kept_token_indices.len();
+            for tok in row_start..row_end {
+                if token_mask.is_none_or(|m| m.is_valid(tok) && m.value(tok)) {
+                    kept_token_indices.push(tok as u32);
+                }
+            }
+            if kept_token_indices.len() == before {
+                doc_keep.push(false);
+            } else {
+                doc_keep.push(true);
+                new_offsets.push(kept_token_indices.len() as i32);
+            }
+        }
+
+        (doc_keep, kept_token_indices, new_offsets)
+    }
+
+    #[test]
+    fn test_collect_eligible_multivector_indices_oracle_parity() {
+        use super::collect_eligible_multivector_indices;
+        use arrow_array::BooleanArray;
+        use arrow_buffer::{BooleanBuffer, NullBuffer};
+
+        // Covers: non-zero start_tok (sliced ListArray), empty doc list, null doc with
+        // non-empty child offset interval, single-element doc, and rows crossing 64-bit
+        // word boundaries.
+        let offsets: Vec<i32> = vec![11, 11, 12, 19, 85, 160, 160, 224];
+        let start_tok = offsets[0] as usize;
+        let end_tok = offsets[offsets.len() - 1] as usize;
+        let total = end_tok - start_tok;
+        let num_docs = offsets.len() - 1;
+
+        let doc_nulls_none: Option<NullBuffer> = None;
+        let doc_nulls_all_valid = Some(NullBuffer::new_valid(num_docs));
+        let doc_nulls_mixed = Some(NullBuffer::from(vec![
+            true, false, true, false, true, true, true,
+        ]));
+        let doc_nulls_all_null = Some(NullBuffer::new_null(num_docs));
+
+        // Non-zero bit offsets for both values and nulls (different offsets!).
+        let pad_v = 7usize;
+        let pad_n = 13usize;
+        let vals_raw = BooleanBuffer::from_iter((0..total + pad_v + 19).map(|i| {
+            // Include a full 64-bit run of true values as well as mixed/sparse regions.
+            if (pad_v + 8..pad_v + 74).contains(&i) {
+                true
+            } else {
+                (i * 17 + 5) % 11 < 6
+            }
+        }));
+        let nulls_raw =
+            NullBuffer::from_iter((0..total + pad_n + 23).map(|i| (i * 13 + 3) % 7 != 0));
+        let non_null_mask_sliced = BooleanArray::new(vals_raw.slice(pad_v, total), None);
+        let nullable_mask_sliced = BooleanArray::new(
+            vals_raw.slice(pad_v, total),
+            Some(nulls_raw.slice(pad_n, total)),
+        );
+        let all_false_mask = BooleanArray::from(vec![false; total]);
+        let all_true_mask = BooleanArray::from(vec![true; total]);
+
+        let mask_cases: Vec<(&str, Option<&BooleanArray>)> = vec![
+            ("none", None),
+            ("all_true", Some(&all_true_mask)),
+            ("all_false", Some(&all_false_mask)),
+            ("non_null_sliced", Some(&non_null_mask_sliced)),
+            ("nullable_sliced_diff_offsets", Some(&nullable_mask_sliced)),
+        ];
+        let null_cases: Vec<(&str, Option<&NullBuffer>)> = vec![
+            ("none", doc_nulls_none.as_ref()),
+            ("all_valid", doc_nulls_all_valid.as_ref()),
+            ("mixed", doc_nulls_mixed.as_ref()),
+            ("all_null", doc_nulls_all_null.as_ref()),
+        ];
+
+        for (null_name, doc_nulls) in &null_cases {
+            for (mask_name, mask) in &mask_cases {
+                let got = collect_eligible_multivector_indices(
+                    &offsets, start_tok, end_tok, *doc_nulls, *mask,
+                )
+                .unwrap();
+                let expected = oracle_collect_eligible_multivector_indices(
+                    &offsets, start_tok, *doc_nulls, *mask,
+                );
+                assert_eq!(
+                    got, expected,
+                    "mismatch for nulls={null_name}, mask={mask_name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_collect_eligible_multivector_indices_empty() {
+        use super::collect_eligible_multivector_indices;
+        use arrow_array::BooleanArray;
+
+        // Empty list rows (start_tok == end_tok).
+        let empty_offsets = [3i32, 3, 3];
+        let empty_mask = BooleanArray::from(Vec::<bool>::new());
+        let got =
+            collect_eligible_multivector_indices(&empty_offsets, 3, 3, None, Some(&empty_mask))
+                .unwrap();
+        assert_eq!(got, (vec![false, false], vec![], vec![0]));
     }
 }
