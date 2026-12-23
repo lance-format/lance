@@ -28,7 +28,6 @@ use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
-use crate::dataset::rowids::DomainMask;
 use crate::index::scalar::inverted::{
     ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
     load_segments_with_index_name, resolve_fts_field,
@@ -36,7 +35,6 @@ use crate::index::scalar::inverted::{
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
-use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
@@ -1274,13 +1272,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // Candidate selection is deliberately inside this node: even
                     // an empty selection must not remove the corpus producer.
                     let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => DomainMask::row_ids(
-                            Box::new(FilteredRowIdsToPrefilter::new(
-                                input.execute(partition, context)?,
-                            ))
-                            .load()
-                            .await?,
-                        ),
+                        PreFilterSource::FilteredRowIds(input) => {
+                            FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
+                                .load()
+                                .await?
+                        }
                         PreFilterSource::ScalarIndexQuery(input) => {
                             SelectionVectorToPrefilter::try_new(
                                 &input,

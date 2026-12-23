@@ -394,6 +394,9 @@ async fn fri_query_plan(
     {
         return Ok(cached);
     }
+    #[cfg(test)]
+    let _ = FRI_QUERY_PLAN_BUILDS
+        .try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     // The listing's own `unverifiable` set, not a guess from the plan's
     // contents: a segment the reader dropped for an unreadable marker is
     // simply absent here, and `missing_coverage_reason` below may then probe
@@ -1146,6 +1149,7 @@ impl CompatibilityFriSession {
 #[cfg(test)]
 tokio::task_local! {
     static COMPAT_FRI_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
+    static FRI_QUERY_PLAN_BUILDS: Arc<std::sync::atomic::AtomicUsize>;
 }
 
 #[cfg(test)]
@@ -1155,6 +1159,18 @@ where
 {
     let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let output = COMPAT_FRI_PLAN_BUILDS.scope(builds.clone(), fut).await;
+    (output, builds.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts every uncached `fri_query_plan` construction (both via
+/// [`CompatibilityFriSession`] and direct unshared calls) within `fut`.
+#[cfg(test)]
+pub(crate) async fn with_fri_query_plan_builds<F, T>(fut: F) -> (T, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output = FRI_QUERY_PLAN_BUILDS.scope(builds.clone(), fut).await;
     (output, builds.load(std::sync::atomic::Ordering::Relaxed))
 }
 

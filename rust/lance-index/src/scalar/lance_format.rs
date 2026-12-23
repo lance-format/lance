@@ -1944,7 +1944,9 @@ impl IndexStore for LanceIndexStore {
                 self.object_store.clone(),
                 SchedulerConfig {
                     io_buffer_size_bytes: bytes,
-                    ..SchedulerConfig::max_bandwidth(&self.object_store)
+                    // Keep the queue type: a store with a payload budget must stay on the
+                    // standard queue even if its backend prefers the lite one.
+                    use_lite_scheduler: Some(self.scheduler.uses_lite_scheduler()),
                 },
             ),
             has_custom_io_budget: true,
@@ -2213,8 +2215,13 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    #[rstest::rstest]
+    #[case::budget(false)]
+    #[case::budget_then_io_buffer_size(true)]
     #[tokio::test]
-    async fn admitted_index_reader_keeps_decode_reservation_with_the_result() {
+    async fn admitted_index_reader_keeps_decode_reservation_with_the_result(
+        #[case] resize_io_buffer: bool,
+    ) {
         let store = LanceIndexStore::with_format_version(
             Arc::new(ObjectStore::memory()),
             Path::from("reserved-decode"),
@@ -2235,7 +2242,12 @@ mod tests {
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * decode_bytes as usize));
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-        let store = store.with_payload_read_budget(memory);
+        let store: Arc<dyn IndexStore> = Arc::new(store.with_payload_read_budget(memory));
+        let store = if resize_io_buffer {
+            store.with_io_buffer_size(64 * 1024 * 1024)
+        } else {
+            store
+        };
         let reader = store.open_index_file("docs.lance").await.unwrap();
         assert!(pool.reserved() > 0);
         assert!(matches!(
