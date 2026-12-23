@@ -130,6 +130,7 @@ def test_pyarrow_isin_null_value_set(
             ~expr,
             ~(expr | (pc.field("i") == 2)),
             expr == pc.scalar(False),
+            ~expr.isin([False]),
         ]:
             expected = table.filter(predicate)
             assert dataset.to_table(filter=predicate) == expected

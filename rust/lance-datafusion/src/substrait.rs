@@ -1292,13 +1292,21 @@ impl SubstraitConsumer for ExpressionConsumer<'_> {
 /// those positions stays as it is. Any other parent, such as NOT, can tell them apart.
 fn restore_arrow_in_list_nulls(filter: Expr) -> datafusion_common::Result<Expr> {
     fn false_for_null(expr: Expr) -> datafusion_common::Result<Transformed<Expr>> {
-        Ok(match &expr {
-            Expr::InList(list) => {
-                let is_valid = list.expr.as_ref().clone().is_not_null();
-                Transformed::yes(is_valid.and(expr))
-            }
-            _ => Transformed::no(expr),
-        })
+        let Expr::InList(list) = &expr else {
+            return Ok(Transformed::no(expr));
+        };
+        let is_field = match list.expr.as_ref() {
+            Expr::Column(_) => true,
+            Expr::ScalarFunction(function) => function.name() == "get_field",
+            _ => false,
+        };
+        Ok(Transformed::yes(if is_field {
+            list.expr.as_ref().clone().is_not_null().and(expr)
+        } else {
+            // Use a computed operand only once. Repeating it would double the filter at
+            // every level of nested lists.
+            expr.is_true()
+        }))
     }
 
     let restored = filter.transform_down(|expr| {
@@ -1754,7 +1762,10 @@ mod tests {
         logical_expr::{BinaryExpr, Case, Operator},
         prelude::{Expr, SessionContext, col, lit, not},
     };
-    use datafusion_common::{Column, ScalarValue};
+    use datafusion_common::{
+        Column, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    };
     use datafusion_functions::core::expr_ext::FieldAccessor;
     use datafusion_substrait::logical_plan::producer::to_substrait_plan;
     use datafusion_substrait::substrait::proto::{
@@ -2566,6 +2577,16 @@ mod tests {
         col("x").in_list(vec![lit(1_i32)], false)
     }
 
+    async fn decode_from_acero(filter: Expr, schema: Arc<Schema>) -> Expr {
+        let state = session_state();
+        let bytes = encode_substrait(filter, schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap()
+    }
+
     #[rstest]
     #[case::not(not(x_in_one()), &[1, 2])]
     #[case::not_and(not(x_in_one().and(col("x").is_null())), &[0, 1, 2])]
@@ -2573,19 +2594,15 @@ mod tests {
     #[case::equals_false(x_in_one().eq(lit(false)), &[1, 2])]
     #[case::is_null(x_in_one().is_null(), &[])]
     #[case::in_list(x_in_one().in_list(vec![lit(false)], false), &[1, 2])]
+    #[case::not_in_list(not(x_in_one().in_list(vec![lit(false)], false)), &[0])]
+    #[case::computed(not((col("x") + lit(1_i32)).in_list(vec![lit(2_i32)], false)), &[1, 2])]
     #[tokio::test]
     async fn test_arrow_in_list_is_false_for_null(
         #[case] filter: Expr,
         #[case] expected_rows: &[usize],
     ) {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
-        let state = session_state();
-        let bytes = encode_substrait(filter, schema.clone(), &state).unwrap();
-        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
-        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
-        let decoded = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
-            .await
-            .unwrap();
+        let decoded = decode_from_acero(filter, schema.clone()).await;
 
         let x = Int32Array::from(vec![Some(1), Some(2), None]);
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(x)]).unwrap();
@@ -2607,15 +2624,29 @@ mod tests {
     async fn test_arrow_in_list_is_unchanged_below_and_or() {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
         let filter = x_in_one().or(col("x").gt(lit(5_i32)).and(x_in_one()));
-        let state = session_state();
-        let bytes = encode_substrait(filter.clone(), schema.clone(), &state).unwrap();
-        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
-        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
 
-        let decoded = parse_substrait(&envelope.encode_to_vec(), schema, &state)
-            .await
-            .unwrap();
-        assert_eq!(decoded, filter);
+        assert_eq!(decode_from_acero(filter.clone(), schema).await, filter);
+    }
+
+    #[tokio::test]
+    async fn test_nested_arrow_in_lists_grow_linearly() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let mut filter = x_in_one();
+        let mut sizes = Vec::new();
+        for _ in 0..8 {
+            filter = filter.in_list(vec![lit(false)], false);
+            let mut size = 0;
+            decode_from_acero(filter.clone(), schema.clone())
+                .await
+                .apply(|_| {
+                    size += 1;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            sizes.push(size);
+        }
+        let growth = sizes.windows(2).map(|s| s[1] - s[0]).collect::<Vec<_>>();
+        assert!(growth.iter().all(|step| *step == growth[0]), "{sizes:?}");
     }
 
     /// PyArrow (Acero) encodes unsigned integer and large string/binary columns, and literals of
