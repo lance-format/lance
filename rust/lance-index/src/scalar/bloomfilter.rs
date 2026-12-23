@@ -10,8 +10,8 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexCacheKey, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
-    TrainingRequest,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
+    TrainingOrdering, TrainingRequest, single_flight_store_bound_open_with_snapshot,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
@@ -2192,9 +2192,7 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };
-        let Some(cached) = entry.index_for_store(&index_store) else {
-            return Ok(None);
-        };
+        let cached = entry.index();
         let bf = cached
             .as_any()
             .downcast_ref::<BloomFilterIndex>()
@@ -2203,6 +2201,45 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             Arc::new(bf.rebind_for_request(index_store, frag_reuse_index, None, Some(cache)))
                 as Arc<dyn ScalarIndex>,
         ))
+    }
+
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        // Rebinds even for the same storage binding, because every request's
+        // store has its own scheduler.
+        if let Some(index) = self
+            .get_from_cache(index_store.clone(), frag_reuse_index.clone(), cache)
+            .await?
+        {
+            return Ok(index);
+        }
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open_with_snapshot(
+            index_store,
+            cache,
+            load,
+            |index| async move {
+                let bf = index
+                    .as_any()
+                    .downcast_ref::<BloomFilterIndex>()
+                    .ok_or_else(|| {
+                        Error::internal("cached BloomFilter index has an unexpected type")
+                    })?;
+                Ok(Some(Arc::new(bf.rebind_for_request(
+                    rebind_store,
+                    frag_reuse_index,
+                    None,
+                    Some(cache),
+                )) as Arc<dyn ScalarIndex>))
+            },
+            |index| self.cache_snapshot(index),
+        )
+        .await
     }
 
     fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
