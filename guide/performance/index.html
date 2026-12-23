@@ -428,6 +428,9 @@ reduces or retries request rates.</p>
 those related to indices. These events are NOT emitted when the index is loaded from
 the in-memory cache. Correct cache utilization is important for performance and these
 events are intended to help you debug cache usage.</p>
+<p>BTree indices emit a <code>load_scalar_part</code> event for every page they load, so those events are at
+the <code>debug</code> level. To see them in <code>pylance</code>, set <code>LANCE_TRACING=debug</code> and
+<code>LANCE_LOG="warn,lance::events::io_events=debug"</code>.</p>
 <table>
 <thead>
 <tr>
