@@ -5020,19 +5020,20 @@ def test_commit_rejects_mismatched_read_version(tmp_path: Path, property_name):
         )
 
 
+def _stage_append_id(dataset, row_id, **properties):
+    fragments = lance.fragment.write_fragments(pa.table({"id": [row_id]}), dataset)
+    return lance.Transaction(
+        dataset.version,
+        lance.LanceOperation.Append(fragments),
+        transaction_properties=properties,
+    )
+
+
 def test_append_idempotency(tmp_path: Path):
     base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
 
-    def stage(value, job_id):
-        fragments = lance.fragment.write_fragments(pa.table({"id": [value]}), base)
-        return lance.Transaction(
-            base.version,
-            lance.LanceOperation.Append(fragments),
-            transaction_properties={"job_id": job_id},
-        )
-
-    first = stage(1, "a")
-    second = stage(2, "b")
+    first = _stage_append_id(base, 1, job_id="a")
+    second = _stage_append_id(base, 2, job_id="b")
     commit = lance.LanceDataset.commit
     assert commit(base, first, append_idempotency_property="job_id").version == 2
     assert commit(base, second, append_idempotency_property="job_id").version == 3
@@ -5040,7 +5041,7 @@ def test_append_idempotency(tmp_path: Path):
     with pytest.raises(lance.AppendAlreadyCommittedError) as exc:
         commit(
             tmp_path,
-            stage(3, "a"),
+            _stage_append_id(base, 3, job_id="a"),
             read_version=base.version,
             append_idempotency_property="job_id",
         )
@@ -5048,6 +5049,119 @@ def test_append_idempotency(tmp_path: Path):
     latest = lance.dataset(tmp_path)
     assert latest.version == 3
     assert sorted(latest.to_table()["id"].to_pylist()) == [0, 1, 2]
+
+
+def test_append_idempotency_on_diverged_branches(tmp_path):
+    seed = pa.table({"id": [0]})
+    main = lance.write_dataset(seed, tmp_path)
+    branch = main.create_branch("dev", main.version)
+    # Give the same logical key different winning versions on the two branches.
+    lance.write_dataset(pa.table({"id": [5]}), branch, mode="append")
+    commit = lance.LanceDataset.commit
+    for target, row_id, version in [(main, 11, 2), (branch, 22, 3)]:
+        txn = _stage_append_id(target, row_id, job_id="load")
+        result = commit(target, txn, append_idempotency_property="job_id")
+        assert result.version == version
+
+    for name, target, version, ids in [
+        (None, main, 2, [0, 11]),
+        ("dev", branch, 3, [0, 5, 22]),
+    ]:
+        replay = _stage_append_id(target, 99, job_id="load")
+        with pytest.raises(lance.AppendAlreadyCommittedError) as err:
+            commit(target, replay, append_idempotency_property="job_id")
+        assert err.value.committed_version == version
+        latest = lance.dataset(tmp_path).checkout_version((name, None))
+        assert latest.version == version
+        assert latest.to_table().sort_by("id") == pa.table({"id": ids})
+        assert target.to_table() == seed
+
+
+@pytest.mark.parametrize("earlier", ["other_property", "non_append"])
+def test_append_idempotency_matches_operation_and_property(tmp_path, earlier):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    commit = lance.LanceDataset.commit
+    if earlier == "other_property":
+        other = _stage_append_id(base, 1, producer_id="load")
+        commit(base, other, append_idempotency_property="producer_id")
+        expected_ids = [0, 1, 2]
+    else:
+        operation = lance.LanceOperation.UpdateConfig(
+            table_metadata_updates=lance.LanceOperation.UpdateMap({"note": "kept"})
+        )
+        commit(
+            base,
+            lance.Transaction(
+                base.version, operation, transaction_properties={"job_id": "load"}
+            ),
+        )
+        expected_ids = [0, 2]
+
+    txn = _stage_append_id(base, 2, job_id="load")
+    winner = commit(base, txn, append_idempotency_property="job_id")
+    assert winner.version == base.version + 2
+    with pytest.raises(lance.AppendAlreadyCommittedError) as err:
+        commit(base, txn, append_idempotency_property="job_id")
+    assert err.value.committed_version == winner.version
+    latest = lance.dataset(tmp_path)
+    assert latest.version == winner.version
+    assert latest.to_table().sort_by("id") == pa.table({"id": expected_ids})
+    if earlier == "non_append":
+        assert latest.metadata["note"] == "kept"
+
+
+@pytest.mark.parametrize("remove_winner", [False, True], ids=["known", "unknown"])
+def test_append_replay_with_a_gap_in_history(tmp_path, remove_winner):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    other = lance.write_dataset(pa.table({"id": [1]}), tmp_path, mode="append")
+    txn = _stage_append_id(base, 2, job_id="load")
+    commit = lance.LanceDataset.commit
+    winner = commit(base, txn, append_idempotency_property="job_id")
+    head = lance.write_dataset(pa.table({"id": [3]}), tmp_path, mode="append")
+    expired = winner.version if remove_winner else other.version
+    assert head.cleanup_old_versions(versions=[expired]).old_versions == 1
+
+    reader = lance.dataset(tmp_path, session=lance.Session())
+    if remove_winner:
+        with pytest.raises(
+            lance.commit.CommitConflictError, match="missing at versions"
+        ):
+            commit(reader, txn, append_idempotency_property="job_id")
+    else:
+        with pytest.raises(lance.AppendAlreadyCommittedError) as err:
+            commit(reader, txn, append_idempotency_property="job_id")
+        assert err.value.committed_version == winner.version
+    latest = lance.dataset(tmp_path)
+    assert latest.version == head.version
+    assert latest.to_table().sort_by("id") == pa.table({"id": [0, 1, 2, 3]})
+
+
+@pytest.mark.parametrize("removal", ["delete", "restore"])
+def test_append_replay_after_removing_the_winning_rows(tmp_path, removal):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    commit = lance.LanceDataset.commit
+    winner = commit(
+        base,
+        _stage_append_id(base, 1, job_id="load"),
+        append_idempotency_property="job_id",
+    )
+    if removal == "delete":
+        lance.dataset(tmp_path).delete("id = 1")
+    else:
+        lance.dataset(tmp_path, version=base.version).restore()
+    head = lance.write_dataset(pa.table({"id": [2]}), tmp_path, mode="append")
+
+    with pytest.raises(lance.AppendAlreadyCommittedError) as err:
+        commit(
+            base,
+            _stage_append_id(base, 99, job_id="load"),
+            append_idempotency_property="job_id",
+        )
+    assert err.value.committed_version == winner.version
+    latest = lance.dataset(tmp_path)
+    assert latest.version == head.version
+    assert latest.to_table().sort_by("id") == pa.table({"id": [0, 2]})
+    assert winner.to_table().sort_by("id") == pa.table({"id": [0, 1]})
 
 
 def test_append_idempotency_requires_transaction_property(tmp_path: Path):
@@ -5068,6 +5182,45 @@ def test_append_idempotency_requires_transaction_property(tmp_path: Path):
             append_idempotency_property="job_id",
         )
     assert lance.dataset(tmp_path).version == 1
+
+
+@pytest.mark.parametrize("winner", ["append", "overwrite", "restore"])
+@pytest.mark.parametrize("newer_first", [False, True])
+def test_mixed_version_append_batch_after_intervening_commit(
+    tmp_path, winner, newer_first
+):
+    seed = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    before = lance.write_dataset(pa.table({"id": [1]}), tmp_path, mode="append")
+    old = _stage_append_id(before, 10)
+    if winner == "restore":
+        seed.restore()
+        winning_ids = [0]
+    elif winner == "overwrite":
+        lance.write_dataset(pa.table({"id": [5, 6]}), tmp_path, mode="overwrite")
+        winning_ids = [5, 6]
+    else:
+        lance.write_dataset(pa.table({"id": [2]}), tmp_path, mode="append")
+        winning_ids = [0, 1, 2]
+
+    after = lance.dataset(tmp_path)
+    new = _stage_append_id(after, 20)
+    members = [new, old] if newer_first else [old, new]
+    if winner == "append":
+        result = lance.LanceDataset.commit_batch(after, members)
+        assert result["merged"].read_version == before.version
+        expected_version = after.version + 1
+        expected_ids = [*winning_ids, 10, 20]
+    else:
+        with pytest.raises(lance.commit.CommitConflictError):
+            lance.LanceDataset.commit_batch(after, members)
+        expected_version = after.version
+        expected_ids = winning_ids
+
+    latest = lance.dataset(tmp_path)
+    assert latest.version == expected_version
+    assert latest.to_table().sort_by("id") == pa.table({"id": expected_ids})
+    assert after.to_table().sort_by("id") == pa.table({"id": winning_ids})
+    assert before.to_table().sort_by("id") == pa.table({"id": [0, 1]})
 
 
 def test_commit_batch_append():
@@ -9040,6 +9193,57 @@ def test_null_reader_with_deletes(tmp_path: Path):
     ds.to_table()
 
 
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "btree"])
+def test_conditional_upsert_retry_preserves_newer_events(tmp_path, indexed):
+    def events(ids, revisions, payloads):
+        return pa.table({"id": ids, "revision": revisions, "payload": payloads})
+
+    initial = events([0, 1, 2, 4], [1, 1, 1, 1], ["a", "b", "c", "d"])
+    writer = lance.write_dataset(initial, tmp_path, max_rows_per_file=2)
+    if indexed:
+        writer.create_scalar_index("id", "BTREE")
+    stale = lance.dataset(tmp_path)
+    winner = events([0, 1, 3], [5, 4, 6], ["first", "tie-winner", "inserted"])
+    (
+        writer.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(winner)
+    )
+    incoming = events(
+        [0, 1, 2, 3, 5], [4, 4, 7, 5, 1], ["older", "tie-loser", "newer", "late", "new"]
+    )
+
+    # Row 3 moved from missing to matched. Rows 0 and 1 now fail the guard.
+    def upsert(retries):
+        return (
+            stale.merge_insert("id")
+            .when_matched_update_all("source.revision > target.revision")
+            .when_not_matched_insert_all()
+            .conflict_retries(retries)
+            .execute(incoming)
+        )
+
+    with pytest.raises(OSError, match="Too many concurrent writers"):
+        upsert(0)
+    current = lance.dataset(tmp_path)
+    winning_rows = events(
+        [0, 1, 2, 3, 4], [5, 4, 1, 6, 1], ["first", "tie-winner", "c", "inserted", "d"]
+    )
+    assert current.version == writer.version
+    assert current.to_table().sort_by("id") == winning_rows
+    stats = upsert(1)
+    latest = lance.dataset(tmp_path)
+    assert latest.version == current.version + 1
+    assert latest.to_table().sort_by("id") == events(
+        range(6),
+        [5, 4, 7, 6, 1, 1],
+        ["first", "tie-winner", "newer", "inserted", "d", "new"],
+    )
+    check_merge_stats(stats, (1, 1, 0))
+    assert current.to_table().sort_by("id") == winning_rows
+
+
 def test_merge_insert_conditional_upsert_example(tmp_path: Path):
     table = pa.Table.from_pydict(
         {
@@ -11195,6 +11399,46 @@ def test_create_update_empty_dataset(tmp_path: Path, provide_pandas: bool):
     assert dataset.to_table() == pa.table(
         {"a": ["foo"], "b": [1], "c": [2.0]}, schema=expected_schema
     )
+
+
+@pytest.mark.parametrize(
+    "double_first", [True, False], ids=["double-first", "add-first"]
+)
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_overlapping_updates_apply_each_expression_once(
+    tmp_path, double_first, stable_row_ids
+):
+    def rows(values):
+        return pa.table({"id": range(5), "value": values, "delta": [1, 3, 7, 5, 9]})
+
+    original = rows([4, 5, 6, 7, None])
+    first = lance.write_dataset(
+        original, tmp_path, max_rows_per_file=2, enable_stable_row_ids=stable_row_ids
+    )
+    stale = lance.dataset(tmp_path)
+    double = ({"value": "value * 2"}, "id <= 2")
+    add = ({"value": "value + delta"}, "id BETWEEN 1 AND 3")
+    if double_first:
+        first_op, second_op = double, add
+        winner = rows([8, 10, 12, 7, None])
+        both = rows([8, 13, 19, 12, None])
+    else:
+        first_op, second_op = add, double
+        winner = rows([4, 8, 13, 12, None])
+        both = rows([8, 16, 26, 12, None])
+
+    assert first.update(*first_op)["num_rows_updated"] == 3
+    with pytest.raises(OSError, match="Too many concurrent writers"):
+        stale.update(*second_op, conflict_retries=0)
+    current = lance.dataset(tmp_path)
+    assert current.version == first.version
+    assert current.to_table().sort_by("id") == winner
+    assert stale.update(*second_op, conflict_retries=1)["num_rows_updated"] == 3
+    latest = lance.dataset(tmp_path)
+    assert latest.version == current.version + 1
+    assert latest.to_table().sort_by("id") == both
+    assert current.to_table().sort_by("id") == winner
+    assert latest.checkout_version(1).to_table() == original
 
 
 def test_update_with_retry_parameters(tmp_path: Path):
