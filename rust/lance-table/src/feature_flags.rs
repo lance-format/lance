@@ -534,11 +534,6 @@ pub fn apply_feature_flags(
         Feature::RowAddrIndices,
         Feature::LocalFragmentAliases,
     ]);
-    // Either bit is reason enough to keep fencing both sides.
-    let (reader, writer) = carried.words();
-    if (reader | writer) & Feature::CoveredIndexMetadata.mask() != 0 {
-        features.push(Feature::CoveredIndexMetadata);
-    }
 
     let deletion_files = || {
         manifest
@@ -1419,10 +1414,7 @@ mod tests {
         ] {
             let error = FeatureSet::parse(reader, writer).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-            assert!(
-                error.to_string().contains("index segment feature flag"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("index_feature_flags"), "{error}");
         }
 
         // Not sticky: the bit follows the retained segments, and a derived
@@ -1772,7 +1764,10 @@ mod tests {
         for (reader, writer) in [(flag, 0), (0, flag)] {
             let error = FeatureSet::parse(reader, writer).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }));
-            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+            assert!(
+                error.to_string().contains("decimal32_and_decimal64"),
+                "{error}"
+            );
         }
     }
 
@@ -1883,7 +1878,7 @@ mod tests {
         for (reader, writer) in [(flag, 0), (0, flag)] {
             let error = FeatureSet::parse(reader, writer).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }));
-            assert!(error.to_string().contains("zone write seed"));
+            assert!(error.to_string().contains("zone_write_seeds"));
         }
     }
 
@@ -1958,7 +1953,7 @@ mod tests {
             let error = FeatureSet::parse(reader, writer).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
             assert!(
-                error.to_string().contains("local fragment aliases"),
+                error.to_string().contains("local_fragment_aliases"),
                 "{error}"
             );
         }
@@ -2046,25 +2041,34 @@ mod tests {
     /// The independent bit changes how every index entry reads, so it is only
     /// meaningful with itself and the covering bit in both words.
     #[rstest::rstest]
-    #[case::reader_only(COVERING_FLAGS, Feature::CoveredIndexMetadata.mask())]
-    #[case::writer_only(Feature::CoveredIndexMetadata.mask(), COVERING_FLAGS)]
+    #[case::reader_only(
+        COVERING_FLAGS,
+        Feature::CoveredIndexMetadata.mask(),
+        "only one of the independent_covering_fields"
+    )]
+    #[case::writer_only(
+        Feature::CoveredIndexMetadata.mask(),
+        COVERING_FLAGS,
+        "only one of the independent_covering_fields"
+    )]
     #[case::without_covering_bit(
         Feature::IndependentCoveringFields.mask(),
-        Feature::IndependentCoveringFields.mask()
+        Feature::IndependentCoveringFields.mask(),
+        "without the covered_index_metadata feature"
     )]
-    #[case::covering_bit_in_one_word(COVERING_FLAGS, Feature::IndependentCoveringFields.mask())]
+    #[case::covering_bit_in_one_word(
+        COVERING_FLAGS,
+        Feature::IndependentCoveringFields.mask(),
+        "only one of the covered_index_metadata"
+    )]
     fn independent_covering_fields_require_both_bits_in_both_words(
         #[case] reader: u64,
         #[case] writer: u64,
+        #[case] expected: &str,
     ) {
         let error = FeatureSet::parse(reader, writer).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
-        assert!(
-            error
-                .to_string()
-                .contains("Independent covering fields require"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[rstest::rstest]
@@ -2419,7 +2423,10 @@ mod tests {
         ] {
             let err = FeatureSet::parse(reader, writer).unwrap_err();
 
-            assert!(err.to_string().contains("mixed data-file-version"), "{err}");
+            assert!(
+                err.to_string().contains("mixed_data_file_versions"),
+                "{err}"
+            );
         }
     }
 
@@ -2515,7 +2522,7 @@ mod tests {
         for (reader, writer) in [(flag, 0), (0, flag)] {
             let error = FeatureSet::parse(reader, writer).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }));
-            assert!(error.to_string().contains("Managed Blob"));
+            assert!(error.to_string().contains("managed_blobs"));
         }
 
         let mut source = empty_manifest();
@@ -2749,6 +2756,6 @@ mod tests {
 
         let error = FeatureSet::parse(Feature::DeletionFilePaths.mask(), 0).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
-        assert!(error.to_string().contains("deletion file paths"), "{error}");
+        assert!(error.to_string().contains("deletion_file_paths"), "{error}");
     }
 }
