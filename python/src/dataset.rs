@@ -1151,6 +1151,15 @@ impl Dataset {
         .map(|results| results.into_iter().map(Into::into).collect())
     }
 
+    fn index_top_terms(
+        &self,
+        index_name: &str,
+        limit: usize,
+    ) -> PyResult<Vec<PyIndexTermStatistics>> {
+        scan_statistics_error(rt().block_on(None, self.ds.index_top_terms(index_name, limit))?)
+            .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
     fn index_label_statistics(
         &self,
         py: Python<'_>,
