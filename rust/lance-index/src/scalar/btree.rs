@@ -2195,6 +2195,40 @@ impl BTreeIndex {
         ))
     }
 
+    /// Share this index's decoded pages with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> Self {
+        debug_assert!(frag_reuse_index.is_none() || batch_remapper.is_none());
+        let index_cache = WeakLanceCache::from(index_cache);
+        let page_reader = LazyIndexReader::with_reader_cache(
+            store.clone(),
+            self.ranges_to_files.clone(),
+            index_cache.clone(),
+        );
+        let mut index = Self::from_parts(
+            self.page_lookup.clone(),
+            store,
+            self.data_type.clone(),
+            index_cache,
+            self.batch_size,
+            self.ranges_to_files.clone(),
+            frag_reuse_index,
+            self.results_are_row_addresses,
+            self.result_cache.clone(),
+            self.regular_u64_pages,
+            self.page_keys.clone(),
+            page_reader,
+        );
+        index.batch_remapper = batch_remapper;
+        index
+    }
+
     /// Additive sibling of [`Self::load`] for mappings that require
     /// asynchronous batch row-ID translation.
     async fn load_with_remapping(

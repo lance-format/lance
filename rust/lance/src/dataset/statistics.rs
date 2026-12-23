@@ -3865,10 +3865,13 @@ mod tests {
                         // Hold `opened` (and the admission reservation) on this worker
                         // thread while the other independently spawned task runs on a
                         // separate worker thread. Wakes immediately if overlap occurs,
-                        // or after 50ms when serialized by the limiter.
-                        let (mut guard, _) = cvar
-                            .wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
-                            .unwrap();
+                        // or after 50ms when serialized by the limiter. The other
+                        // task may be queued on this worker, waiting for this load,
+                        // so hand the queue over while blocking.
+                        let (mut guard, _) = tokio::task::block_in_place(|| {
+                            cvar.wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
+                        })
+                        .unwrap();
                         let cur_after = *guard;
                         peak_admitted.fetch_max(cur_after, Ordering::SeqCst);
                         if is_seg0 || seg0_active.load(Ordering::SeqCst) > 0 {

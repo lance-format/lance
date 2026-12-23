@@ -10,7 +10,11 @@ use std::sync::atomic::Ordering;
 
 use arrow::array::AsArray;
 use arrow::datatypes::{Float32Type, Int32Type};
-use arrow_array::RecordBatchIterator;
+use arrow_array::{
+    ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use futures::future::try_join_all;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{array, gen_batch};
@@ -18,10 +22,13 @@ use lance_index::INDEX_FILE_NAME;
 use lance_index::IndexType;
 use lance_index::metrics::LocalMetricsCollector;
 use lance_index::scalar::registry::ScalarIndexCacheKey;
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, inverted::InvertedIndex};
+use lance_index::scalar::{
+    FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams, inverted::InvertedIndex,
+};
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
 };
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
 use prost::Message;
@@ -340,6 +347,275 @@ async fn test_request_wrappers_reload_legacy_fts_fixture() {
         assert!(!wrapper.requests.lock().unwrap().is_empty());
         wrapper.revoked.store(true, Ordering::Relaxed);
     }
+}
+
+/// Column values for one scalar index type, on a column named `value`.
+fn wrapper_reuse_column(index_type: &str) -> (ArrowField, ArrayRef) {
+    const ROWS: i32 = 256;
+    match index_type {
+        "labellist" => (
+            ArrowField::new_list(
+                "value",
+                ArrowField::new_list_field(DataType::Int32, true),
+                true,
+            ),
+            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+                (0..ROWS).map(|row| Some([Some(row % 7), Some(row % 5)])),
+            )),
+        ),
+        "listelement" => {
+            let fields = Fields::from(vec![
+                ArrowField::new("label", DataType::Utf8, true),
+                ArrowField::new("score", DataType::Int32, true),
+            ]);
+            let labels =
+                StringArray::from_iter_values((0..ROWS).map(|row| format!("l{}", row % 5)));
+            let elements = StructArray::new(
+                fields.clone(),
+                vec![
+                    Arc::new(labels),
+                    Arc::new(Int32Array::from_iter_values(0..ROWS)),
+                ],
+                None,
+            );
+            let item = Arc::new(ArrowField::new("item", DataType::Struct(fields), true));
+            (
+                ArrowField::new("value", DataType::List(item.clone()), true),
+                Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths((0..ROWS).map(|_| 1)),
+                    Arc::new(elements),
+                    None,
+                )),
+            )
+        }
+        "json" => (
+            ArrowField::new("value", DataType::Utf8, true).with_metadata(HashMap::from([(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )])),
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|row| format!(r#"{{"x":{row}}}"#)),
+            )),
+        ),
+        "ngram" | "inverted" | "fm" | "minhashlsh" => (
+            ArrowField::new("value", DataType::Utf8, true),
+            Arc::new(StringArray::from_iter_values(
+                (0..ROWS).map(|row| format!("document {row} reads segment {}", row % 7)),
+            )),
+        ),
+        _ => (
+            ArrowField::new("value", DataType::Int32, true),
+            Arc::new(Int32Array::from_iter(
+                (0..ROWS).map(|row| (row % 16 != 0).then_some(row)),
+            )),
+        ),
+    }
+}
+
+/// A caller may wrap the object store anew for every request while sharing the
+/// session. The cached index must serve each of them without another load, and
+/// what one request has read must not be read again by the next.
+///
+/// `filter` is a query the index answers; without one, only the open is checked.
+#[rstest]
+#[case::btree("btree", "{}", Some("value = 7"))]
+#[case::bitmap("bitmap", "{}", Some("value = 7"))]
+#[case::label_list("labellist", "{}", Some("array_has_any(value, [3])"))]
+#[case::ngram("ngram", "{}", Some("contains(value, 'segment 3')"))]
+#[case::fts("inverted", "{}", None)]
+#[case::zone_map("zonemap", r#"{"rows_per_zone": 16}"#, Some("value = 7"))]
+#[case::zone_map_nulls("zonemap", r#"{"rows_per_zone": 16}"#, Some("value IS NULL"))]
+#[case::bloom_filter("bloomfilter", "{}", Some("value = 7"))]
+#[case::bloom_filter_nulls("bloomfilter", "{}", Some("value IS NULL"))]
+#[case::json_btree("json", r#"{"target_index_type": "btree", "path": "x"}"#, None)]
+#[case::json_zone_map("json", r#"{"target_index_type": "zonemap", "path": "x"}"#, None)]
+#[case::json_bloom_filter("json", r#"{"target_index_type": "bloomfilter", "path": "x"}"#, None)]
+#[case::fm("fm", "{}", Some("contains(value, 'segment 3')"))]
+#[case::minhash_lsh(
+    "minhashlsh",
+    r#"{"num_hashes": 16, "num_bands": 4, "shingle_size": 2}"#,
+    None
+)]
+#[case::list_element("listelement", r#"{"keys": ["label", "score"]}"#, None)]
+#[tokio::test]
+async fn test_request_wrappers_reuse_cached_scalar_index(
+    #[case] index_type: &str,
+    #[case] params: &str,
+    #[case] filter: Option<&str>,
+) {
+    let test_dir = TempStrDir::default();
+    let (field, values) = wrapper_reuse_column(index_type);
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (kind, params) = if index_type == "inverted" {
+        let params = ScalarIndexParams::new(index_type.to_string())
+            .with_params(&InvertedIndexParams::default());
+        (IndexType::Inverted, params)
+    } else {
+        let params = ScalarIndexParams::new(index_type.to_string())
+            .with_params(&serde_json::from_str::<serde_json::Value>(params).unwrap());
+        (IndexType::Scalar, params)
+    };
+    dataset
+        .create_index(&["value"], kind, Some("idx".to_owned()), &params, true)
+        .await
+        .unwrap();
+    let uuid = dataset.load_indices_by_name("idx").await.unwrap()[0].uuid;
+
+    // A fresh session per dataset, so that nothing is cached yet.
+    let open_dataset = || async {
+        DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap()
+    };
+    let request = |dataset: &Dataset| {
+        let io = Arc::new(IOTracker::default());
+        let request =
+            dataset.with_object_store_wrappers([io.clone() as Arc<dyn WrappingObjectStore>]);
+        (request, io)
+    };
+    let index_dir = format!("_indices/{uuid}");
+    let index_reads = |io: &IOTracker| {
+        let requests = io.incremental_stats().requests;
+        requests
+            .iter()
+            .filter(|request| request.path.as_ref().contains(&index_dir))
+            .count()
+    };
+
+    let dataset = open_dataset().await;
+    let mut loads = Vec::new();
+    let mut open_reads = Vec::new();
+    let mut query_reads = Vec::new();
+    for _ in 0..3 {
+        let (request, io) = request(&dataset);
+        let metrics = LocalMetricsCollector::default();
+        request
+            .open_scalar_index("value", &uuid, &metrics)
+            .await
+            .unwrap();
+        loads.push(metrics.index_loads.load(Ordering::Relaxed));
+        open_reads.push(index_reads(&io));
+        if let Some(filter) = filter {
+            let mut scan = request.scan();
+            scan.filter(filter).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            assert!(scan.try_into_batch().await.unwrap().num_rows() > 0);
+        }
+        query_reads.push(index_reads(&io));
+    }
+
+    // Concurrent cold opens, each through its own store.
+    let dataset = open_dataset().await;
+    let requests = (0..8).map(|_| request(&dataset)).collect::<Vec<_>>();
+    let metrics = LocalMetricsCollector::default();
+    try_join_all(
+        requests
+            .iter()
+            .map(|(request, _)| request.open_scalar_index("value", &uuid, &metrics)),
+    )
+    .await
+    .unwrap();
+    let concurrent_loads = metrics.index_loads.load(Ordering::Relaxed);
+
+    let measured = format!(
+        "loads {loads:?}, index reads by open {open_reads:?} and by query {query_reads:?}, \
+         loads for 8 concurrent cold opens {concurrent_loads}"
+    );
+    assert!(open_reads[0] > 0, "{measured}");
+    assert_eq!(loads, [1, 0, 0], "{measured}");
+    assert_eq!(open_reads[1..], [0, 0], "{measured}");
+    assert_eq!(query_reads[1..], [0, 0], "{measured}");
+    assert_eq!(concurrent_loads, 1, "{measured}");
+}
+
+/// The same reuse after a compaction whose row addresses the index still has to
+/// translate, which opens the index through the remapping hooks.
+#[rstest]
+#[case::zone_map("zonemap", r#"{"rows_per_zone": 16}"#, Some("value = 7"))]
+#[case::bloom_filter("bloomfilter", "{}", Some("value = 7"))]
+#[case::list_element("listelement", r#"{"keys": ["label", "score"]}"#, None)]
+#[tokio::test]
+async fn test_request_wrappers_reuse_remapped_scalar_index(
+    #[case] index_type: &str,
+    #[case] params: &str,
+    #[case] filter: Option<&str>,
+) {
+    let test_dir = TempStrDir::default();
+    let (field, values) = wrapper_reuse_column(index_type);
+    let ids = Arc::new(Int32Array::from_iter_values(0..values.len() as i32));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::new(index_type.to_string())
+        .with_params(&serde_json::from_str::<serde_json::Value>(params).unwrap());
+    let name = Some("idx".to_owned());
+    dataset
+        .create_index(&["value"], IndexType::Scalar, name, &params, true)
+        .await
+        .unwrap();
+    let uuid = dataset.load_indices_by_name("idx").await.unwrap()[0].uuid;
+    let source = dataset.fragments()[0].id;
+    let (transition, live) = prepare_partition(&dataset, &[source], 10).await;
+    let history = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    };
+    install(&mut dataset, history.encode_to_vec(), live, false).await;
+
+    let index_dir = format!("_indices/{uuid}");
+    let mut loads = Vec::new();
+    let mut index_reads = Vec::new();
+    for _ in 0..3 {
+        let io = Arc::new(IOTracker::default());
+        let request =
+            dataset.with_object_store_wrappers([io.clone() as Arc<dyn WrappingObjectStore>]);
+        let metrics = LocalMetricsCollector::default();
+        request
+            .open_scalar_index("value", &uuid, &metrics)
+            .await
+            .unwrap();
+        loads.push(metrics.index_loads.load(Ordering::Relaxed));
+        if let Some(filter) = filter {
+            let mut scan = request.scan();
+            scan.filter(filter).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let rows = scan.try_into_batch().await.unwrap();
+            assert_eq!(rows["id"].as_primitive::<Int32Type>().values(), &[7]);
+        }
+        let requests = io.incremental_stats().requests;
+        index_reads.push(
+            requests
+                .iter()
+                .filter(|request| request.path.as_ref().contains(&index_dir))
+                .count(),
+        );
+    }
+    let measured = format!("loads {loads:?}, index reads {index_reads:?}");
+    assert!(index_reads[0] > 0, "{measured}");
+    assert_eq!(loads, [1, 0, 0], "{measured}");
+    assert_eq!(index_reads[1..], [0, 0], "{measured}");
 }
 
 #[tokio::test]
