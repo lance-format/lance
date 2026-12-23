@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DurationNanosecondType, Int32Type};
 use arrow_array::{
-    Array, ArrayRef, DurationNanosecondArray, Int32Array, RecordBatch, RecordBatchIterator,
-    StructArray, cast::AsArray,
+    Array, ArrayRef, DurationNanosecondArray, FixedSizeBinaryArray, Int32Array, RecordBatch,
+    RecordBatchIterator, StringArray, StructArray, cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
@@ -147,6 +147,80 @@ async fn test_unknown_extension_on_struct_survives_rewrites() {
     assert_eq!(dataset.get_fragments().len(), 1);
     let dataset = check(dataset).await;
     assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+}
+
+/// A column that `add_columns` copies with SQL reads back like its source, so
+/// JSON stays JSON instead of turning into its stored bytes.
+#[tokio::test]
+async fn test_add_columns_sql_copy_keeps_extension_type() {
+    let uuid = with_extension(
+        Field::new("uuid", DataType::FixedSizeBinary(16), true),
+        "arrow.uuid",
+        "",
+    );
+    let json = with_extension(Field::new("json", DataType::Utf8, true), "arrow.json", "");
+    let uuids: ArrayRef = Arc::new(
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some([1u8; 16]), None, Some([3u8; 16])].into_iter(),
+            16,
+        )
+        .unwrap(),
+    );
+    let documents: ArrayRef =
+        Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#), None, Some("2")]));
+    let nested = StructArray::new(Fields::from(vec![uuid.clone()]), vec![uuids.clone()], None);
+    let schema = Arc::new(Schema::new(vec![
+        uuid,
+        json,
+        Field::new("s", nested.data_type().clone(), true),
+    ]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![uuids, documents, Arc::new(nested)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let expressions = [
+        ("uuid_copy", "uuid"),
+        ("json_copy", "json"),
+        ("nested_copy", "s.uuid"),
+        ("uuid_bytes", "arrow_cast(uuid, 'Binary')"),
+    ];
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(
+                expressions
+                    .iter()
+                    .map(|(name, expression)| (name.to_string(), expression.to_string()))
+                    .collect(),
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    let schema = result.schema();
+    let extension = |column: &str| {
+        let field = schema.field_with_name(column).unwrap();
+        field.metadata().get(ARROW_EXT_NAME_KEY).cloned()
+    };
+    for (copy, source) in [
+        ("uuid_copy", "uuid"),
+        ("json_copy", "json"),
+        ("nested_copy", "uuid"),
+    ] {
+        assert_eq!(&result[copy], &result[source], "{copy}");
+        assert!(extension(source).is_some(), "{source}");
+        assert_eq!(extension(copy), extension(source), "{copy}");
+    }
+    // Converted values are no longer of the extension type.
+    assert_eq!(extension("uuid_bytes"), None);
 }
 
 const MEDIA: &str = "example.media";

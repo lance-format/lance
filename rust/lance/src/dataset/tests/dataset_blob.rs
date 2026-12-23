@@ -60,8 +60,9 @@ use lance_file::{
 };
 use lance_io::{
     ReadBatchParams,
-    object_store::{ObjectStore, ObjectStoreParams, WrappingObjectStore},
+    object_store::{ObjectStore, ObjectStoreParams},
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::BackendWrapper,
     stream::RecordBatchStream,
     utils::CachedFileSize,
 };
@@ -202,7 +203,7 @@ fn assert_descriptor(
 async fn test_raw_reader_reads_released_blob_v2_footer() {
     let dir = crate::utils::test::copy_test_data_to_tmp("v14.0.2/blob_v2_raw_reader").unwrap();
     let path =
-        object_store::path::Path::from_filesystem_path(dir.std_path().join("blob_v2_raw.lance"))
+        lance_io::storage::Path::from_filesystem_path(dir.std_path().join("blob_v2_raw.lance"))
             .unwrap();
     let scheduler = Arc::new(ScanScheduler::new(
         Arc::new(ObjectStore::local()),
@@ -531,7 +532,7 @@ async fn take_blobs_reports_resolved_managed_base(#[case] file_base: Option<u32>
     let probe = Arc::new(HeadProbe::default());
     let dataset = DatasetBuilder::from_uri(&dir)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
+            backend_wrappers: vec![probe.clone()],
             ..Default::default()
         })
         .load()
@@ -1819,12 +1820,21 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
     let target_uri = format!("shared-memory://mixed-target-{id}/table");
     let base_id = 7;
     // Only the independent binding has the objects for this registered base.
-    #[allow(deprecated)]
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn lance_io::storage::StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(
+            &self,
+            _: &str,
+            _: Arc<dyn lance_io::storage::StorageBackend>,
+        ) -> Arc<dyn lance_io::storage::StorageBackend> {
+            self.0.clone()
+        }
+    }
     let base_params = ObjectStoreParams {
-        object_store: Some((
-            Arc::new(object_store::memory::InMemory::new()),
-            url::Url::parse(&base_uri).unwrap(),
-        )),
+        backend_wrappers: vec![Arc::new(OverrideBackend(
+            lance_io::utils::testing::memory_backend(),
+        ))],
         ..Default::default()
     };
     let (base_store, base_root) =
@@ -1833,7 +1843,7 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
             .unwrap();
     let external = b"external payload";
     base_store
-        .put(&base_root.join("payload.bin"), external)
+        .put(&base_root.clone().join("payload.bin"), external)
         .await
         .unwrap();
     let managed = b"managed payload";
@@ -1866,6 +1876,35 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
     assert!(source.manifest.has_managed_blobs());
     assert_eq!(source.manifest.fragments[0].files[0].base_id, Some(base_id));
     let version = source.version_id();
+    let preview = source
+        .explain_deep_clone(&target_uri, version, None)
+        .await
+        .unwrap();
+    // The fixture contains one data file and one managed payload. The
+    // external payload must not contribute to the transfer estimate.
+    let data_file = &source.manifest.fragments[0].files[0];
+    let file_size = base_store
+        .size(&data_file.path_in(base_root.clone(), &base_store))
+        .await
+        .unwrap();
+    assert_eq!(preview.copy_operations, 2);
+    assert_eq!(preview.source_bytes, file_size + managed.len() as u64);
+    assert!(preview.may_retain_external_blobs);
+    let (preview_target, preview_root) = ObjectStore::from_uri_and_params(
+        source.session().store_registry(),
+        &target_uri,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        preview_target
+            .read_dir_all(&preview_root, None)
+            .next()
+            .await
+            .is_none()
+    );
+
     source.deep_clone(&target_uri, version, None).await.unwrap();
 
     let reopened = DatasetBuilder::from_uri(&target_uri)
@@ -2339,6 +2378,71 @@ pub async fn test_scan_blobs() {
         assert_eq!(batch.num_columns(), 1);
         assert!(batch.column(0).data_type().is_struct());
     }
+}
+
+/// Fragment takes read Blob v2 columns as the descriptors a scan returns.
+#[rstest]
+#[tokio::test]
+async fn test_fragment_take_blob_v2_descriptors(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] nested: bool,
+) {
+    // The dataset writer converts the legacy blob marker to Blob v2.
+    let blob = Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+        BLOB_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    let payloads: ArrayRef = Arc::new(LargeBinaryArray::from_opt_vec(vec![
+        Some(b"first".as_slice()),
+        Some(b"deleted".as_slice()),
+        None,
+        Some(b"".as_slice()),
+        Some(b"last".as_slice()),
+    ]));
+    let (field, values) = if nested {
+        let values = StructArray::from(vec![(Arc::new(blob), payloads)]);
+        (
+            Field::new("outer", values.data_type().clone(), true),
+            Arc::new(values) as ArrayRef,
+        )
+    } else {
+        (blob, payloads)
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let ids = Arc::new(Int32Array::from_iter_values(0..5));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 1").await.unwrap();
+
+    let scanned = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(scanned.num_rows(), 4);
+    let offsets = [3, 0, 1];
+    let expected =
+        arrow_select::take::take_record_batch(&scanned, &UInt32Array::from(offsets.to_vec()))
+            .unwrap();
+
+    let fragment = dataset.get_fragments().pop().unwrap();
+    let taken = fragment.take(&offsets, dataset.schema()).await.unwrap();
+    assert_eq!(taken.columns(), expected.columns());
+
+    let session = fragment
+        .open_session(dataset.schema(), false)
+        .await
+        .unwrap();
+    let taken = session.take(&offsets).await.unwrap();
+    assert_eq!(taken.columns(), expected.columns());
 }
 
 /// Test that take_blobs_by_indices works correctly with enable_stable_row_ids=true.
@@ -4919,17 +5023,17 @@ struct TestHfStoreProvider {
 #[cfg(feature = "huggingface")]
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TestHfStoreProvider {
-    async fn new_store(
+    async fn new_backend(
         &self,
         base_path: url::Url,
         params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
+    ) -> Result<lance_io::storage::BackendConfig> {
         HuggingfaceStoreProvider
-            .new_store_with_test_endpoint(base_path, params, &self.endpoint)
+            .new_backend_with_test_endpoint(base_path, params, &self.endpoint)
             .await
     }
 
-    fn extract_path(&self, url: &url::Url) -> Result<object_store::path::Path> {
+    fn extract_path(&self, url: &url::Url) -> Result<lance_io::storage::Path> {
         HuggingfaceStoreProvider.extract_path(url)
     }
 
@@ -5214,30 +5318,22 @@ struct HeadProbe {
     peak_in_flight: Arc<AtomicUsize>,
 }
 
-impl WrappingObjectStore for HeadProbe {
+impl BackendWrapper for HeadProbe {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(HeadProbeStore {
             target: original,
             probe: self.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct HeadProbeStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn lance_io::storage::StorageBackend>,
     probe: HeadProbe,
 }
 
@@ -5248,29 +5344,29 @@ impl std::fmt::Display for HeadProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for HeadProbeStore {
+impl lance_io::storage::StorageBackend for HeadProbeStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.target.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.target.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if location.extension() == Some("blob") {
             let requests = if options.head {
                 &self.probe.blob_heads
@@ -5293,45 +5389,72 @@ impl object_store::ObjectStore for HeadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        location: &lance_io::storage::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.target.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.target.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.rename_opts(from, to, opts).await
     }
 }
@@ -5350,7 +5473,7 @@ async fn blob_object_stats_respect_registered_store_parallelism() {
             base,
             ObjectStoreParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(probe.clone()),
+                backend_wrappers: vec![probe.clone()],
                 ..Default::default()
             },
         )
@@ -5406,7 +5529,7 @@ async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently(#[c
     let dataset = DatasetBuilder::from_uri(&dataset_dir)
         .with_allow_external_blob_outside_bases(true)
         .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
+            backend_wrappers: vec![probe.clone()],
             ..Default::default()
         })
         .load()
@@ -6972,13 +7095,206 @@ use crate::dataset::{
     prepare_blob_descriptors_for_target,
 };
 use crate::index::DatasetIndexExt;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::object_store::providers::{local::FileStoreProvider, memory::MemoryStoreProvider};
-use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
-use object_store::{
-    ObjectStore as DynOs, list::PaginatedListStore, path::Path as OsPath, prefix::PrefixStore,
+use lance_io::storage::{
+    CopyOptions as StorageCopyOptions, GetOptions as StorageGetOptions,
+    GetResult as StorageGetResult, ListResult as StorageListResult,
+    MultipartUpload as StorageMultipartUpload, ObjectMeta as StorageObjectMeta,
+    PaginatedListOptions as StoragePaginatedListOptions,
+    PaginatedListResult as StoragePaginatedListResult, Path as OsPath,
+    PutMultipartOptions as StoragePutMultipartOptions, PutOptions as StoragePutOptions,
+    PutPayload as StoragePutPayload, PutResult as StoragePutResult,
+    RenameOptions as StorageRenameOptions, Result as StorageResult, StorageBackend as DynOs,
 };
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
+
+#[derive(Debug)]
+struct PrefixStore {
+    inner: Arc<dyn DynOs>,
+    prefix: OsPath,
+}
+
+impl PrefixStore {
+    fn new(inner: Arc<dyn DynOs>, prefix: OsPath) -> Self {
+        Self { inner, prefix }
+    }
+
+    fn full(&self, location: &OsPath) -> OsPath {
+        OsPath::from_iter(self.prefix.parts().chain(location.parts()))
+    }
+
+    fn strip(&self, location: &OsPath) -> OsPath {
+        location
+            .prefix_match(&self.prefix)
+            .map(OsPath::from_iter)
+            .unwrap_or_else(|| location.clone())
+    }
+}
+
+impl std::fmt::Display for PrefixStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PrefixStore({}, {})", self.prefix, self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl DynOs for PrefixStore {
+    async fn put_opts(
+        &self,
+        location: &OsPath,
+        payload: StoragePutPayload,
+        opts: StoragePutOptions,
+    ) -> StorageResult<StoragePutResult> {
+        self.inner
+            .put_opts(&self.full(location), payload, opts)
+            .await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &OsPath,
+        opts: StoragePutMultipartOptions,
+    ) -> StorageResult<Box<dyn StorageMultipartUpload>> {
+        self.inner
+            .put_multipart_opts(&self.full(location), opts)
+            .await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &OsPath,
+        options: StorageGetOptions,
+    ) -> StorageResult<StorageGetResult> {
+        let mut res = self.inner.get_opts(&self.full(location), options).await?;
+        res.meta.location = self.strip(&res.meta.location);
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &OsPath,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(&self.full(location), ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, StorageResult<OsPath>>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<OsPath>> {
+        use futures::StreamExt;
+        let prefix = self.prefix.clone();
+        let mapped = locations
+            .map(move |r| r.map(|p| OsPath::from_iter(prefix.parts().chain(p.parts()))))
+            .boxed();
+        let prefix = self.prefix.clone();
+        self.inner
+            .delete_stream(mapped)
+            .map(move |r| r.map(|p| p.prefix_match(&prefix).map(OsPath::from_iter).unwrap_or(p)))
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&OsPath>,
+    ) -> futures::stream::BoxStream<'static, StorageResult<StorageObjectMeta>> {
+        use futures::StreamExt;
+        let full = prefix
+            .map(|p| self.full(p))
+            .unwrap_or_else(|| self.prefix.clone());
+        let strip_prefix = self.prefix.clone();
+        self.inner
+            .list(Some(&full))
+            .map(move |r| {
+                r.map(|mut m| {
+                    m.location = m
+                        .location
+                        .prefix_match(&strip_prefix)
+                        .map(OsPath::from_iter)
+                        .unwrap_or(m.location);
+                    m
+                })
+            })
+            .boxed()
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: &OsPath,
+    ) -> futures::stream::BoxStream<'static, StorageResult<StorageObjectMeta>> {
+        use futures::StreamExt;
+        let full = prefix
+            .map(|p| self.full(p))
+            .unwrap_or_else(|| self.prefix.clone());
+        let full_offset = self.full(offset);
+        let strip_prefix = self.prefix.clone();
+        self.inner
+            .list_with_offset(Some(&full), &full_offset)
+            .map(move |r| {
+                r.map(|mut m| {
+                    m.location = m
+                        .location
+                        .prefix_match(&strip_prefix)
+                        .map(OsPath::from_iter)
+                        .unwrap_or(m.location);
+                    m
+                })
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&OsPath>,
+    ) -> StorageResult<StorageListResult> {
+        let full = prefix
+            .map(|p| self.full(p))
+            .unwrap_or_else(|| self.prefix.clone());
+        let mut res = self.inner.list_with_delimiter(Some(&full)).await?;
+        for obj in &mut res.objects {
+            obj.location = self.strip(&obj.location);
+        }
+        for cp in &mut res.common_prefixes {
+            *cp = self.strip(cp);
+        }
+        Ok(res)
+    }
+
+    async fn list_paginated(
+        &self,
+        _prefix: Option<&str>,
+        _options: StoragePaginatedListOptions,
+    ) -> StorageResult<StoragePaginatedListResult> {
+        Err(lance_io::storage::Error::NotSupported {
+            source: "PrefixStore list_paginated not supported".into(),
+        })
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &OsPath,
+        to: &OsPath,
+        opts: StorageCopyOptions,
+    ) -> StorageResult<()> {
+        self.inner
+            .copy_opts(&self.full(from), &self.full(to), opts)
+            .await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &OsPath,
+        to: &OsPath,
+        opts: StorageRenameOptions,
+    ) -> StorageResult<()> {
+        self.inner
+            .rename_opts(&self.full(from), &self.full(to), opts)
+            .await
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum BlobAt {
@@ -7028,16 +7344,9 @@ impl<F> std::fmt::Debug for FnWrapper<F> {
         f.write_str("FnWrapper")
     }
 }
-impl<F: Fn(Arc<dyn DynOs>) -> Arc<dyn DynOs> + Send + Sync> WrappingObjectStore for FnWrapper<F> {
+impl<F: Fn(Arc<dyn DynOs>) -> Arc<dyn DynOs> + Send + Sync> BackendWrapper for FnWrapper<F> {
     fn wrap(&self, _: &str, o: Arc<dyn DynOs>) -> Arc<dyn DynOs> {
         (self.0)(o)
-    }
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        _: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
     }
 }
 
@@ -7370,13 +7679,13 @@ async fn prepare_blob_descriptors_for_target_adopts_sstable_without_payload_io(
 ) {
     let (dir, ext_dir) = (TempStrDir::default(), TempDir::default());
     let base_uri = format!("file-object-store://{}", dir.as_str());
-    let policy = Arc::new(std::sync::Mutex::new(ProxyObjectStorePolicy::new()));
+    let policy = Arc::new(std::sync::Mutex::new(ProxyBackendPolicy::new()));
     let pc = policy.clone();
     let wrap = Arc::new(FnWrapper(move |o| {
-        Arc::new(ProxyObjectStore::new(o, pc.clone())) as Arc<dyn DynOs>
+        Arc::new(ProxyBackend::new(o, pc.clone())) as Arc<dyn DynOs>
     }));
     let sp = ObjectStoreParams {
-        object_store_wrapper: Some(wrap),
+        backend_wrappers: vec![wrap],
         ..Default::default()
     };
     std::fs::write(ext_dir.std_path().join("ext.bin"), b"0123456789").unwrap();
@@ -7469,10 +7778,14 @@ async fn cross_dataset_adoption_rejects_unowned_and_untrusted_stores() {
     struct RedirectingLocalProvider(OsPath);
     #[async_trait::async_trait]
     impl lance_io::object_store::ObjectStoreProvider for RedirectingLocalProvider {
-        async fn new_store(&self, b: url::Url, p: &ObjectStoreParams) -> Result<ObjectStore> {
-            let mut s = FileStoreProvider.new_store(b, p).await?;
-            s.inner = Arc::new(PrefixStore::new(s.inner, self.0.clone()));
-            Ok(s)
+        async fn new_backend(
+            &self,
+            b: url::Url,
+            p: &ObjectStoreParams,
+        ) -> Result<lance_io::storage::BackendConfig> {
+            let mut config = FileStoreProvider.new_backend(b, p).await?;
+            config.backend = Arc::new(PrefixStore::new(config.backend, self.0.clone()));
+            Ok(config)
         }
     }
 
@@ -7561,7 +7874,7 @@ async fn cross_dataset_adoption_rejects_unowned_and_untrusted_stores() {
             Arc::new(PrefixStore::new(o, root.clone())) as Arc<dyn DynOs>
         }));
         let sp = ObjectStoreParams {
-            object_store_wrapper: Some(w),
+            backend_wrappers: vec![w],
             ..Default::default()
         };
         write_v2(

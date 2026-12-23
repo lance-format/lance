@@ -74,6 +74,423 @@ async fn open_integer_bitpacking_file(fs: &FsFixture) -> FileReader {
     .unwrap()
 }
 
+#[rstest]
+#[case::full_zip(STRUCTURAL_ENCODING_FULLZIP, false)]
+#[case::mini_block(STRUCTURAL_ENCODING_MINIBLOCK, false)]
+#[case::dictionary(STRUCTURAL_ENCODING_MINIBLOCK, true)]
+#[tokio::test]
+async fn budgeted_cursor_text_retains_nullable_page_output(
+    #[case] layout: &str,
+    #[case] dictionary: bool,
+) {
+    use lance_io::scheduler::PayloadReadBudget;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Budget {
+        live: Arc<AtomicU64>,
+        limit: AtomicU64,
+    }
+
+    struct Lease(Arc<AtomicU64>, u64);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Relaxed);
+        }
+    }
+
+    impl PayloadReadBudget for Budget {
+        fn reserve(&self, bytes: u64) -> lance_core::Result<Box<dyn Send + Sync>> {
+            self.live
+                .fetch_update(Relaxed, Relaxed, |current| {
+                    current
+                        .checked_add(bytes)
+                        .filter(|&next| next <= self.limit.load(Relaxed))
+                })
+                .map_err(|_| lance_core::Error::backpressure("test text budget exhausted"))?;
+            Ok(Box::new(Lease(self.live.clone(), bytes)))
+        }
+    }
+
+    let mut metadata = HashMap::from([
+        (STRUCTURAL_ENCODING_META_KEY.into(), layout.into()),
+        (COMPRESSION_META_KEY.into(), "lz4".into()),
+    ]);
+    if dictionary {
+        metadata.insert(DICT_VALUES_COMPRESSION_META_KEY.into(), "zstd".into());
+    }
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("text", DataType::Utf8, true).with_metadata(metadata),
+    ]));
+    let text = StringArray::from_iter((0..1200).map(|row| {
+        let value = if dictionary { row % 8 } else { row };
+        (row % 7 != 0).then(|| format!("document {value} {}", "wide text ".repeat(200)))
+    }));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(text)]).unwrap();
+    let fs = FsFixture::default();
+    let written = write_lance_file(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &fs,
+        ConcreteFileVersion::V2_2,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let budget = Arc::new(Budget {
+        live: Arc::new(AtomicU64::new(0)),
+        limit: AtomicU64::new(32 << 20),
+    });
+    let scheduler = fs
+        .scheduler
+        .open_file_with_payload_read_budget(
+            &fs.tmp_path,
+            0,
+            &CachedFileSize::unknown(),
+            budget.clone(),
+        )
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        scheduler,
+        None,
+        Arc::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let projection = ReaderProjection {
+        schema: written.schema,
+        column_indices: vec![0],
+    };
+    let page = &reader.metadata().column_infos[0].page_infos[0];
+    let PageEncoding::Structural(encoding) = &page.encoding else {
+        panic!("expected a structural page")
+    };
+    assert!(match &encoding.layout {
+        Some(Layout::FullZipLayout(_)) => layout == STRUCTURAL_ENCODING_FULLZIP,
+        Some(Layout::MiniBlockLayout(page)) => {
+            if dictionary {
+                assert!(
+                    page.dictionary.is_some(),
+                    "fixture should exercise dictionary expansion"
+                );
+            }
+            layout == STRUCTURAL_ENCODING_MINIBLOCK
+        }
+        _ => false,
+    });
+
+    // Unbudgeted reader must refuse `read_cursor_text_page` before reading payloads.
+    let unbudgeted_scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let unbudgeted_reader = FileReader::try_open(
+        unbudgeted_scheduler,
+        None,
+        Arc::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    fs.object_store.io_stats_incremental();
+    let unbudgeted_err = unbudgeted_reader
+        .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
+        .await
+        .unwrap_err();
+    assert!(unbudgeted_err.is_backpressure(), "{unbudgeted_err}");
+    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+    drop(unbudgeted_reader);
+
+    let metadata_charge = budget.live.load(Relaxed);
+    budget.limit.store(metadata_charge + 4095, Relaxed);
+    fs.object_store.io_stats_incremental();
+    let error = reader
+        .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
+        .await
+        .unwrap_err();
+    assert!(error.is_backpressure(), "{error}");
+    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(budget.live.load(Relaxed), metadata_charge);
+
+    budget.limit.store(32 << 20, Relaxed);
+    let result = reader
+        .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
+        .await
+        .unwrap();
+    assert_eq!(result.column(0), batch.slice(13, 6).column(0));
+    if layout == STRUCTURAL_ENCODING_FULLZIP {
+        assert_eq!(page.buffer_offsets_and_sizes.len(), 2);
+        let (start, size) = page.buffer_offsets_and_sizes[0];
+        assert!(
+            fs.object_store
+                .io_stats_incremental()
+                .requests
+                .into_iter()
+                .filter_map(|request| request.range)
+                .all(|range| range.start > start || range.end < start + size)
+        );
+        let narrow = reader
+            .read_cursor_text_page(
+                13..19,
+                projection.clone(),
+                page.num_rows * 96 + (1 << 20) + 8_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(narrow.num_rows(), 1);
+        assert_eq!(narrow.column(0), batch.slice(13, 1).column(0));
+
+        // Unsupported codec inside `bounded_page_decode_bytes` must fail immediately
+        // without wasting retry reads narrowing `13..19`.
+        let mut bad_meta = Arc::try_unwrap(reader.metadata.without_retained_global_buffers())
+            .expect("unique metadata clone");
+        let mut bad_col = (*bad_meta.column_infos[0]).clone();
+        let mut bad_enc = encoding.clone();
+        let Some(Layout::FullZipLayout(fz)) = &mut bad_enc.layout else {
+            unreachable!()
+        };
+        fz.value_compression = Some(metadata::CompressiveEncoding {
+            compression: Some(metadata::compressive_encoding::Compression::Flat(
+                metadata::Flat { bits_per_value: 32 },
+            )),
+        });
+        bad_col.page_infos = Arc::from([lance_encoding::decoder::PageInfo {
+            num_rows: page.num_rows,
+            priority: page.priority,
+            encoding: PageEncoding::Structural(bad_enc),
+            buffer_offsets_and_sizes: page.buffer_offsets_and_sizes.clone(),
+        }]);
+        bad_meta.column_infos = vec![Arc::new(bad_col)];
+        let bad_reader = FileReader {
+            core: reader.core.clone(),
+            metadata: Arc::new(bad_meta),
+        };
+        fs.object_store.io_stats_incremental();
+        let bad_err = bad_reader
+            .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
+            .await
+            .unwrap_err();
+        assert!(bad_err.is_backpressure(), "{bad_err}");
+        assert!(bad_err.to_string().contains("cannot bound"), "{bad_err}");
+        assert_eq!(
+            fs.object_store.io_stats_incremental().read_iops,
+            2,
+            "unsupported codec must fail on first slice read without halving retries"
+        );
+    }
+
+    // Cancel an in-flight `read_cursor_text_page` at its first poll and verify all temporary leases release.
+    {
+        let mut fut = Box::pin(reader.read_cursor_text_page(25..40, projection, 16 << 20));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+    }
+    for _ in 0..50 {
+        if budget.live.load(Relaxed)
+            == metadata_charge
+                + (result.get_array_memory_size() as u64).min(budget.live.load(Relaxed))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let slice = result.slice(1, 1);
+    drop(result);
+    drop(reader);
+    for _ in 0..50 {
+        // Wait for any detached cancelled task to release; `slice` must still retain its decode lease.
+        tokio::task::yield_now().await;
+    }
+    assert!(budget.live.load(Relaxed) > 0);
+    drop(slice);
+    for _ in 0..50 {
+        if budget.live.load(Relaxed) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(budget.live.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn budgeted_cursor_text_whole_page_fullzip_sharded_admits_offsets() {
+    use lance_io::scheduler::PayloadReadBudget;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Budget {
+        live: Arc<AtomicU64>,
+        limit: AtomicU64,
+    }
+
+    struct Lease(Arc<AtomicU64>, u64);
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Relaxed);
+        }
+    }
+
+    impl PayloadReadBudget for Budget {
+        fn reserve(&self, bytes: u64) -> lance_core::Result<Box<dyn Send + Sync>> {
+            self.live
+                .fetch_update(Relaxed, Relaxed, |current| {
+                    current
+                        .checked_add(bytes)
+                        .filter(|&next| next <= self.limit.load(Relaxed))
+                })
+                .map_err(|_| lance_core::Error::backpressure("test text budget exhausted"))?;
+            Ok(Box::new(Lease(self.live.clone(), bytes)))
+        }
+    }
+
+    async fn verify_sharded_fullzip(rows: usize, row_bytes: usize, inspection_bytes: u64) {
+        let metadata = HashMap::from([
+            (
+                STRUCTURAL_ENCODING_META_KEY.into(),
+                STRUCTURAL_ENCODING_FULLZIP.into(),
+            ),
+            (COMPRESSION_META_KEY.into(), "none".into()),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("text", DataType::Utf8, true).with_metadata(metadata),
+        ]));
+        let payload = "x".repeat(row_bytes);
+        let text = StringArray::from_iter(
+            (0..rows).map(|row| (row % 11 != 0).then(|| format!("{row:08}:{payload}"))),
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(text)]).unwrap();
+        let fs = FsFixture::default();
+        let max_page = ((rows * (row_bytes + 32)) as u64)
+            .saturating_mul(2)
+            .max(16 << 20);
+        let written = write_lance_file(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(max_page),
+                max_page_bytes: Some(max_page),
+                ..Default::default()
+            },
+        )
+        .await;
+        let budget = Arc::new(Budget {
+            live: Arc::new(AtomicU64::new(0)),
+            limit: AtomicU64::new(inspection_bytes.saturating_mul(2)),
+        });
+        let scheduler = fs
+            .scheduler
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1, "expected a single oversized FullZip page");
+        assert_eq!(pages[0].buffer_offsets_and_sizes.len(), 2);
+        let projection = ReaderProjection {
+            schema: written.schema,
+            column_indices: vec![0],
+        };
+        let metadata_charge = budget.live.load(Relaxed);
+        let decoded = reader
+            .read_cursor_text_page(0..rows as u64, projection, inspection_bytes)
+            .await
+            .unwrap();
+        assert_eq!(decoded.num_rows(), rows);
+        assert_eq!(decoded.column(0), batch.column(0));
+        let slice = decoded.slice(1, 2);
+        drop((decoded, reader));
+        assert!(budget.live.load(Relaxed) > 0);
+        drop(slice);
+        for _ in 0..50 {
+            if budget.live.load(Relaxed) == metadata_charge || budget.live.load(Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.live.load(Relaxed), 0);
+    }
+
+    const CGROUP_CHILD_ENV: &str = "LANCE_TEST_CURSOR_TEXT_256M_CGROUP";
+    if std::env::var_os(CGROUP_CHILD_ENV).is_some() {
+        assert_eq!(
+            lance_core::memory::cgroup_memory_limit_bytes(),
+            Some(256 << 20),
+            "expected child to run inside 256 MiB cgroup"
+        );
+        // 5 MiB plain text page under a 256 MiB cgroup: fits 32 MiB inspection
+        // budget while exceeding the 4 MiB constrained FullZip shard threshold.
+        verify_sharded_fullzip(96, 56 * 1024, 32 << 20).await;
+        return;
+    }
+
+    // 1) Unconditional sharded whole-page FullZip (> 64 MiB uncapped split threshold) on all hosts.
+    verify_sharded_fullzip(72, 1024 * 1024, 512 << 20).await;
+
+    // 2) On Linux with user systemd cgroups available, also verify the exact 5 MiB page under 256 MiB cgroup.
+    #[cfg(target_os = "linux")]
+    if let Ok(probe) = std::process::Command::new("systemd-run")
+        .args([
+            "--user",
+            "--wait",
+            "--collect",
+            "-p",
+            "MemoryMax=268435456",
+            "-p",
+            "MemorySwapMax=0",
+            "true",
+        ])
+        .output()
+        && probe.status.success()
+    {
+        let child = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--wait",
+                "--collect",
+                "-p",
+                "MemoryMax=268435456",
+                "-p",
+                "MemorySwapMax=0",
+                &format!("--setenv={CGROUP_CHILD_ENV}=1"),
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reader::tests::budgeted_cursor_text_whole_page_fullzip_sharded_admits_offsets",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "256 MiB cgroup 5 MiB FullZip child failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+}
+
 fn chunked_file_value_compression(
     encoding: &PageEncoding,
 ) -> &metadata::compressive_encoding::Compression {
@@ -456,6 +873,63 @@ async fn scattered_take_matches_arrow(#[case] version: ConcreteFileVersion, #[ca
             concat_batches(&all.schema(), &batches).unwrap(),
             arrow_select::take::take_record_batch(&all, &indices).unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn test_v2_0_dictionary_nulls_stay_in_indices() {
+    // 2.0 files store null rows as a null dictionary value. Reads must return them as
+    // null indices over the written values: pandas cannot convert null categories.
+    let values = StringArray::from(vec!["a", "b"]);
+    let keys = Int8Array::from(vec![Some(0), Some(1), None, Some(0), None]);
+    let dictionary = DictionaryArray::<Int8Type>::new(keys, Arc::new(values.clone()));
+    let batch =
+        RecordBatch::try_from_iter([("c", Arc::new(dictionary.clone()) as ArrayRef)]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        ConcreteFileVersion::V2_0,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+
+    let scanned = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            1024,
+            16,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let take = UInt32Array::from(vec![1, 2, 4]);
+    let tasks = reader
+        .read_tasks(
+            ReadBatchParams::Indices(take.clone()),
+            1024,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let taken = collect_read_tasks(tasks, 1).await;
+    let expected_take = arrow_select::take::take(&dictionary, &take, None).unwrap();
+
+    for (read, expected) in [
+        (&scanned, &dictionary as &dyn Array),
+        (&taken, expected_take.as_ref()),
+    ] {
+        assert_eq!(read.len(), 1);
+        let column = read[0].column(0);
+        assert_eq!(column.as_ref(), expected);
+        let column = column.as_dictionary::<Int8Type>();
+        assert_eq!(column.values().as_ref(), &values as &dyn Array);
+        assert_eq!(column.keys().nulls(), expected.logical_nulls().as_ref());
     }
 }
 
@@ -2337,6 +2811,177 @@ async fn test_estimate_read(
             .bytes,
         big
     );
+}
+
+/// Column shapes whose read estimates are checked against what reads load.
+#[derive(Clone, Copy, Debug)]
+enum EstimatedShape {
+    Int,
+    Utf8,
+    VarBinary,
+    FixedBinary,
+    ListOfBinary,
+    Vector,
+    Struct,
+    /// Values of 256 KiB to 1 MiB, past the per-value compression threshold.
+    LargeBinary,
+    /// Few distinct strings, dictionary encoded.
+    LowCardinality,
+    AllNull,
+}
+
+impl EstimatedShape {
+    /// The column's generator and the rows of a file of a few MB.
+    fn generator(self) -> (Box<dyn lance_datagen::ArrayGenerator>, u64) {
+        match self {
+            Self::Int => (array::step::<Int32Type>(), 64 * 1024),
+            Self::Utf8 => (array::rand_utf8(ByteCount::from(100), false), 16 * 1024),
+            Self::VarBinary => (
+                array::rand_varbin(ByteCount::from(1), ByteCount::from(8192)),
+                2048,
+            ),
+            Self::FixedBinary => (array::rand_fixedbin(ByteCount::from(2048), true), 4096),
+            Self::ListOfBinary => (
+                array::rand_list_any(array::rand_fixedbin(ByteCount::from(4096), true), false),
+                1024,
+            ),
+            Self::Vector => (array::rand_vec::<Float32Type>(128.into()), 8192),
+            Self::Struct => (
+                array::rand_struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Utf8, true),
+                ])),
+                16 * 1024,
+            ),
+            Self::LowCardinality => (
+                array::cycle_utf8_literals(&["red", "green", "blue", "yellow"]),
+                64 * 1024,
+            ),
+            Self::AllNull => (
+                array::rand_utf8(ByteCount::from(100), false).with_random_nulls(1.0),
+                16 * 1024,
+            ),
+            Self::LargeBinary => (
+                array::rand_varbin(ByteCount::from(256 * 1024), ByteCount::from(1024 * 1024)),
+                64,
+            ),
+        }
+    }
+}
+
+/// The estimate a budgeted read reserves covers what the read loads, for every
+/// file version, column shape and page size, whole files and parts of them.
+#[rstest]
+#[tokio::test]
+async fn test_estimate_covers_bytes_read(
+    #[values(
+        ConcreteFileVersion::V2_0,
+        ConcreteFileVersion::V2_1,
+        ConcreteFileVersion::V2_2,
+        ConcreteFileVersion::V2_3
+    )]
+    version: ConcreteFileVersion,
+    #[values(
+        EstimatedShape::Int,
+        EstimatedShape::Utf8,
+        EstimatedShape::VarBinary,
+        EstimatedShape::FixedBinary,
+        EstimatedShape::ListOfBinary,
+        EstimatedShape::Vector,
+        EstimatedShape::Struct,
+        EstimatedShape::LargeBinary,
+        EstimatedShape::LowCardinality,
+        EstimatedShape::AllNull
+    )]
+    shape: EstimatedShape,
+    #[values(None, Some(64 * 1024))] max_page_bytes: Option<u64>,
+) {
+    let (generator, rows) = shape.generator();
+    let fs = FsFixture::default();
+    let data = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("value", generator)
+        .into_reader_rows(RowCount::from(rows), BatchCount::from(1));
+    let options = FileWriterOptions {
+        max_page_bytes,
+        data_cache_bytes: max_page_bytes,
+        ..Default::default()
+    };
+    let written = write_lance_file(data, &fs, version, options).await;
+    let field_id_mapping = written
+        .field_id_mapping
+        .iter()
+        .copied()
+        .collect::<BTreeMap<_, _>>();
+    let unit = rows / 16;
+    let cases: Vec<(&str, Vec<std::ops::Range<u64>>)> = vec![
+        ("whole", vec![0..rows]),
+        ("first unit", vec![0..unit]),
+        ("middle unit", vec![rows / 2..rows / 2 + unit]),
+        (
+            "scattered",
+            (0..rows - 2)
+                .step_by((rows / 40).max(3) as usize)
+                .map(|row| row..row + 2)
+                .collect(),
+        ),
+    ];
+    for (name, ranges) in cases {
+        // A fresh reader and cache per case, so no case finds pages another
+        // loaded already cached.
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection = versions::reader_projection_from_field_ids(
+            reader.metadata().version(),
+            &written.schema.project(&["value"]).unwrap(),
+            &field_id_mapping,
+        )
+        .unwrap();
+        fs.object_store.io_stats_incremental();
+        let estimate = reader
+            .estimate_read(&ranges, Some(projection.clone()))
+            .await
+            .unwrap()
+            .bytes as f64;
+        // Estimates come from metadata the reader already holds.
+        assert_eq!(
+            fs.object_store.io_stats_incremental().read_iops,
+            0,
+            "{name}: estimating issued reads"
+        );
+        let _: Vec<RecordBatch> = reader
+            .read_stream_projected(
+                ReadBatchParams::Ranges(ranges.into()),
+                1024,
+                4,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = fs.object_store.io_stats_incremental().read_bytes as f64;
+        assert!(
+            read <= 1.5 * estimate,
+            "{name}: reads {read} bytes but estimates {estimate}"
+        );
+        // Stable formats are estimated closely enough not to hold back reads.
+        if matches!(
+            version,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+        ) {
+            assert!(
+                estimate <= 1.5 * read + 4096.0,
+                "{name}: estimates {estimate} bytes but reads {read}"
+            );
+        }
+    }
 }
 
 type Transformer = Box<dyn Fn(&RecordBatch) -> RecordBatch>;

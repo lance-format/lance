@@ -527,7 +527,7 @@ mod x86 {
 /// Pure-Rust aarch64 little-endian NEON L2 norm kernel for `f16` (no
 /// `fp16kernels` C FFI or unstable `stdarch_neon_f16` required).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod arm {
+pub(super) mod arm {
     use std::arch::aarch64::*;
 
     use half::f16;
@@ -540,7 +540,7 @@ mod arm {
     /// Host must support NEON and `ptr` must be valid for 4 readable `f16` values.
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn load_f16x4(ptr: *const f16) -> float32x4_t {
+    pub(in crate::distance) unsafe fn load_f16x4(ptr: *const f16) -> float32x4_t {
         // SAFETY: Caller guarantees `ptr` is valid for 4 `f16` values (8 bytes).
         let raw = unsafe { vld1_u16(ptr.cast()) };
         let out: float32x4_t;
@@ -565,7 +565,7 @@ mod arm {
     /// Host must support NEON and `ptr` must be valid for 8 readable `f16` values.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) unsafe fn load_f16x8(ptr: *const f16) -> (float32x4_t, float32x4_t) {
+    pub(in crate::distance) unsafe fn load_f16x8(ptr: *const f16) -> (float32x4_t, float32x4_t) {
         // SAFETY: Caller guarantees `ptr` is valid for 8 `f16` values (16 bytes).
         let raw = unsafe { vld1q_u16(ptr.cast()) };
         let (lo, hi): (float32x4_t, float32x4_t);
@@ -704,6 +704,8 @@ pub fn norm_l2<T: Normalize>(vector: &[T]) -> f32 {
 }
 
 /// L2 norm of every vector in a [FixedSizeListArray], Returns one norm per row.
+///
+/// Null elements in stored vectors count as zero.
 pub fn norm_l2_fsl(fsl: &FixedSizeListArray) -> crate::Result<Float32Array> {
     dispatch(Operation::Norm(Norm::L2), None, fsl).map(Float32Array::from)
 }
@@ -712,7 +714,8 @@ pub fn norm_l2_fsl(fsl: &FixedSizeListArray) -> crate::Result<Float32Array> {
 ///
 /// Supports Float16/Float32/Float64 and rejects zero dimensions. Each square is
 /// accumulated in `f32` (or wider) rather than the element type, avoiding f16
-/// overflow and underflow. Like [`norm_l2_fsl`], reads the values of null rows.
+/// overflow and underflow. Null elements in stored vectors count as zero. Like
+/// [`norm_l2_fsl`], reads the values of null rows.
 ///
 /// ```
 /// use arrow_array::{FixedSizeListArray, types::Float32Type};

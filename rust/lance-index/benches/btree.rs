@@ -52,9 +52,9 @@ use lance_index::scalar::registry::ScalarIndexPlugin;
 use lance_index::scalar::tuple::planner::plan_tuple_predicate;
 use lance_index::scalar::{AnyQuery, SargableQuery, ScalarIndex};
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
-use object_store::path::Path;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 /// Selectivity level for range queries

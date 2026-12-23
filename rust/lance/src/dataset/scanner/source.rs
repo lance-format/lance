@@ -63,6 +63,9 @@ use super::{
     ScalarIndexPolicy, Scanner, default_io_buffer_size, validate_batch_size,
 };
 
+/// Keep small appends quiet while flagging large scans hidden behind an index lookup.
+const UNINDEXED_ROWS_WARN_THRESHOLD: u64 = 1_000_000;
+
 // Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
 fn blob_layout_differs(expected: &arrow_schema::Field, current: &arrow_schema::Field) -> bool {
     let is_blob_v2 = |field: &arrow_schema::Field| {
@@ -400,7 +403,7 @@ impl Scanner {
     // flat branch), so this plain-scan source is scoped to scans that are none
     // of them. FTS and MinHash in particular have nearest.is_none(), so excluding
     // them here keeps their prefilter's own filtered read unmasked.
-    fn use_external_mask(&self) -> bool {
+    pub(super) fn use_external_mask(&self) -> bool {
         self.nearest.is_none()
             && self.full_text_query.is_none()
             && self.minhash_query.is_none()
@@ -544,17 +547,14 @@ impl Scanner {
         }
 
         let result_format = self.index_expr_result_format();
-        let index_input = if use_external_mask && self.external_row_mask.is_some() {
-            let mask = self
-                .external_row_mask_as_row_addrs()
-                .await?
-                .expect("checked is_some above");
-            Some(self.mask_as_take_input(mask).await?)
+        let index_input = if use_external_mask {
+            // The mask is the only row source. Let mask_as_take_input resolve it
+            // once, just as it does for a take restricted to specific addresses.
+            Some(self.mask_as_take_input(RowAddrMask::all_rows()).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let fragments_in_scope = read_options
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            // A split can restrict the read through physical slices alone. Scope
+            // the index and its coverage to the same fragments as the read.
+            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
             let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -574,8 +574,8 @@ impl Scanner {
                     fragments_in_scope.len()
                 )));
             }
-            // Manifest row counts are already in memory, so reporting coverage
-            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // Manifest counts cover whole selected fragments, even for partial
+            // slices, and need no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.
             let mut indexed_rows = Some(0u64);
             let mut scan_rows = Some(0u64);
@@ -589,6 +589,14 @@ impl Scanner {
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
             if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                let unindexed_rows = scan_rows - indexed_rows;
+                if !self.fast_search && unindexed_rows >= UNINDEXED_ROWS_WARN_THRESHOLD {
+                    log::warn!(
+                        "{unindexed_rows} rows are outside scalar index coverage for this scan \
+                         ({indexed_rows} of {scan_rows} rows indexed). Consider running \
+                         optimize_indices to cover newly appended data."
+                    );
+                }
                 exec = exec.with_row_coverage(indexed_rows, scan_rows);
             }
             if let Some(segment_uuids) = self
@@ -740,22 +748,6 @@ impl Scanner {
             .await
     }
 
-    // `self.external_row_mask` (set by `with_row_id_prefilter`) is `_rowid`-domain —
-    // genuinely row-id domain for a stable-row-id dataset — but every take input is
-    // address-domain (see `mask_as_take_input`), so this converts it once. Callers
-    // that need the external mask itself as their `mask` argument (the plain-scan
-    // shortcut below) must go through this too, not read the field directly, or
-    // `mask_as_take_input`'s self-intersection mixes a converted copy against an
-    // unconverted one.
-    async fn external_row_mask_as_row_addrs(&self) -> Result<Option<RowAddrMask>> {
-        let Some(external) = self.external_row_mask.as_deref() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            translate_mask_to_domain(&self.dataset, external, MaskDomain::RowAddress).await?,
-        ))
-    }
-
     // Wrap a row-address mask as a replayable literal index input for FilteredReadExec, so a
     // plain scan reads only the rows the mask selects.
     //
@@ -763,13 +755,15 @@ impl Scanner {
     // _rowid/_rowaddr predicate shortcut, and the overlay stale-row replay under
     // both scan and ANN. Intersecting the caller's mask once at this boundary is
     // what keeps the invariant on all of them; applying it per branch is how
-    // branches get missed. Idempotent, so the branch that passes the external
-    // mask itself is unaffected — as long as it passes it as address domain (via
-    // `external_row_mask_as_row_addrs`), matching what this intersects it against.
+    // branches get missed. The external mask uses the dataset's _rowid space,
+    // which can differ from the physical addresses used by take inputs.
     async fn mask_as_take_input(&self, mask: RowAddrMask) -> Result<Arc<dyn ExecutionPlan>> {
-        let mask = match self.external_row_mask_as_row_addrs().await? {
-            Some(external) => mask.intersect(external),
-            None => mask,
+        let mask = if let Some(external) = self.external_row_mask.as_deref() {
+            let external =
+                translate_mask_to_domain(&self.dataset, external, MaskDomain::RowAddress).await?;
+            mask.intersect(external)
+        } else {
+            mask
         };
         let index_result = IndexExprResult::exact(mask);
         let fragments_covered = self.dataset.table_state.fragment_bitmap.as_ref().clone();
@@ -873,12 +867,11 @@ impl Scanner {
     pub(super) async fn filtered_read_source(
         &self,
         filter_plan: &mut ExprFilterPlan,
+        mut effective_projection: Projection,
         has_deferred_filter: bool,
         session: Option<&dyn Session>,
     ) -> Result<PlannedFilteredScan> {
         log::trace!("source is a filtered read");
-
-        let mut effective_projection = self.source_projection()?;
 
         // A single-stage read may omit row identifiers, so it must also load
         // unprojected sort columns instead of relying on a later take.
@@ -1106,6 +1099,11 @@ impl Scanner {
 
         let needs_recheck = index_expr.needs_recheck();
 
+        // The caller may ask for `_rowaddr` to identify rows for a later step even when
+        // the scan's own output does not carry it.
+        let with_row_addr =
+            projection.with_row_addr || self.projection_plan.physical_projection.with_row_addr;
+
         // Figure out which fragments are covered by ALL indices, and which rows within
         // covered fragments are stale due to data overlay files.
         let (relevant_frags, missing_frags, stale_rows) = self
@@ -1159,6 +1157,8 @@ impl Scanner {
                 let refine_cols = Planner::column_names_in_expr(refine_expr);
                 take_projection = take_projection.union_columns(refine_cols, OnMissing::Error)?;
             }
+            // `TakeExec` cannot add an identity column; `AddRowAddrExec` adds it below.
+            take_projection.with_row_addr = false;
             log::trace!("need to take additional columns for scalar_indexed_scan");
             plan = self.take(plan, take_projection)?;
         }
@@ -1177,7 +1177,7 @@ impl Scanner {
             plan = Arc::new(LanceFilterExec::try_new(optimized_filter, plan)?);
         }
 
-        if self.projection_plan.physical_projection.with_row_addr {
+        if with_row_addr {
             plan = Arc::new(AddRowAddrExec::try_new(plan, self.dataset.clone(), 0)?);
         }
 
@@ -1224,7 +1224,7 @@ impl Scanner {
             let new_data_scan = self.scan_fragments(
                 ScanOptions {
                     with_row_id: true,
-                    with_row_address: self.projection_plan.physical_projection.with_row_addr,
+                    with_row_address: with_row_addr,
                     with_row_last_updated_at_version: self
                         .projection_plan
                         .physical_projection

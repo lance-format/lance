@@ -12,11 +12,15 @@ use datafusion::logical_expr::{Expr, Volatility};
 use lance_core::datatypes::{OnMissing, Projection};
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
+use lance_index::scalar::expression::create_filter_plan;
+use lance_table::format::IndexMetadata;
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
 
-use super::{ExprFilter, FragmentSlice, Scanner};
+use super::{ExprFilter, FragmentSlice, Scanner, TakeOperation};
 use crate::dataset::fragment::FileFragment;
+use crate::index::loading::ScalarIndexPlanning;
+use crate::io::exec::scalar_index::ScalarIndexExec;
 
 /// Most splits [`Scanner::plan_splits`] returns.
 const MAX_SPLITS: u64 = 100_000;
@@ -38,16 +42,105 @@ pub struct SplitOptions {
     pub max_bytes: Option<u64>,
 }
 
-impl SplitOptions {
-    pub(super) fn validate(&self) -> Result<()> {
-        for (name, cap) in [("max_rows", self.max_rows), ("max_bytes", self.max_bytes)] {
+/// Size consecutive fragments separately by scalar index coverage.
+///
+/// Set any cap to keep fragments covered by all the scan filter's chosen
+/// indices separate from the rest. Unknown coverage and overlaid fragments
+/// use the unindexed caps. So do scans with a [row ID mask](Scanner::with_row_id_prefilter),
+/// since workers apply the filter to the masked rows without a scalar index
+/// search. This is a scheduling hint only. Workers still apply the original
+/// filter to every candidate split.
+///
+/// [`SplitOptions`] applies to both classes. A class without any effective
+/// caps gets one split per nonempty fragment. The default policy preserves
+/// the boundaries of [`Scanner::plan_splits`].
+///
+/// ```
+/// use lance::dataset::scanner::IndexSplitPolicy;
+/// let policy = IndexSplitPolicy::default()
+///     .with_indexed_max_fragments(3_000)
+///     .with_unindexed_max_fragments(100)
+///     .with_unindexed_max_rows(1_000_000)
+///     .with_unindexed_max_bytes(256 << 20);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use]
+pub struct IndexSplitPolicy {
+    indexed_max_fragments: Option<u64>,
+    unindexed_max_fragments: Option<u64>,
+    unindexed_max_rows: Option<u64>,
+    unindexed_max_bytes: Option<u64>,
+}
+
+impl IndexSplitPolicy {
+    /// Limit the number of fragments in an indexed split. Must be positive.
+    pub fn with_indexed_max_fragments(mut self, limit: u64) -> Self {
+        self.indexed_max_fragments = Some(limit);
+        self
+    }
+
+    /// Limit the number of fragments in an unindexed split. Must be positive.
+    pub fn with_unindexed_max_fragments(mut self, limit: u64) -> Self {
+        self.unindexed_max_fragments = Some(limit);
+        self
+    }
+
+    /// Limit physical rows per unindexed split. Must be positive and no
+    /// greater than [`SplitOptions::max_rows`] when set.
+    pub fn with_unindexed_max_rows(mut self, limit: u64) -> Self {
+        self.unindexed_max_rows = Some(limit);
+        self
+    }
+
+    /// Limit estimated bytes per unindexed split. Must be positive and no
+    /// greater than [`SplitOptions::max_bytes`] when set. A single row can exceed it.
+    pub fn with_unindexed_max_bytes(mut self, limit: u64) -> Self {
+        self.unindexed_max_bytes = Some(limit);
+        self
+    }
+
+    pub(super) fn validate(&self, options: &SplitOptions) -> Result<()> {
+        for (name, cap) in [
+            ("max_rows", options.max_rows),
+            ("max_bytes", options.max_bytes),
+            ("indexed_max_fragments", self.indexed_max_fragments),
+            ("unindexed_max_fragments", self.unindexed_max_fragments),
+            ("unindexed_max_rows", self.unindexed_max_rows),
+            ("unindexed_max_bytes", self.unindexed_max_bytes),
+        ] {
             if cap == Some(0) {
                 return Err(Error::invalid_input(format!(
                     "cannot plan splits with {name}=0; a cap must be positive"
                 )));
             }
         }
+        for (name, limit, global) in [
+            ("max_rows", self.unindexed_max_rows, options.max_rows),
+            ("max_bytes", self.unindexed_max_bytes, options.max_bytes),
+        ] {
+            if let (Some(limit), Some(global)) = (limit, global)
+                && limit > global
+            {
+                return Err(Error::invalid_input(format!(
+                    "cannot plan splits with unindexed_{name}={limit} exceeding {name}={global}"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    fn limits(&self, options: SplitOptions, indexed: bool) -> (SplitOptions, Option<u64>) {
+        if indexed {
+            (options, self.indexed_max_fragments)
+        } else {
+            (
+                SplitOptions {
+                    max_rows: self.unindexed_max_rows.or(options.max_rows),
+                    max_bytes: self.unindexed_max_bytes.or(options.max_bytes),
+                },
+                self.unindexed_max_fragments,
+            )
+        }
     }
 }
 
@@ -65,28 +158,30 @@ impl Scanner {
     /// the manifest cannot vouch for.
     ///
     /// Each worker scans a split with [`Self::with_fragment_slices`] on a scanner
-    /// with the same dataset version, filter and columns, and a scope must hold
-    /// that version's fragment metadata. Searches, limits, offsets, ordering,
-    /// aggregates, row masks, physical row selections, filters or projections
-    /// calling functions such as `now()` that can change between planning and
-    /// the scans, legacy (v1) storage and candidate fragments that share an ID
-    /// are refused, as is a plan of more than 100,000 splits. For aggregates,
-    /// use [`Self::plan_aggregate_splits`] to combine partial states.
+    /// with the same dataset version, filter, columns and optional [row ID
+    /// mask](Self::with_row_id_prefilter). Splits carry only physical ranges.
+    /// The mask does not affect the row or byte estimates. A fragment scope
+    /// must hold that version's fragment metadata.
+    ///
+    /// Searches, limits, offsets, ordering, aggregates, physical row selections,
+    /// filters or projections calling functions such as `now()` that can change
+    /// between planning and the scans, legacy (v1) storage and candidate fragments
+    /// that share an ID are refused, as is a plan of more than 100,000 splits.
+    /// For aggregates, use [`Self::plan_aggregate_splits`] to combine partial states.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::scanner::SplitOptions;
-    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// # use lance::dataset::scanner::{RowAddrMask, SplitOptions};
+    /// # async fn example(dataset: &Dataset, mask: RowAddrMask) -> Result<()> {
     /// let mut planner = dataset.scan();
-    /// planner.project(&["id"])?.filter("id > 10")?;
+    /// planner.project(&["id"])?.filter("id > 10")?.with_row_id_prefilter(mask);
     /// let options = SplitOptions {
     ///     max_rows: Some(1 << 20),
     ///     max_bytes: Some(256 << 20),
     /// };
     /// for split in planner.plan_splits(&options).await? {
-    ///     // On a worker, opened at the same version:
-    ///     let mut scan = dataset.scan();
-    ///     scan.project(&["id"])?.filter("id > 10")?;
+    ///     // A local worker can reuse the planner's mask and scan options.
+    ///     let mut scan = planner.clone();
     ///     scan.with_fragment_slices(&split).await?;
     ///     let batch = scan.try_into_batch().await?;
     /// }
@@ -94,14 +189,39 @@ impl Scanner {
     /// # }
     /// ```
     pub async fn plan_splits(&self, options: &SplitOptions) -> Result<Vec<Vec<FragmentSlice>>> {
-        options.validate()?;
+        self.plan_splits_by_index(options, &IndexSplitPolicy::default())
+            .await
+    }
+
+    /// Divide a scan as in [`Self::plan_splits`], sizing splits according to
+    /// [`IndexSplitPolicy`] without searching for matching rows.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::{IndexSplitPolicy, SplitOptions};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("id LIKE 'abc%'")?;
+    /// let policy = IndexSplitPolicy::default()
+    ///     .with_indexed_max_fragments(3_000)
+    ///     .with_unindexed_max_fragments(100);
+    /// let splits = scan.plan_splits_by_index(&SplitOptions::default(), &policy).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn plan_splits_by_index(
+        &self,
+        options: &SplitOptions,
+        policy: &IndexSplitPolicy,
+    ) -> Result<Vec<Vec<FragmentSlice>>> {
+        policy.validate(options)?;
         if self.aggregate.is_some() {
             return Err(Error::not_supported(
                 "cannot plan splits of a scan that sets aggregate: use plan_aggregate_splits to merge partial states",
             ));
         }
         self.validate_split_scan()?;
-        self.plan_fragment_slices(options, &self.projection_plan.physical_projection)
+        self.plan_fragment_slices(options, policy, &self.projection_plan.physical_projection)
             .await
     }
 
@@ -119,10 +239,6 @@ impl Scanner {
             ("offset", self.offset.is_some()),
             ("order_by", self.ordering.is_some()),
             ("paginate", self.pagination.is_some()),
-            (
-                "a row mask (row_id_prefilter)",
-                self.external_row_mask.is_some(),
-            ),
             (
                 "a physical row selection (fragment_slices)",
                 self.physical_row_addr_prefilter.is_some(),
@@ -167,9 +283,64 @@ impl Scanner {
         Ok(())
     }
 
+    // Follow the worker's predicate routing, but only with information already
+    // available in the snapshot. Even OR needs coverage of every search.
+    async fn indexed_fragments(
+        &self,
+        filter: &Expr,
+        indices: &[IndexMetadata],
+        candidates: &RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
+        // A row ID mask supplies the rows. The worker applies the predicate as a refine.
+        if !self.use_scalar_index
+            || self.use_external_mask()
+            || self.include_deleted_rows
+            || self.has_missing_row_counts()
+        {
+            return Ok(RoaringBitmap::new());
+        }
+        let expr = Planner::new(self.filterable_schema()?).optimize_expr(filter.clone())?;
+        let (early, _) = self.split_row_offset_predicate(expr);
+        let indices = self
+            .scalar_index_selection
+            .as_ref()
+            .map_or(indices, |selection| selection.segments.as_slice());
+        let info = self
+            .dataset
+            .scalar_index_info_from_listing(
+                &early,
+                indices,
+                &self.ignored_scalar_index_names,
+                ScalarIndexPlanning::MetadataOnly,
+            )
+            .await?;
+        let plan = create_filter_plan(early, &info, true)?;
+        let Some(query) = plan.index_query else {
+            return Ok(RoaringBitmap::new());
+        };
+        // A take by row ID, address or offset bypasses the scalar search.
+        if plan
+            .full_expr
+            .as_ref()
+            .and_then(TakeOperation::try_from_expr)
+            .is_some()
+        {
+            return Ok(RoaringBitmap::new());
+        }
+        let mut covered = candidates.clone();
+        for search in ScalarIndexExec::unique_index_searches(&query) {
+            let Some(bitmap) = &search.fragment_bitmap else {
+                return Ok(RoaringBitmap::new());
+            };
+            covered &= bitmap;
+        }
+        Ok(covered)
+    }
+
     pub(super) async fn plan_fragment_slices(
         &self,
         options: &SplitOptions,
+        policy: &IndexSplitPolicy,
         projection: &Projection,
     ) -> Result<Vec<Vec<FragmentSlice>>> {
         let dataset = &self.dataset;
@@ -199,11 +370,12 @@ impl Scanner {
             }
         };
         let filter = self.get_expr_filter()?;
+        let mut indexed = RoaringBitmap::new();
         if !candidates.is_empty()
             && let Some(filter) = &filter
         {
-            let mut kept = dataset
-                .candidate_fragment_ids(ExprFilter::Datafusion(filter.clone()))
+            let (mut kept, indices) = dataset
+                .candidates_and_indices(ExprFilter::Datafusion(filter.clone()))
                 .await?;
             if self.include_deleted_rows {
                 // Index statistics leave out deleted rows, which this scan returns.
@@ -217,8 +389,16 @@ impl Scanner {
                 );
             }
             candidates &= kept;
+            if *policy != IndexSplitPolicy::default()
+                && !candidates.is_empty()
+                && let Some(indices) = indices
+            {
+                indexed = self
+                    .indexed_fragments(filter, &indices, &candidates)
+                    .await?;
+            }
         }
-        let read_fields = match options.max_bytes {
+        let read_fields = match options.max_bytes.or(policy.unindexed_max_bytes) {
             None => HashSet::new(),
             Some(_) => {
                 dataset
@@ -251,19 +431,27 @@ impl Scanner {
                     dataset.uri()
                 )));
             }
-            let mut bytes = 0_u64;
+            let indexed = indexed.contains(fragment_id) && fragment.overlays.is_empty();
+            let mut bytes = 0_u128;
+            let count_bytes =
+                options.max_bytes.is_some() || (!indexed && policy.unindexed_max_bytes.is_some());
             for file in &fragment.files {
-                if !file.fields.iter().any(|id| read_fields.contains(id)) {
+                if !count_bytes || !file.fields.iter().any(|id| read_fields.contains(id)) {
                     continue;
                 }
                 let size = file.file_size_bytes.get().ok_or_else(|| {
+                    let cap = if options.max_bytes.is_some() {
+                        "max_bytes"
+                    } else {
+                        "unindexed_max_bytes"
+                    };
                     Error::invalid_input(format!(
-                        "cannot plan splits with max_bytes: data file {} of fragment_id={} has \
+                        "cannot plan splits with {cap}: data file {} of fragment_id={} has \
                          no recorded size in the manifest",
                         file.path, fragment_id
                     ))
                 })?;
-                bytes = bytes.saturating_add(size.get());
+                bytes += u128::from(size.get());
             }
             // A count the manifest cannot vouch for is read from a data file,
             // so a missing file size is reported first.
@@ -279,9 +467,10 @@ impl Scanner {
                 fragment_id,
                 rows: rows as u64,
                 bytes,
+                indexed,
             });
         }
-        pack(&fragments, *options)
+        pack(&fragments, *options, *policy)
     }
 }
 
@@ -290,7 +479,8 @@ impl Scanner {
 struct FragmentSize {
     fragment_id: u32,
     rows: u64,
-    bytes: u64,
+    bytes: u128,
+    indexed: bool,
 }
 
 /// How a fragment with rows joins the splits.
@@ -307,12 +497,22 @@ struct Cut {
 
 /// The cut of each fragment with rows, in order. Counting and building the
 /// splits both follow these cuts, so the count is exact.
-fn cuts(fragments: &[FragmentSize], options: SplitOptions) -> impl Iterator<Item = Cut> + '_ {
-    let capped = options.max_rows.is_some() || options.max_bytes.is_some();
-    let max_rows = options.max_rows.unwrap_or(u64::MAX);
-    let max_bytes = options.max_bytes.unwrap_or(u64::MAX);
-    // Rows and bytes of the open split, which later fragments can still join.
-    let mut open = (0_u64, 0_u64);
+fn cuts(
+    fragments: &[FragmentSize],
+    options: SplitOptions,
+    policy: IndexSplitPolicy,
+) -> impl Iterator<Item = Cut> + '_ {
+    // The original planner saturates each estimate and sum at u64::MAX.
+    // Preserve its boundaries even when the global cap is that exact value.
+    let estimate_limit = if policy == IndexSplitPolicy::default() {
+        u128::from(u64::MAX)
+    } else {
+        u128::MAX
+    };
+    let mut open_rows = 0_u128;
+    let mut open_bytes = 0_u128;
+    let mut open_fragments = 0_u64;
+    let mut open_indexed = false;
     fragments
         .iter()
         .filter(|fragment| fragment.rows > 0)
@@ -321,10 +521,32 @@ fn cuts(fragments: &[FragmentSize], options: SplitOptions) -> impl Iterator<Item
                 fragment_id,
                 rows,
                 bytes,
+                indexed,
             } = *fragment;
-            let joined = (open.0.saturating_add(rows), open.1.saturating_add(bytes));
-            if capped && joined.0 <= max_rows && joined.1 <= max_bytes {
-                open = joined;
+            let bytes = bytes.min(estimate_limit);
+            let (limits, max_fragments) = policy.limits(options, indexed);
+            let fragment_limit = max_fragments.unwrap_or_else(|| {
+                if limits == SplitOptions::default() {
+                    1
+                } else {
+                    u64::MAX
+                }
+            });
+            let joined_rows = (open_rows + u128::from(rows)).min(estimate_limit);
+            let joined_bytes = (open_bytes + bytes).min(estimate_limit);
+            if open_fragments > 0
+                && indexed == open_indexed
+                && open_fragments < fragment_limit
+                && limits
+                    .max_rows
+                    .is_none_or(|cap| joined_rows <= u128::from(cap))
+                && limits
+                    .max_bytes
+                    .is_none_or(|cap| joined_bytes <= u128::from(cap))
+            {
+                open_rows = joined_rows;
+                open_bytes = joined_bytes;
+                open_fragments += 1;
                 return Cut {
                     fragment_id,
                     rows,
@@ -334,36 +556,51 @@ fn cuts(fragments: &[FragmentSize], options: SplitOptions) -> impl Iterator<Item
                 };
             }
             // Bytes are spread evenly over the fragment's rows.
-            let rows_within_bytes = (u128::from(max_bytes) * u128::from(rows))
-                .checked_div(u128::from(bytes))
-                .unwrap_or(u128::MAX);
+            let max_rows = limits.max_rows.unwrap_or(rows).min(rows);
+            let rows_within_bytes = limits
+                .max_bytes
+                .and_then(|cap| (u128::from(cap) * u128::from(rows)).checked_div(bytes))
+                .unwrap_or(u128::from(rows));
             let range_rows = rows_within_bytes.min(u128::from(max_rows)).max(1) as u64;
             let full_ranges = (rows - 1) / range_rows;
             let tail_rows = rows - full_ranges * range_rows;
-            let tail_bytes = (u128::from(bytes) * u128::from(tail_rows)).div_ceil(u128::from(rows));
+            // For a multi-row range the product is bounded by cap * rows.
+            let tail_bytes = (bytes * u128::from(tail_rows)).div_ceil(u128::from(rows));
             let cut = Cut {
                 fragment_id,
                 rows,
-                closes_open: open.0 > 0,
+                closes_open: open_fragments > 0,
                 full_ranges,
                 range_rows,
             };
-            open = (tail_rows, tail_bytes as u64);
+            open_indexed = indexed;
+            open_fragments = 1;
+            open_rows = u128::from(tail_rows);
+            open_bytes = tail_bytes;
             cut
         })
 }
 
 /// Pack `fragments`, in scan order, into splits, refusing more than
 /// [`MAX_SPLITS`] before building any.
-fn pack(fragments: &[FragmentSize], options: SplitOptions) -> Result<Vec<Vec<FragmentSlice>>> {
-    let closed = cuts(fragments, options).fold(0_u64, |count, cut| {
+fn pack(
+    fragments: &[FragmentSize],
+    options: SplitOptions,
+    policy: IndexSplitPolicy,
+) -> Result<Vec<Vec<FragmentSlice>>> {
+    let closed = cuts(fragments, options, policy).fold(0_u64, |count, cut| {
         count.saturating_add(u64::from(cut.closes_open) + cut.full_ranges)
     });
     let count = closed.saturating_add(u64::from(fragments.iter().any(|f| f.rows > 0)));
     if count > MAX_SPLITS {
         let cap = |cap: Option<u64>| cap.map_or_else(|| "None".to_string(), |cap| cap.to_string());
+        let policy = if policy == IndexSplitPolicy::default() {
+            String::new()
+        } else {
+            format!(", {policy:?}")
+        };
         return Err(Error::invalid_input(format!(
-            "cannot plan {count} splits with max_rows={}, max_bytes={}: a plan holds at most \
+            "cannot plan {count} splits with max_rows={}, max_bytes={}{policy}: a plan holds at most \
              {MAX_SPLITS} splits, so raise a cap",
             cap(options.max_rows),
             cap(options.max_bytes)
@@ -377,7 +614,7 @@ fn pack(fragments: &[FragmentSize], options: SplitOptions) -> Result<Vec<Vec<Fra
     };
     let mut splits = Vec::with_capacity(count as usize);
     let mut open = Vec::new();
-    for cut in cuts(fragments, options) {
+    for cut in cuts(fragments, options, policy) {
         if cut.closes_open {
             splits.push(std::mem::take(&mut open));
         }
@@ -400,7 +637,7 @@ fn pack(fragments: &[FragmentSize], options: SplitOptions) -> Result<Vec<Vec<Fra
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow_array::cast::AsArray;
@@ -429,6 +666,7 @@ mod tests {
     use datafusion::logical_expr::{ExprFunctionExt, cast, col, expr::NullTreatment, lit};
     use futures::{StreamExt, TryStreamExt, stream};
     use lance_arrow::json::{JsonArray, is_arrow_json_field, is_json_field, json_field};
+    use lance_datafusion::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
     use lance_datagen::{Dimension, array, gen_batch};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
@@ -442,6 +680,9 @@ mod tests {
 
     use super::*;
     use crate::Dataset;
+    use crate::dataset::scanner::test_dataset::{
+        TestVectorDataset, batch_row_ids, find_filtered_read,
+    };
     use crate::dataset::scanner::{
         AggregateExpr, AggregateSplitPlan, ColumnOrdering, PageRequest, QueryFilter, RowAddrMask,
         RowAddrTreeMap,
@@ -523,7 +764,7 @@ mod tests {
         vec![vec![slice(0, 0, 1)], vec![slice(0, 1, 1)], vec![slice(1, 0, 1)]]
     )]
     fn packs_fragments(
-        #[case] fragments: &[(u32, u64, u64)],
+        #[case] fragments: &[(u32, u64, u128)],
         #[case] max_rows: Option<u64>,
         #[case] max_bytes: Option<u64>,
         #[case] expected: Vec<Vec<FragmentSlice>>,
@@ -534,13 +775,141 @@ mod tests {
                 fragment_id,
                 rows,
                 bytes,
+                indexed: false,
             })
             .collect::<Vec<_>>();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
-        assert_eq!(pack(&fragments, options).unwrap(), expected);
+        assert_eq!(
+            pack(&fragments, options, IndexSplitPolicy::default()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn index_caps_compare_totals_wider_than_u64() {
+        let limit = u128::from(u64::MAX);
+        let fragments = [
+            FragmentSize {
+                fragment_id: 0,
+                rows: 1,
+                bytes: limit,
+                indexed: false,
+            },
+            FragmentSize {
+                fragment_id: 1,
+                rows: 2,
+                bytes: limit + 1,
+                indexed: false,
+            },
+        ];
+        let options = SplitOptions {
+            max_rows: None,
+            max_bytes: Some(u64::MAX),
+        };
+        let default = IndexSplitPolicy::default();
+        assert_eq!(
+            pack(&fragments, options, default).unwrap(),
+            vec![vec![slice(0, 0, 1), slice(1, 0, 2)]]
+        );
+        let policy = default.with_unindexed_max_bytes(u64::MAX);
+        assert_eq!(
+            pack(&fragments, options, policy).unwrap(),
+            vec![
+                vec![slice(0, 0, 1)],
+                vec![slice(1, 0, 1)],
+                vec![slice(1, 1, 1)]
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_large_indexed_run_and_small_unindexed_tail() {
+        let fragments = (0..10_000)
+            .map(|fragment_id| FragmentSize {
+                fragment_id,
+                rows: 1,
+                bytes: 0,
+                indexed: fragment_id < 9_000,
+            })
+            .collect::<Vec<_>>();
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(3_000)
+            .with_unindexed_max_fragments(100);
+        let splits = pack(&fragments, SplitOptions::default(), policy).unwrap();
+        assert_eq!(splits.len(), 13);
+        assert!(splits[..3].iter().all(|s| s.len() == 3_000));
+        assert!(splits[3..].iter().all(|s| s.len() == 100));
+        assert!(
+            splits
+                .into_iter()
+                .flatten()
+                .eq((0..10_000).map(|i| slice(i, 0, 1)))
+        );
+    }
+
+    #[test]
+    fn class_changes_count_towards_one_split_budget() {
+        let fragments = (0..=MAX_SPLITS as u32)
+            .map(|fragment_id| FragmentSize {
+                fragment_id,
+                rows: 1,
+                bytes: 0,
+                indexed: fragment_id % 2 == 0,
+            })
+            .collect::<Vec<_>>();
+        let policy = IndexSplitPolicy::default().with_indexed_max_fragments(10);
+        let options = row_cap(Some(u64::MAX));
+        assert_eq!(
+            pack(&fragments[..MAX_SPLITS as usize], options, policy)
+                .unwrap()
+                .len() as u64,
+            MAX_SPLITS
+        );
+        let err = pack(&fragments, options, policy).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("100001 splits"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cuts_respect_class_caps_and_count_tails_as_fragments() {
+        let fragments = [
+            (true, 1, 1),
+            (false, 5, 10),
+            (false, 1, 1),
+            (false, 1, 1),
+            (true, 0, 0),
+            (false, 1, 1),
+            (true, 2, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (indexed, rows, bytes))| FragmentSize {
+            fragment_id: id as u32,
+            rows,
+            bytes,
+            indexed,
+        })
+        .collect::<Vec<_>>();
+        let policy = IndexSplitPolicy::default()
+            .with_unindexed_max_fragments(2)
+            .with_unindexed_max_bytes(5)
+            .with_unindexed_max_rows(3);
+        assert_eq!(
+            pack(&fragments, row_cap(Some(10)), policy).unwrap(),
+            vec![
+                vec![slice(0, 0, 1)],
+                vec![slice(1, 0, 2)],
+                vec![slice(1, 2, 2)],
+                vec![slice(1, 4, 1), slice(2, 0, 1)],
+                vec![slice(3, 0, 1), slice(5, 0, 1)],
+                vec![slice(6, 0, 2)],
+            ]
+        );
     }
 
     #[rstest]
@@ -555,12 +924,16 @@ mod tests {
             fragment_id: 0,
             rows,
             bytes: 0,
+            indexed: false,
         };
         let options = SplitOptions {
             max_rows: Some(10),
             max_bytes: None,
         };
-        match (pack(&[fragment], options), expected) {
+        match (
+            pack(&[fragment], options, IndexSplitPolicy::default()),
+            expected,
+        ) {
             (Ok(splits), None) => assert_eq!(splits.len() as u64, MAX_SPLITS),
             (Err(err), Some(expected)) => assert!(
                 matches!(err, Error::InvalidInput { .. })
@@ -659,8 +1032,17 @@ mod tests {
                     .collect(),
             );
         }
-        let splits = scanner.plan_splits(&row_cap(max_rows)).await.unwrap();
+        let options = row_cap(max_rows);
+        let splits = scanner.plan_splits(&options).await.unwrap();
         assert_eq!(splits, expected);
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_fragments(2);
+        let grouped = scanner
+            .plan_splits_by_index(&options, &policy)
+            .await
+            .unwrap();
+        assert!(grouped.iter().flatten().eq(splits.iter().flatten()));
     }
 
     async fn row_addrs(scanner: &Scanner) -> Vec<u64> {
@@ -698,7 +1080,16 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(include_deleted_rows, expected.contains(&0));
 
-        let splits = scan().plan_splits(&row_cap(Some(25))).await.unwrap();
+        let options = row_cap(Some(25));
+        let splits = scan().plan_splits(&options).await.unwrap();
+        let policy = IndexSplitPolicy::default().with_unindexed_max_rows(25);
+        assert_eq!(
+            scan()
+                .plan_splits_by_index(&options, &policy)
+                .await
+                .unwrap(),
+            splits
+        );
         assert!(splits.len() > 1);
         let mut scanned = Vec::new();
         for split in &splits {
@@ -709,6 +1100,643 @@ mod tests {
         }
         scanned.sort_unstable();
         assert_eq!(scanned, expected);
+    }
+
+    fn track_index_evaluations(scan: &mut Scanner) -> Arc<Mutex<Vec<usize>>> {
+        let evaluations = Arc::new(Mutex::new(Vec::new()));
+        let captured = evaluations.clone();
+        scan.scan_stats_callback(Arc::new(move |stats| {
+            let count = stats
+                .all_counts
+                .get(SCALAR_INDEX_EVALUATIONS_METRIC)
+                .copied()
+                .unwrap_or(0);
+            captured.lock().unwrap().push(count);
+        }));
+        evaluations
+    }
+
+    #[rstest]
+    #[case::indexed(&[slice(1, 198, 2)], &[1], (200, 200), &[398, 399])]
+    #[case::unindexed(&[slice(2, 1, 3)], &[], (0, 10), &[401])]
+    #[case::mixed(&[slice(1, 199, 1), slice(2, 0, 3)], &[1], (200, 210), &[399, 400, 401])]
+    #[case::disjoint(&[slice(0, 0, 1)], &[], (0, 0), &[])]
+    #[case::empty(&[], &[], (0, 0), &[])]
+    #[tokio::test]
+    async fn scalar_index_scope_follows_fragment_slices(
+        #[case] slices: &[FragmentSlice],
+        #[case] indexed: &[u32],
+        #[case] coverage: (u64, u64),
+        #[case] expected: &[i32],
+    ) -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true).await?;
+        fixture.make_scalar_index().await?;
+        fixture.append_new_data().await?;
+
+        // Fragment 0 is outside the scan, 1 is indexed and 2 was appended.
+        let mut scan = fixture.dataset.scan();
+        scan.with_fragments(fixture.dataset.fragments()[1..].to_vec());
+        scan.filter("i < 402")?.project(&["i"])?;
+        scan.with_fragment_slices(slices).await?;
+        let plan = scan.create_plan().await?;
+        let index = find_filtered_read(plan.as_ref())
+            .and_then(|read| read.index_input())
+            .and_then(|input| input.downcast_ref::<ScalarIndexExec>())
+            .unwrap();
+        let expected_scope = RoaringBitmap::from_iter(indexed.iter().copied());
+        assert_eq!(index.fragment_scope(), Some(&expected_scope));
+        assert_eq!(index.row_coverage(), Some(coverage));
+
+        let evaluations = track_index_evaluations(&mut scan);
+        let batch = scan.try_into_batch().await?;
+        assert_eq!(batch["i"].as_primitive::<Int32Type>().values(), expected);
+        assert_eq!(
+            *evaluations.lock().unwrap(),
+            [usize::from(!indexed.is_empty())]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::indexed_fragments(IndexSplitPolicy::default().with_indexed_max_fragments(0), "indexed_max_fragments=0")]
+    #[case::unindexed_fragments(IndexSplitPolicy::default().with_unindexed_max_fragments(0), "unindexed_max_fragments=0")]
+    #[case::rows(IndexSplitPolicy::default().with_unindexed_max_rows(0), "unindexed_max_rows=0")]
+    #[case::bytes(IndexSplitPolicy::default().with_unindexed_max_bytes(0), "unindexed_max_bytes=0")]
+    #[case::rows_above_limit(IndexSplitPolicy::default().with_unindexed_max_rows(3), "unindexed_max_rows=3 exceeding max_rows=2")]
+    #[case::bytes_above_limit(IndexSplitPolicy::default().with_unindexed_max_bytes(4), "unindexed_max_bytes=4 exceeding max_bytes=3")]
+    #[tokio::test]
+    async fn validates_index_caps_before_planning_an_empty_scope(
+        #[case] policy: IndexSplitPolicy,
+        #[case] message: &str,
+    ) -> Result<()> {
+        let dataset = dataset_from_batch(record_batch!(("id", Int32, [1])).unwrap()).await;
+        let store = dataset.object_store(None).await?;
+        let options = SplitOptions {
+            max_rows: Some(2),
+            max_bytes: Some(3),
+        };
+        let mut scan = id_scan(&dataset, Some("id = 1"));
+        scan.with_fragments(vec![]);
+        store.io_stats_incremental();
+        let read = scan
+            .plan_splits_by_index(&options, &policy)
+            .await
+            .unwrap_err();
+        scan.aggregate(AggregateExpr::builder().count_star().build())?;
+        let aggregate = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await
+            .unwrap_err();
+        for error in [read, aggregate] {
+            assert!(
+                matches!(error, Error::InvalidInput { .. }) && error.to_string().contains(message),
+                "{error}"
+            );
+        }
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::both("a > 1 AND b < 14", &[1, 2])]
+    #[case::either("a = 3 OR b = 10", &[1, 2])]
+    #[case::negated("NOT (a = 3)", &[0, 1, 2])]
+    #[case::refine("a = 3 AND b % 2 = 1", &[0, 1, 2])]
+    #[case::unindexed_branch("a = 3 OR b % 2 = 1", &[])]
+    #[case::take("_rowid = 3 AND a = 3", &[])]
+    #[case::offset("_rowoffset = 3 AND a = 3", &[])]
+    #[tokio::test]
+    async fn split_coverage_follows_worker_searches(
+        #[case] filter: &str,
+        #[case] covered: &[u32],
+    ) -> Result<()> {
+        let mut dataset = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(4))
+            .await?;
+        let params = ScalarIndexParams::default();
+        for (field, ids) in [("a", vec![0, 1, 2]), ("b", vec![1, 2, 3])] {
+            dataset
+                .create_index_builder(&[field], IndexType::BTree, &params)
+                .fragments(ids)
+                .await?;
+        }
+        let mut scan = dataset.scan();
+        scan.with_row_id().filter(filter)?;
+        let indices = dataset.load_indices().await?;
+        let expr = scan.get_expr_filter()?.unwrap();
+        let actual = scan
+            .indexed_fragments(&expr, &indices, dataset.fragment_bitmap())
+            .await?;
+        assert_eq!(actual, RoaringBitmap::from_iter(covered.iter().copied()));
+        if !covered.is_empty() {
+            let worker = scan.create_filter_plan(true, None, None).await?;
+            let query = worker.expr_filter_plan.index_query.unwrap();
+            assert_eq!(
+                actual,
+                ScalarIndexExec::fragments_covered_by_index_query(&query, &dataset).await?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_sizing_only_considers_fts_for_matching_predicates() -> Result<()> {
+        use lance_index::scalar::inverted::InvertedIndexParams;
+
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true).await?;
+        fixture.make_scalar_index().await?;
+        let params = InvertedIndexParams::default()
+            .max_token_length(None)
+            .stem(false);
+        fixture
+            .dataset
+            .create_index(&["s"], IndexType::Inverted, None, &params, true)
+            .await?;
+        let policy = IndexSplitPolicy::default().with_indexed_max_fragments(2);
+        let options = SplitOptions::default();
+        let mut scan = fixture.dataset.scan();
+        // String equality cannot use the inverted index. Its publication
+        // history has no bearing on the BTree search for i.
+        scan.filter("i = 1 AND s = 's-1'")?;
+        assert_eq!(
+            scan.plan_splits_by_index(&options, &policy).await?,
+            vec![vec![slice(0, 0, 200), slice(1, 0, 200)]]
+        );
+        // A token search would need to verify historical coverage.
+        scan.filter("contains_tokens(s, 'word')")?;
+        let store = fixture.dataset.object_store(None).await?;
+        store.io_stats_incremental();
+        assert_eq!(scan.plan_splits_by_index(&options, &policy).await?.len(), 2);
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_sizing_uses_only_visible_segment_metadata() -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        fixture.make_segmented_scalar_index().await?;
+        let version = fixture.dataset.version().version;
+        fixture.append_new_data().await?;
+        let dataset = Dataset::open(fixture.dataset.uri()).await?;
+        let store = dataset.object_store(None).await?;
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_fragments(3);
+        let options = SplitOptions::default();
+        let mut scan = dataset.scan();
+        store.io_stats_incremental();
+        assert_eq!(scan.plan_splits_by_index(&options, &policy).await?.len(), 1);
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+        scan.filter("i >= 0 AND i < 402")?;
+        let expected = vec![
+            vec![slice(0, 0, 200), slice(1, 0, 200)],
+            vec![slice(2, 0, 10)],
+        ];
+        let evaluations = track_index_evaluations(&mut scan);
+        assert_eq!(
+            scan.plan_splits_by_index(&options, &policy).await?,
+            expected
+        );
+        for request in store.io_stats_incremental().requests {
+            assert!(
+                !request
+                    .path
+                    .parts()
+                    .any(|part| matches!(part.as_ref(), "_indices" | "data")),
+                "{}",
+                request.path
+            );
+        }
+        assert_eq!(
+            scan.plan_splits_by_index(&row_cap(Some(1)), &policy)
+                .await?
+                .len(),
+            410
+        );
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+        assert!(evaluations.lock().unwrap().is_empty());
+
+        let mut deleted = scan.clone();
+        deleted.with_row_id().include_deleted_rows();
+        assert_eq!(
+            deleted.plan_splits_by_index(&options, &policy).await?.len(),
+            1
+        );
+        let mut old = dataset.checkout_version(version).await?.scan();
+        old.filter("i >= 0")?;
+        assert_eq!(
+            old.plan_splits_by_index(&options, &policy).await?,
+            expected[..1]
+        );
+        let mut segments = dataset.load_indices_by_name("i_idx").await?;
+        segments.sort_by_key(|s| s.fragment_bitmap.as_ref().unwrap().min());
+        let mut selected = scan.clone();
+        selected.with_scalar_index_selection("i_idx".into(), vec![segments[0].clone()], None);
+        assert_eq!(
+            selected.plan_splits_by_index(&options, &policy).await?,
+            vec![
+                vec![slice(0, 0, 200)],
+                vec![slice(1, 0, 200), slice(2, 0, 10)]
+            ]
+        );
+        for missing_details in [false, true] {
+            let mut incomplete = segments.clone();
+            if missing_details {
+                incomplete[0].index_details = None;
+            } else {
+                incomplete[0].fragment_bitmap = None;
+            }
+            selected.with_scalar_index_selection("i_idx".into(), incomplete, None);
+            assert_eq!(
+                selected
+                    .plan_splits_by_index(&options, &policy)
+                    .await?
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(
+            scan.clone()
+                .fast_search()
+                .plan_splits_by_index(&options, &policy)
+                .await?,
+            expected
+        );
+        assert_eq!(
+            scan.clone()
+                .with_ignored_scalar_indices(["i_idx"])
+                .plan_splits_by_index(&options, &policy)
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(
+            scan.use_scalar_index(false)
+                .plan_splits_by_index(&options, &policy)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::physical(false)]
+    #[case::stable(true)]
+    #[tokio::test]
+    async fn index_sizing_reduces_worker_searches(#[case] stable: bool) -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, stable).await?;
+        fixture.make_scalar_index().await?;
+        fixture.append_new_data().await?;
+        let mut scan = fixture.dataset.scan();
+        scan.filter("i >= 2")?.project(&["i"])?;
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_rows(5);
+        let options = SplitOptions::default();
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        assert_eq!(
+            splits,
+            vec![
+                vec![slice(0, 0, 200), slice(1, 0, 200)],
+                vec![slice(2, 0, 5)],
+                vec![slice(2, 5, 5)],
+            ]
+        );
+        let bounded = scan
+            .plan_splits_by_index(&row_cap(Some(125)), &policy)
+            .await?;
+        assert_eq!(
+            bounded,
+            vec![
+                vec![slice(0, 0, 125)],
+                vec![slice(0, 125, 75)],
+                vec![slice(1, 0, 125)],
+                vec![slice(1, 125, 75)],
+                vec![slice(2, 0, 5)],
+                vec![slice(2, 5, 5)],
+            ]
+        );
+        let baseline = scan.plan_splits(&row_cap(Some(100))).await?;
+        assert_eq!(
+            scan.plan_splits_by_index(&row_cap(Some(100)), &IndexSplitPolicy::default())
+                .await?,
+            baseline
+        );
+        for (plan, expected) in [(&baseline, 4), (&splits, 1)] {
+            let mut worker = scan.clone();
+            let evaluations = track_index_evaluations(&mut worker);
+            let mut values = Vec::new();
+            for split in plan {
+                let mut worker = worker.clone();
+                worker.with_fragment_slices(split).await?;
+                let batch = worker.try_into_batch().await?;
+                values.extend_from_slice(batch["i"].as_primitive::<Int32Type>().values());
+            }
+            assert!(values.into_iter().eq(2..410));
+            assert_eq!(evaluations.lock().unwrap().iter().sum::<usize>(), expected);
+        }
+        scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+        let grouped = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        assert_eq!(grouped.splits(), splits);
+        let baseline = scan.plan_aggregate_splits(&row_cap(Some(100))).await?;
+        for (plan, expected) in [(baseline, 4), (grouped, 1)] {
+            let evaluations = track_index_evaluations(&mut scan);
+            let merged = merged_splits(&scan, &plan).await;
+            assert_eq!(merged["n"].as_primitive::<Int64Type>().value(0), 408);
+            assert_eq!(evaluations.lock().unwrap().iter().sum::<usize>(), expected);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::allow(RowAddrMask::from_allowed, &[0, 5, 6, 10, 16])]
+    #[case::block(RowAddrMask::from_block, &[4, 7, 11, 12, 17])]
+    #[case::empty(|_| RowAddrMask::allow_nothing(), &[])]
+    #[tokio::test]
+    async fn row_id_mask_splits_use_unindexed_limits(
+        #[values(false, true)] stable: bool,
+        #[case] mask: fn(RowAddrTreeMap) -> RowAddrMask,
+        #[case] expected: &[i32],
+    ) -> Result<()> {
+        let data = record_batch!(
+            ("id", Int32, (0..18).collect::<Vec<_>>()),
+            (
+                "k",
+                Int32,
+                [Some(1), Some(1), None, Some(0), Some(1), Some(1)].repeat(3)
+            )
+        )?;
+        let schema = data.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: stable,
+                max_rows_per_file: 6,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        // Use the dataset's own _rowids, including two that will be deleted.
+        let selected = dataset
+            .scan()
+            .with_row_id()
+            .filter("id IN (0, 1, 2, 3, 5, 6, 9, 10, 13, 16)")?
+            .try_into_batch()
+            .await?;
+        let mask = mask(RowAddrTreeMap::from_iter(batch_row_ids(&selected)));
+        dataset
+            .create_index(
+                &["k"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await?;
+        dataset.delete("id IN (1, 13)").await?;
+
+        let options = SplitOptions::default();
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_rows(3);
+        let mut scan = dataset.scan();
+        scan.filter("k = 1")?.project(&["id"])?;
+        assert_eq!(scan.plan_splits_by_index(&options, &policy).await?.len(), 2);
+        scan.with_row_id_prefilter(mask);
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        assert_eq!(splits.len(), 6);
+        assert_eq!(splits, scan.plan_splits(&row_cap(Some(3))).await?);
+        let evaluations = track_index_evaluations(&mut scan);
+        for (i, split) in splits.iter().enumerate() {
+            let mut worker = scan.clone();
+            worker.with_fragment_slices(split).await?;
+            let rows = worker.try_into_batch().await?;
+            let in_split = expected
+                .iter()
+                .copied()
+                .filter(|id| *id as usize / 3 == i)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows["id"].as_primitive::<Int32Type>().values().as_ref(),
+                in_split.as_slice()
+            );
+        }
+        assert_eq!(*evaluations.lock().unwrap(), [0; 6]);
+
+        scan.aggregate(
+            AggregateExpr::builder()
+                .count_star()
+                .alias("n")
+                .sum("id")
+                .build(),
+        )?;
+        let plan = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        assert_eq!(plan.splits(), splits);
+        let evaluations = track_index_evaluations(&mut scan);
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(*evaluations.lock().unwrap(), [0; 6]);
+        assert_eq!(merged, scan.try_into_batch().await?);
+        assert_eq!(
+            merged["n"].as_primitive::<Int64Type>().value(0),
+            expected.len() as i64
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::prefix(IndexType::BTree, "id LIKE 'abc%'", true)]
+    #[case::bitmap(IndexType::Bitmap, "id LIKE 'abc%'", false)]
+    #[case::suffix(IndexType::BTree, "id LIKE '%bc0'", false)]
+    #[tokio::test]
+    async fn size_splits_for_the_chosen_like_parser(
+        #[case] index: IndexType,
+        #[case] filter: &str,
+        #[case] indexed: bool,
+    ) -> Result<()> {
+        let ids = [
+            Some("abc0"),
+            Some("x"),
+            None,
+            Some("abc1"),
+            Some("x"),
+            Some("abc2"),
+            Some("abc3"),
+            None,
+            Some("abc4"),
+            Some("abc4"),
+            Some("x"),
+            Some("y"),
+            None,
+            Some("z"),
+            Some("abc5"),
+            Some("abc6"),
+            Some("x"),
+            Some("abc7"),
+            None,
+            Some("abc8"),
+            Some("abc9"),
+            Some("y"),
+            Some("abc10"),
+            None,
+        ];
+        let data = record_batch!(
+            ("id", Utf8, ids.to_vec()),
+            ("seq", Int32, (0..24).collect::<Vec<_>>()),
+            ("grp", Int32, (0..24).map(|i| i % 2).collect::<Vec<_>>())
+        )?;
+        let batches =
+            |start, len| RecordBatchIterator::new([Ok(data.slice(start, len))], data.schema());
+        let params = || {
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            })
+        };
+        let mut dataset = Dataset::write(batches(0, 16), "memory://", params()).await?;
+        let index_params = match index {
+            IndexType::Bitmap => ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+            _ => ScalarIndexParams::default(),
+        };
+        dataset
+            .create_index(&["id"], index, None, &index_params, true)
+            .await?;
+        dataset.append(batches(16, 8), params()).await?;
+        dataset.delete("seq IN (5, 20)").await?;
+        let fragments = dataset.fragments();
+        assert_eq!(fragments.len(), 6);
+        let whole = |i: usize| slice(fragments[i].id as u32, 0, 4);
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(3)
+            .with_unindexed_max_fragments(1);
+        let options = SplitOptions::default();
+        let mut scan = id_scan(&dataset, Some(filter));
+        scan.project(&["_rowaddr", "seq", "id"])?;
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        if !indexed {
+            assert_eq!(splits, scan.plan_splits(&options).await?);
+            return Ok(());
+        }
+        assert_eq!(
+            splits,
+            vec![
+                vec![whole(0), whole(1), whole(2)],
+                vec![whole(3)],
+                vec![whole(4)],
+                vec![whole(5)]
+            ]
+        );
+        let policy = policy.with_unindexed_max_rows(2);
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        let mut expected = vec![vec![whole(0), whole(1), whole(2)], vec![whole(3)]];
+        for f in &fragments[4..] {
+            expected.extend([
+                vec![slice(f.id as u32, 0, 2)],
+                vec![slice(f.id as u32, 2, 2)],
+            ]);
+        }
+        assert_eq!(splits, expected);
+        let mut batches = Vec::with_capacity(splits.len());
+        for split in &splits {
+            let mut worker = scan.clone();
+            worker.with_fragment_slices(split).await?;
+            batches.push(worker.try_into_batch().await?);
+        }
+        let sorted = |batch: &RecordBatch, key: &str| {
+            take_record_batch(batch, &sort_to_indices(&batch[key], None, None).unwrap()).unwrap()
+        };
+        let rows = sorted(&concat_batches(&batches[0].schema(), &batches)?, "seq");
+        assert_eq!(rows, sorted(&scan.try_into_batch().await?, "seq"));
+        assert_eq!(
+            rows,
+            sorted(&scan.use_scalar_index(false).try_into_batch().await?, "seq")
+        );
+        let seq = [0, 3, 6, 8, 9, 14, 15, 17, 19, 22];
+        assert_eq!(rows["seq"].as_primitive::<Int32Type>().values(), &seq);
+        for (i, n) in seq.into_iter().enumerate() {
+            let address = (fragments[n as usize / 4].id << 32) | (n % 4) as u64;
+            assert_eq!(
+                rows["_rowaddr"].as_primitive::<UInt64Type>().value(i),
+                address
+            );
+            assert_eq!(
+                rows["id"].as_string::<i32>().value(i),
+                ids[n as usize].unwrap()
+            );
+        }
+
+        let mut scan = dataset.scan();
+        scan.filter(filter)?.aggregate(
+            AggregateExpr::builder()
+                .count_star()
+                .alias("n")
+                .count_distinct("id")
+                .alias("distinct_ids")
+                .sum("seq")
+                .alias("total")
+                .avg("seq")
+                .alias("mean")
+                .build(),
+        )?;
+        let plan = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        assert_eq!(plan.splits(), splits);
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged, scan.try_into_batch().await?);
+        assert_eq!(merged["n"].as_primitive::<Int64Type>().value(0), 10);
+        assert_eq!(
+            merged["distinct_ids"].as_primitive::<Int64Type>().value(0),
+            9
+        );
+        assert_eq!(merged["total"].as_primitive::<Int64Type>().value(0), 113);
+        assert_eq!(merged["mean"].as_primitive::<Float64Type>().value(0), 11.3);
+
+        scan.aggregate(
+            AggregateExpr::builder()
+                .group_by("grp")
+                .count_star()
+                .alias("n")
+                .sum("seq")
+                .alias("total")
+                .build(),
+        )?;
+        let plan = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        let groups = sorted(&merged_splits(&scan, &plan).await, "grp");
+        assert_eq!(groups, sorted(&scan.try_into_batch().await?, "grp"));
+        assert_eq!(groups["n"].as_primitive::<Int64Type>().values(), &[5, 5]);
+        assert_eq!(
+            groups["total"].as_primitive::<Int64Type>().values(),
+            &[50, 63]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregate_workers_skip_unrelated_scalar_indices() -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        fixture.make_scalar_index().await?;
+        fixture.append_new_data().await?;
+        let mut scan = fixture.dataset.scan();
+        scan.filter("i >= 2")?
+            .aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+        let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+        let evaluations = track_index_evaluations(&mut scan);
+
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged["n"].as_primitive::<Int64Type>().value(0), 408);
+        // merged_splits runs the appended fragment first, then the two indexed ones.
+        assert_eq!(*evaluations.lock().unwrap(), [0, 1, 1]);
+        Ok(())
     }
 
     async fn dataset_from_batch(data: RecordBatch) -> Dataset {
@@ -736,10 +1764,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::global(false)]
-    #[case::grouped(true)]
+    #[case::global(false, None)]
+    #[case::grouped(true, None)]
+    #[case::masked_groups(true, Some(RowAddrMask::from_block(RowAddrTreeMap::from_iter([0]))))]
     #[tokio::test]
-    async fn aggregate_splits_match_unsplit_scan(#[case] grouped: bool) {
+    async fn aggregate_splits_match_unsplit_scan(
+        #[case] grouped: bool,
+        #[case] mask: Option<RowAddrMask>,
+    ) {
         // Unequal numbers of non-null values per split, a NULL group key and a
         // group (2) with only NULL values. Averaging worker averages is incorrect.
         let data = record_batch!(
@@ -799,6 +1831,9 @@ mod tests {
             agg = agg.group_by("key");
         }
         let mut scan = dataset.scan();
+        if let Some(mask) = mask {
+            scan.with_row_id_prefilter(mask);
+        }
         scan.batch_size(2)
             .filter("id != 5")
             .unwrap()
@@ -834,6 +1869,10 @@ mod tests {
             };
             assert_eq!(merged.num_rows(), 3);
             assert_eq!(sorted(&merged), sorted(&expected));
+            assert_eq!(
+                sorted(&merge_splits_via_ipc(&scan, 3).await),
+                sorted(&expected)
+            );
         } else {
             assert_eq!(merged, expected);
             assert_eq!(merged["rows"].as_primitive::<Int64Type>().value(0), 9);
@@ -2523,6 +3562,8 @@ mod tests {
     #[case::unordered_string(vec![], string_agg(lit("x"), lit(",")), "require ORDER BY")]
     #[case::varying_delimiter(vec![], string_agg(lit("x"), cast(col("id"), DataType::Utf8)).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "delimiter must be a string literal")]
     #[case::respect_null_strings(vec![], string_agg(lit("x"), lit(",")).order_by(vec![col("id").sort(true, false)]).null_treatment(NullTreatment::RespectNulls).build().unwrap(), "cannot respect nulls")]
+    #[case::distinct_variance(vec![], datafusion::functions_aggregate::variance::var_sample(col("id")).distinct().build().unwrap(), "do not support DISTINCT or ORDER BY")]
+    #[case::ordered_stddev(vec![], datafusion::functions_aggregate::stddev::stddev(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT or ORDER BY")]
     #[case::unordered_first(vec![], first_value(col("id"), vec![]), "require ORDER BY")]
     #[case::unordered_last(vec![], last_value(col("id"), vec![]), "require ORDER BY")]
     #[case::distinct_first(vec![], first_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
@@ -2706,6 +3747,20 @@ mod tests {
         let wide = plan(&dataset, &["id", "wide"], None).await.unwrap();
         // Without a filter to prune with, planning reads only the manifest.
         assert_eq!(object_store.io_stats_incremental().read_iops, 0);
+        let policy = IndexSplitPolicy::default().with_unindexed_max_bytes(max_bytes.unwrap());
+        let mut hidden = dataset.scan();
+        hidden
+            .project(&["id"])
+            .unwrap()
+            .filter("wide >= 0")
+            .unwrap();
+        assert_eq!(
+            hidden
+                .plan_splits_by_index(&SplitOptions::default(), &policy)
+                .await
+                .unwrap(),
+            wide
+        );
         assert_eq!(narrow.len(), 3);
         assert!(wide.len() > narrow.len(), "{wide:?}");
         assert_eq!(
@@ -2744,6 +3799,14 @@ mod tests {
                     .splits(),
                 wide
             );
+            assert_eq!(
+                aggregate
+                    .plan_aggregate_splits_by_index(&SplitOptions::default(), &policy)
+                    .await
+                    .unwrap()
+                    .splits(),
+                wide
+            );
         }
         aggregate
             .project(&["id"])
@@ -2775,6 +3838,16 @@ mod tests {
         );
         assert_eq!(object_store.io_stats_incremental().read_iops, 0);
 
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
         // An overlay is not counted, and only read files need a size.
         let mut manifest = dataset.manifest.as_ref().clone();
         let fragments = Arc::make_mut(&mut manifest.fragments);
@@ -2789,6 +3862,24 @@ mod tests {
         let path = file.path.clone();
         dataset.manifest = Arc::new(manifest);
         assert_eq!(plan(&dataset, &["id"], None).await.unwrap(), narrow);
+        // Fragment 1 is indexed, so its missing size is irrelevant until
+        // the filter loses access to that index.
+        let mut scan = dataset.scan();
+        scan.project(&["wide"]).unwrap().filter("id >= 1").unwrap();
+        let uncapped = SplitOptions::default();
+        let splits = scan.plan_splits_by_index(&uncapped, &policy).await.unwrap();
+        assert!(splits.contains(&vec![slice(1, 0, 100)]));
+        let err = scan
+            .use_scalar_index(false)
+            .plan_splits_by_index(&uncapped, &policy)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("unindexed_max_bytes")
+                && err.to_string().contains(&path),
+            "{err}"
+        );
         let err = plan(&dataset, &["id", "wide"], None).await.unwrap_err();
         assert!(
             matches!(err, Error::InvalidInput { .. })
@@ -2890,9 +3981,10 @@ mod tests {
     #[case::paginate(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.paginate(PageRequest::new(NonZeroUsize::MIN));
     }, "paginate")]
-    #[case::row_mask(LanceFileVersion::Stable, |scanner: &mut Scanner| {
-        scanner.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::new()));
-    }, "a row mask")]
+    #[case::both_row_selections(LanceFileVersion::Stable, |scanner: &mut Scanner| {
+        scanner.with_row_id_prefilter(RowAddrMask::allow_nothing())
+            .with_physical_row_addr_prefilter(RowAddrTreeMap::new());
+    }, "a physical row selection")]
     #[case::physical_row_selection(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.with_physical_row_addr_prefilter(RowAddrTreeMap::new());
     }, "a physical row selection")]

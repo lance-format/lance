@@ -42,11 +42,10 @@ use futures::{
 };
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
-use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::{
-    Error as ObjectStoreError, GetOptions, GetRange, ObjectStore as OSObjectStore, path::Path,
+use lance_io::storage::{
+    Error as StorageError, GetOptions, ObjectMeta, Path, PutMode, PutOptions,
+    Result as StorageResult,
 };
-use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
 
@@ -54,12 +53,14 @@ use url::Url;
 pub mod dynamodb;
 pub mod external_manifest;
 mod local_initial;
+mod manifest_target;
 #[doc(hidden)]
 pub use local_initial::InitialHistoryLock;
+use manifest_target::ManifestTarget;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{
-    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+    CommitHandlerType, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
 };
 use lance_io::traits::{WriteExt, Writer};
 
@@ -322,10 +323,10 @@ impl ManifestLocation {
     }
 }
 
-impl TryFrom<object_store::ObjectMeta> for ManifestLocation {
+impl TryFrom<ObjectMeta> for ManifestLocation {
     type Error = Error;
 
-    fn try_from(meta: object_store::ObjectMeta) -> Result<Self> {
+    fn try_from(meta: ObjectMeta) -> Result<Self> {
         let filename = meta.location.filename().ok_or_else(|| {
             Error::internal("ObjectMeta location does not have a filename".to_string())
         })?;
@@ -448,8 +449,8 @@ async fn read_version_from_hint(object_store: &ObjectStore, base: &Path) -> Opti
 /// ```
 /// # use lance_core::Result;
 /// # use lance_io::object_store::ObjectStore;
+/// # use lance_io::storage::Path;
 /// # use lance_table::io::commit::read_version_hint;
-/// # use object_store::path::Path;
 /// # async fn example(store: &ObjectStore, base: &Path) -> Result<()> {
 /// let version = read_version_hint(store, base).await?;
 /// # Ok(())
@@ -458,7 +459,7 @@ async fn read_version_from_hint(object_store: &ObjectStore, base: &Path) -> Opti
 pub async fn read_version_hint(object_store: &ObjectStore, base: &Path) -> Result<Option<u64>> {
     let result = match object_store.read_object(&version_hint_path(base)).await {
         Ok(result) => result,
-        Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+        Err(StorageError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let bytes = result.bytes().await?;
@@ -522,13 +523,7 @@ async fn probe_versions_upward(
     object_store: &ObjectStore,
     base: &Path,
     from_version: u64,
-) -> Result<
-    Option<(
-        u64,
-        ManifestNamingScheme,
-        Vec<(u64, object_store::ObjectMeta)>,
-    )>,
-> {
+) -> Result<Option<(u64, ManifestNamingScheme, Vec<(u64, ObjectMeta)>)>> {
     // Newer datasets use V2; fall back to V1 if the V2 path is not found.
     let mut scheme = ManifestNamingScheme::V2;
     let meta = match object_store
@@ -536,14 +531,14 @@ async fn probe_versions_upward(
         .await
     {
         Ok(meta) => meta,
-        Err(ObjectStoreError::NotFound { .. }) => {
+        Err(StorageError::NotFound { .. }) => {
             scheme = ManifestNamingScheme::V1;
             match object_store
                 .stat(&scheme.manifest_path(base, from_version))
                 .await
             {
                 Ok(meta) => meta,
-                Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+                Err(StorageError::NotFound { .. }) => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -560,7 +555,7 @@ async fn probe_versions_upward(
                 version = next;
             }
             // NotFound means we found the latest version.
-            Err(ObjectStoreError::NotFound { .. }) => break,
+            Err(StorageError::NotFound { .. }) => break,
             // A transient error means a newer version might exist that we
             // failed to observe — surface it so callers fall back to listing.
             Err(e) => return Err(e.into()),
@@ -762,7 +757,7 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
 
 fn list_manifests<'a>(
     base_path: &Path,
-    object_store: &'a dyn OSObjectStore,
+    object_store: &'a ObjectStore,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     attached_manifest_locations(
         object_store.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None),
@@ -803,9 +798,7 @@ fn list_manifests_with_v2_probe<'a>(
 }
 
 /// Convert object metadata to ManifestLocation for detached manifests.
-fn detached_manifest_location_from_meta(
-    meta: object_store::ObjectMeta,
-) -> Option<ManifestLocation> {
+fn detached_manifest_location_from_meta(meta: ObjectMeta) -> Option<ManifestLocation> {
     let filename = meta.location.filename()?;
     let version = ManifestNamingScheme::parse_detached_version(filename)?;
     Some(ManifestLocation {
@@ -822,7 +815,7 @@ fn detached_manifest_location_from_meta(
 /// List all detached manifest files in the versions directory.
 pub fn list_detached_manifests<'a>(
     base_path: &Path,
-    object_store: &'a dyn OSObjectStore,
+    object_store: &'a ObjectStore,
 ) -> impl Stream<Item = Result<ManifestLocation>> + 'a {
     let versions_dir = base_path.clone().join(VERSIONS_DIR);
     // Detached names sort after every attached manifest and temporary file, so
@@ -830,7 +823,6 @@ pub fn list_detached_manifests<'a>(
     let offset = versions_dir.clone().join(DETACHED_VERSION_PREFIX);
     object_store
         .list_with_offset(Some(&versions_dir), &offset)
-        .map_err(Error::from)
         .filter_map(|obj_meta| {
             futures::future::ready(
                 obj_meta
@@ -855,7 +847,7 @@ pub(crate) fn default_list_manifest_locations<'a>(
     object_store: &'a ObjectStore,
     sorted_descending: bool,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    let locations = list_manifests(base_path, &object_store.inner);
+    let locations = list_manifests(base_path, object_store);
     if sorted_descending {
         latest_first(locations, object_store.list_is_lexically_ordered)
     } else {
@@ -872,7 +864,7 @@ pub fn list_canonical_manifests<'a>(
     object_store: &'a ObjectStore,
     before: Option<u64>,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    let locations = list_manifests(base_path, &object_store.inner)
+    let locations = list_manifests(base_path, object_store)
         .try_filter(move |location| {
             future::ready(
                 before.is_none_or(|upper| location.version < upper)
@@ -894,7 +886,13 @@ fn latest_first(
         input_stream: impl futures::Stream<Item = Result<ManifestLocation>> + Unpin,
     ) -> Result<impl Stream<Item = Result<ManifestLocation>> + Unpin> {
         let mut locations = input_stream.try_collect::<Vec<_>>().await?;
-        locations.sort_by_key(|m| std::cmp::Reverse(m.version));
+        // During a naming migration, numbered checkout prefers V2 at equal versions.
+        locations.sort_by_key(|m| {
+            (
+                std::cmp::Reverse(m.version),
+                m.naming_scheme == ManifestNamingScheme::V1,
+            )
+        });
         Ok(futures::stream::iter(locations.into_iter().map(Ok)))
     }
 
@@ -960,7 +958,7 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
             {
                 Some(locations) => locations,
                 None => {
-                    let mut locations = list_manifests(&base_path, &object_store.inner)
+                    let mut locations = list_manifests(&base_path, object_store)
                         .try_collect::<Vec<_>>()
                         .await?;
                     locations.retain(|loc| loc.version > since_version);
@@ -990,6 +988,14 @@ pub enum InitialManifestPublication {
 #[doc(hidden)]
 pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
 
+/// A registered read is polled only after its version enters a page.
+#[doc(hidden)]
+pub type RegisteredManifest<'a> = BoxFuture<'a, Result<(ManifestLocation, Manifest)>>;
+
+#[doc(hidden)]
+pub type RegisteredManifestPages<'a> =
+    BoxStream<'a, Result<BoxStream<'a, Result<(u64, RegisteredManifest<'a>)>>>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -1007,6 +1013,20 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Descending registrations for read-only history, separate from physical
+    /// inventory. Defer manifest I/O so skipped records require no reads.
+    #[doc(hidden)]
+    fn registered_pages<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a ObjectStore,
+        _registry: Arc<ObjectStoreRegistry>,
+        _params: Option<&'a ObjectStoreParams>,
+    ) -> Option<RegisteredManifestPages<'a>> {
+        None
     }
 
     /// Stream independently registered snapshots in descending version order
@@ -1034,6 +1054,20 @@ pub trait VersionTagResolver: Send + Sync {
         store_params: Option<&ObjectStoreParams>,
         tags: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
+// Storage-backed handlers expose only numbered checkout paths to readers.
+// Their maintenance inventories must still include noncanonical objects.
+macro_rules! storage_history {
+    () => {
+        fn list_history_locations<'a>(
+            &'a self,
+            base: &'a Path,
+            store: &'a ObjectStore,
+        ) -> BoxStream<'a, Result<ManifestLocation>> {
+            list_canonical_manifests(base, store, None)
+        }
+    };
 }
 
 /// Handle commits that prevent conflicting writes.
@@ -1121,7 +1155,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         &self,
         base_path: &Path,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &ObjectStore,
     ) -> Result<ManifestLocation> {
         default_resolve_version(base_path, version, object_store).await
     }
@@ -1141,7 +1175,7 @@ pub trait CommitHandler: Debug + Send + Sync {
     ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
         let _ = fetch_tail;
         let location = self
-            .resolve_version_location(base_path, version, &object_store.inner)
+            .resolve_version_location(base_path, version, object_store)
             .await?;
         Ok((location, None))
     }
@@ -1174,13 +1208,13 @@ pub trait CommitHandler: Debug + Send + Sync {
         &self,
         base_path: &Path,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<bool> {
         let path = naming_scheme.manifest_path(base_path, version);
-        match object_store.head(&path).await {
+        match object_store.stat(&path).await {
             Ok(_) => Ok(true),
-            Err(ObjectStoreError::NotFound { .. }) => Ok(false),
+            Err(StorageError::NotFound { .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -1196,7 +1230,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         base_path: &Path,
         version: u64,
         path: &Path,
-        object_store: &dyn OSObjectStore,
+        object_store: &ObjectStore,
     ) -> Result<bool> {
         match self
             .resolve_version_location(base_path, version, object_store)
@@ -1216,7 +1250,18 @@ pub trait CommitHandler: Debug + Send + Sync {
         base_path: &Path,
         object_store: &'a ObjectStore,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
-        list_detached_manifests(base_path, &object_store.inner).boxed()
+        list_detached_manifests(base_path, object_store).boxed()
+    }
+
+    /// Descending history for readers. Preserve custom handlers' authoritative
+    /// locations unless the handler can distinguish physical backup objects.
+    #[doc(hidden)]
+    fn list_history_locations<'a>(
+        &'a self,
+        base: &'a Path,
+        store: &'a ObjectStore,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        self.list_manifest_locations(base, store, true)
     }
 
     /// If `sorted_descending` is `true`, the stream will yield manifests in descending
@@ -1491,7 +1536,7 @@ pub trait CommitHandler: Debug + Send + Sync {
 async fn default_resolve_version(
     base_path: &Path,
     version: u64,
-    object_store: &dyn OSObjectStore,
+    object_store: &ObjectStore,
 ) -> Result<ManifestLocation> {
     if is_detached_version(version) {
         return Ok(ManifestLocation {
@@ -1511,7 +1556,7 @@ async fn default_resolve_version(
     // try V2, fallback to V1.
     let scheme = ManifestNamingScheme::V2;
     let path = scheme.manifest_path(base_path, version);
-    match object_store.head(&path).await {
+    match object_store.stat(&path).await {
         Ok(meta) => Ok(ManifestLocation {
             version,
             path,
@@ -1521,7 +1566,7 @@ async fn default_resolve_version(
             identity: None,
             last_modified: None,
         }),
-        Err(ObjectStoreError::NotFound { .. }) => {
+        Err(StorageError::NotFound { .. }) => {
             // fallback to V1
             let scheme = ManifestNamingScheme::V1;
             Ok(ManifestLocation {
@@ -1563,9 +1608,7 @@ pub enum ManifestSuffixRead {
     Fallback,
 }
 
-async fn collect_byte_stream(
-    mut stream: lance_io::traits::ByteStream,
-) -> object_store::Result<Bytes> {
+async fn collect_byte_stream(mut stream: lance_io::traits::ByteStream) -> StorageResult<Bytes> {
     let Some(first) = stream.try_next().await? else {
         return Ok(Bytes::new());
     };
@@ -1588,7 +1631,7 @@ pub async fn read_manifest_suffix(
 ) -> Result<ManifestSuffixRead> {
     let suffix_len = object_store.block_size().max(20) as u64;
     let options = GetOptions {
-        range: Some(GetRange::Suffix(suffix_len)),
+        suffix: Some(suffix_len),
         ..Default::default()
     };
     match object_store.read_object_stream(path, options).await {
@@ -1600,13 +1643,11 @@ pub async fn read_manifest_suffix(
             }
             Ok(ManifestSuffixRead::Ok { meta, bytes })
         }
-        Err(ObjectStoreError::NotFound { path, source }) => {
+        Err(StorageError::NotFound { path, source }) => {
             Ok(ManifestSuffixRead::NotFound { path, source })
         }
-        Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
-            Ok(ManifestSuffixRead::Fallback)
-        }
-        Err(ObjectStoreError::Generic { ref source, .. })
+        Err(StorageError::NotSupported { .. }) => Ok(ManifestSuffixRead::Fallback),
+        Err(StorageError::Generic { ref source, .. })
             if {
                 let msg = source.to_string();
                 msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
@@ -1625,7 +1666,7 @@ async fn default_resolve_version_with_tail(
     fetch_tail: bool,
 ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
     if !fetch_tail || is_detached_version(version) {
-        let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+        let location = default_resolve_version(base_path, version, object_store).await?;
         return Ok((location, None));
     }
 
@@ -1665,7 +1706,7 @@ async fn default_resolve_version_with_tail(
             ))
         }
         ManifestSuffixRead::Fallback => {
-            let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+            let location = default_resolve_version(base_path, version, object_store).await?;
             Ok((location, None))
         }
     }
@@ -1837,7 +1878,7 @@ async fn resolve_commit_handler(
 
             let (aws_creds, region) = build_aws_credential_with_storage_options(
                 options.s3_credentials_refresh_offset,
-                options.aws_credentials.clone(),
+                None,
                 Some(&storage_options),
                 region,
                 accessor,
@@ -1922,6 +1963,8 @@ pub struct UnsafeCommitHandler;
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 impl CommitHandler for UnsafeCommitHandler {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1959,21 +2002,10 @@ impl CommitHandler for UnsafeCommitHandler {
             );
         }
 
-        let version_path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         let res =
-            manifest_writer(object_store, manifest, indices, &version_path, transaction).await?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path: version_path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+            manifest_writer(object_store, manifest, indices, &target.path, transaction).await?;
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -2069,6 +2101,8 @@ impl<T: CommitLock + Send + Sync> CommitHandler for T
 where
     T::Lease: 'static,
 {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -2083,7 +2117,7 @@ where
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         // Hold the lease in a guard so the lock is released even if this future
         // is cancelled before we reach an explicit release below. The explicit
         // releases are still preferred since they report the correct success
@@ -2091,7 +2125,7 @@ where
         let lease = LeaseGuard::new(self.lock(manifest.version).await?);
 
         // Head the location and make sure it's not already committed
-        match object_store.stat(&path).await {
+        match object_store.stat(&target.path).await {
             Ok(_) => {
                 // The path already exists, so it's already committed
                 // Release the lock
@@ -2099,7 +2133,7 @@ where
 
                 return Err(CommitError::CommitConflict);
             }
-            Err(ObjectStoreError::NotFound { .. }) => {}
+            Err(StorageError::NotFound { .. }) => {}
             Err(e) => {
                 // Something else went wrong
                 // Release the lock
@@ -2108,24 +2142,13 @@ where
                 return Err(CommitError::OtherError(e.into()));
             }
         }
-        let res = manifest_writer(object_store, manifest, indices, &path, transaction).await;
+        let res = manifest_writer(object_store, manifest, indices, &target.path, transaction).await;
 
         // Release the lock
         lease.release(res.is_ok()).await?;
 
         let res = res?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -2134,6 +2157,8 @@ impl<T: CommitLock + Send + Sync> CommitHandler for Arc<T>
 where
     T::Lease: 'static,
 {
+    storage_history!();
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.as_ref().is_version_not_found_definitive()
     }
@@ -2179,15 +2204,15 @@ fn is_unsupported_io_error(io_err: &io::Error) -> bool {
 }
 
 /// Returns true when `rename_if_not_exists` failed with an unsupported error
-/// (for example, `NotSupported`/`NotImplemented` or POSIX `ENOSYS`/`EOPNOTSUPP`,
+/// (for example, `NotSupported` or POSIX `ENOSYS`/`EOPNOTSUPP`,
 /// including errors wrapped inside `io::Error::get_ref()`).
-fn is_unsupported_rename_error(err: &ObjectStoreError) -> bool {
+fn is_unsupported_rename_error(err: &StorageError) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(source) = current {
-        if let Some(
-            ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. },
-        ) = source.downcast_ref::<ObjectStoreError>()
-        {
+        if matches!(
+            source.downcast_ref::<StorageError>(),
+            Some(StorageError::NotSupported { .. })
+        ) {
             return true;
         }
         if let Some(io_err) = source.downcast_ref::<io::Error>() {
@@ -2213,36 +2238,27 @@ pub struct RenameCommitHandler;
 
 impl RenameCommitHandler {
     async fn publish_staged_manifest(
-        object_store: &ObjectStore,
-        base_path: &Path,
-        version: u64,
-        naming_scheme: ManifestNamingScheme,
+        target: ManifestTarget<'_>,
         tmp_path: &Path,
-        path: Path,
         size: usize,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        match object_store.rename_if_not_exists(tmp_path, &path).await {
+        let object_store = target.object_store;
+        match object_store
+            .rename_if_not_exists(tmp_path, &target.path)
+            .await
+        {
             Ok(_) => {
-                // Successfully committed
-                write_version_hint(object_store, base_path, version).await;
+                let mut location = target.finish(size, None).await;
                 // Without an atomic rename the store publishes by copying, so the
                 // staging object's token need not describe the final path.
-                let published = object_store
-                    .inner
-                    .head(&path)
+                location.e_tag = object_store
+                    .stat(&location.path)
                     .await
-                    .map_err(|error| CommitError::OtherError(error.into()))?;
-                Ok(ManifestLocation {
-                    version,
-                    path,
-                    size: Some(size as u64),
-                    naming_scheme,
-                    e_tag: published.e_tag,
-                    identity: None,
-                    last_modified: None,
-                })
+                    .map_err(|error| CommitError::OtherError(error.into()))?
+                    .e_tag;
+                Ok(location)
             }
-            Err(ObjectStoreError::AlreadyExists { .. }) => {
+            Err(StorageError::AlreadyExists { .. }) => {
                 // Another transaction has already been committed
                 // Attempt to clean up temporary object, but ignore errors if we can't
                 let _ = object_store.delete(tmp_path).await;
@@ -2265,8 +2281,8 @@ impl RenameCommitHandler {
                 // the original error (e.g. a post-publish delete/sync failure).
                 if is_unsupported_rename_error(&e)
                     && matches!(
-                        object_store.inner.head(&path).await,
-                        Err(ObjectStoreError::NotFound { .. })
+                        object_store.stat(&target.path).await,
+                        Err(StorageError::NotFound { .. })
                     )
                 {
                     return Err(CommitError::OtherError(Error::not_supported(format!(
@@ -2276,7 +2292,7 @@ impl RenameCommitHandler {
                          rename/hard-link creation, configure an external manifest store or \
                          commit lock, or (in Rust for strictly single-writer workloads) \
                          explicitly configure UnsafeCommitHandler.",
-                        path
+                        target.path
                     ))));
                 }
 
@@ -2288,6 +2304,8 @@ impl RenameCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    storage_history!();
+
     fn uses_native_initial_publication(&self) -> bool {
         true
     }
@@ -2327,21 +2345,12 @@ impl CommitHandler for RenameCommitHandler {
         // Create a temporary object, then use `rename_if_not_exists` to commit.
         // If failed, clean up the temporary object.
 
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let tmp_path = make_staging_manifest_path(&path)?;
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
 
         let res = manifest_writer(object_store, manifest, indices, &tmp_path, transaction).await?;
 
-        Self::publish_staged_manifest(
-            object_store,
-            base_path,
-            manifest.version,
-            naming_scheme,
-            &tmp_path,
-            path,
-            res.size,
-        )
-        .await
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2358,8 +2367,8 @@ impl CommitHandler for RenameCommitHandler {
         _read_version: u64,
         durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let tmp_path = make_staging_manifest_path(&path)?;
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
 
         // Stage the temporary manifest concurrently with awaiting data-file
         // durability. Wait for BOTH futures so neither leaks and no atomic
@@ -2385,16 +2394,7 @@ impl CommitHandler for RenameCommitHandler {
             }
         };
 
-        Self::publish_staged_manifest(
-            object_store,
-            base_path,
-            manifest.version,
-            naming_scheme,
-            &tmp_path,
-            path,
-            res.size,
-        )
-        .await
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
     }
 }
 
@@ -2408,6 +2408,8 @@ pub struct ConditionalPutCommitHandler;
 
 #[lance_derive::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    storage_history!();
+
     fn uses_native_initial_publication(&self) -> bool {
         true
     }
@@ -2448,7 +2450,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
 
         let memory_store = ObjectStore::memory();
         let dummy_path = "dummy";
@@ -2461,35 +2463,25 @@ impl CommitHandler for ConditionalPutCommitHandler {
         )
         .await?;
         let dummy_data = memory_store.read_one_all(&dummy_path.into()).await?;
-        let size = dummy_data.len() as u64;
+        let size = dummy_data.len();
         let res = object_store
             .put_payload_opts(
-                &path,
+                &target.path,
                 dummy_data.into(),
                 PutOptions {
-                    mode: object_store::PutMode::Create,
+                    mode: PutMode::Create,
                     ..Default::default()
                 },
             )
             .await
             .map_err(|err| match err {
-                ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. } => {
+                StorageError::AlreadyExists { .. } | StorageError::Precondition { .. } => {
                     CommitError::CommitConflict
                 }
                 _ => CommitError::OtherError(err.into()),
             })?;
 
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            path,
-            size: Some(size),
-            naming_scheme,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(size, res.e_tag).await)
     }
 }
 
@@ -2520,6 +2512,8 @@ impl TencentCosCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    storage_history!();
+
     fn check_can_commit(&self) -> Result<()> {
         Err(Self::write_error())
     }
@@ -2593,13 +2587,14 @@ mod tests {
 
     use bytes::Bytes;
     use lance_core::utils::tempfile::TempObjDir;
-    use lance_core::utils::testing::{
-        CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
-    };
     use lance_derive::async_trait;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult,
+    use lance_io::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PaginatedListOptions,
+        PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        StorageBackend,
+    };
+    use lance_io::utils::testing::{
+        CountingBackend, ProxyBackend, ProxyBackendPolicy, TestBackendWrapper,
     };
     use tracing::instrument::WithSubscriber;
     use tracing_mock::{expect, subscriber};
@@ -2608,7 +2603,7 @@ mod tests {
 
     #[derive(Debug)]
     struct FailingManifestListStore {
-        inner: Arc<dyn OSObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         first_path: Path,
     }
 
@@ -2619,13 +2614,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSObjectStore for FailingManifestListStore {
+    impl StorageBackend for FailingManifestListStore {
         async fn put_opts(
             &self,
             path: &Path,
             data: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(path, data, opts).await
         }
 
@@ -2633,11 +2628,11 @@ mod tests {
             &self,
             path: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(path, opts).await
         }
 
-        async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
             self.inner.get_opts(path, opts).await
         }
 
@@ -2645,21 +2640,18 @@ mod tests {
             &self,
             path: &Path,
             ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
+        ) -> StorageResult<Vec<Bytes>> {
             self.inner.get_ranges(path, ranges).await
         }
 
         fn delete_stream(
             &self,
-            paths: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
+            paths: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(paths)
         }
 
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             let first_path = self.first_path.clone();
             self.inner
                 .list(prefix)
@@ -2668,7 +2660,7 @@ mod tests {
                 })
                 .take(1)
                 .chain(futures::stream::once(async {
-                    Err(ObjectStoreError::Generic {
+                    Err(StorageError::Generic {
                         store: "test",
                         source: "listing failed before the newest manifest".into(),
                     })
@@ -2676,20 +2668,37 @@ mod tests {
                 .boxed()
         }
 
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
             &self,
             from: &Path,
             to: &Path,
-            opts: CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, opts).await
+            opts: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, opts).await
         }
     }
 
@@ -2932,10 +2941,10 @@ mod tests {
         write_version_hint(&object_store, &base, hint_version).await;
 
         let listing_count = Arc::new(AtomicUsize::new(0));
-        object_store.inner = Arc::new(CountingObjectStore::new(
-            object_store.inner.clone(),
-            listing_count.clone(),
-        ));
+        let count_for_wrapper = listing_count.clone();
+        object_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(CountingBackend::new(backend, count_for_wrapper.clone()))
+        }));
 
         // Every commit checks for newer versions, even when already up to date.
         let versions = default_list_manifest_locations_since(&base, &object_store, 3)
@@ -2974,7 +2983,7 @@ mod tests {
             ObjectStore::local()
         } else {
             let mut object_store = *non_lexical_memory_store();
-            let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+            let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
             policy.lock().unwrap().set_before_policy(
                 "fail_hint_write",
                 Arc::new(|method, _| {
@@ -2984,8 +2993,9 @@ mod tests {
                     Ok(())
                 }),
             );
-            object_store.inner =
-                Arc::new(ProxyObjectStore::new(object_store.inner.clone(), policy));
+            object_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+                Arc::new(ProxyBackend::new(backend, policy.clone()))
+            }));
             object_store
         };
         let level = if cfg!(windows) && is_local {
@@ -3199,10 +3209,13 @@ mod tests {
             .unwrap();
         write_version_hint(&object_store, &base, 20).await;
         let mut failing_store = (*object_store).clone();
-        failing_store.inner = Arc::new(FailingManifestListStore {
-            inner: failing_store.inner.clone(),
-            first_path: naming_scheme.manifest_path(&base, 5),
-        });
+        let first_path = naming_scheme.manifest_path(&base, 5);
+        failing_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(FailingManifestListStore {
+                inner: backend,
+                first_path: first_path.clone(),
+            })
+        }));
         let error = current_manifest_path(&failing_store, &base)
             .await
             .unwrap_err();
@@ -3278,7 +3291,7 @@ mod tests {
 
         // List detached manifests
         let detached_locations: Vec<ManifestLocation> =
-            list_detached_manifests(&base, &object_store.inner)
+            list_detached_manifests(&base, &object_store)
                 .try_collect()
                 .await
                 .unwrap();
@@ -3444,6 +3457,45 @@ mod tests {
             DataStorageFormat::new(LanceFileVersion::Stable.resolve()),
             HashMap::new(),
         )
+    }
+
+    #[rstest::rstest]
+    #[case::plain_put(UnsafeCommitHandler)]
+    #[case::locked_put(TrackingLock { released: Arc::new(AtomicBool::new(false)) })]
+    #[case::rename(RenameCommitHandler)]
+    #[case::conditional_put(ConditionalPutCommitHandler)]
+    #[tokio::test]
+    async fn object_store_commit_reports_published_manifest(
+        #[case] handler: impl CommitHandler,
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)] scheme: ManifestNamingScheme,
+    ) {
+        let store = non_lexical_memory_store();
+        let base = Path::from("test/table");
+        let mut manifest = test_manifest();
+        manifest.version = 42;
+        let location = handler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &store,
+                write_manifest_file_to_path,
+                scheme,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let path = scheme.manifest_path(&base, 42);
+        let published = store.stat(&path).await.unwrap();
+        assert_eq!(location.path, path);
+        assert_eq!(location.version, 42);
+        assert_eq!(location.naming_scheme, scheme);
+        assert_eq!(location.size, Some(published.size));
+        assert_eq!(location.e_tag, published.e_tag);
+        assert!(location.identity.is_none());
+        assert!(location.last_modified.is_none());
+        assert_eq!(read_version_from_hint(&store, &base).await, Some(42));
     }
 
     #[rstest::rstest]
@@ -3621,12 +3673,12 @@ mod tests {
         }
 
         let entries_listed = Arc::new(AtomicUsize::new(0));
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_obj_meta_policy(
             "count_listed_entries",
             Arc::new({
                 let entries_listed = entries_listed.clone();
-                move |op: &str, meta: object_store::ObjectMeta| {
+                move |op: &str, meta: ObjectMeta| {
                     if op == "list" {
                         entries_listed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -3634,7 +3686,9 @@ mod tests {
                 }
             }),
         );
-        object_store.inner = Arc::new(ProxyObjectStore::new(object_store.inner.clone(), policy));
+        object_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(ProxyBackend::new(backend, policy.clone()))
+        }));
 
         let location = current_manifest_path(&object_store, &base).await.unwrap();
         assert_eq!(location.version, 9);
@@ -3779,9 +3833,9 @@ mod tests {
     }
 
     struct FailingRenameStore {
-        inner: Arc<dyn OSObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         publish_before_error: bool,
-        error_factory: Arc<dyn Fn() -> ObjectStoreError + Send + Sync>,
+        error_factory: Arc<dyn Fn() -> StorageError + Send + Sync>,
     }
 
     impl std::fmt::Debug for FailingRenameStore {
@@ -3797,13 +3851,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSObjectStore for FailingRenameStore {
+    impl StorageBackend for FailingRenameStore {
         async fn put_opts(
             &self,
             path: &Path,
             data: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(path, data, opts).await
         }
 
@@ -3811,11 +3865,11 @@ mod tests {
             &self,
             path: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(path, opts).await
         }
 
-        async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
             self.inner.get_opts(path, opts).await
         }
 
@@ -3823,37 +3877,42 @@ mod tests {
             &self,
             path: &Path,
             ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
+        ) -> StorageResult<Vec<Bytes>> {
             self.inner.get_ranges(path, ranges).await
         }
 
         fn delete_stream(
             &self,
-            paths: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
+            paths: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(paths)
         }
 
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
 
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: CopyOptions,
-        ) -> object_store::Result<()> {
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
             self.inner.copy_opts(from, to, opts).await
         }
 
@@ -3861,8 +3920,8 @@ mod tests {
             &self,
             from: &Path,
             to: &Path,
-            _opts: object_store::RenameOptions,
-        ) -> object_store::Result<()> {
+            _opts: RenameOptions,
+        ) -> StorageResult<()> {
             if self.publish_before_error {
                 self.inner.copy_if_not_exists(from, to).await?;
             }
@@ -3872,14 +3931,17 @@ mod tests {
 
     fn store_with_rename_error(
         publish_before_error: bool,
-        error_factory: impl Fn() -> ObjectStoreError + Send + Sync + 'static,
+        error_factory: impl Fn() -> StorageError + Send + Sync + 'static,
     ) -> ObjectStore {
         let mut object_store = ObjectStore::memory();
-        object_store.inner = Arc::new(FailingRenameStore {
-            inner: object_store.inner.clone(),
-            publish_before_error,
-            error_factory: Arc::new(error_factory),
-        });
+        let error_factory = Arc::new(error_factory);
+        object_store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+            Arc::new(FailingRenameStore {
+                inner: backend,
+                publish_before_error,
+                error_factory: error_factory.clone(),
+            })
+        }));
         object_store
     }
 
@@ -3890,7 +3952,7 @@ mod tests {
     async fn test_rename_commit_handler_cleans_up_staging_file_on_error(
         #[case] with_barrier: bool,
     ) {
-        let object_store = store_with_rename_error(false, || ObjectStoreError::Generic {
+        let object_store = store_with_rename_error(false, || StorageError::Generic {
             store: "test",
             source: io::Error::other("transient rename failure").into(),
         });
@@ -3940,8 +4002,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = object_store
-            .inner
-            .list(Some(&versions_prefix))
+            .list(Some(versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -3954,9 +4015,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case::not_supported("not_supported", false)]
-    #[case::not_implemented("not_implemented", false)]
     #[case::nested_not_supported("nested_not_supported", false)]
-    #[case::io_wrapped_not_implemented("io_wrapped_not_implemented", false)]
+    #[case::io_wrapped_not_supported("io_wrapped_not_supported", false)]
     #[case::io_unsupported_commit("io_unsupported", false)]
     #[case::io_unsupported_barrier("io_unsupported", true)]
     #[tokio::test]
@@ -3966,28 +4026,23 @@ mod tests {
     ) {
         let kind_owned = kind.to_string();
         let object_store = store_with_rename_error(false, move || match kind_owned.as_str() {
-            "not_supported" => ObjectStoreError::NotSupported {
+            "not_supported" => StorageError::NotSupported {
                 source: "rename_if_not_exists unsupported".into(),
             },
-            "not_implemented" => ObjectStoreError::NotImplemented {
-                operation: "rename_if_not_exists".into(),
-                implementer: "test".into(),
-            },
-            "nested_not_supported" => ObjectStoreError::Generic {
+            "nested_not_supported" => StorageError::Generic {
                 store: "wrapper",
-                source: Box::new(ObjectStoreError::NotSupported {
+                source: Box::new(StorageError::NotSupported {
                     source: "nested rename_if_not_exists unsupported".into(),
                 }),
             },
-            "io_wrapped_not_implemented" => ObjectStoreError::Generic {
+            "io_wrapped_not_supported" => StorageError::Generic {
                 store: "wrapper",
-                source: io::Error::other(ObjectStoreError::NotImplemented {
-                    operation: "rename_if_not_exists".into(),
-                    implementer: "test".into(),
+                source: io::Error::other(StorageError::NotSupported {
+                    source: "wrapped rename_if_not_exists unsupported".into(),
                 })
                 .into(),
             },
-            "io_unsupported" => ObjectStoreError::Generic {
+            "io_unsupported" => StorageError::Generic {
                 store: "LocalFileSystem",
                 source: io::Error::new(io::ErrorKind::Unsupported, "Function not implemented")
                     .into(),
@@ -4049,8 +4104,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = object_store
-            .inner
-            .list(Some(&versions_prefix))
+            .list(Some(versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4071,12 +4125,12 @@ mod tests {
     ) {
         let kind_owned = kind.to_string();
         let object_store = store_with_rename_error(true, move || match kind_owned.as_str() {
-            "io_unsupported" => ObjectStoreError::Generic {
+            "io_unsupported" => StorageError::Generic {
                 store: "LocalFileSystem",
                 source: io::Error::new(io::ErrorKind::Unsupported, "post-publish sync unsupported")
                     .into(),
             },
-            "explicit_not_supported" => ObjectStoreError::NotSupported {
+            "explicit_not_supported" => StorageError::NotSupported {
                 source: "post-copy delete unsupported".into(),
             },
             _ => unreachable!(),
@@ -4118,8 +4172,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = object_store
-            .inner
-            .list(Some(&versions_prefix))
+            .list(Some(versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4172,8 +4225,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = object_store
-            .inner
-            .list(Some(&versions_prefix))
+            .list(Some(versions_prefix))
             .try_collect()
             .await
             .unwrap();

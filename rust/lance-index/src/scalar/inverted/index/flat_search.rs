@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use std::cell::LazyCell;
 
 pub fn doc_index_storage_column(rank: usize) -> String {
     format!("{DOC_INDEX_STORAGE_PREFIX}{rank}")
@@ -60,6 +61,7 @@ pub(super) fn do_flat_full_text_search(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -68,7 +70,18 @@ pub(super) fn do_flat_full_text_search(
             let Some(doc) = doc else {
                 continue;
             };
-            if document_matches_flat_query(doc, &mut tokenizer, &query_tokens, phrase_slop)? {
+            let matches = if let Some(slop) = phrase_slop {
+                document_matches_flat_phrase(
+                    doc,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
+            } else {
+                has_query_token(doc, &mut tokenizer, &query_tokens)
+            };
+            if matches {
                 results.push(*row_id);
             }
         }
@@ -88,6 +101,7 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -106,12 +120,18 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
                 continue;
             }
             let elements = doc_array.value(i);
-            let matches = if phrase_slop.is_some() {
+            let matches = if let Some(slop) = phrase_slop {
                 let document = iter_str_array(elements.as_ref())
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
-                document_matches_flat_query(&document, &mut tokenizer, &query_tokens, phrase_slop)?
+                document_matches_flat_phrase(
+                    &document,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
             } else {
                 iter_str_array(elements.as_ref())
                     .flatten()
@@ -126,16 +146,13 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     Ok(results)
 }
 
-pub(super) fn document_matches_flat_query(
+fn document_matches_flat_phrase(
     document: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
-    phrase_slop: Option<u32>,
+    query_groups: &[Vec<usize>],
+    slop: u32,
 ) -> Result<bool> {
-    let Some(slop) = phrase_slop else {
-        return Ok(has_query_token(document, tokenizer, query_tokens));
-    };
-
     let mut document_positions = (0..query_tokens.len())
         .map(|_| Vec::new())
         .collect::<Vec<_>>();
@@ -155,7 +172,7 @@ pub(super) fn document_matches_flat_query(
     }
     Ok(phrase_matches_positions(
         query_tokens,
-        &query_position_groups(query_tokens, true),
+        query_groups,
         &document_positions,
         slop,
     ))
@@ -179,13 +196,27 @@ pub(super) fn phrase_matches_positions(
     slop: u32,
 ) -> bool {
     debug_assert_eq!(query_tokens.len(), document_positions.len());
+    phrase_matches_positions_by(
+        query_tokens,
+        query_groups,
+        |slot| document_positions[slot].as_slice(),
+        slop,
+    )
+}
+
+pub(super) fn phrase_matches_positions_by<'a>(
+    query_tokens: &Tokens,
+    query_groups: &[Vec<usize>],
+    positions: impl Fn(usize) -> &'a [u32],
+    slop: u32,
+) -> bool {
     let Some(first_group) = query_groups.first() else {
         return false;
     };
     // Same-position tokens are alternatives, just like the indexed posting unions.
     let mut candidates = first_group
         .iter()
-        .flat_map(|index| &document_positions[*index])
+        .flat_map(|index| positions(*index))
         .copied()
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -200,10 +231,7 @@ pub(super) fn phrase_matches_positions(
             return false;
         };
         let mut next_candidates = Vec::new();
-        for &position in groups[1]
-            .iter()
-            .flat_map(|index| &document_positions[*index])
-        {
+        for &position in groups[1].iter().flat_map(|index| positions(*index)) {
             let position = u64::from(position);
             if candidates.iter().any(|candidate| {
                 let least = u64::from(*candidate) + u64::from(query_delta);
@@ -1120,11 +1148,10 @@ pub(super) fn flat_bm25_score(
         if phrase_matches.is_some_and(|matches| !matches.value(input_index)) {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * num_tokens_in_doc as f32 / scorer.avg_doc_length());
+        let doc_norm = bm25_length_norm(num_tokens_in_doc as f32, scorer.avg_doc_length());
         let mut score = 0.0;
         for (weight, freq) in query_weights.iter().zip(query_token_counts) {
-            let freq = *freq as f32;
-            score += weight * (freq * (K1 + 1.0) / (freq + doc_norm));
+            score += weight * bm25_tf_factor(*freq as f32, doc_norm);
         }
         if score > 0.0 {
             row_ids_builder.append_value(row_id);
@@ -1818,9 +1845,24 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         .map(|term| (term.clone(), flat_df.get(term).copied().unwrap_or(0)))
         .collect();
     if !indexed_segments.is_empty() && base_scorer.is_none() {
-        for segment in indexed_segments {
-            let (seg_tokens, seg_docs, seg_df) =
-                segment.bm25_stats_for_terms(&unique_expanded, None).await?;
+        let io_parallelism = indexed_segments
+            .iter()
+            .map(|segment| segment.store.io_parallelism().max(1))
+            .min()
+            .unwrap_or(1)
+            .min(tokio::sync::Semaphore::MAX_PERMITS);
+        let permits = Arc::new(tokio::sync::Semaphore::new(io_parallelism));
+        let mut segment_stats = stream::iter(indexed_segments.iter().cloned().map(|segment| {
+            let permits = Arc::clone(&permits);
+            let terms = &unique_expanded;
+            async move {
+                segment
+                    .bm25_stats_for_terms_with_permits(terms, None, Some(permits))
+                    .await
+            }
+        }))
+        .buffered(io_parallelism);
+        while let Some((seg_tokens, seg_docs, seg_df)) = segment_stats.try_next().await? {
             total_docs += seg_docs;
             total_tokens += seg_tokens;
             for (term, df) in unique_expanded.iter().zip(seg_df) {
@@ -1891,15 +1933,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         if doc.all_tokens == 0 {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * doc.all_tokens as f32 / avg_dl);
+        let doc_norm = bm25_length_norm(doc.all_tokens as f32, avg_dl);
         let mut score = 0.0f32;
         let mut any_match = false;
         matched_groups_set.clear();
         for (term, freq) in &doc.term_freqs {
             if let Some(indices) = term_to_expanded_indices.get(term.as_str()) {
                 any_match = true;
-                let freq_f = *freq as f32;
-                let tf_factor = freq_f * (K1 + 1.0) / (freq_f + doc_norm);
+                let tf_factor = bm25_tf_factor(*freq as f32, doc_norm);
                 for &idx in indices {
                     score += query_weights[idx] * tf_factor;
                     if operator == Operator::And {

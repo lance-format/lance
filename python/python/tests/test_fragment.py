@@ -322,6 +322,52 @@ def test_write_fragment_two_phases(tmp_path: Path):
     )
 
 
+def _reordered(ds):
+    return pa.table({"b": [70, 80], "a": [7, 8]})
+
+
+def _earlier_column_dropped(ds):
+    ds.drop_columns(["a"])
+    ds.add_columns({"c": "b * 10"})
+    return pa.table({"b": [7, 8], "c": [70, 80]})
+
+
+def _column_cast(ds):
+    ds.alter_columns({"path": "a", "data_type": pa.int32()})
+    return pa.table({"a": pa.array([7, 8], pa.int32()), "b": [70, 80]})
+
+
+def _column_subset(ds):
+    return pa.table({"b": [70, 80]})
+
+
+@pytest.mark.parametrize(
+    "evolve", [_reordered, _earlier_column_dropped, _column_cast, _column_subset]
+)
+@pytest.mark.parametrize("non_reusable_field_ids", [False, True])
+def test_overwrite_with_fragments_staged_in_default_mode(
+    tmp_path: Path, evolve, non_reusable_field_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"a": [1, 2, 3], "b": [4, 5, 6]}),
+        tmp_path,
+        enable_non_reusable_field_ids=non_reusable_field_ids,
+    )
+    data = evolve(ds)
+
+    fragments = [
+        FragmentMetadata.from_json(json.dumps(fragment.to_json()))
+        for row in range(data.num_rows)
+        for fragment in write_fragments(
+            data.slice(row, 1), tmp_path, schema=data.schema
+        )
+    ]
+    ds = LanceDataset.commit(tmp_path, LanceOperation.Overwrite(data.schema, fragments))
+
+    ds.validate()
+    assert ds.to_table() == data
+
+
 def test_write_legacy_fragment(tmp_path: Path):
     tab = pa.table({"a": range(1024)})
     frag = LanceFragment.create(tmp_path, tab, data_storage_version="legacy")
@@ -1821,6 +1867,69 @@ def test_fragment_update_columns_error_on_metadata_column(tmp_path):
         "metadata column" in str(exc_info.value).lower()
         or "cannot be updated" in str(exc_info.value).lower()
     )
+
+
+def test_fragment_deletion_vector_none_without_deletions(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(20)}), tmp_path)
+    fragment = dataset.get_fragment(0)
+    assert fragment.deletion_file() is None
+    assert fragment.num_deletions == 0
+    assert fragment.deletion_vector() is None
+
+
+@pytest.mark.parametrize(
+    "num_rows,deleted,expected_type,expected_suffix",
+    [
+        pytest.param(100, 10, "array", ".arrow", id="arrow_ipc"),
+        pytest.param(6_000, 5_100, "bitmap", ".bin", id="roaring_bin"),
+    ],
+)
+def test_fragment_deletion_vector_matches_deleted_offsets(
+    tmp_path: Path,
+    num_rows: int,
+    deleted: int,
+    expected_type: str,
+    expected_suffix: str,
+):
+    dataset = write_dataset(pa.table({"a": range(num_rows)}), tmp_path)
+    dataset.delete(f"a < {deleted}")
+    fragment = dataset.get_fragment(0)
+    deletion_file = fragment.metadata.deletion_file
+    assert deletion_file is not None
+    assert deletion_file.file_type == expected_type
+    assert deletion_file.num_deleted_rows == deleted
+    path = fragment.deletion_file()
+    assert path is not None
+    assert path.endswith(expected_suffix)
+
+    vector = fragment.deletion_vector()
+    assert vector is not None
+    assert vector == list(range(deleted))
+    assert fragment.num_deletions == deleted
+    remaining = fragment.to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    assert set(vector).isdisjoint(addr & 0xFFFFFFFF for addr in remaining)
+
+
+def test_fragment_deletion_vector_multi_fragment(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(30)}), tmp_path, max_rows_per_file=10)
+    dataset.delete("a in (1, 12, 13)")
+    fragments = dataset.get_fragments()
+    assert len(fragments) == 3
+
+    expected = [{1}, {2, 3}, None]
+    for fragment, offsets in zip(fragments, expected, strict=True):
+        vector = fragment.deletion_vector()
+        live = fragment.to_table()["a"].to_pylist()
+        if offsets is None:
+            assert vector is None
+            assert fragment.deletion_file() is None
+            assert fragment.num_deletions == 0
+            continue
+        assert vector is not None
+        assert vector == offsets
+        assert fragment.num_deletions == len(offsets)
+        deleted_values = {fragment.fragment_id * 10 + offset for offset in offsets}
+        assert deleted_values.isdisjoint(live)
 
 
 def test_fragment_delete_rows(tmp_path: Path):

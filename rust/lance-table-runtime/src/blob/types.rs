@@ -46,11 +46,11 @@ use lance_core::{
     },
     utils::blob::blob_path,
 };
+use lance_io::storage::Path;
 use lance_io::{
     object_store::ObjectStore,
     traits::{Reader, WriteExt, Writer},
 };
-use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use crate::paths::BLOBS_DIR;
@@ -1286,11 +1286,27 @@ impl ManagedBlobWriter {
         &mut self,
         reader: &dyn Reader,
         range: Range<u64>,
+        max_request_size: usize,
     ) -> Result<BlobDescriptor> {
         let written = self
             .upload
-            .write_blob_from_reader(reader, range, 8 * 1024 * 1024)
+            .write_blob_from_reader(reader, range, max_request_size)
             .await?;
+        Ok(self.location.descriptor(written))
+    }
+
+    pub(super) async fn copy_bytes(&mut self, bytes: &[u8]) -> Result<BlobDescriptor> {
+        let next_offset = self
+            .upload
+            .size()
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::invalid_input("Blob object writer offset overflowed"))?;
+        usize::try_from(next_offset).map_err(|_| {
+            Error::invalid_input(format!(
+                "blob destination size {next_offset} exceeds usize::MAX"
+            ))
+        })?;
+        let written = self.upload.write_blob(bytes).await?;
         Ok(self.location.descriptor(written))
     }
 

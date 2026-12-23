@@ -57,10 +57,20 @@ pub fn mark_huggingface_rate_limited(error: object_store::Error) -> object_store
 }
 
 /// Whether `error` came from a Hugging Face 429 that OpenDAL already handled.
+#[cfg(test)]
 pub fn is_huggingface_rate_limited(error: &object_store::Error) -> bool {
     matches!(
         error,
         object_store::Error::Generic { source, .. }
+            if source.is::<HuggingFaceRateLimited>()
+    )
+}
+
+/// Whether a Lance storage error came from a Hugging Face 429 that OpenDAL already handled.
+pub fn is_storage_huggingface_rate_limited(error: &crate::storage::Error) -> bool {
+    matches!(
+        error,
+        crate::storage::Error::Generic { source, .. }
             if source.is::<HuggingFaceRateLimited>()
     )
 }
@@ -81,5 +91,16 @@ mod tests {
 
         assert!(is_huggingface_rate_limited(&marked));
         assert_eq!(marked.to_string(), display);
+    }
+
+    #[test]
+    fn storage_error_preserves_huggingface_rate_limit_marker() {
+        let original = object_store::Error::Generic {
+            store: "RateLimited",
+            source: "RateLimited (temporary) at read".into(),
+        };
+        let marked = mark_huggingface_rate_limited(original);
+        let storage_err = crate::storage::backend::object_store::from_error(marked);
+        assert!(is_storage_huggingface_rate_limited(&storage_err));
     }
 }

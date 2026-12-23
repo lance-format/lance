@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pyarrow as pa
 
+from ._dataset.scanner import ColumnOrdering, _normalize_orderings
 from .lance import (
     _CompactedSsTable,
     _evaluate_sharding_spec,
@@ -236,7 +237,8 @@ class ShardWriter:
         """Write data to the MemWAL.
 
         Input is buffered for one atomic write. Reading stops at the first batch
-        that exceeds ``max_bytes`` or the writer's ``max_memtable_rows`` cap.
+        that exceeds ``max_bytes`` or the writer's ``max_memtable_rows`` or
+        ``max_memtable_batches`` limit.
         Limit errors, reader errors, and interrupts during input buffering write
         nothing. A WAL error or interrupt after submission may leave the write
         applied; this method does not split input into partial writes.
@@ -252,12 +254,12 @@ class ShardWriter:
             Schema hint, needed when *data* is a generator.
         max_bytes : int, default 268435456 (256 MiB)
             Positive byte budget for owned Arrow array memory and batch
-            structures. Each batch is copied, including nested and dictionary
-            buffers, to release foreign owners such as NumPy views. The reader
-            must produce a batch before it can be copied and checked, so peak
-            input memory can exceed this budget by one incoming batch and its
-            owned copy. A single oversized copy is rejected without splitting
-            it. This budget excludes the writer's WAL, memtables, and indices.
+            structures. Batches whose buffers already exceed the remaining
+            budget are rejected before copying. Accepted batches are copied,
+            including nested and dictionary buffers, to release foreign owners
+            such as NumPy views. The final check counts the owned allocation.
+            Peak input memory can exceed the budget by one incoming batch and
+            its copy. The budget excludes the writer's WAL, memtables, and indices.
 
         Raises
         ------
@@ -297,9 +299,8 @@ class ShardWriter:
         max_bytes : int, default 268435456 (256 MiB)
             Positive input byte budget, measured as in :meth:`put`, including
             any non-key columns supplied by the reader. Reading stops on the
-            first batch exceeding this budget or ``max_memtable_rows``; nothing
-            is deleted. A single oversized batch is rejected. Peak input memory
-            can exceed the budget by one incoming batch and its owned copy.
+            first batch exceeding this budget, ``max_memtable_rows``, or
+            ``max_memtable_batches``. Nothing is deleted in that case.
 
         Raises
         ------
@@ -430,14 +431,15 @@ class ShardWriter:
 class LsmScanner:
     """LSM-aware scanner covering all data levels.
 
-    Deduplicates by primary key, always returning the newest version of
-    each row across base table, SSTables, and the active MemTable.
+    Returns the newest visible version of each primary key across the base table,
+    the selected SSTables, and any attached in-memory MemTables. Deleted keys
+    are not returned.
 
     Obtain an instance from `ShardWriter.lsm_scanner` (includes
-    active MemTable), `LsmScanner.latest` (every flushed SSTable) or
+    its active and frozen MemTables), `LsmScanner.latest` (every flushed SSTable) or
     `LsmScanner.from_snapshots` (the given SSTables).
 
-    The builder methods (`project`, `filter`, `full_text_search`, `limit`)
+    The builder methods (`project`, `filter`, `full_text_search`, `order_by`, `limit`)
     return ``self`` for chaining.
 
     Examples
@@ -495,6 +497,36 @@ class LsmScanner:
     def filter(self, expr: str) -> "LsmScanner":
         """Set a SQL filter expression (e.g. ``"value > 0.5"``)."""
         self._raw = self._raw.filter(expr)
+        return self
+
+    def order_by(
+        self, orderings: Optional[Iterable[ColumnOrdering | str]]
+    ) -> "LsmScanner":
+        """Sort visible rows across this scanner's sources before offset and limit.
+
+        Keys are compared in the given order and must name whole top-level fields
+        in the output, with matching case. A column name sorts ascending with
+        nulls last. Use :class:`lance.dataset.ColumnOrdering` to override either
+        choice. Include a unique final key for deterministic ordering of ties.
+
+        This replaces any previous ordering. Pass ``None`` or an empty iterable
+        to clear it. Ordering cannot be combined with a full-text search.
+
+        Raises
+        ------
+        ValueError
+            If a key is unknown. Create a new scanner after this error.
+
+        Examples
+        --------
+        ::
+
+            from lance.dataset import ColumnOrdering
+
+            page = scanner.order_by([ColumnOrdering("score", ascending=False), "id"])
+            table = page.limit(10, offset=5).to_table()
+        """
+        self._raw = self._raw.order_by(_normalize_orderings(orderings))
         return self
 
     def full_text_search(self, query: FullTextQuery) -> "LsmScanner":

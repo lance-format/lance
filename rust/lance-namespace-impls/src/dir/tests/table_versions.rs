@@ -463,8 +463,7 @@ async fn test_create_table_version() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .list(Some(&versions_path))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -484,11 +483,7 @@ async fn test_create_table_version() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .get(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
@@ -498,8 +493,7 @@ async fn test_create_table_version() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(&staging_path, manifest_data.into())
+        .put_payload(&staging_path, manifest_data.into())
         .await
         .unwrap();
 
@@ -526,8 +520,7 @@ async fn test_create_table_version() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .head(&version_2_path)
+        .stat(&version_2_path)
         .await;
     assert!(
         head_result.is_ok(),
@@ -540,8 +533,7 @@ async fn test_create_table_version() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .head(&staging_path)
+        .stat(&staging_path)
         .await;
     assert!(
         staging_head_result.is_err(),
@@ -590,8 +582,7 @@ async fn test_create_table_version_idempotent() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .list(Some(&versions_path))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -610,11 +601,7 @@ async fn test_create_table_version_idempotent() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .get(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
@@ -623,8 +610,7 @@ async fn test_create_table_version_idempotent() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(&staging_path, manifest_data.clone().into())
+        .put_payload(&staging_path, manifest_data.clone().into())
         .await
         .unwrap();
 
@@ -642,8 +628,7 @@ async fn test_create_table_version_idempotent() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(&retry_staging, manifest_data.into())
+        .put_payload(&retry_staging, manifest_data.into())
         .await
         .unwrap();
 
@@ -708,8 +693,7 @@ async fn test_create_table_version_conflict() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .list(Some(&versions_path))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -729,11 +713,7 @@ async fn test_create_table_version_conflict() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .get(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
@@ -743,8 +723,7 @@ async fn test_create_table_version_conflict() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(&staging_path, manifest_data.into())
+        .put_payload(&staging_path, manifest_data.into())
         .await
         .unwrap();
 
@@ -775,8 +754,7 @@ async fn test_create_table_version_conflict() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(
+        .put_payload(
             &conflict_staging,
             bytes::Bytes::from_static(b"not-a-real-manifest").into(),
         )
@@ -803,8 +781,7 @@ async fn test_create_table_version_conflict() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .head(&version_2_path)
+        .stat(&version_2_path)
         .await;
     assert!(
         head_result.is_ok(),
@@ -853,8 +830,7 @@ async fn test_create_table_version_cas_rejects_gap() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .list(Some(&versions_path))
+        .list(Some(versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -871,11 +847,7 @@ async fn test_create_table_version_cas_rejects_gap() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .get(&manifest_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&manifest_meta.location)
         .await
         .unwrap();
 
@@ -884,8 +856,7 @@ async fn test_create_table_version_cas_rejects_gap() {
         .object_store(None)
         .await
         .unwrap()
-        .inner
-        .put(&staging_path, manifest_data.into())
+        .put_payload(&staging_path, manifest_data.into())
         .await
         .unwrap();
 
@@ -932,7 +903,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
             .filename()
             .is_some_and(|f| f.ends_with(".manifest"))
         {
-            store.inner.delete(&meta.location).await.unwrap();
+            store.delete(&meta.location).await.unwrap();
         }
     }
     // Confirm the branch object-store chain is empty (do not open the dataset:
@@ -959,8 +930,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     let main_versions = main_ds.versions_dir();
     let main_store = main_ds.object_store(None).await.unwrap();
     let source_meta = main_store
-        .inner
-        .list(Some(&main_versions))
+        .list(Some(main_versions))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -972,11 +942,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
         })
         .expect("main should have a manifest");
     let source_bytes = main_store
-        .inner
-        .get(&source_meta.location)
-        .await
-        .unwrap()
-        .bytes()
+        .read_one_all(&source_meta.location)
         .await
         .unwrap();
 

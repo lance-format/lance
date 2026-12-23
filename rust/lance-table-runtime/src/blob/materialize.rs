@@ -416,10 +416,6 @@ pub async fn materialize_blob_v2_binary_batch(
 
 fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
     for buf in data.buffers() {
-        // Deduplicate by backing allocation pointer and count full retained capacity
-        // (matching `lance_arrow::memory::MemoryAccumulator`) so sliced arrays
-        // retain accounting for their parent allocation while shared buffers are
-        // counted once.
         let cap = buf.capacity();
         if cap > 0 {
             seen.insert((buf.data_ptr().as_ptr() as usize, cap));
@@ -437,12 +433,10 @@ fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize
     }
 }
 
-/// Collect the unique non-empty backing Arrow allocation `(data_ptr, capacity)`
-/// identities referenced by `batch`.
+/// Collect distinct nonempty `(data_ptr, capacity)` pairs from the batch's [`ArrayData`].
 ///
-/// Deduplicating by backing allocation pointer ensures buffers shared across
-/// columns or sliced batches (such as `DictionaryArray` values buffers or
-/// multi-file slice alignment) are counted once at their retained capacity.
+/// Native slices share their parent buffer's pair. Overlapping imported ranges with
+/// different pointers or capacities remain separate.
 pub fn collect_batch_buffers(batch: &RecordBatch) -> HashSet<(usize, usize)> {
     let mut seen = HashSet::new();
     for column in batch.columns() {
@@ -599,81 +593,139 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
     admission: BlobMaterializationAdmission,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
     async move {
+        let mut batches = materialize_blob_v2_binary_batches_with_admission(
+            dataset,
+            output_schema,
+            vec![batch],
+            context,
+            admission,
+        )
+        .await?;
+        batches
+            .pop()
+            .ok_or_else(|| Error::internal("blob materialization returned no batch"))
+    }
+    .boxed()
+}
+
+/// Materializes `batches` as one output under a single admission.
+///
+/// The batches are parts of one logical batch, so their combined size is
+/// reserved at once and every part shares that reservation. Reserving them one
+/// at a time could wait on a reservation that an earlier, not yet emitted part
+/// holds.
+#[doc(hidden)]
+pub fn materialize_blob_v2_binary_batches_with_admission<'a>(
+    dataset: &'a Table,
+    output_schema: &'a Schema,
+    batches: Vec<RecordBatch>,
+    context: &'a Arc<BlobMaterializationContext>,
+    admission: BlobMaterializationAdmission,
+) -> BoxFuture<'a, Result<Vec<MaterializedBlobBatch>>> {
+    async move {
         // The estimate resolves the lengths of External blobs written without a
         // size; carry them into materialization so each object is asked once.
         let mut external_sizes = ExternalBlobSizes::new();
-        let materialized_bytes = estimate_blob_v2_materialized_batch_bytes(
-            dataset,
-            output_schema,
-            &batch,
-            &mut external_sizes,
-        )
-        .await?;
-        let payload_bytes = materialized_bytes.saturating_sub(batch.get_array_memory_size() as u64);
-        let reservations = admission.reserve(materialized_bytes, payload_bytes).await;
-        let row_addr_idx = batch
-            .schema()
-            .column_with_name(ROW_ADDR)
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "_rowaddr column missing from blob v2 binary scan batch, columns: {:?}",
-                    batch
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| field.name())
-                        .collect::<Vec<_>>()
-                ))
-            })?
-            .0;
-        let row_addrs = batch
-            .column(row_addr_idx)
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        let row_addrs: Arc<[u64]> = row_addrs.into();
-
-        let mut columns = Vec::with_capacity(output_schema.fields.len());
-        let mut fields = Vec::with_capacity(output_schema.fields.len());
-
-        for field in &output_schema.fields {
-            let input = batch
-                .column_by_name(&field.name)
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "blob v2 binary scan batch missing projected column '{}'",
-                        field.name
-                    ))
-                })?
-                .clone();
-            let materialized = materialize_blob_v2_binary_array(
-                dataset,
-                field,
-                input,
-                row_addrs.clone(),
-                context,
-                &mut external_sizes,
-            )
-            .await?;
-            columns.push(materialized);
-            let output_field = public_blob_v2_binary_output_field(field.clone());
-            fields.push(ArrowField::from(&output_field));
+        let mut materialized_bytes = 0u64;
+        let mut input_bytes = 0u64;
+        for batch in &batches {
+            materialized_bytes = materialized_bytes.saturating_add(
+                estimate_blob_v2_materialized_batch_bytes(
+                    dataset,
+                    output_schema,
+                    batch,
+                    &mut external_sizes,
+                )
+                .await?,
+            );
+            input_bytes = input_bytes.saturating_add(batch.get_array_memory_size() as u64);
         }
-
-        Ok(MaterializedBlobBatch {
-            batch: RecordBatch::try_new(
-                Arc::new(ArrowSchema::new_with_metadata(
-                    fields,
-                    batch.schema().metadata().clone(),
-                )),
-                columns,
-            )?,
-            _reservations: reservations,
-        })
+        let payload_bytes = materialized_bytes.saturating_sub(input_bytes);
+        let reservations = admission.reserve(materialized_bytes, payload_bytes).await;
+        let mut output = Vec::with_capacity(batches.len());
+        for batch in batches {
+            output.push(MaterializedBlobBatch {
+                batch: materialize_reserved_blob_v2_binary_batch(
+                    dataset,
+                    output_schema,
+                    batch,
+                    context,
+                    &mut external_sizes,
+                )
+                .await?,
+                _reservations: reservations.clone(),
+            });
+        }
+        Ok(output)
     }
     .boxed()
+}
+
+async fn materialize_reserved_blob_v2_binary_batch(
+    dataset: &Table,
+    output_schema: &Schema,
+    batch: RecordBatch,
+    context: &Arc<BlobMaterializationContext>,
+    external_sizes: &mut ExternalBlobSizes,
+) -> Result<RecordBatch> {
+    let row_addr_idx = batch
+        .schema()
+        .column_with_name(ROW_ADDR)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "_rowaddr column missing from blob v2 binary scan batch, columns: {:?}",
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name())
+                    .collect::<Vec<_>>()
+            ))
+        })?
+        .0;
+    let row_addrs = batch
+        .column(row_addr_idx)
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    let row_addrs: Arc<[u64]> = row_addrs.into();
+
+    let mut columns = Vec::with_capacity(output_schema.fields.len());
+    let mut fields = Vec::with_capacity(output_schema.fields.len());
+
+    for field in &output_schema.fields {
+        let input = batch
+            .column_by_name(&field.name)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "blob v2 binary scan batch missing projected column '{}'",
+                    field.name
+                ))
+            })?
+            .clone();
+        let materialized = materialize_blob_v2_binary_array(
+            dataset,
+            field,
+            input,
+            row_addrs.clone(),
+            context,
+            external_sizes,
+        )
+        .await?;
+        columns.push(materialized);
+        let output_field = public_blob_v2_binary_output_field(field.clone());
+        fields.push(ArrowField::from(&output_field));
+    }
+
+    Ok(RecordBatch::try_new(
+        Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            batch.schema().metadata().clone(),
+        )),
+        columns,
+    )?)
 }
 
 async fn estimate_blob_v2_materialized_batch_bytes(

@@ -111,6 +111,7 @@ mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod route;
 mod row_ids;
 mod update_fragments;
 
@@ -250,6 +251,18 @@ pub fn create_duplicate_row_error(
                     Please ensure each target row is matched by at most one source row.",
         format_key_values_on_columns(batch, row_idx, on_columns)
     ))))
+}
+
+/// Error for a source row that matched a target row under `WhenMatched::Fail`.
+fn create_matched_row_error(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "Merge insert failed: found matching row with key values: {}",
+        format_key_values_on_columns(batch, row_idx, on_columns)
+    ))
 }
 
 /// Tracks non-null join keys for source rows that will be inserted.
@@ -573,6 +586,9 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Active only during a committed attempt when `overlap_data_manifest_write`
+    // is enabled and the merge is eligible for deferred single-PUT uploads.
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Build a merge insert operation.
@@ -664,11 +680,6 @@ async fn resolve_target_bases(
         dataset.uri(),
     )
     .await
-}
-
-enum SchemaComparison {
-    FullCompatible,
-    Subschema,
 }
 
 /// Wrap a one-shot stream in a non-replayable [`StreamingTable`] provider.
@@ -1161,7 +1172,7 @@ pub struct MergeInsertAnalysis {
 }
 
 /// Resolved physical write behavior, distinct from the caller's rewrite policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeInsertWriteStrategy {
     /// Write whole rows, replacing matched rows or appending unmatched inserts.
     /// An insert-only merge also reports this strategy, even though it only appends.

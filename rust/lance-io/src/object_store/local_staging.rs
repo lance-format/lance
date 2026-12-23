@@ -3,12 +3,12 @@
 
 use std::{io::ErrorKind, path::PathBuf, sync::Arc};
 
-use futures::{StreamExt, stream, stream::BoxStream};
-use lance_core::{Error, Result};
-use object_store::{
+use crate::storage::{
     ObjectMeta,
     path::{Path, PathPart},
 };
+use futures::{StreamExt, stream, stream::BoxStream};
+use lance_core::{Error, Result};
 
 use super::{LocalDirOperations, ObjectStore};
 use crate::utils::tracking_store::IOTracker;
@@ -81,7 +81,7 @@ impl ObjectStore {
     /// ```
     /// # use lance_core::Result;
     /// # use lance_io::object_store::ObjectStore;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::path::Path;
     /// # use futures::TryStreamExt;
     /// # async fn inspect(store: &ObjectStore, dir: &Path) -> Result<()> {
     /// let mut files = store.read_local_staging_files(dir);

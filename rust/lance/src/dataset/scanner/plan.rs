@@ -928,7 +928,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+    pub(super) fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
         let references_row_offset = |expr: &Expr| {
             Planner::column_names_in_expr(expr)
                 .iter()
@@ -963,6 +963,14 @@ impl Scanner {
         }
 
         (early_expr, conjunction(late))
+    }
+
+    pub(super) fn has_missing_row_counts(&self) -> bool {
+        self.fragments
+            .as_ref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .iter()
+            .any(|fragment| fragment.physical_rows.is_none())
     }
 
     pub(super) async fn create_filter_plan(
@@ -1001,28 +1009,10 @@ impl Scanner {
             let filter_plan =
                 create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
-            // This tests if any of the fragments are missing the physical_rows property (old style)
-            // If they are then we cannot use scalar indices
-            let filter_plan = if filter_plan.index_query.is_some() {
-                let fragments = if let Some(fragments) = self.fragments.as_ref() {
-                    fragments
-                } else {
-                    self.dataset.fragments()
-                };
-                let mut has_missing_row_count = false;
-                for frag in fragments {
-                    if frag.physical_rows.is_none() {
-                        has_missing_row_count = true;
-                        break;
-                    }
-                }
-                if has_missing_row_count {
-                    // We need row counts to use scalar indices.  If we don't have them then
-                    // fallback to a non-indexed filter
-                    create_filter_plan(early_expr.clone(), &index_info, false)?
-                } else {
-                    filter_plan
-                }
+            // Scalar index execution requires physical row counts for the scan scope.
+            let filter_plan = if filter_plan.index_query.is_some() && self.has_missing_row_counts()
+            {
+                create_filter_plan(early_expr, &index_info, false)?
             } else {
                 filter_plan
             };
@@ -1322,7 +1312,10 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
-        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        let deferred_filter_columns = filter_plan
+            .post_materialization_expr()
+            .map(Planner::column_names_in_expr);
+        let has_deferred_filter = deferred_filter_columns.is_some();
         if require_full
             && !empty_scope
             && (has_deferred_filter || !filter_plan.expr_filter_plan.is_exact_index_search())
@@ -1404,9 +1397,15 @@ impl Scanner {
                     is_index_ordered = prefix_fetch.is_none();
                     ordered_read.plan
                 } else {
+                    let mut projection = self.source_projection()?;
+                    if scan_deleted_storage_rows && let Some(columns) = &deferred_filter_columns {
+                        // Deleted rows have no row id for a later take to fetch predicate inputs.
+                        projection = projection.union_columns(columns, OnMissing::Ignore)?;
+                    }
                     let planned_read = self
                         .filtered_read_source(
                             &mut filter_plan.expr_filter_plan,
+                            projection,
                             has_deferred_filter,
                             session,
                         )
@@ -1530,12 +1529,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+            if let Some(columns) = deferred_filter_columns {
                 // The deferred predicate can reference columns the early read
                 // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
                 pre_filter_projection = pre_filter_projection
-                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
-                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
+                    .union_columns(columns, OnMissing::Ignore)?
+                    .with_row_addr();
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
@@ -1868,7 +1867,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
@@ -2386,7 +2385,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2953,7 +2952,7 @@ mod tests {
         let tracker = Arc::new(IOTracker::default());
         let dataset = crate::dataset::builder::DatasetBuilder::from_uri(data_dir.as_str())
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2976,6 +2975,7 @@ mod tests {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                MaskDomain::RowAddress,
             )
             .await
             .unwrap();
@@ -3027,15 +3027,21 @@ mod tests {
                 .collect(),
         );
         oracle.filter(predicate).unwrap();
-        oracle.use_scalar_index(false).with_row_id();
+        oracle
+            .use_scalar_index(false)
+            .with_row_id()
+            .with_row_address();
         oracle.project::<&str>(&[]).unwrap();
-        let expected = oracle.try_into_batch().await.unwrap();
-        let expected: BTreeSet<_> = expected[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect();
+        let oracle = oracle.try_into_batch().await.unwrap();
+        let expected_in = |identity: &str| -> BTreeSet<_> {
+            oracle[identity]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect()
+        };
+        let expected = expected_in(ROW_ID);
         if plan.schema() == *IndexExprResultWireFormat::ThreeVariant.schema() {
             assert_eq!(batches.len(), 1);
             let (result, coverage) =
@@ -3061,17 +3067,21 @@ mod tests {
                 ))
             );
         } else {
+            // A scanned source identifies rows the way its consumer asked,
+            // except without stable row ids, where it keeps `_rowid`.
+            let identity = if stable_row_ids { ROW_ADDR } else { ROW_ID };
+            assert!(plan.schema().column_with_name(identity).is_some());
             let actual: BTreeSet<_> = batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ID]
+                    batch[identity]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
                         .copied()
                 })
                 .collect();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected_in(identity));
         }
     }
 

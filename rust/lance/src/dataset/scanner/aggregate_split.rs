@@ -13,8 +13,10 @@ use datafusion::functions_aggregate::{
     count::Count,
     first_last::{FirstValue, LastValue},
     min_max::{Max, Min},
+    stddev::{Stddev, StddevPop},
     string_agg::StringAgg,
     sum::Sum,
+    variance::{VariancePopulation, VarianceSample},
 };
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
@@ -26,7 +28,7 @@ use lance_datafusion::aggregate::Aggregate;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 
 use super::plan::PlanTarget;
-use super::{DatasetRecordBatchStream, FragmentSlice, Scanner, SplitOptions};
+use super::{DatasetRecordBatchStream, FragmentSlice, IndexSplitPolicy, Scanner, SplitOptions};
 use crate::{Error, Result};
 
 /// Coordinator state for a distributed aggregate. See [`Scanner::plan_aggregate_splits`]
@@ -108,6 +110,11 @@ impl Scanner {
     /// but do not sort their inputs. A null sort key does not exclude a row.
     /// Floating-point sums and means can round differently across splits.
     ///
+    /// `VAR_SAMP`, `VAR_POP`, `STDDEV_SAMP` and `STDDEV_POP` exchange fixed-size
+    /// states per group, without `DISTINCT` or aggregate `ORDER BY`. Null inputs
+    /// are skipped. Like other floating-point aggregates, results may vary slightly
+    /// with split boundaries.
+    ///
     /// `FIRST_VALUE` and `LAST_VALUE` require an explicit `ORDER BY` and do
     /// not support `DISTINCT`. Workers send the selected value and its sort
     /// keys. Tied rows can win in any order, so include a unique final key
@@ -128,19 +135,22 @@ impl Scanner {
     /// `AVG` converts integers to `Float64` first.
     ///
     /// Give each worker the same dataset snapshot, scan options and aggregate.
+    /// If you use [a row ID mask](Self::with_row_id_prefilter), supply it to
+    /// every worker. Each worker aggregates only masked rows within its slices.
     /// Send its [`Self::execute_aggregate_split`] batches to [`AggregateSplitPlan::merge`].
     /// Only the coordinator needs the plan. This example runs the workers locally.
     ///
     /// ```
     /// # use futures::{stream, StreamExt, TryStreamExt};
     /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::scanner::{AggregateExpr, SplitOptions};
+    /// # use lance::dataset::scanner::{AggregateExpr, RowAddrMask, SplitOptions};
     /// use lance::deps::datafusion::functions_aggregate::{
     ///     array_agg::array_agg, average::avg, first_last::last_value,
     /// };
     /// use lance::deps::datafusion::logical_expr::{ExprFunctionExt, col};
-    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// # async fn example(dataset: &Dataset, mask: RowAddrMask) -> Result<()> {
     /// let mut scan = dataset.scan();
+    /// scan.with_row_id_prefilter(mask);
     /// let order = vec![col("ts").sort(true, false), col("id").sort(true, false)];
     /// scan.filter("price > 0")?.aggregate(AggregateExpr::datafusion(
     ///     vec![col("category")],
@@ -168,7 +178,35 @@ impl Scanner {
         &self,
         options: &SplitOptions,
     ) -> Result<AggregateSplitPlan> {
-        options.validate()?;
+        self.plan_aggregate_splits_by_index(options, &IndexSplitPolicy::default())
+            .await
+    }
+
+    /// Plan partial aggregates with separate split sizes for indexed and unindexed input.
+    ///
+    /// A [row ID mask](Self::with_row_id_prefilter) uses the unindexed caps.
+    /// Otherwise, coverage depends on the scan filter. Filters on individual
+    /// aggregates can contribute columns to the byte estimate without affecting
+    /// coverage. Execute and merge the splits as for [`Self::plan_aggregate_splits`].
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("id LIKE 'abc%'")?
+    ///     .aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+    /// let policy = IndexSplitPolicy::default().with_unindexed_max_rows(50_000);
+    /// let plan = scan.plan_aggregate_splits_by_index(&SplitOptions::default(), &policy).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn plan_aggregate_splits_by_index(
+        &self,
+        options: &SplitOptions,
+        policy: &IndexSplitPolicy,
+    ) -> Result<AggregateSplitPlan> {
+        policy.validate(options)?;
         let aggregate = self.split_aggregate()?;
         self.validate_options()?;
         let projection = self.source_projection()?;
@@ -177,7 +215,9 @@ impl Scanner {
             aggregate,
             AggregateMode::Partial,
         )?;
-        let splits = self.plan_fragment_slices(options, &projection).await?;
+        let splits = self
+            .plan_fragment_slices(options, policy, &projection)
+            .await?;
         Ok(AggregateSplitPlan {
             splits,
             partial,
@@ -258,6 +298,18 @@ impl Scanner {
                 }
                 continue;
             }
+            if implementation.is::<VarianceSample>()
+                || implementation.is::<VariancePopulation>()
+                || implementation.is::<Stddev>()
+                || implementation.is::<StddevPop>()
+            {
+                if function.params.distinct || !function.params.order_by.is_empty() {
+                    return Err(Error::not_supported(format!(
+                        "cannot split aggregate {expr}: variance and standard deviation do not support DISTINCT or ORDER BY in split scans"
+                    )));
+                }
+                continue;
+            }
             if !(implementation.is::<Count>()
                 || implementation.is::<Sum>()
                 || implementation.is::<Min>()
@@ -265,7 +317,7 @@ impl Scanner {
                 || implementation.is::<Avg>())
             {
                 return Err(Error::not_supported(format!(
-                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, or ordered FIRST_VALUE, LAST_VALUE, ARRAY_AGG or STRING_AGG"
+                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, variance, standard deviation, or ordered FIRST_VALUE, LAST_VALUE, ARRAY_AGG or STRING_AGG"
                 )));
             }
             if function.params.distinct && arity > 1 && !implementation.is::<Count>() {

@@ -7,7 +7,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array};
+use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, types::Float32Type};
 use arrow_schema::{DataType, Field};
 use lance_linalg::distance::DistanceType;
 use rayon::prelude::*;
@@ -44,6 +44,11 @@ struct Args {
     /// Rows per `insert_batch` call; 0 inserts every row in one call. A
     /// MemTable inserts one write's rows at a time.
     batch_rows: usize,
+    /// Rows per `ArrowFixedSizeListVectorStore::append_batch` call; 0 appends
+    /// every row in one batch.
+    append_batch_rows: usize,
+    /// Distance metric (`L2`, `Cosine`, or `Dot`).
+    metric: DistanceType,
 }
 
 impl Default for Args {
@@ -66,6 +71,8 @@ impl Default for Args {
             query_seconds: 0.0,
             capacity: 0,
             batch_rows: 0,
+            append_batch_rows: 0,
+            metric: DistanceType::L2,
         }
     }
 }
@@ -79,9 +86,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!(
-        "bench=lance_hnsw rows={} dim={} queries={} truth_queries={} k={} m={} ef_construction={} ef_search={} threads={} seed={} clusters={} noise={}",
+        "bench=lance_hnsw metric={} rows={} dim={} append_batch_rows={} batch_rows={} queries={} truth_queries={} k={} m={} ef_construction={} ef_search={} threads={} seed={} clusters={} noise={}",
+        args.metric,
         args.rows,
         args.dim,
+        args.append_batch_rows,
+        args.batch_rows,
         args.queries,
         args.truth_queries,
         args.k,
@@ -100,26 +110,51 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let arrow_start = Instant::now();
     let values = Arc::new(Float32Array::from(values)) as ArrayRef;
-    let vectors = Arc::new(FixedSizeListArray::try_new(
+    let vectors = FixedSizeListArray::try_new(
         Arc::new(Field::new("item", DataType::Float32, true)),
         args.dim as i32,
         values,
         None,
-    )?);
+    )?;
+    let append_step = if args.append_batch_rows == 0 {
+        args.rows
+    } else {
+        args.append_batch_rows
+    };
+    let mut arrow_batches = Vec::with_capacity(args.rows.div_ceil(append_step));
+    let mut row_offset = 0usize;
+    while row_offset < args.rows {
+        let len = (args.rows - row_offset).min(append_step);
+        arrow_batches.push((Arc::new(vectors.slice(row_offset, len)), row_offset as u64));
+        row_offset += len;
+    }
+    let append_batches = arrow_batches.len();
+    let arrow_s = arrow_start.elapsed().as_secs_f64();
+
     let capacity = if args.capacity == 0 {
         args.rows
     } else {
         args.capacity
     };
+    let append_start = Instant::now();
     let store = Arc::new(ArrowFixedSizeListVectorStore::try_new(
         capacity,
-        1,
+        append_batches.max(1),
         args.dim,
-        DistanceType::L2,
+        args.metric,
     )?);
-    let ids = store.append_batch(vectors, 0)?;
+    let mut ids: Option<std::ops::Range<u32>> = None;
+    for (batch_vecs, batch_row_offset) in arrow_batches {
+        let range = store.append_batch(batch_vecs, batch_row_offset)?;
+        ids = Some(match ids {
+            None => range,
+            Some(prev) => prev.start..range.end,
+        });
+    }
+    let ids = ids.unwrap_or(0..0);
     let snapshot = store.snapshot();
-    let arrow_s = arrow_start.elapsed().as_secs_f64();
+    let append_s = append_start.elapsed().as_secs_f64();
+    let append_ms = append_s * 1000.0;
 
     let params = BuildParams::default()
         .num_edges(args.m)
@@ -221,11 +256,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     println!(
-        "result impl=lance_hnsw rows={} dim={} generate_s={:.6} arrow_s={:.6} insert_s={:.6} insert_passes={} insert_qps={:.3} insert_core_s={:.6} insert_core_qps={:.3} query_s={:.6} query_passes={} query_qps={:.3} truth_s={:.6} recall_at_{}={:.6} self_recall_at_{}={:.6}",
+        "result impl=lance_hnsw metric={} rows={} dim={} append_batches={} generate_s={:.6} arrow_s={:.6} append_ms={:.3} insert_s={:.6} insert_passes={} insert_qps={:.3} insert_core_s={:.6} insert_core_qps={:.3} query_s={:.6} query_passes={} query_qps={:.3} truth_s={:.6} recall_at_{}={:.6} self_recall_at_{}={:.6}",
+        args.metric,
         args.rows,
         args.dim,
+        append_batches,
         generate_s,
         arrow_s,
+        append_ms,
         insert_s,
         insert_passes,
         insert_qps,
@@ -241,9 +279,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         self_recall
     );
     println!(
-        "{{\"impl\":\"lance_hnsw\",\"rows\":{},\"dim\":{},\"queries\":{},\"truth_queries\":{},\"k\":{},\"m\":{},\"ef_construction\":{},\"ef_search\":{},\"threads\":{},\"generate_s\":{},\"arrow_s\":{},\"insert_s\":{},\"insert_qps\":{},\"query_s\":{},\"query_qps\":{},\"truth_s\":{},\"recall_at_k\":{},\"self_recall_at_k\":{}}}",
+        "{{\"impl\":\"lance_hnsw\",\"metric\":\"{}\",\"rows\":{},\"dim\":{},\"append_batches\":{},\"queries\":{},\"truth_queries\":{},\"k\":{},\"m\":{},\"ef_construction\":{},\"ef_search\":{},\"threads\":{},\"generate_s\":{},\"arrow_s\":{},\"append_ms\":{},\"insert_s\":{},\"insert_qps\":{},\"insert_core_s\":{},\"insert_core_qps\":{},\"query_s\":{},\"query_qps\":{},\"truth_s\":{},\"recall_at_k\":{},\"self_recall_at_k\":{}}}",
+        args.metric,
         args.rows,
         args.dim,
+        append_batches,
         args.queries,
         args.truth_queries,
         args.k,
@@ -253,8 +293,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         rayon::current_num_threads(),
         generate_s,
         arrow_s,
+        append_ms,
         insert_s,
         insert_qps,
+        insert_core_s,
+        insert_core_qps,
         query_s,
         query_qps,
         truth_s,
@@ -289,6 +332,20 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
             "--query-seconds" => args.query_seconds = value.parse()?,
             "--capacity" => args.capacity = value.parse()?,
             "--batch-rows" => args.batch_rows = value.parse()?,
+            "--append-batch-rows" => args.append_batch_rows = value.parse()?,
+            "--metric" => {
+                args.metric = match value.to_ascii_lowercase().as_str() {
+                    "l2" => DistanceType::L2,
+                    "cosine" => DistanceType::Cosine,
+                    "dot" => DistanceType::Dot,
+                    other => {
+                        return Err(format!(
+                            "unsupported --metric '{other}' (expected l2, cosine, or dot)"
+                        )
+                        .into());
+                    }
+                };
+            }
             _ => return Err(format!("unknown argument: {flag}").into()),
         }
     }
@@ -349,7 +406,11 @@ impl Ord for ExactNeighbor {
     }
 }
 
-fn exact_top_k(query: &[f32], k: usize, vectors: &impl VectorSource) -> Vec<u32> {
+fn exact_top_k(
+    query: &[f32],
+    k: usize,
+    vectors: &impl VectorSource<Element = Float32Type>,
+) -> Vec<u32> {
     let mut heap = std::collections::BinaryHeap::with_capacity(k);
     for id in 0..vectors.len() as u32 {
         let candidate = ExactNeighbor {

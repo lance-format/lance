@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use async_recursion::async_recursion;
@@ -31,6 +32,12 @@ use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
 
+struct PruningIndices {
+    listing: Arc<Vec<IndexMetadata>>,
+    pruning: Vec<IndexMetadata>,
+    info: ScalarIndexInfo,
+}
+
 impl Dataset {
     /// Return the physical fragment IDs that may contain rows matching `filter`
     /// in this dataset snapshot.
@@ -59,6 +66,15 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
+        Ok(self.candidates_and_indices(filter).await?.0)
+    }
+
+    // Split sizing can reuse the snapshot listing if pruning needed it.
+    // Address-only filters still avoid loading indices altogether.
+    pub(super) async fn candidates_and_indices(
+        &self,
+        filter: ExprFilter,
+    ) -> Result<(RoaringBitmap, Option<Arc<Vec<IndexMetadata>>>)> {
         let schema = self.scan().filterable_schema()?;
         let expr = filter.to_datafusion_with_arrow(
             self.schema(),
@@ -75,14 +91,16 @@ impl Dataset {
         if all_fragments.is_empty()
             || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
-            return Ok(all_fragments.clone());
+            return Ok((all_fragments.clone(), None));
         }
 
         let expr = Planner::new(schema).optimize_expr(expr)?;
-        self.evaluate_fragment_filter(&expr, &OnceCell::new()).await
+        let indices = OnceCell::new();
+        let candidates = self.evaluate_fragment_filter(&expr, &indices).await?;
+        Ok((candidates, indices.into_inner().map(|i| i.listing)))
     }
 
-    async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {
+    async fn fragment_pruning_index_info(&self) -> Result<PruningIndices> {
         let indices = self.load_indices().await?;
         let pruning_indices: Vec<_> = indices
             .iter()
@@ -99,14 +117,18 @@ impl Dataset {
         let index_info = self
             .scalar_index_info_for_segments_ignoring(&pruning_indices, &HashSet::new())
             .await?;
-        Ok((pruning_indices, index_info))
+        Ok(PruningIndices {
+            listing: indices,
+            pruning: pruning_indices,
+            info: index_info,
+        })
     }
 
     #[async_recursion]
     async fn evaluate_fragment_filter(
         &self,
         expr: &Expr,
-        indices: &OnceCell<(Vec<IndexMetadata>, ScalarIndexInfo)>,
+        indices: &OnceCell<PruningIndices>,
     ) -> Result<RoaringBitmap> {
         let all_fragments = self.fragment_bitmap().as_ref();
         let columns = expr.column_refs();
@@ -150,13 +172,13 @@ impl Dataset {
             return Ok(all_fragments.clone());
         }
 
-        let (pruning_indices, index_info) = indices
+        let indices = indices
             .get_or_try_init(|| self.fragment_pruning_index_info())
             .await?;
-        let Some(query) = create_filter_plan(expr.clone(), index_info, true)?.index_query else {
+        let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };
-        self.evaluate_fragment_query(&query, pruning_indices).await
+        self.evaluate_fragment_query(&query, &indices.pruning).await
     }
 
     #[async_recursion]
@@ -309,15 +331,16 @@ mod tests {
     use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StoreResult, StorageBackend,
+    };
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_table::io::commit::ManifestNamingScheme;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
-    use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
-    };
     use prost::Message;
     use rstest::rstest;
     use tokio::sync::watch;
@@ -349,26 +372,18 @@ mod tests {
     #[derive(Debug)]
     struct IndexReadStoreWrapper(Arc<IndexReadProbe>);
 
-    impl WrappingObjectStore for IndexReadStoreWrapper {
-        fn wrap(&self, _: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    impl BackendWrapper for IndexReadStoreWrapper {
+        fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
             Arc::new(ObservedIndexStore {
                 store,
                 probe: self.0.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _: &str,
-            store: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(store)
-        }
     }
 
     #[derive(Debug)]
     struct ObservedIndexStore {
-        store: Arc<dyn ObjectStore>,
+        store: Arc<dyn StorageBackend>,
         probe: Arc<IndexReadProbe>,
     }
 
@@ -379,7 +394,7 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl ObjectStore for ObservedIndexStore {
+    impl StorageBackend for ObservedIndexStore {
         async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
             let reads = match path.filename() {
                 Some(FRAG_REUSE_DETAILS_FILE_NAME) => &self.probe.ledger_reads,
@@ -392,7 +407,7 @@ mod tests {
                     // Complete the later read and its retries without yielding to
                     // the first reader, which is waiting for this signal.
                     reads.second_failed.send_replace(true);
-                    return Err(object_store::Error::NotFound {
+                    return Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "injected missing index file".into(),
                     });
@@ -418,6 +433,14 @@ mod tests {
             let result = self.store.get_opts(path, options).await;
             self.probe.in_flight.fetch_sub(1, Ordering::Relaxed);
             result
+        }
+
+        async fn get_ranges(
+            &self,
+            path: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StoreResult<Vec<bytes::Bytes>> {
+            self.store.get_ranges(path, ranges).await
         }
 
         async fn put_opts(
@@ -451,12 +474,37 @@ mod tests {
             self.store.list(prefix)
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> stream::BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list_with_offset(prefix, offset)
+        }
+
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
             self.store.list_with_delimiter(prefix).await
         }
 
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.store.list_paginated(prefix, options).await
+        }
+
         async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
             self.store.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StoreResult<()> {
+            self.store.rename_opts(from, to, options).await
         }
     }
 
@@ -678,46 +726,43 @@ mod tests {
     #[rstest]
     #[case::limited(1, 1, false)]
     #[case::overlapping(8, 4, false)]
-    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
+    #[case::lite(1, 1, true)]
     #[tokio::test]
     async fn test_fragment_pruning_shares_index_io_budget(
         #[case] io_parallelism: usize,
         #[case] expected_peak: usize,
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
     ) {
         let uri = TempStrDir::default();
-        let dataset = write_budget_fixture(uri.as_str(), kind, WriteParams::default()).await;
-        let probe = Arc::new(IndexReadProbe::default());
-        let read_uri = if use_uring {
-            format!("file+uring://{}", uri.as_str())
+        // Shared memory keeps the lite scheduler when wrapped. A wrapped file+uring
+        // store must use the standard scheduler to avoid bypassing the probe.
+        let read_uri = if use_lite {
+            format!(
+                "shared-memory://pruning-budget/{}",
+                uri.as_str().trim_start_matches('/')
+            )
         } else {
             uri.as_str().to_owned()
         };
-        let mut reopened = DatasetBuilder::from_uri(&read_uri)
+        let dataset = write_budget_fixture(&read_uri, kind, WriteParams::default()).await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(&read_uri)
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: (!use_uring).then(|| {
-                    Arc::new(IndexReadStoreWrapper(probe.clone())) as Arc<dyn WrappingObjectStore>
-                }),
-                block_size: use_uring.then_some(1024 * 1024),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+                block_size: use_lite.then_some(1024 * 1024),
                 ..Default::default()
             })
             .load()
             .await
             .unwrap();
-        if use_uring {
-            // Small index files go through `inner`. Replacing it directly
-            // observes those reads while retaining the native scheduler preference.
-            let store = Arc::make_mut(&mut reopened.table_state.object_store);
-            assert!(store.prefers_lite_scheduler());
-            store.inner = Arc::new(ObservedIndexStore {
-                store: store.inner.clone(),
-                probe: probe.clone(),
-            });
-        }
+        assert_eq!(
+            reopened.table_state.object_store.prefers_lite_scheduler(),
+            use_lite
+        );
         probe.peak.store(0, Ordering::Relaxed);
         let candidates = reopened
             .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
@@ -742,7 +787,7 @@ mod tests {
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -793,7 +838,7 @@ mod tests {
             .with_store_params(ObjectStoreParams {
                 block_size: Some(BLOCK_SIZE),
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -828,73 +873,49 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Debug)]
-    struct PruningAliasProvider(lance_io::object_store::ObjectStore);
-
-    #[cfg(target_os = "linux")]
-    #[lance_derive::async_trait]
-    impl lance_io::object_store::ObjectStoreProvider for PruningAliasProvider {
-        async fn new_store(
-            &self,
-            _: url::Url,
-            _: &ObjectStoreParams,
-        ) -> Result<lance_io::object_store::ObjectStore> {
-            Ok(self.0.clone())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     #[rstest]
     #[case::unresolved_lite(true, false, 1)]
     #[case::resolved_lite(true, true, 1)]
     #[case::resolved_standard(false, true, 4)]
     #[tokio::test]
     async fn test_fragment_pruning_shallow_clone_resolves_scheduler(
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[case] resolve_base: bool,
         #[case] expected_peak: usize,
     ) {
         let source_dir = TempStrDir::default();
         let clone_dir = TempStrDir::default();
+        let scheme = if use_lite { "shared-memory" } else { "file" };
+        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
         let dataset = write_budget_fixture(
-            source_dir.as_str(),
+            &physical_uri,
             BuiltinIndexType::ZoneMap,
             WriteParams::default(),
         )
         .await;
         let probe = Arc::new(IndexReadProbe::default());
         let session = Arc::new(Session::default());
-        let scheme = if use_uring { "file+uring" } else { "file" };
-        let io_parallelism = if use_uring { 1 } else { 8 };
-        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
-        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
-            session.store_registry(),
-            &physical_uri,
-            &ObjectStoreParams {
-                io_parallelism: Some(io_parallelism),
-                block_size: Some(1024 * 1024),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let mut store = store.as_ref().clone();
-        store.inner = Arc::new(ObservedIndexStore {
-            store: store.inner.clone(),
-            probe: probe.clone(),
-        });
-        assert_eq!(store.prefers_lite_scheduler(), use_uring);
-        session
-            .store_registry()
-            .insert("pruning-alias", Arc::new(PruningAliasProvider(store)));
-
+        let registry = session.store_registry();
+        registry.insert("pruning-alias", registry.get_provider(scheme).unwrap());
+        let io_parallelism = if use_lite { 1 } else { 8 };
+        let params = ObjectStoreParams {
+            io_parallelism: Some(io_parallelism),
+            block_size: Some(1024 * 1024),
+            backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+            ..Default::default()
+        };
         let source_uri = format!("pruning-alias://{}", source_dir.as_str());
         let mut source = DatasetBuilder::from_uri(&source_uri)
             .with_session(session.clone())
             .with_version(dataset.version_id())
+            .with_store_params(params.clone())
             .load()
             .await
             .unwrap();
+        assert_eq!(
+            source.table_state.object_store.prefers_lite_scheduler(),
+            use_lite
+        );
         let source_version = source.version_id();
         source
             .shallow_clone(clone_dir.as_str(), source_version, None)
@@ -902,7 +923,7 @@ mod tests {
             .unwrap();
         let clone = DatasetBuilder::from_uri(clone_dir.as_str())
             .with_session(session)
-            .with_base_store_params(&source_uri, ObjectStoreParams::default())
+            .with_base_store_params(&source_uri, params)
             .load()
             .await
             .unwrap();
@@ -919,7 +940,7 @@ mod tests {
         );
         if resolve_base {
             let base_store = clone.object_store(Some(base_id)).await.unwrap();
-            assert_eq!(base_store.prefers_lite_scheduler(), use_uring);
+            assert_eq!(base_store.prefers_lite_scheduler(), use_lite);
             assert_eq!(base_store.io_parallelism(), io_parallelism);
         }
 
@@ -977,7 +998,7 @@ mod tests {
             .with_index_cache_size_bytes(0)
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -1046,7 +1067,7 @@ mod tests {
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe))],
                 ..Default::default()
             })
             .load()

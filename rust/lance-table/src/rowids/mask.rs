@@ -72,7 +72,7 @@ fn gallop_partition_point<T>(slice: &[T], start: usize, mut pred: impl FnMut(&T)
     search_lo + slice[search_lo..search_hi].partition_point(pred)
 }
 
-fn is_strictly_sorted_in_range<T: Copy + Ord + Into<u64>>(
+pub(super) fn is_strictly_sorted_in_range<T: Copy + Ord + Into<u64>>(
     base: u64,
     values: &[T],
     range: &Range<u64>,

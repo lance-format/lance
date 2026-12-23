@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Fold producer markers and member facts in bounded spill order.
-use super::super::external_merge::{Entry, LIVE, OLD, PayloadMerge, VERIFIED};
+use super::super::external_merge::{Entry, GUARDED, LIVE, PayloadMerge, VERIFIED};
 use super::*;
 
 /// Reduce one complete, unordered partition. Pass the scheduled partition even
@@ -176,7 +176,7 @@ impl Group {
         entry.flags |= self.flags;
         if safety.skip_mem_wal_blobs_orphan_gc && *domain == b'p' && stage == DeleteStage::Payloads
         {
-            entry.flags &= !OLD;
+            entry.flags |= GUARDED;
         }
         let Some(file) = entry.candidate() else {
             return Ok(None);

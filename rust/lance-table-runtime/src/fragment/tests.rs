@@ -16,6 +16,9 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+use lance_io::scheduler::IoStats;
+use lance_io::storage::Path;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{
     DataStorageFormat, Fragment, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -24,11 +27,10 @@ use lance_table::format::{
 use lance_table::io::deletion::write_deletion_file;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use lance_table::utils::stream::ReadBatchFutStream;
-use object_store::path::Path;
 use rstest::rstest;
 
 use super::{FragReadConfig, resolve_actual_row_ids};
-use crate::rowids::{get_row_id_index, validate_stable_row_ids};
+use crate::rowids::{cached_spilled_column, get_row_id_index, validate_stable_row_ids};
 use crate::test_util::{publish_manifest, test_commit_table, write_file};
 use crate::{Table, TableBuilder, TableSession};
 
@@ -501,6 +503,226 @@ async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
         .unwrap();
     assert_eq!(ids_in(&batch), [Some(10), Some(333), None]);
     assert_eq!(batch[ROW_ID].as_ref(), all[ROW_ID].as_ref());
+}
+
+#[rstest]
+#[case::projected_remove_deleted(false, true)]
+#[case::projected_null_deleted_ids(true, true)]
+#[case::admitted_and_cached(false, false)]
+#[tokio::test]
+async fn sparse_ranges_read_unordered_spilled_lineage(
+    #[case] null_deleted: bool,
+    #[case] projected: bool,
+) {
+    const ROWS: u32 = 70_000;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::local();
+    let base = Path::from_filesystem_path(dir.path()).unwrap();
+    let payload = record_batch!(("id", Int32, (0..ROWS as i32).collect::<Vec<_>>())).unwrap();
+    let data_file = write_file(&store, &base, "data.lance", &payload, FILE_VERSION).await;
+    // Each adjacent pair is reversed, so IDs cannot be derived from the
+    // physical start of a range. The version columns use different patterns.
+    let lineage = record_batch!(
+        (
+            ROW_ID,
+            UInt64,
+            (0..ROWS).map(|i| u64::from(i ^ 1)).collect::<Vec<_>>()
+        ),
+        (
+            ROW_CREATED_AT_VERSION,
+            UInt64,
+            (0..ROWS).map(|i| u64::from(i % 3 + 1)).collect::<Vec<_>>()
+        ),
+        (
+            ROW_LAST_UPDATED_AT_VERSION,
+            UInt64,
+            (0..ROWS).map(|i| u64::from(i % 7 + 4)).collect::<Vec<_>>()
+        )
+    )
+    .unwrap();
+    let mut carrier = write_file(&store, &base, "lineage.lance", &lineage, FILE_VERSION).await;
+    carrier.fields = Arc::from([
+        ROW_ID_FIELD_ID,
+        ROW_CREATED_AT_VERSION_FIELD_ID,
+        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
+    ]);
+    let deletes = (1..ROWS).step_by(2).collect::<DeletionVector>();
+    let deletion_file = write_deletion_file(&base, 0, 10, &deletes, &store, 0)
+        .await
+        .unwrap();
+    let fragment = Fragment {
+        files: vec![data_file, carrier],
+        deletion_file,
+        physical_rows: Some(ROWS as usize),
+        row_id_meta: Some(RowIdMeta::Column),
+        created_at_version_meta: Some(RowDatasetVersionMeta::Column),
+        last_updated_at_version_meta: Some(RowDatasetVersionMeta::Column),
+        ..Fragment::new(0)
+    };
+    let peer_payload = write_file(&store, &base, "peer-data.lance", &payload, FILE_VERSION).await;
+    let peer_lineage = RecordBatch::try_new(
+        lineage.schema(),
+        vec![
+            Arc::new(arrow_array::UInt64Array::from_iter_values(
+                (0..ROWS).map(|i| u64::from(ROWS) + u64::from(i ^ 1)),
+            )),
+            lineage.column(1).clone(),
+            lineage.column(2).clone(),
+        ],
+    )
+    .unwrap();
+    let mut peer_carrier = write_file(
+        &store,
+        &base,
+        "peer-lineage.lance",
+        &peer_lineage,
+        FILE_VERSION,
+    )
+    .await;
+    peer_carrier.fields = fragment.files[1].fields.clone();
+    let peer_fragment = Fragment {
+        id: 1,
+        files: vec![peer_payload, peer_carrier],
+        deletion_file: write_deletion_file(&base, 1, 10, &deletes, &store, 0)
+            .await
+            .unwrap(),
+        ..fragment.clone()
+    };
+    let mut manifest = Manifest::new(
+        Schema::try_from(payload.schema_ref().as_ref()).unwrap(),
+        Arc::new(vec![fragment, peer_fragment]),
+        DataStorageFormat::new(FILE_VERSION),
+        Default::default(),
+    );
+    manifest.version = 10;
+    manifest.next_row_id = 2 * u64::from(ROWS);
+    publish_manifest(&store, &base, &mut manifest).await;
+    let budget = Arc::new(ReadMemoryBudget::new(if projected {
+        64 << 20
+    } else {
+        128 << 20
+    }));
+    let table = TableBuilder::from_uri(dir.path().to_str().unwrap())
+        .with_session(Arc::new(
+            TableSession::default().with_read_budget(budget.clone()),
+        ))
+        .load()
+        .await
+        .unwrap();
+    let fragment = table.get_fragment(0).unwrap();
+    let peer_fragment = table.get_fragment(1).unwrap();
+    let config = FragReadConfig::default()
+        .with_row_address(true)
+        .with_row_created_at_version(true)
+        .with_row_last_updated_at_version(true)
+        .with_make_deletions_null(null_deleted);
+    let reader = fragment
+        .open(&Schema::default(), config.clone())
+        .await
+        .unwrap();
+    let stats = IoStats::new();
+    let mut with_ids = reader.with_io_stats(stats.recorder());
+    with_ids.with_row_id();
+    let ranges: Arc<[Range<u64>]> = Arc::from([2..6, 65_533..65_538]);
+    let mut peer = peer_fragment
+        .open(&Schema::default(), config)
+        .await
+        .unwrap();
+    peer.with_row_id();
+    let hold = if projected {
+        // Leave less than a whole-column fill in the read budget. Both
+        // fragments must still make progress without waiting for this hold.
+        Some(
+            budget
+                .reader(QueryId::of(&budget))
+                .admission()
+                .reserve(60 << 20)
+                .await,
+        )
+    } else {
+        None
+    };
+    let (actual, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                combine(with_ids.read_ranges(ranges.clone(), 3).await.unwrap())
+                    .await
+                    .unwrap()
+            },
+            async {
+                let mut cancelled = peer.read_ranges(ranges.clone(), 3).await.unwrap();
+                cancelled.next().await.unwrap().await.unwrap();
+                drop(cancelled);
+            },
+        )
+    })
+    .await
+    .unwrap();
+    for fragment in [&fragment, &peer_fragment] {
+        for field_id in [
+            ROW_ID_FIELD_ID,
+            ROW_CREATED_AT_VERSION_FIELD_ID,
+            ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
+        ] {
+            let cached =
+                cached_spilled_column(fragment.read_context(), fragment.metadata(), field_id)
+                    .await
+                    .unwrap();
+            assert_eq!(cached.is_none(), projected, "lineage field {field_id}");
+        }
+    }
+    if projected {
+        // This system-only read cannot generate any payload I/O.
+        assert!(stats.snapshot().bytes_read > 0);
+    }
+    drop(peer);
+    drop(with_ids);
+    drop(reader);
+    drop(hold);
+    assert_eq!(budget.reserved_bytes(), 0);
+    let offsets: Vec<u32> = (2..6)
+        .chain(65_533..65_538)
+        .filter(|offset| null_deleted || offset % 2 == 0)
+        .collect();
+    for (name, expected) in [
+        (
+            ROW_ID,
+            offsets
+                .iter()
+                .map(|&offset| (offset % 2 == 0).then_some(u64::from(offset ^ 1)))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            ROW_ADDR,
+            offsets
+                .iter()
+                .map(|&offset| (offset % 2 == 0).then_some(u64::from(offset)))
+                .collect(),
+        ),
+        (
+            ROW_CREATED_AT_VERSION,
+            offsets
+                .iter()
+                .map(|&offset| Some(u64::from(offset % 3 + 1)))
+                .collect(),
+        ),
+        (
+            ROW_LAST_UPDATED_AT_VERSION,
+            offsets
+                .iter()
+                .map(|&offset| Some(u64::from(offset % 7 + 4)))
+                .collect(),
+        ),
+    ] {
+        assert_eq!(
+            actual[name]
+                .as_primitive::<UInt64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

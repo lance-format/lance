@@ -119,15 +119,6 @@ pub async fn validate_frag_reuse_history(
     ) else {
         return Ok(());
     };
-    // The groups of a rewrite, and whether it carries the history to record them in.
-    let rewrite = match operation {
-        Operation::Rewrite {
-            groups,
-            frag_reuse_index,
-            ..
-        } if !groups.is_empty() => Some((groups.as_slice(), frag_reuse_index.is_some())),
-        _ => None,
-    };
 
     let (last_stamp, appended) = match (replaced, proposed) {
         (None, None) => return Ok(()),
@@ -158,49 +149,121 @@ pub async fn validate_frag_reuse_history(
         (Some(replaced), Some(proposed)) => {
             let recorded = load_frag_reuse_index_details(base, replaced).await?;
             let published = load_proposed_history(base, proposed_manifest, proposed).await?;
-            if has_trim_frag_reuse_action(operation)
-                && let Some(trimmed) = trimmed_versions(&recorded.versions, &published.versions)?
-            {
-                return validate_declarative_trim(&recorded.versions, trimmed, proposed_indices);
-            }
-            if let Operation::CreateIndex {
-                new_indices,
-                removed_indices,
-            } = operation
-                && replaces_frag_reuse_entry(new_indices, removed_indices)
-                && let Some(trimmed) = trimmed_versions(&recorded.versions, &published.versions)?
-            {
-                return validate_trim(
-                    &recorded.versions,
+            match history_change(operation, &recorded.versions, &published.versions)? {
+                HistoryChange::DeclarativeTrim { trimmed } => {
+                    return validate_declarative_trim(
+                        &recorded.versions,
+                        trimmed,
+                        proposed_indices,
+                    );
+                }
+                HistoryChange::Trim {
                     trimmed,
-                    new_indices,
-                    proposed_indices,
-                    &read,
-                    base,
-                )
-                .await;
-            }
-            for (position, version) in recorded.versions.iter().enumerate() {
-                let kept = match published.versions.get(position) {
-                    Some(candidate) => same_version(version, candidate)?,
-                    None => false,
-                };
-                if !kept {
+                    supplied_indices,
+                } => {
+                    return validate_trim(
+                        &recorded.versions,
+                        trimmed,
+                        supplied_indices,
+                        proposed_indices,
+                        &read,
+                        base,
+                    )
+                    .await;
+                }
+                HistoryChange::Lost(version) => {
                     return Err(read.refuse(Loss::Version(version), base).await);
                 }
+                HistoryChange::Kept { appended } => (
+                    recorded
+                        .versions
+                        .last()
+                        .map(|version| version.dataset_version),
+                    appended.to_vec(),
+                ),
             }
-            (
-                recorded
-                    .versions
-                    .last()
-                    .map(|version| version.dataset_version),
-                published.versions[recorded.versions.len()..].to_vec(),
-            )
         }
     };
 
-    match (rewrite, appended.as_slice()) {
-        (None, []) => Ok(()),
+    if let Some((groups, version)) = appended_version(operation, &appended)? {
+        validate_appended_version(base, proposed_manifest, groups, version).await?;
+        validate_appended_stamp(&base_indices, last_stamp, groups, version)?;
+    }
+    Ok(())
+}
+
+/// How a publication that replaces the fragment reuse entry changes the
+/// recorded history.
+#[derive(Debug, PartialEq)]
+enum HistoryChange<'a> {
+    /// Every recorded version is kept, in order, followed by `appended`.
+    Kept { appended: &'a [FragReuseVersion] },
+    /// `Action::TrimFragReuse` removes the oldest `trimmed` versions.
+    DeclarativeTrim { trimmed: usize },
+    /// A `CreateIndex` cleanup removes the oldest `trimmed` versions, publishing
+    /// `supplied_indices` alongside.
+    Trim {
+        trimmed: usize,
+        supplied_indices: &'a [IndexMetadata],
+    },
+    /// A recorded version the publication drops or alters.
+    Lost(&'a FragReuseVersion),
+}
+
+fn history_change<'a>(
+    operation: &'a Operation,
+    recorded: &'a [FragReuseVersion],
+    published: &'a [FragReuseVersion],
+) -> Result<HistoryChange<'a>> {
+    if has_trim_frag_reuse_action(operation)
+        && let Some(trimmed) = trimmed_versions(recorded, published)?
+    {
+        return Ok(HistoryChange::DeclarativeTrim { trimmed });
+    }
+    if let Operation::CreateIndex {
+        new_indices,
+        removed_indices,
+    } = operation
+        && replaces_frag_reuse_entry(new_indices, removed_indices)
+        && let Some(trimmed) = trimmed_versions(recorded, published)?
+    {
+        return Ok(HistoryChange::Trim {
+            trimmed,
+            supplied_indices: new_indices,
+        });
+    }
+    for (position, version) in recorded.iter().enumerate() {
+        let kept = match published.get(position) {
+            Some(candidate) => same_version(version, candidate)?,
+            None => false,
+        };
+        if !kept {
+            return Ok(HistoryChange::Lost(version));
+        }
+    }
+    Ok(HistoryChange::Kept {
+        appended: &published[recorded.len()..],
+    })
+}
+
+/// The rewrite groups and the version recording them, when `operation` is a
+/// rewrite that appends one: only a rewrite carrying the history may append a
+/// version, and it must append exactly one.
+fn appended_version<'a, 'b>(
+    operation: &'a Operation,
+    appended: &'b [FragReuseVersion],
+) -> Result<Option<(&'a [RewriteGroup], &'b FragReuseVersion)>> {
+    // The groups of a rewrite, and whether it carries the history to record them in.
+    let rewrite = match operation {
+        Operation::Rewrite {
+            groups,
+            frag_reuse_index,
+            ..
+        } if !groups.is_empty() => Some((groups.as_slice(), frag_reuse_index.is_some())),
+        _ => None,
+    };
+    match (rewrite, appended) {
+        (None, []) => Ok(None),
         (None, versions) => Err(Error::invalid_input(format!(
             "Cannot commit a {} that adds {} fragment reuse version(s): a version may only be \
              appended by the rewrite whose row-address moves it records",
@@ -209,15 +272,12 @@ pub async fn validate_frag_reuse_history(
         ))),
         // Unrecorded: the rewrite remaps the address indices it can, and the
         // manifest build drops the rewritten fragments from the others.
-        (Some((_, false)), []) => Ok(()),
+        (Some((_, false)), []) => Ok(None),
         (Some((_, true)), []) => Err(Error::invalid_input(
             "Cannot commit a rewrite that carries a fragment reuse index without appending the \
              version that records its own row-address moves",
         )),
-        (Some((groups, _)), [version]) => {
-            validate_appended_version(base, proposed_manifest, groups, version).await?;
-            validate_appended_stamp(&base_indices, last_stamp, groups, version)
-        }
+        (Some((groups, _)), [version]) => Ok(Some((groups, version))),
         (Some((groups, _)), versions) => Err(Error::invalid_input(format!(
             "Cannot commit a rewrite of {} group(s) that appends {} fragment reuse versions: a \
              rewrite records its moves in exactly one version",
@@ -735,60 +795,23 @@ enum Loss<'a> {
 }
 
 impl ReadSnapshot<'_> {
-    /// `InvalidInput` when the writer's snapshot already held what this loses,
-    /// otherwise a retryable conflict: that history arrived after the writer read.
+    /// The [`refusal`] for `loss`, judged against the history this snapshot held.
     async fn refuse(&self, loss: Loss<'_>, base: &Table) -> Error {
-        let (read_version, read_history) = match self.load().await {
-            Ok(seen) => (seen.version, seen.history),
-            Err(error) => {
-                return Error::invalid_input(format!(
-                    "Cannot commit: it would lose fragment reuse history on a table with stable \
-                     row ids, and the version it read cannot be loaded to tell whether it saw \
-                     that history: {error}"
-                ));
-            }
-        };
-        let was_seen = match (&loss, &read_history) {
-            (_, None) => false,
-            (Loss::Removed, Some(_)) => true,
-            (Loss::Version(lost), Some(details)) => details
-                .versions
-                .iter()
-                .any(|seen| same_version(seen, lost).unwrap_or(false)),
-        };
-        if was_seen {
-            return Error::invalid_input(match loss {
-                Loss::Removed => format!(
-                    "Cannot remove the fragment reuse index of a table with stable row ids: \
-                     indices translate their row addresses through its history, which this table \
-                     held at version {read_version}, the version this commit read. A cleanup \
-                     removes the versions no index needs and keeps the entry"
-                ),
-                Loss::Version(lost) => format!(
-                    "Cannot drop or alter the fragment reuse version stamped {} on a table with \
-                     stable row ids: it was recorded at version {read_version}, the version this \
-                     commit read. Only a cleanup, a commit replacing the fragment reuse index, may \
-                     remove versions, the oldest ones no index needs, and every other version must \
-                     be kept exactly",
-                    lost.dataset_version
-                ),
-            });
+        match self.load().await {
+            Ok(seen) => refusal(
+                loss,
+                seen.version,
+                seen.history
+                    .as_ref()
+                    .map(|history| history.versions.as_slice()),
+                base.manifest.version,
+            ),
+            Err(error) => Error::invalid_input(format!(
+                "Cannot commit: it would lose fragment reuse history on a table with stable \
+                 row ids, and the version it read cannot be loaded to tell whether it saw \
+                 that history: {error}"
+            )),
         }
-        let message = match loss {
-            Loss::Removed => format!(
-                "This commit would remove the fragment reuse index, which the table gained \
-                 after version {read_version}, the version this commit read"
-            ),
-            Loss::Version(lost) => format!(
-                "This commit would drop or alter the fragment reuse version stamped {}, which \
-                 was recorded after version {read_version}, the version this commit read",
-                lost.dataset_version
-            ),
-        };
-        Error::retryable_commit_conflict_source(
-            base.manifest.version,
-            format!("{message}. Plan and run the operation again from the latest version.").into(),
-        )
     }
 
     async fn load(&self) -> Result<ReadState> {
@@ -818,6 +841,57 @@ impl ReadSnapshot<'_> {
             history,
         })
     }
+}
+
+/// `InvalidInput` when the history the writer read at `read_version` already
+/// held what this loses, otherwise a retryable conflict: that history arrived
+/// after the writer read.
+fn refusal(
+    loss: Loss<'_>,
+    read_version: u64,
+    read_history: Option<&[FragReuseVersion]>,
+    base_version: u64,
+) -> Error {
+    let was_seen = match (&loss, read_history) {
+        (_, None) => false,
+        (Loss::Removed, Some(_)) => true,
+        (Loss::Version(lost), Some(versions)) => versions
+            .iter()
+            .any(|seen| same_version(seen, lost).unwrap_or(false)),
+    };
+    if was_seen {
+        return Error::invalid_input(match loss {
+            Loss::Removed => format!(
+                "Cannot remove the fragment reuse index of a table with stable row ids: \
+                 indices translate their row addresses through its history, which this table \
+                 held at version {read_version}, the version this commit read. A cleanup \
+                 removes the versions no index needs and keeps the entry"
+            ),
+            Loss::Version(lost) => format!(
+                "Cannot drop or alter the fragment reuse version stamped {} on a table with \
+                 stable row ids: it was recorded at version {read_version}, the version this \
+                 commit read. Only a cleanup, a commit replacing the fragment reuse index, may \
+                 remove versions, the oldest ones no index needs, and every other version must \
+                 be kept exactly",
+                lost.dataset_version
+            ),
+        });
+    }
+    let message = match loss {
+        Loss::Removed => format!(
+            "This commit would remove the fragment reuse index, which the table gained \
+             after version {read_version}, the version this commit read"
+        ),
+        Loss::Version(lost) => format!(
+            "This commit would drop or alter the fragment reuse version stamped {}, which \
+             was recorded after version {read_version}, the version this commit read",
+            lost.dataset_version
+        ),
+    };
+    Error::retryable_commit_conflict_source(
+        base_version,
+        format!("{message}. Plan and run the operation again from the latest version.").into(),
+    )
 }
 
 struct ReadState {
@@ -1177,6 +1251,172 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+        }
+    }
+
+    /// A version whose groups move every row of their sources, with the row
+    /// addresses encoded as the history stores them.
+    fn moving_version(dataset_version: u64, groups: &[(&[u64], &[u64])]) -> FragReuseVersion {
+        let groups = groups
+            .iter()
+            .map(|(old, new)| {
+                let mut changed_row_addrs = Vec::new();
+                RoaringTreemap::from_iter(old.iter().map(|id| id << 32))
+                    .serialize_into(&mut changed_row_addrs)
+                    .unwrap();
+                FragReuseGroup {
+                    changed_row_addrs,
+                    old_frags: old.iter().copied().map(test_digest).collect(),
+                    new_frags: new.iter().copied().map(test_digest).collect(),
+                }
+            })
+            .collect();
+        FragReuseVersion {
+            dataset_version,
+            groups,
+        }
+    }
+
+    fn frag_reuse_entry() -> IndexMetadata {
+        use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+        IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: vec![],
+            })),
+            ..test_index_meta(uuid::Uuid::new_v4(), FRAG_REUSE_INDEX_NAME, 1, &[])
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        /// The newest version goes while an older one stays.
+        Truncated,
+        /// The oldest version goes and a fabricated one takes its place.
+        TrimmedAndExtended,
+        /// The same rows in another source order land elsewhere.
+        Altered,
+        Restamped,
+        Fabricated,
+        /// The same moves with the groups in another order.
+        Republished,
+        /// The oldest version goes and every later one is kept.
+        Trimmed,
+    }
+
+    /// A commit that replaces the fragment reuse entry keeps every recorded
+    /// version exactly, appends none, or removes only the oldest; whatever
+    /// other index it drops alongside changes none of this.
+    #[rstest::rstest]
+    fn test_replaced_history_keeps_recorded_versions(
+        #[values(
+            Change::Truncated,
+            Change::TrimmedAndExtended,
+            Change::Altered,
+            Change::Restamped,
+            Change::Fabricated,
+            Change::Republished,
+            Change::Trimmed
+        )]
+        change: Change,
+        #[values(false, true)] drops_an_index: bool,
+    ) {
+        let recorded = vec![
+            moving_version(3, &[(&[1, 2], &[10])]),
+            moving_version(4, &[(&[6, 7], &[11]), (&[8, 9], &[12])]),
+        ];
+        let fabricated = moving_version(5, &[(&[3], &[13])]);
+        let mut published = recorded.clone();
+        match change {
+            Change::Truncated => {
+                published.pop();
+            }
+            Change::TrimmedAndExtended => {
+                published.remove(0);
+                published.push(fabricated.clone());
+            }
+            Change::Altered => published[1].groups[0].old_frags.reverse(),
+            Change::Restamped => published[0].dataset_version += 1,
+            Change::Fabricated => published.push(fabricated.clone()),
+            Change::Republished => published[1].groups.reverse(),
+            Change::Trimmed => {
+                published.remove(0);
+            }
+        }
+        let new_entry = frag_reuse_entry();
+        let mut removed_indices = vec![frag_reuse_entry()];
+        if drops_an_index {
+            removed_indices.push(test_index_meta(uuid::Uuid::new_v4(), "i_idx", 2, &[1]));
+        }
+        let operation = Operation::CreateIndex {
+            new_indices: vec![new_entry.clone()],
+            removed_indices,
+        };
+
+        let change_found = history_change(&operation, &recorded, &published).unwrap();
+        let expected = match change {
+            Change::Truncated | Change::Altered => HistoryChange::Lost(&recorded[1]),
+            Change::TrimmedAndExtended | Change::Restamped => HistoryChange::Lost(&recorded[0]),
+            Change::Fabricated => HistoryChange::Kept {
+                appended: std::slice::from_ref(&fabricated),
+            },
+            Change::Republished => HistoryChange::Kept { appended: &[] },
+            Change::Trimmed => HistoryChange::Trim {
+                trimmed: 1,
+                supplied_indices: std::slice::from_ref(&new_entry),
+            },
+        };
+        assert_eq!(change_found, expected);
+
+        if let HistoryChange::Kept { appended } = change_found {
+            let result = appended_version(&operation, appended);
+            match change {
+                Change::Fabricated => {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("may only be appended by the rewrite"),
+                        "{error}"
+                    );
+                }
+                _ => assert!(result.unwrap().is_none()),
+            }
+        }
+    }
+
+    /// Losing history the writer read is the writer's mistake; losing history
+    /// published after it read is a conflict to retry.
+    #[test]
+    fn test_refusal_depends_on_what_the_writer_read() {
+        let lost = moving_version(4, &[(&[6, 7], &[11])]);
+        let older = moving_version(3, &[(&[1, 2], &[10])]);
+        let seen = [older.clone(), lost.clone()];
+        let before = [older];
+        let cases = [
+            (Loss::Removed, Some(&seen[..]), true),
+            (Loss::Removed, None, false),
+            (Loss::Version(&lost), Some(&seen[..]), true),
+            (Loss::Version(&lost), Some(&before[..]), false),
+            (Loss::Version(&lost), None, false),
+        ];
+        for (loss, read_history, was_seen) in cases {
+            let message = match loss {
+                Loss::Removed => "remove the fragment reuse index",
+                Loss::Version(_) => "drop or alter the fragment reuse version stamped 4",
+            };
+            let error = refusal(loss, 7, read_history, 9);
+            let case = format!("{read_history:?}: {error}");
+            assert!(error.to_string().contains(message), "{case}");
+            if was_seen {
+                assert!(matches!(error, Error::InvalidInput { .. }), "{case}");
+            } else {
+                assert!(
+                    matches!(error, Error::RetryableCommitConflict { .. }),
+                    "{case}"
+                );
+            }
         }
     }
 

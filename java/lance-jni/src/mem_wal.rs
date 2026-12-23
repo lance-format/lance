@@ -7,6 +7,8 @@
 //! [`ShardWriter`], an LSM-aware [`LsmScanner`], an [`ExecutionPlan`] wrapper,
 //! and the point-lookup / vector-search planners.
 
+mod discovery;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,9 +31,11 @@ use lance::dataset::mem_wal::scanner::{
     LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
     parse_filter_expr as parse_lsm_filter_expr, write_pk_sidecar,
 };
-use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
+use lance::dataset::mem_wal::write::{
+    MemTableStats, ShardMemory, WriteBatchBuffer, WriteResult, WriteStatsSnapshot,
+};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, WriterOptions,
+    DatasetMemWalExt, FreezeFence, LsmScanner, ShardSnapshot, ShardWriter, WriterOptions,
     arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -46,6 +50,7 @@ use crate::arrow_compat::{
     widen_stream_for_java, widened_schema,
 };
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
+use crate::blocking_scanner::read_column_orderings;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{
@@ -166,23 +171,12 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
     mut env: JNIEnv,
     this: JObject,
     stream_addr: jlong,
+    max_bytes: jlong,
 ) {
-    ok_or_throw_without_return!(env, inner_put(&mut env, this, stream_addr));
-}
-
-fn inner_put(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
-    let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
-    if batches.is_empty() {
-        return Ok(());
-    }
-
-    let guard =
-        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-    block_on(guard.writer.put(batches))?;
-    Ok(())
+    ok_or_throw_without_return!(
+        env,
+        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::put)
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -190,22 +184,41 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
     mut env: JNIEnv,
     this: JObject,
     stream_addr: jlong,
+    max_bytes: jlong,
 ) {
-    ok_or_throw_without_return!(env, inner_delete(&mut env, this, stream_addr));
+    ok_or_throw_without_return!(
+        env,
+        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::delete)
+    );
 }
 
-fn inner_delete(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
+fn inner_write(
+    env: &mut JNIEnv,
+    this: JObject,
+    stream_addr: jlong,
+    max_bytes: jlong,
+    write: impl AsyncFnOnce(&ShardWriter, Vec<RecordBatch>) -> lance::Result<WriteResult>,
+) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
-    if batches.is_empty() {
-        return Ok(());
+    reject_java_narrow_decimals(&reader.schema())?;
+    let max_bytes = usize::try_from(max_bytes)
+        .map_err(|_| Error::input_error(format!("maxBytes must be positive, got {max_bytes}")))?;
+    // Do not hold the writer lock across callbacks into the Java reader.
+    let mut buffer = {
+        let guard =
+            unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+        WriteBatchBuffer::new(guard.writer.config(), max_bytes)?
+    };
+    for batch in reader {
+        buffer.push_copy(&batch?)?;
     }
-
-    let guard =
-        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-    block_on(guard.writer.delete(batches))?;
+    let batches = buffer.into_batches();
+    if !batches.is_empty() {
+        let guard =
+            unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+        block_on(write(&guard.writer, batches))?;
+    }
     Ok(())
 }
 
@@ -244,6 +257,34 @@ fn inner_write_pk_sidecar(
     let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();
     block_on(write_pk_sidecar(&gen_path, &batches, &pk_refs))?;
     Ok(())
+}
+
+/// Test support: read a published snapshot without using the shard writer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_MemWalTest_nativeReadShardSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    dataset: JObject<'local>,
+    shard_id: JString<'local>,
+) -> JObject<'local> {
+    ok_or_throw!(env, read_test_shard_snapshot(&mut env, dataset, shard_id))
+}
+
+fn read_test_shard_snapshot<'local>(
+    env: &mut JNIEnv<'local>,
+    dataset: JObject<'local>,
+    shard_id: JString<'local>,
+) -> Result<JObject<'local>> {
+    let shard_id_str: String = env.get_string(&shard_id)?.into();
+    let uuid = parse_uuid(&shard_id_str)?;
+    let dataset = {
+        let guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(&dataset, NATIVE_DATASET) }?;
+        guard.inner.clone()
+    };
+    let snapshot = block_on(dataset.mem_wal_shard_snapshot(uuid))?
+        .ok_or_else(|| Error::input_error(format!("Shard {uuid} has no manifest")))?;
+    discovery::java_snapshot(env, &shard_id, &snapshot)
 }
 
 #[unsafe(no_mangle)]
@@ -339,6 +380,32 @@ fn inner_writer_lsm_scanner<'local>(
         .with_mem_wal_dir_id(dir_id)
         .with_in_memory_memtables(shard_id, in_memory_memtables);
     attach_lsm_scanner(env, scanner)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeFreezeActive(
+    mut env: JNIEnv,
+    this: JObject,
+) -> jlong {
+    let fence = ok_or_throw_with_return!(env, capture_flush_fence(&mut env, this), 0);
+    Box::into_raw(Box::new(fence)) as jlong
+}
+
+fn capture_flush_fence(env: &mut JNIEnv, this: JObject) -> Result<FreezeFence> {
+    let guard =
+        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+    Ok(block_on(guard.writer.force_freeze_active())?)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_ShardWriter_awaitNativeFlush(
+    mut env: JNIEnv,
+    _class: JClass,
+    fence: jlong,
+) {
+    // SAFETY: ShardWriter.flush passes the owned pointer from nativeFreezeActive exactly once.
+    let fence = unsafe { Box::from_raw(fence as *mut FreezeFence) };
+    ok_or_throw_without_return!(env, block_on(fence.wait()).map_err(Error::from));
 }
 
 #[unsafe(no_mangle)]
@@ -458,6 +525,19 @@ pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeFilter(
 fn inner_scanner_filter(env: &mut JNIEnv, this: JObject, expr: JString) -> Result<()> {
     let expr: String = env.get_string(&expr)?.into();
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.filter(&expr)?))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeOrderBy(
+    mut env: JNIEnv,
+    this: JObject,
+    orderings: JObject,
+) {
+    let keys = ok_or_throw_without_return!(env, read_column_orderings(&mut env, &orderings));
+    ok_or_throw_without_return!(
+        env,
+        with_lsm_scanner(&mut env, &this, |scanner| Ok(scanner.order_by(Some(keys))?))
+    );
 }
 
 #[unsafe(no_mangle)]

@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_table::format::BasePath;
-use object_store::path::Path;
 
 use super::{WriteMode, WriteParams, WriteParamsWithSession};
+use crate::base::{log_unregistered_base_scoped_options, matching_base_params};
 use crate::blob::{ExternalBaseCandidate, ExternalBaseResolver};
-use crate::{Table, TableSession, base::log_unregistered_base_scoped_options};
+use crate::{Table, TableSession};
 
 /// Reserved base id that refers to the dataset's primary storage in
 /// [`WriteParams::target_bases`]. Real base ids are assigned starting from 1,
@@ -255,7 +256,7 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
                 ))
             })?;
 
-            let store_params = write_store_params_for_base(params, base_path);
+            let store_params = write_store_params_for_base(params, base_path)?;
             let (target_object_store, extracted_path) = ObjectStore::from_uri_and_params(
                 store_registry.clone(),
                 &base_path.path,
@@ -404,22 +405,71 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
 fn write_store_params_for_base<S>(
     params: &WriteParamsWithSession<S>,
     base_path: &BasePath,
-) -> ObjectStoreParams {
-    // Exact per-URI bindings are used as-is. Otherwise the write-level default
-    // params are resolved for the base scope: `base_<id>.<key>` storage
-    // options overlay the shared defaults for that base.
-    if let Some(store_params) = params
-        .base_store_params
-        .as_ref()
-        .and_then(|base_store_params| base_store_params.get(&base_path.path))
+) -> Result<ObjectStoreParams> {
+    // Per-URI bindings are used as-is and matched the way reads match them, so
+    // a file is written to the store it is later read from. Otherwise the
+    // write-level default params are resolved for the base scope:
+    // `base_<id>.<key>` storage options overlay the shared defaults for that base.
+    if let Some(store_params) =
+        matching_base_params(&base_path.path, params.base_store_params.as_ref())?
     {
-        return store_params.clone();
+        return Ok(store_params);
     }
-    let default_params = params.store_params.clone().unwrap_or_default();
+    Ok(default_params_for_base(
+        params.store_params.as_ref(),
+        base_path,
+    ))
+}
+
+/// The write-level default params scoped to `base_path`.
+fn default_params_for_base(
+    store_params: Option<&ObjectStoreParams>,
+    base_path: &BasePath,
+) -> ObjectStoreParams {
+    let default_params = store_params.cloned().unwrap_or_default();
     match default_params.scoped_to_base(Some(base_path.id)) {
         Cow::Owned(scoped_params) => scoped_params,
         Cow::Borrowed(_) => default_params,
     }
+}
+
+/// Fill in the storage bindings a write onto an open `table` leaves out, so its
+/// target bases open with the params the table reads them with.
+///
+/// Every base is matched against the bindings the commit gives the returned
+/// table: the table's own, overlaid by the caller's. Explicit `store_params`
+/// keep applying to every base that neither binds.
+pub(super) fn inherit_table_bindings(params: &mut WriteParams, table: &Table) -> Result<()> {
+    if params.session.is_none() {
+        params.session = Some(table.session());
+    }
+    let mut effective = table
+        .state
+        .base_store_params
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(caller) = &params.base_store_params {
+        effective.extend(caller.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    // Resolve every base before adding any entry, so one base's entry never
+    // becomes a prefix match for a base nested under it.
+    let mut resolved = HashMap::new();
+    for base in table.manifest.base_paths.values() {
+        let store_params = match matching_base_params(&base.path, Some(&effective))? {
+            Some(store_params) => store_params,
+            None if params.store_params.is_some() => {
+                default_params_for_base(params.store_params.as_ref(), base)
+            }
+            None => table.store_params_for_base(Some(base)),
+        };
+        resolved.insert(base.path.clone(), store_params);
+    }
+    params
+        .base_store_params
+        .get_or_insert_default()
+        .extend(resolved);
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -449,17 +499,17 @@ pub async fn blob_base_resolver(
             .manifest
             .base_paths
             .values()
-            .map(move |base| (base, table.store_params_for_base(Some(base))))
+            .map(move |base| Ok((base, table.store_params_for_base(Some(base)))))
     });
     let initial = params
         .initial_bases
         .iter()
         .flatten()
-        .map(|base| (base, write_store_params_for_base(params, base)));
+        .map(|base| Ok((base, write_store_params_for_base(params, base)?)));
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut nested = HashMap::new();
-    let bindings = existing.chain(initial).collect::<Vec<_>>();
+    let bindings = existing.chain(initial).collect::<Result<Vec<_>>>()?;
     for (base, store_params) in bindings {
         let (store, path) =
             ObjectStore::from_uri_and_params(store_registry.clone(), &base.path, &store_params)

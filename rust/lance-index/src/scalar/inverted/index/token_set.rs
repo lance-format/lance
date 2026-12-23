@@ -226,9 +226,17 @@ impl TokenSet {
     }
 
     pub async fn load(reader: Arc<dyn IndexReader>, format: TokenSetFormat) -> Result<Self> {
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        Self::decode_batch(batch, format).await
+    }
+
+    pub(in crate::scalar::inverted) async fn decode_batch(
+        batch: RecordBatch,
+        format: TokenSetFormat,
+    ) -> Result<Self> {
         match format {
-            TokenSetFormat::Arrow => Self::load_arrow(reader).await,
-            TokenSetFormat::Fst => Self::load_fst(reader).await,
+            TokenSetFormat::Arrow => Self::decode_arrow_batch(batch).await,
+            TokenSetFormat::Fst => Self::decode_fst_batch(batch),
         }
     }
 
@@ -290,11 +298,6 @@ impl TokenSet {
         .await
     }
 
-    async fn load_arrow(reader: Arc<dyn IndexReader>) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        Self::decode_arrow_batch(batch).await
-    }
-
     async fn decode_arrow_batch(batch: RecordBatch) -> Result<Self> {
         let (tokens, next_id, total_length) = spawn_blocking(move || {
             let mut next_id = 0;
@@ -324,11 +327,6 @@ impl TokenSet {
             next_id,
             total_length,
         })
-    }
-
-    async fn load_fst(reader: Arc<dyn IndexReader>) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        Self::decode_fst_batch(batch)
     }
 
     async fn load_admitted_fst(
@@ -879,7 +877,7 @@ where
 
 /// Hint the cache lines holding the FST node at `addr`. A node is decoded
 /// from its state byte at `addr` backwards, so fetch the preceding line too.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn prefetch_fst_node(fst_bytes: &[u8], addr: fst::raw::CompiledAddr) {
     for byte in [fst_bytes.get(addr), fst_bytes.get(addr.saturating_sub(63))]
@@ -887,16 +885,28 @@ fn prefetch_fst_node(fst_bytes: &[u8], addr: fst::raw::CompiledAddr) {
         .flatten()
     {
         // SAFETY: prefetching only hints the cache and cannot fault; the
-        // pointer is in bounds of `fst_bytes` regardless.
+        // pointer is in bounds of `fst_bytes` regardless. SSE is baseline on
+        // x86_64 and `prfm pldl1keep` is a baseline hint instruction on aarch64.
         unsafe {
-            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                (byte as *const u8).cast(),
-            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    (byte as *const u8).cast(),
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) byte,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
         }
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 fn prefetch_fst_node(_fst_bytes: &[u8], _addr: fst::raw::CompiledAddr) {}
 
@@ -1205,5 +1215,15 @@ mod tests {
         assert_eq!(TokenSet::get_many(&lookups), expected);
         assert!(expected.iter().any(Option::is_some));
         assert!(expected.iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn test_prefetch_fst_node_bounds() {
+        let empty: &[u8] = &[];
+        let buf = [0u8; 128];
+        for addr in [0, 1, 32, 62, 63, 64, 127, 128, usize::MAX] {
+            prefetch_fst_node(empty, addr);
+            prefetch_fst_node(&buf, addr);
+        }
     }
 }

@@ -3282,7 +3282,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4667,7 +4667,7 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "all_asserts",
  "approx",
@@ -4743,7 +4743,6 @@ dependencies = [
  "mock_instant",
  "moka",
  "num-traits",
- "object_store 0.14.3",
  "parquet",
  "parquet-variant-compute",
  "permutation",
@@ -4781,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4808,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrayref",
  "bitpacking",
@@ -4819,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4841,7 +4840,7 @@ dependencies = [
  "metrics-util",
  "moka",
  "num_cpus",
- "object_store 0.14.3",
+ "percent-encoding",
  "pin-project",
  "proptest",
  "prost",
@@ -4852,6 +4851,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -4864,7 +4864,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4902,7 +4902,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4933,7 +4933,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datagen"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4953,7 +4953,7 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "async-trait",
  "proc-macro2",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5006,7 +5006,7 @@ dependencies = [
 
 [[package]]
 name = "lance-examples"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "all_asserts",
  "arrow",
@@ -5022,7 +5022,6 @@ dependencies = [
  "lance-datagen",
  "lance-index",
  "lance-linalg",
- "object_store 0.14.3",
  "parquet",
  "rand 0.9.5",
  "tempfile",
@@ -5032,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5057,7 +5056,6 @@ dependencies = [
  "libc",
  "log",
  "num-traits",
- "object_store 0.14.3",
  "pretty_assertions",
  "proptest",
  "prost",
@@ -5069,11 +5067,12 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "lance-geo"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5100,7 +5099,6 @@ dependencies = [
  "lance-io",
  "lance-select",
  "lance-testing",
- "object_store 0.14.3",
  "prost-types",
  "rand 0.9.5",
  "roaring",
@@ -5115,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "approx",
  "arc-swap",
@@ -5176,7 +5174,6 @@ dependencies = [
  "nalgebra",
  "ndarray",
  "num-traits",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "rand 0.9.5",
@@ -5194,13 +5191,15 @@ dependencies = [
  "test-log",
  "tokio",
  "tracing",
+ "tracing-mock",
  "twox-hash",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "lance-index-core"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5224,7 +5223,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index-utils"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "lance-index-core",
  "lance-select",
@@ -5234,7 +5233,7 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5250,6 +5249,7 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http 1.6.0",
+ "http-body-util",
  "io-uring",
  "lance-core",
  "lance-derive",
@@ -5281,6 +5281,7 @@ dependencies = [
  "serial_test",
  "tempfile",
  "test-log",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-mock",
@@ -5292,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "lance-io-ffi"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "async-trait",
@@ -5314,7 +5315,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -5335,7 +5336,7 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "approx",
  "argminmax",
@@ -5358,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -5373,7 +5374,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-datafusion"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5390,7 +5391,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5416,7 +5417,6 @@ dependencies = [
  "lance-namespace",
  "lance-table",
  "log",
- "object_store 0.14.3",
  "quick-xml 0.40.1",
  "rand 0.9.5",
  "reqwest 0.13.5",
@@ -5453,11 +5453,11 @@ dependencies = [
 
 [[package]]
 name = "lance-protos"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 
 [[package]]
 name = "lance-select"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5474,7 +5474,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5524,7 +5524,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5555,7 +5555,6 @@ dependencies = [
  "log",
  "metrics",
  "metrics-util",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "rand 0.9.5",
@@ -5569,6 +5568,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-mock",
  "url",
  "uuid",
  "wiremock",
@@ -5576,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "lance-test-macros"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "lance-testing"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5598,7 +5598,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "frostem",
  "icu_properties",
@@ -5613,7 +5613,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tools"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "chrono",
@@ -5625,7 +5625,6 @@ dependencies = [
  "lance-file",
  "lance-io",
  "lance-table",
- "object_store 0.14.3",
  "prost",
  "rstest",
  "serde_json",

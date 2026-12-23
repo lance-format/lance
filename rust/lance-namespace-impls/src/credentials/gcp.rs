@@ -555,7 +555,7 @@ impl GcpCredentialVendor {
         // The URL path is percent-encoded, while the access boundary matches
         // raw object names. Decode it the same way lance-io maps a URI to an
         // object path.
-        let prefix = object_store::path::Path::from_url_path(url.path())
+        let prefix = lance_io::storage::Path::from_url_path(url.path())
             .map_err(|err| {
                 lance_core::Error::from(NamespaceError::InvalidInput {
                     message: format!("GCS URI '{}' has an invalid path: {}", uri, err),

@@ -25,6 +25,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
+use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
     blob::{
         BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, blob_field, locate::StoredBlob,
@@ -33,6 +34,7 @@ use lance_table_runtime::{
     fragment::FragReadConfig,
 };
 use rstest::rstest;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::{fs, sync::Arc};
 
@@ -230,10 +232,7 @@ async fn replacement_rejects_wrong_footer_count() {
     )
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(
-        &other.inner,
-        &dataset.table_state.object_store.inner
-    ));
+    assert!(!other.same_backend(&dataset.table_state.object_store));
     let first = &dataset.manifest.fragments[0].files[0];
     let bytes = dataset
         .table_state
@@ -483,7 +482,7 @@ async fn failed_second_rewrite_reclaims_staged_files() {
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()

@@ -32,13 +32,13 @@ use lance_file::reader::{
 use lance_file::writer::{FileWriter, FileWriterOptions};
 use lance_file::{LanceEncodingsIo, version::LanceFileVersion, versions as file_versions};
 use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, ObjectStoreParams};
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},
     traits::Writer,
     utils::CachedFileSize,
 };
-use object_store::{ObjectStoreExt, path::Path};
 use percent_encoding::percent_decode_str;
 use pyo3::{
     Bound, IntoPyObjectExt, Py, PyErr, PyResult, Python,
@@ -783,7 +783,6 @@ impl LanceFileSession {
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
             self.object_store
-                .inner
                 .delete(&full_path)
                 .await
                 .map_err(|e| PyIOError::new_err(format!("Failed to delete remote file: {}", e)))?;
@@ -863,8 +862,7 @@ impl LanceFileSession {
             let full_path = self.base_path.child_path(&Path::from(remote_path));
             let get_result = self
                 .object_store
-                .inner
-                .get(&full_path)
+                .read_object(&full_path)
                 .await
                 .map_err(|e| PyIOError::new_err(format!("Failed to get remote file: {}", e)))?;
 

@@ -18,11 +18,12 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
 };
 use lance_derive::async_trait;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use snafu::OptionExt;
 use tokio::sync::RwLock;
 use tracing::warn;
 
+use crate::format::{DETACHED_VERSION_MASK, is_detached_version};
 use crate::io::commit::external_manifest::ExternalManifestStore;
 use lance_core::error::NotFoundSnafu;
 use lance_core::error::box_error;
@@ -476,10 +477,20 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
     ) -> Result<Option<ManifestLocation>> {
         let query_result = self
             .ddb_query()
-            .key_condition_expression(format!("{} = :{}", base_uri!(), base_uri!()))
+            .key_condition_expression(format!(
+                "{} = :{} AND #{} < :detached_version_mask",
+                base_uri!(),
+                base_uri!(),
+                version!(),
+            ))
+            .expression_attribute_names(format!("#{}", version!()), version!())
             .expression_attribute_values(
                 format!(":{}", base_uri!()),
                 AttributeValue::S(base_uri.into()),
+            )
+            .expression_attribute_values(
+                ":detached_version_mask",
+                AttributeValue::N(DETACHED_VERSION_MASK.to_string()),
             )
             .scan_index_forward(false)
             .limit(1)
@@ -517,6 +528,11 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
                 match (version_attribute, path_attribute) {
                     (AttributeValue::N(version), AttributeValue::S(path)) => {
                         let version = version.parse().map_err(|e| Error::invalid_input(format!("dynamodb error: could not parse the version number returned {}, error: {}", version, e)))?;
+                        if is_detached_version(version) {
+                            return Err(Error::invalid_input(format!(
+                                "dynamodb error: latest manifest query for {base_uri} returned detached version {version}"
+                            )));
+                        }
                         let path = parse_path_attribute(path)?;
                         let naming_scheme = detect_naming_scheme_from_path(&path)?;
                         let location = ManifestLocation {

@@ -135,9 +135,22 @@ impl<T: Send + Debug + 'static> TaskDispatcher<T> {
     }
 }
 
+struct TaskHandle {
+    name: String,
+    handle: JoinHandle<Result<()>>,
+}
+
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        // Ownership follows the handle when shutdown_all takes it to join.
+        // Dropping either the executor or the join future cancels the task.
+        self.handle.abort();
+    }
+}
+
 /// Executor that manages multiple background tasks.
 pub struct TaskExecutor {
-    tasks: StdRwLock<Vec<(String, JoinHandle<Result<()>>)>>,
+    tasks: StdRwLock<Vec<TaskHandle>>,
     cancellation_token: CancellationToken,
 }
 
@@ -162,8 +175,11 @@ impl TaskExecutor {
             name: name.clone(),
         };
 
-        let handle = lance_core::utils::tokio::spawn(async move { dispatcher.run().await });
-        self.tasks.write().unwrap().push((name, handle));
+        let task = TaskHandle {
+            name,
+            handle: lance_core::utils::tokio::spawn(async move { dispatcher.run().await }),
+        };
+        self.tasks.write().unwrap().push(task);
         Ok(())
     }
 
@@ -180,8 +196,11 @@ impl TaskExecutor {
         Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
         let cancellation_token = self.cancellation_token.clone();
-        let handle = lance_core::utils::tokio::spawn(task(cancellation_token));
-        self.tasks.write().unwrap().push((name, handle));
+        let task = TaskHandle {
+            name,
+            handle: lance_core::utils::tokio::spawn(task(cancellation_token)),
+        };
+        self.tasks.write().unwrap().push(task);
         Ok(())
     }
 
@@ -199,10 +218,15 @@ impl TaskExecutor {
         F: FnMut() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
+        // If the first tick is beyond the clock's range, no work is due in
+        // the lifetime of this process. Do not fail writer shutdown on overflow.
+        let Some(first_tick) = tokio::time::Instant::now().checked_add(every) else {
+            return Ok(());
+        };
         let cancellation_token = self.cancellation_token.clone();
         let task_name = name.clone();
         let handle = lance_core::utils::tokio::spawn(async move {
-            let mut interval = interval_at(tokio::time::Instant::now() + every, every);
+            let mut interval = interval_at(first_tick, every);
             // Same reason as the dispatcher: `Burst` would replay every tick
             // missed while `work` ran, which for a slow `work` means the timer
             // is permanently ready and the cancellation arm never wins.
@@ -218,7 +242,8 @@ impl TaskExecutor {
                 }
             }
         });
-        self.tasks.write().unwrap().push((name, handle));
+        let task = TaskHandle { name, handle };
+        self.tasks.write().unwrap().push(task);
         Ok(())
     }
 
@@ -234,8 +259,9 @@ impl TaskExecutor {
 
         let tasks = std::mem::take(&mut *self.tasks.write().unwrap());
         let mut first_error = None;
-        for (name, handle) in tasks {
-            match handle.await {
+        for mut task in tasks {
+            let name = &task.name;
+            match (&mut task.handle).await {
                 Ok(Ok(())) => debug!("Task '{}' completed successfully", name),
                 Ok(Err(e)) => {
                     warn!("Task '{}' completed with error: {}", name, e);

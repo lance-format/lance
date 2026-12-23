@@ -256,10 +256,14 @@ fragment and row identities.
     ```
 
 Keep both histories from the fork, the branch and its files until retries
-finish. Coordinate cleanup separately. If the response is lost, retry with
-the same checkout, range and request ID. A replay returns the current main
-snapshot. Request IDs are shared by branches forked at the same main
-version. Within that scope, reusing an ID for different input fails.
+finish. Coordinate cleanup and table replacement separately. A snapshot
+check can detect a replaced main during copying, but cannot prevent a table
+replacement between the final check and the commit.
+
+If the response is lost, retry with the same checkout, range and request ID.
+A replay returns the current main snapshot. Request IDs are shared by
+branches forked at the same main version. Within that scope, reusing an ID
+for different input fails.
 Overlapping an earlier publication from the same branch also fails.
 
 Both histories since the fork must contain only ordinary appends. Deletes,

@@ -19,6 +19,12 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+};
+use lance_io::utils::testing::TestBackendWrapper;
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
@@ -40,11 +46,6 @@ use lance_table::transaction::action::{
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 #[cfg(feature = "metrics")]
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
@@ -91,10 +92,12 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
     let first = test_commit_table(4, 2).await;
     let second = test_commit_table(4, 2).await;
     assert_eq!(first.state.uri, second.state.uri);
-    assert!(!Arc::ptr_eq(
-        &first.state.object_store.inner,
-        &second.state.object_store.inner,
-    ));
+    assert!(
+        !first
+            .state
+            .object_store
+            .same_backend(&second.state.object_store)
+    );
     let create_index = async |table: Table, index: IndexMetadata| {
         CommitBuilder::new(Arc::new(table))
             .execute(Transaction::new(
@@ -266,7 +269,7 @@ impl CommitHandler for ConflictHandler {
         &self,
         base_path: &Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        object_store: &ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         if matches!(
             self.conflict,
@@ -425,7 +428,7 @@ fn assert_manifest_retries(recorder: &DebuggingRecorder, expected: Option<(&str,
 /// Model a lazy backend with two keys per listing request.
 #[derive(Debug)]
 struct PagedManifestStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     pages: Arc<AtomicU32>,
 }
 
@@ -436,13 +439,13 @@ impl Display for PagedManifestStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for PagedManifestStore {
+impl StorageBackend for PagedManifestStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -450,26 +453,30 @@ impl object_store::ObjectStore for PagedManifestStore {
         &self,
         location: &Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
 
-    async fn get_opts(
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
         &self,
         location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let pages = self.pages.clone();
         let is_manifest_listing = prefix.is_some_and(|path| path.filename() == Some("_versions"));
         self.inner
@@ -484,17 +491,37 @@ impl object_store::ObjectStore for PagedManifestStore {
             .boxed()
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -504,12 +531,7 @@ async fn v1_manifest_history() -> Table {
     table
         .state
         .object_store
-        .inner
-        .rename_opts(
-            &table.state.manifest_location.path,
-            &v1_path,
-            Default::default(),
-        )
+        .rename_if_not_exists(&table.state.manifest_location.path, &v1_path)
         .await
         .unwrap();
     table.state.manifest_location = table
@@ -540,10 +562,13 @@ async fn standalone_v1_commit_lists_history_once(
     let mut table = v1_manifest_history().await;
     let pages = Arc::new(AtomicU32::new(0));
     let store = Arc::make_mut(&mut table.state.object_store);
-    store.inner = Arc::new(PagedManifestStore {
-        inner: store.inner.clone(),
-        pages: pages.clone(),
-    });
+    let pages_for_wrapper = pages.clone();
+    store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+        Arc::new(PagedManifestStore {
+            inner,
+            pages: pages_for_wrapper.clone(),
+        })
+    }));
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
     let store = &table.state.object_store;
@@ -710,7 +735,6 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
     latest
         .state
         .object_store
-        .inner
         .delete(&ManifestNamingScheme::V2.manifest_path(&latest.state.base, 4))
         .await
         .unwrap();
@@ -735,8 +759,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
         !latest
             .state
             .object_store
-            .inner
-            .list(Some(&latest.state.base.clone().join("_versions")))
+            .list(Some(latest.state.base.clone().join("_versions")))
             .map_ok(|meta| ManifestLocation::try_from(meta).unwrap().naming_scheme)
             .try_any(|scheme| futures::future::ready(scheme == ManifestNamingScheme::V1))
             .await
@@ -1480,8 +1503,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     let landed: Vec<Path> = initial
         .state
         .object_store
-        .inner
-        .list(Some(&versions))
+        .list(Some(versions))
         .filter_map(|meta| async move {
             let meta = meta.ok()?;
             let filename = meta.location.filename()?;
@@ -1713,7 +1735,40 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
 }
 
 mod initial_history;
+#[rstest::rstest]
+#[case::attached(false)]
+#[case::detached(true)]
+#[tokio::test]
+async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached: bool) {
+    let initial = Arc::new(test_commit_table(2, 1).await);
+    let transaction_files = || async {
+        initial
+            .state
+            .object_store
+            .list(Some(initial.transactions_dir()))
+            .map_ok(|meta| meta.location)
+            .try_collect::<std::collections::BTreeSet<_>>()
+            .await
+            .unwrap()
+    };
+    let files_before = transaction_files().await;
+
+    // Restoring an unavailable version fails while preparing the manifest.
+    // A detached commit has written its transaction file by then.
+    let restore =
+        Transaction::new_from_version(initial.version_id(), Operation::Restore { version: 999 });
+    let error = CommitBuilder::new(initial.clone())
+        .with_detached(detached)
+        .execute(restore)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound { .. }), "{error}");
+    assert!(error.to_string().contains("999"), "{error}");
+    assert_eq!(transaction_files().await, files_before);
+}
+
 mod publication;
+mod read_snapshot;
 
 fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
     Transaction::new_from_version(
@@ -1759,7 +1814,6 @@ async fn clustering_allocation_rejects_detached_commits(
     let files_before = read
         .state
         .object_store
-        .inner
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -1782,7 +1836,6 @@ async fn clustering_allocation_rejects_detached_commits(
     let files_after = read
         .state
         .object_store
-        .inner
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -2536,5 +2589,483 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
     assert!(
         err.to_string().contains("pins read version"),
         "expected rebase pinning message, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
+    #[derive(Debug)]
+    struct DetachedLatestHandler(ManifestLocation);
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for DetachedLatestHandler {
+        async fn resolve_latest_location(
+            &self,
+            base_path: &Path,
+            object_store: &ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            ConditionalPutCommitHandler
+                .resolve_latest_location(base_path, object_store)
+                .await
+        }
+
+        async fn resolve_version_location(
+            &self,
+            base_path: &Path,
+            version: u64,
+            object_store: &ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            ConditionalPutCommitHandler
+                .resolve_version_location(base_path, version, object_store)
+                .await
+        }
+
+        fn list_manifest_locations_since<'a>(
+            &self,
+            _base_path: &Path,
+            _object_store: &'a ObjectStore,
+            _since_version: u64,
+        ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+            let loc = self.0.clone();
+            futures::stream::once(async move { Ok(loc) }).boxed()
+        }
+
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            object_store: &ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> Result<ManifestLocation, CommitError> {
+            ConditionalPutCommitHandler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
+
+    let mut initial = test_commit_table(2, 1).await;
+    let det_tx = append_transaction(&initial, "det.lance", &[10]).await;
+    let detached = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .execute(det_tx)
+        .await
+        .unwrap();
+    let handler = Arc::new(DetachedLatestHandler(detached.manifest_location().clone()));
+    let append = append_transaction(&initial, "normal.lance", &[20]).await;
+    initial.state.commit_handler = handler.clone();
+    let err = CommitBuilder::new(Arc::new(initial))
+        .with_commit_handler(handler)
+        .execute(append)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Internal { .. }), "{err}");
+    assert!(err.to_string().contains("detached version"), "{err}");
+}
+
+#[tokio::test]
+async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
+    use lance_table::format::is_detached_version;
+    use lance_table::io::commit::external_manifest::ExternalManifestStore;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct ListingStore {
+        rows: Mutex<HashMap<u64, (String, u64)>>,
+    }
+
+    #[lance_derive::async_trait]
+    impl ExternalManifestStore for ListingStore {
+        async fn get(&self, _: &str, version: u64) -> lance_core::Result<String> {
+            self.rows
+                .lock()
+                .unwrap()
+                .get(&version)
+                .map(|(path, _)| path.clone())
+                .ok_or_else(|| Error::not_found(format!("@{version}")))
+        }
+
+        async fn get_manifest_location(
+            &self,
+            _: &str,
+            version: u64,
+        ) -> lance_core::Result<ManifestLocation> {
+            let (path, size) = self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&version)
+                .cloned()
+                .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+            let mut loc = ManifestLocation::from_external_path(version, &path)?;
+            loc.size = Some(size);
+            Ok(loc)
+        }
+
+        async fn get_latest_version(&self, _: &str) -> lance_core::Result<Option<(u64, String)>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(version, _)| !is_detached_version(**version))
+                .max_by_key(|(version, _)| **version)
+                .map(|(version, (path, _))| (*version, path.clone())))
+        }
+
+        async fn put_if_not_exists(
+            &self,
+            _: &str,
+            version: u64,
+            path: &str,
+            size: u64,
+            _: Option<String>,
+        ) -> lance_core::Result<()> {
+            let mut rows = self.rows.lock().unwrap();
+            if rows.contains_key(&version) {
+                return Err(Error::commit_conflict_source(version, "exists".into()));
+            }
+            rows.insert(version, (path.to_string(), size));
+            Ok(())
+        }
+
+        async fn put_if_exists(
+            &self,
+            _: &str,
+            version: u64,
+            path: &str,
+            size: u64,
+            _: Option<String>,
+        ) -> lance_core::Result<()> {
+            let mut rows = self.rows.lock().unwrap();
+            let entry = rows
+                .get_mut(&version)
+                .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+            *entry = (path.to_string(), size);
+            Ok(())
+        }
+
+        async fn list_versions(
+            &self,
+            base_uri: &str,
+            since: Option<u64>,
+        ) -> lance_core::Result<Option<Vec<ManifestLocation>>> {
+            let versions: Vec<u64> = self
+                .rows
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .filter(|v| since.is_none_or(|s| *v > s))
+                .collect();
+            let mut out = Vec::with_capacity(versions.len());
+            for v in versions {
+                out.push(self.get_manifest_location(base_uri, v).await?);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let store = Arc::new(ListingStore::default());
+    let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store,
+    });
+    let schema = Schema::try_from(&ArrowSchema::new(vec![
+        ArrowField::new("a", DataType::Int32, false),
+        ArrowField::new("b", DataType::Int32, true),
+    ]))
+    .unwrap();
+    let v1 = CommitBuilder::new(uri.as_str())
+        .with_commit_handler(handler.clone())
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: schema.clone(),
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let tx2 = append_transaction(&v1, "v2.lance", &[1, 2]).await;
+    let v2 = CommitBuilder::new(Arc::new(v1))
+        .with_commit_handler(handler.clone())
+        .execute(tx2)
+        .await
+        .unwrap();
+    let stale_v2 = Arc::new(v2.clone());
+    let det_tx = append_transaction(&v2, "det.lance", &[3]).await;
+    let detached = CommitBuilder::new(Arc::new(v2))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .execute(det_tx)
+        .await
+        .unwrap();
+    let v_det = detached.version_id();
+    assert!(is_detached_version(v_det));
+
+    let reopened = crate::TableBuilder::from_uri(&uri)
+        .with_commit_handler(handler.clone())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), 2);
+
+    let tx3 = append_transaction(&stale_v2, "v3.lance", &[4]).await;
+    let v3 = CommitBuilder::new(stale_v2)
+        .with_commit_handler(handler.clone())
+        .execute(tx3)
+        .await
+        .unwrap();
+    assert_eq!(v3.version_id(), 3);
+
+    let v4 = CommitBuilder::new(Arc::new(v3))
+        .with_commit_handler(handler.clone())
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema,
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(v4.version_id(), 4);
+
+    let checked_out = v4.checkout_version(v_det).await.unwrap();
+    assert_eq!(checked_out.version_id(), v_det);
+    assert_eq!(
+        checked_out.manifest_location().naming_scheme,
+        ManifestNamingScheme::V2
+    );
+}
+
+#[tokio::test]
+async fn external_handler_rejects_detached_latest_and_filters_catchup_window() {
+    use lance_table::io::commit::external_manifest::ExternalManifestStore;
+
+    fn v2_path(v: u64) -> String {
+        ManifestNamingScheme::V2
+            .manifest_path(&Path::from("dataset"), v)
+            .to_string()
+    }
+    #[derive(Debug)]
+    struct LeakyStore(u64);
+    #[lance_derive::async_trait]
+    impl ExternalManifestStore for LeakyStore {
+        async fn get(&self, _: &str, v: u64) -> lance_core::Result<String> {
+            Ok(v2_path(v))
+        }
+        async fn get_latest_version(&self, _: &str) -> lance_core::Result<Option<(u64, String)>> {
+            Ok(Some((self.0, v2_path(self.0))))
+        }
+        async fn put_if_not_exists(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: Option<String>,
+        ) -> lance_core::Result<()> {
+            Ok(())
+        }
+        async fn put_if_exists(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: Option<String>,
+        ) -> lance_core::Result<()> {
+            Ok(())
+        }
+        async fn list_versions(
+            &self,
+            _: &str,
+            since: Option<u64>,
+        ) -> lance_core::Result<Option<Vec<ManifestLocation>>> {
+            let mut rows = vec![self.0, 2];
+            rows.retain(|v| since.is_none_or(|s| *v > s));
+            Ok(Some(
+                rows.into_iter()
+                    .map(|v| ManifestLocation {
+                        identity: Some(format!("id-{v}")),
+                        ..ManifestLocation::from_external_path(v, &v2_path(v)).unwrap()
+                    })
+                    .collect(),
+            ))
+        }
+    }
+    let handler = ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(LeakyStore(10_000_000_000_000_000_007)),
+    };
+    let (objects, base) = (ObjectStore::memory(), Path::from("dataset"));
+    assert!(matches!(
+        handler.resolve_latest_location(&base, &objects).await,
+        Err(Error::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        handler.resolve_latest_identity(&base, &objects).await,
+        Err(Error::InvalidInput { .. })
+    ));
+    let since: Vec<u64> = handler
+        .list_manifest_locations_since(&base, &objects, 1)
+        .map_ok(|loc| loc.version)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(since, vec![2]);
+}
+
+/// A delete whose count was corrected by a rebase must keep that count if the
+/// commit has to retry: the retry can find the deletion vectors already merged
+/// and report no count of its own.
+#[tokio::test]
+async fn rebased_delete_count_survives_a_commit_retry() {
+    use crate::write::apply_deletions;
+    use lance_select::RowAddrTreeMap;
+
+    let read = Arc::new(test_commit_table(10, 1).await);
+    let stage = |end: u64| {
+        let read = read.clone();
+        async move {
+            let deleted = apply_deletions((&*read).into(), &(0..end).collect::<RoaringTreemap>())
+                .await
+                .unwrap();
+            Transaction::new_from_version(
+                read.version_id(),
+                Operation::Delete {
+                    updated_fragments: deleted.updated_fragments,
+                    deleted_fragment_ids: deleted.removed_fragment_ids,
+                    predicate: format!("a < {end}"),
+                },
+            )
+        }
+    };
+
+    let theirs = stage(3).await;
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, (0..3).collect());
+    CommitBuilder::new(read.clone())
+        .with_affected_rows(affected)
+        .execute(theirs)
+        .await
+        .unwrap();
+
+    let ours = stage(5).await;
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, (0..5).collect());
+    let (committed, stats) = CommitBuilder::new(read)
+        .with_affected_rows(affected)
+        // Makes the first attempt lose publication, so the count has to survive
+        // the retry that follows it.
+        .with_commit_handler(Arc::new(ConflictHandler::default()))
+        .execute_with_stats(ours)
+        .await
+        .unwrap();
+
+    assert_eq!(committed.count_rows().await.unwrap(), 5);
+    assert_eq!(
+        stats.newly_deleted_rows,
+        Some(2),
+        "the retry cleared the count the first attempt computed"
+    );
+}
+
+/// A delete count has to exclude rows removed by concurrent deletes on every
+/// fragment it touched, even when a retry rewrites only one of them.
+#[tokio::test]
+async fn delete_count_keeps_all_fragment_adjustments() {
+    use crate::commit::conflict_resolver::TransactionRebase;
+
+    let read = Arc::new(test_commit_table(10, 2).await);
+    let stage = |table: Arc<Table>, rows: RoaringTreemap| async move {
+        let deleted = crate::write::apply_deletions((&*table).into(), &rows)
+            .await
+            .unwrap();
+        let mut affected = lance_select::RowAddrTreeMap::new();
+        for row in rows {
+            affected.insert(row);
+        }
+        (
+            Transaction::new_from_version(
+                table.version_id(),
+                Operation::Delete {
+                    updated_fragments: deleted.updated_fragments,
+                    deleted_fragment_ids: deleted.removed_fragment_ids,
+                    predicate: "gate probe".into(),
+                },
+            ),
+            affected,
+        )
+    };
+
+    let fragment_one = 1_u64 << 32;
+    let (ours, affected) = stage(
+        read.clone(),
+        RoaringTreemap::from_iter([0, 1, 2, fragment_one, fragment_one + 1, fragment_one + 2]),
+    )
+    .await;
+
+    let (first, first_rows) = stage(read.clone(), RoaringTreemap::from_iter([0, 1])).await;
+    let first_table = Arc::new(
+        CommitBuilder::new(read.clone())
+            .with_affected_rows(first_rows)
+            .execute(first.clone())
+            .await
+            .unwrap(),
+    );
+    let mut rebase = TransactionRebase::try_new(&read, ours, Some(&affected))
+        .await
+        .unwrap();
+    rebase.check_txn(&first, 2).unwrap();
+    let (ours, _, count) = rebase.finish_with_stats(&first_table, None).await.unwrap();
+    assert_eq!(count, Some(4));
+
+    let (second, second_rows) = stage(
+        first_table.clone(),
+        RoaringTreemap::from_iter([fragment_one]),
+    )
+    .await;
+    let second_table = Arc::new(
+        CommitBuilder::new(first_table.clone())
+            .with_affected_rows(second_rows)
+            .execute(second.clone())
+            .await
+            .unwrap(),
+    );
+    let mut rebase = TransactionRebase::try_new(&first_table, ours, Some(&affected))
+        .await
+        .unwrap();
+    rebase.check_txn(&second, 3).unwrap();
+    let (ours, _, count) = rebase.finish_with_stats(&second_table, None).await.unwrap();
+    let committed = CommitBuilder::new(second_table)
+        .with_affected_rows(affected)
+        .execute(ours)
+        .await
+        .unwrap();
+
+    assert_eq!(committed.count_rows().await.unwrap(), 4);
+    assert_eq!(
+        count,
+        Some(3),
+        "the retry must keep the first fragment's overlap too"
     );
 }

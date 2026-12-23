@@ -23,8 +23,8 @@ use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
+use lance_io::storage::Path;
 use log::error;
-use object_store::path::Path;
 use pyo3::exceptions::{
     PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
 };
@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -62,7 +62,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -123,6 +123,8 @@ use self::cleanup::{
 use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
+use self::manifest_info::ManifestInfo;
+use self::read_snapshot::PyReadSnapshot;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -132,9 +134,11 @@ pub mod cleanup;
 pub mod commit;
 pub(crate) mod delta;
 pub mod io_stats;
+pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
+pub(crate) mod read_snapshot;
 mod replayable;
 pub(crate) mod sql;
 pub mod stats;
@@ -559,6 +563,40 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.set_item("manifest_size", tag.manifest_size)?;
     dict.set_item("metadata", tag.metadata)?;
     dict.into_py_any(py)
+}
+
+fn branch_read_error(err: Error) -> PyErr {
+    match err {
+        Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
+            PyValueError::new_err(err.to_string())
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
+fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("parent_branch", branch.parent_branch)?;
+    dict.set_item("branch_identifier", branch.identifier.version_mapping)?;
+    dict.set_item("parent_version", branch.parent_version)?;
+    dict.set_item("create_at", branch.create_at)?;
+    dict.set_item("manifest_size", branch.manifest_size)?;
+    dict.set_item("metadata", branch.metadata)?;
+    dict.into_py_any(py)
+}
+
+fn ref_page_to_py<T>(
+    py: Python<'_>,
+    (mut entries, next): (Vec<(String, T)>, Option<String>),
+    convert: fn(Python<'_>, T) -> PyResult<Py<PyAny>>,
+) -> PyResult<(Py<PyDict>, Option<String>)> {
+    // The runtime selects keys in name order but reads their metadata concurrently.
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let page = PyDict::new(py);
+    for (name, contents) in entries {
+        page.set_item(name, convert(py, contents)?)?;
+    }
+    Ok((page.unbind(), next))
 }
 
 fn tag_update_result<T>(result: lance::Result<T>) -> PyResult<T> {
@@ -1289,6 +1327,50 @@ impl Dataset {
             })?
             .infer_error()?;
         Ok(PyBytes::new(py, &statistics))
+    }
+
+    #[pyo3(signature = (query, *, index_name, statistics, expected_snapshot_identity, max_import_bytes))]
+    #[allow(clippy::too_many_arguments)]
+    fn checked_indexed_bm25(
+        &self,
+        py: Python<'_>,
+        query: PyFullTextQuery,
+        index_name: String,
+        statistics: &Bound<'_, PyBytes>,
+        expected_snapshot_identity: &str,
+        max_import_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::fts::PyCheckedIndexedBm25> {
+        crate::fts::PyCheckedIndexedBm25::import(
+            py,
+            self.ds.clone(),
+            query,
+            index_name,
+            statistics,
+            expected_snapshot_identity,
+            max_import_bytes,
+        )
+    }
+
+    #[pyo3(signature = (filter, *, index_name, expected_snapshot_identity, scope_fragments, assigned_segments))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_assigned_scalar_filter(
+        &self,
+        py: Python<'_>,
+        filter: String,
+        index_name: String,
+        expected_snapshot_identity: &str,
+        scope_fragments: &Bound<'_, PyAny>,
+        assigned_segments: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::indices::scalar::PyScalarIndexEvaluation> {
+        crate::indices::scalar::PyScalarIndexEvaluation::evaluate(
+            py,
+            self.ds.clone(),
+            filter,
+            index_name,
+            expected_snapshot_identity,
+            scope_fragments,
+            assigned_segments,
+        )
     }
 
     /// Remap row addresses across compactions still recorded in the
@@ -2469,12 +2551,25 @@ impl Dataset {
         Ok(pyvers)
     }
 
-    fn _version_as_of(
+    #[pyo3(signature = (before_version, limit = None))]
+    fn versions_before(
+        &self,
+        py: Python<'_>,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let versions = rt()
+            .block_on(Some(py), self.ds.versions_before(before_version, limit))?
+            .infer_error()?;
+        versions.iter().map(|v| version_to_py(py, v)).collect()
+    }
+
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2485,12 +2580,63 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
         rt().block_on(Some(self_.py()), self_.ds.count_versions())?
             .infer_error()
+    }
+
+    #[pyo3(signature = (limit, before_version = None, property_keys = None))]
+    fn transaction_history(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.transaction_history(
+                    limit,
+                    before_version,
+                    property_keys.as_deref().unwrap_or_default(),
+                ),
+            )?
+            .infer_error()?;
+        let entries = PyList::empty(py);
+        for row in page.entries {
+            let entry = PyDict::new(py);
+            entry.set_item("version", row.version)?;
+            entry.set_item(
+                "timestamp",
+                row.timestamp.timestamp_nanos_opt().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Timestamp out of range for version {}",
+                        row.version
+                    ))
+                })?,
+            )?;
+            entry.set_item("operation", row.operation)?;
+            entry.set_item("transaction_properties", row.transaction_properties)?;
+            entries.append(entry)?;
+        }
+        let result = PyDict::new(py);
+        result.set_item("entries", entries)?;
+        result.set_item(
+            "gaps",
+            page.gaps
+                .into_iter()
+                .map(|gap| gap.into_inner())
+                .collect::<Vec<_>>(),
+        )?;
+        result.into_py_any(py)
     }
 
     /// Fetches the currently checked out version of the dataset, with its
@@ -2516,9 +2662,25 @@ impl Dataset {
         self.ds.uuid().map(|id| id.to_string())
     }
 
+    /// Structured fields from the opened manifest.
+    ///
+    /// Reads the snapshot already in memory. Does not parse
+    /// [`Self::serialized_manifest`].
+    fn manifest_info(&self) -> ManifestInfo {
+        ManifestInfo::from(self.ds.manifest())
+    }
+
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
+    }
+
+    /// Identify the opened version, so that a later commit can check that it
+    /// lands on the same table and branch.
+    fn read_snapshot(self_: PyRef<'_, Self>) -> PyResult<PyReadSnapshot> {
+        rt().block_on(Some(self_.py()), self_.ds.read_snapshot())?
+            .infer_error()
+            .map(PyReadSnapshot)
     }
 
     fn latest_version(self_: PyRef<'_, Self>) -> PyResult<u64> {
@@ -2610,13 +2772,14 @@ impl Dataset {
     }
 
     /// Deep clone the selected version into a new dataset.
-    #[pyo3(signature = (target_path, reference, storage_options=None))]
+    #[pyo3(signature = (target_path, reference, storage_options=None, *, resume=false))]
     fn deep_clone(
         &mut self,
         py: Python,
         target_path: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        resume: bool,
     ) -> PyResult<Self> {
         let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
@@ -2630,7 +2793,7 @@ impl Dataset {
         let ds = rt()
             .block_on(
                 Some(py),
-                new_self.deep_clone(&target_path, reference, store_params),
+                new_self.deep_clone_with_resume(&target_path, reference, store_params, resume),
             )?
             .map_err(|err: Error| PyIOError::new_err(err.to_string()))?;
 
@@ -2859,6 +3022,21 @@ impl Dataset {
         pytags.into_py_any(py)
     }
 
+    fn tags_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.tags().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, tag_to_py)
+    }
+
     fn get_tag(self_: PyRef<'_, Self>, tag: String) -> PyResult<Py<PyAny>> {
         let tag_content =
             rt().block_on(None, self_.ds.tags().get(&tag))?
@@ -3005,6 +3183,23 @@ impl Dataset {
         Ok(())
     }
 
+    fn get_branch(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyAny>> {
+        let contents = rt()
+            .block_on(None, self.ds.branches().get(branch))?
+            .map_err(branch_read_error)?;
+        branch_to_py(py, contents)
+    }
+
+    fn branch_deletion_blockers(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let blockers = rt()
+            .block_on(None, self.ds.branches().deletion_blockers(branch))?
+            .map_err(branch_read_error)?;
+        let result = PyDict::new(py);
+        result.set_item("branches", blockers.branches)?;
+        result.set_item("tags", blockers.tags)?;
+        Ok(result.unbind())
+    }
+
     /// List branches as a Python dictionary mapping name -> metadata
     fn branches(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = self_.py();
@@ -3012,17 +3207,25 @@ impl Dataset {
             .block_on(None, self_.ds.branches().list())?
             .infer_error()?;
         let pybranches = PyDict::new(py);
-        for (name, meta) in branches.iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            pybranches.set_item(name, dict.into_py_any(py)?)?;
+        for (name, meta) in branches {
+            pybranches.set_item(name, branch_to_py(py, meta)?)?;
         }
         Ok(pybranches.into())
+    }
+
+    fn branches_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.branches().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, branch_to_py)
     }
 
     fn replace_branch_metadata(
@@ -3063,18 +3266,10 @@ impl Dataset {
                 self.ds.branches().list_ordered(ordering).await
             })?
             .infer_error()?;
-        let mut out: Vec<(String, Py<PyAny>)> = Vec::new();
-        for (name, meta) in ordered.into_iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            out.push((name, dict.into_py_any(py)?));
-        }
-        Ok(out)
+        ordered
+            .into_iter()
+            .map(|(name, meta)| Ok((name, branch_to_py(py, meta)?)))
+            .collect()
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -3111,6 +3306,20 @@ impl Dataset {
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
+    }
+
+    fn validate_vector_index(&self, column: &str, index_type: &str, metric: &str) -> PyResult<()> {
+        let field = self
+            .ds
+            .schema()
+            .field_case_insensitive(column)
+            .ok_or_else(|| PyKeyError::new_err(format!("{column} not found in schema")))?;
+        let index_type = IndexType::try_from(index_type.to_uppercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let metric = MetricType::try_from(metric.to_lowercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_vector_index(index_type, metric, &field.data_type())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
@@ -3576,6 +3785,38 @@ impl Dataset {
         batch.to_pyarrow(py)
     }
 
+    /// Exact ZoneMap null row positions, or ``None`` when no null bitmap is persisted.
+    #[pyo3(signature = (index_name))]
+    fn zone_null_rows<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let rows = rt()
+            .block_on(None, self.ds.statistics().zone_null_rows(&index_name))?
+            .infer_error()?;
+        rows.map(|array| array.to_data().to_pyarrow(py)).transpose()
+    }
+
+    /// Per-fragment value counts for a BITMAP index, as one Arrow record batch.
+    #[pyo3(signature = (index_name, fragment_ids=None))]
+    fn bitmap_value_counts<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+        fragment_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let batch = rt()
+            .block_on(
+                None,
+                self.ds
+                    .statistics()
+                    .bitmap_value_counts(&index_name, fragment_ids.as_deref()),
+            )?
+            .infer_error()?;
+        batch.to_pyarrow(py)
+    }
+
     #[pyo3(signature = (filter=None))]
     fn get_fragments(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<FileFragment>> {
         let candidates = filter
@@ -3661,7 +3902,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3679,6 +3920,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3709,13 +3951,14 @@ impl Dataset {
             None,
             base_store_params,
             enable_table_uuid,
+            read_snapshot,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3732,6 +3975,7 @@ impl Dataset {
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3790,6 +4034,7 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
+        let has_read_snapshot = read_snapshot.is_some();
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
@@ -3818,11 +4063,21 @@ impl Dataset {
                         if rust_transaction.read_version != 0
                             && dataset.version_id() != rust_transaction.read_version =>
                     {
-                        Some(Arc::new(
-                            dataset
-                                .checkout_version(rust_transaction.read_version)
-                                .await?,
-                        ))
+                        match dataset
+                            .checkout_version(rust_transaction.read_version)
+                            .await
+                        {
+                            Ok(dataset) => Some(Arc::new(dataset)),
+                            // The version or branch is gone, so the commit fails too.
+                            // With a snapshot it can tell what was recreated.
+                            Err(
+                                Error::DatasetNotFound { .. }
+                                | Error::NotFound { .. }
+                                | Error::RefNotFound { .. }
+                                | Error::VersionNotFound { .. },
+                            ) if has_read_snapshot => Some(dataset),
+                            Err(error) => return Err(error),
+                        }
                     }
                     dataset => dataset,
                 };
@@ -3849,6 +4104,10 @@ impl Dataset {
 
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
+        }
+
+        if let Some(snapshot) = read_snapshot {
+            builder = builder.with_read_snapshot(snapshot.0.clone());
         }
 
         match transaction.getattr("_staged_merge_write") {
@@ -5530,6 +5789,22 @@ fn prepare_vector_index_params(
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
+        }
+        if let Some(rate) = kwargs.get_item("sq_sample_rate")?
+            && !rate.is_none()
+        {
+            if !matches!(index_type, "IVF_SQ" | "IVF_HNSW_SQ") {
+                return Err(PyValueError::new_err(
+                    "sq_sample_rate requires an IVF_SQ or IVF_HNSW_SQ index",
+                ));
+            }
+            if rate.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err("sq_sample_rate must be an integer"));
+            }
+            sq_params.sample_rate = extract_in_range("sq_sample_rate", &rate)?;
+            if sq_params.sample_rate == 0 {
+                return Err(PyValueError::new_err("sq_sample_rate must be positive"));
+            }
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {

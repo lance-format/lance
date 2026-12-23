@@ -26,24 +26,22 @@ use lance::index::DatasetIndexExt;
 use lance_core::Error as LanceError;
 use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
-use lance_io::object_store::{
-    ObjectStore as LanceObjectStore, ObjectStoreParams, WrappingObjectStore,
+use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreParams};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
 use lance_table::format::{BasePath, IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
     ManifestNamingScheme, ManifestWriter,
 };
-use object_store::path::Path as ObjPath;
-use object_store::{
-    CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as OSResult,
-};
 
 #[derive(Debug, Default)]
 struct CountingStore {
-    inner: Option<Arc<dyn ObjectStore>>,
+    inner: Option<Arc<dyn StorageBackend>>,
     reads: Arc<AtomicUsize>,
     fail_put_at: Option<usize>,
     puts: Arc<AtomicUsize>,
@@ -56,7 +54,7 @@ impl fmt::Display for CountingStore {
 }
 
 #[async_trait]
-impl ObjectStore for CountingStore {
+impl StorageBackend for CountingStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -125,6 +123,17 @@ impl ObjectStore for CountingStore {
         self.inner.as_ref().unwrap().list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjPath>,
+        offset: &ObjPath,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner
+            .as_ref()
+            .unwrap()
+            .list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         self.inner
             .as_ref()
@@ -133,11 +142,36 @@ impl ObjectStore for CountingStore {
             .await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner
+            .as_ref()
+            .unwrap()
+            .list_paginated(prefix, options)
+            .await
+    }
+
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OSResult<()> {
         self.inner
             .as_ref()
             .unwrap()
             .copy_opts(from, to, options)
+            .await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: RenameOptions,
+    ) -> OSResult<()> {
+        self.inner
+            .as_ref()
+            .unwrap()
+            .rename_opts(from, to, options)
             .await
     }
 }
@@ -167,22 +201,18 @@ impl CountingWrapper {
     }
 }
 
-impl WrappingObjectStore for CountingWrapper {
-    fn wrap(&self, _store_prefix: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for CountingWrapper {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(CountingStore {
             inner: Some(original),
             reads: self.reads.clone(),
             fail_put_at: self.fail_put_at,
             puts: self.puts.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -512,7 +542,7 @@ async fn repack_columns_splits_hot_cold_bases_with_zero_cold_reads_on_hot_projec
     // Reopen fresh handle with a read-counting wrapper on the cold base.
     let cold_reads = Arc::new(AtomicUsize::new(0));
     let cold_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(CountingWrapper::read_counter(cold_reads.clone()))),
+        backend_wrappers: vec![Arc::new(CountingWrapper::read_counter(cold_reads.clone()))],
         ..Default::default()
     };
     let reopened = DatasetBuilder::from_uri(&root_uri)
@@ -791,7 +821,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
                 cold_uri,
                 ObjectStoreParams {
                     // 0th cold put (fragment 0) succeeds; 1st cold put (fragment 1) fails.
-                    object_store_wrapper: Some(Arc::new(CountingWrapper::fail_on_put(1))),
+                    backend_wrappers: vec![Arc::new(CountingWrapper::fail_on_put(1))],
                     ..Default::default()
                 },
             )

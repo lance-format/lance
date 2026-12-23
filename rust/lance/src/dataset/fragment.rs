@@ -248,10 +248,10 @@ impl FileFragment {
             file_scheduler,
             None,
             Arc::<DecoderPlugins>::default(),
-            &dataset
-                .table_state
-                .metadata_cache
-                .file_metadata_cache(&filepath),
+            &dataset.table_state.metadata_cache.data_file_metadata_cache(
+                &dataset.table_state.object_store.store_prefix,
+                &filepath,
+            ),
             dataset
                 .table_state
                 .file_reader_options
@@ -570,6 +570,8 @@ impl FileFragment {
     /// The projection may include the `_rowid` and `_rowaddr` system columns
     /// (for example from [`Schema::project_preserve_system_columns`]). They
     /// are returned in the order they appear in the projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn take(&self, indices: &[u32], projection: &Schema) -> Result<RecordBatch> {
         self.core.take(indices, projection).await
     }
@@ -1559,11 +1561,11 @@ pub(crate) mod tests {
         use lance_io::object_store::ObjectStoreParams;
         use lance_io::read_budget::QueryId;
         use lance_io::scheduler::IoStats;
+        use lance_io::storage::Path;
         use lance_io::utils::CachedFileSize;
         use lance_io::utils::tracking_store::IoRequestRecord;
         use lance_table::format::DataFile;
         use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-        use object_store::path::Path;
         use roaring::RoaringBitmap;
         use rstest::rstest;
 
@@ -6069,7 +6071,8 @@ pub(crate) mod tests {
         use super::*;
         use arrow_array::types::Int32Type;
         use lance_datagen::ArrayGeneratorExt;
-        use lance_io::object_store::{ObjectStoreRegistry, WrappingObjectStore, uri_to_url};
+        use lance_io::object_store::{ObjectStoreRegistry, uri_to_url};
+        use lance_io::storage::BackendWrapper;
         use lance_io::utils::tracking_store::{IOTracker, IoStats};
         use lance_table::format::{ROW_ID_FIELD_ID, RowIdMeta};
         use pretty_assertions::assert_eq;
@@ -6382,8 +6385,8 @@ pub(crate) mod tests {
             let failures = Arc::new(FailingProxyStore::new());
             let tracker = Arc::new(IOTracker::default());
             let request_dataset = dataset.with_object_store_wrappers([
-                failures.clone() as Arc<dyn WrappingObjectStore>,
-                tracker.clone() as Arc<dyn WrappingObjectStore>,
+                failures.clone() as Arc<dyn BackendWrapper>,
+                tracker.clone() as Arc<dyn BackendWrapper>,
             ]);
             let fragment = request_dataset.get_fragments().remove(0);
             let mut reader = fragment

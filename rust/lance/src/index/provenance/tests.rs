@@ -3149,17 +3149,7 @@ async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     .await
     .unwrap();
     assert!(unverified.is_empty(), "{unverified:?}");
-    let history_reads = latest
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests
-        .into_iter()
-        .filter(|request| {
-            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
-        })
-        .count();
-    assert_eq!(history_reads, 0);
+    assert_eq!(history_reads(&latest), 0);
 }
 
 /// Committing the merge keeps the coverage decisions: appended fragments
@@ -3234,29 +3224,22 @@ impl IndexHeadProbe {
 #[derive(Debug)]
 struct IndexHeadProbeWrapper(Arc<IndexHeadProbe>);
 
-impl lance_io::object_store::WrappingObjectStore for IndexHeadProbeWrapper {
+impl lance_io::storage::BackendWrapper for IndexHeadProbeWrapper {
     fn wrap(
         &self,
         _prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(IndexHeadProbeStore {
             inner,
             probe: self.0.clone(),
         })
     }
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct IndexHeadProbeStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     probe: Arc<IndexHeadProbe>,
 }
 
@@ -3267,29 +3250,29 @@ impl std::fmt::Display for IndexHeadProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for IndexHeadProbeStore {
+impl lance_io::storage::StorageBackend for IndexHeadProbeStore {
     async fn put_opts(
         &self,
-        path: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        path: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        options: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
     async fn put_multipart_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
     async fn get_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if !options.head || !path.as_ref().contains("_indices/") {
             return self.inner.get_opts(path, options).await;
         }
@@ -3304,34 +3287,73 @@ impl object_store::ObjectStore for IndexHeadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        path: &lance_io::storage::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        paths: futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(paths)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -3369,7 +3391,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .await
         .unwrap()
         .with_object_store_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
     let params = InvertedIndexParams::default()
         .num_workers(1)
         .memory_limit_mb(1);
@@ -3425,4 +3447,437 @@ async fn test_coverage_record_file_checks_are_bounded() {
     let after_change =
         receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
     assert!(!matches!(after_change, Ok(Some(_))));
+}
+
+const RQ_TEST_DIM: i32 = 16;
+
+/// The tables a distributed IVF_RQ build is merged on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RqTable {
+    Plain,
+    StableRowIds,
+    /// A deferred compaction rewrote every fragment into fragment 5, leaving a
+    /// reuse index behind, and an append then added fragment 6.
+    LegacyFragmentReuse,
+    /// A tagged reuse index records fragments 3 and 4 rewritten into 10 and 11.
+    TaggedFragmentReuse,
+}
+
+impl RqTable {
+    fn shard_fragments(self) -> Vec<u32> {
+        match self {
+            Self::LegacyFragmentReuse => vec![5],
+            _ => vec![0, 1, 2],
+        }
+    }
+}
+
+/// Distributed IVF_RQ shards over `groups`, staged on one snapshot of a
+/// table of five 80-row fragments.
+async fn staged_rq_shards(
+    uri: &str,
+    table: RqTable,
+    groups: &[Vec<u32>],
+    num_bits: u8,
+) -> (Dataset, Vec<IndexMetadata>) {
+    use lance_arrow::FixedSizeListArrayExt;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_linalg::distance::MetricType;
+    use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use prost::Message;
+
+    use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
+    use crate::index::vector::VectorIndexParams;
+
+    let mut dataset =
+        write_fragmented_vector_dataset_with(uri, RQ_TEST_DIM, table == RqTable::StableRowIds)
+            .await;
+    if table == RqTable::LegacyFragmentReuse {
+        // An index, so the deferred compaction writes a reuse record.
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let options = CompactionOptions {
+            target_rows_per_fragment: 1_000,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        compact_files(&mut dataset, options, None).await.unwrap();
+        append_vector_rows(dataset, 1).await;
+        dataset = Dataset::open(uri).await.unwrap();
+    } else if table == RqTable::TaggedFragmentReuse {
+        let (transition, rewritten) = prepare_partition(&dataset, &[3, 4], 10).await;
+        let live = dataset
+            .fragments()
+            .iter()
+            .take(3)
+            .cloned()
+            .chain(rewritten)
+            .collect();
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        };
+        install(&mut dataset, content.encode_to_vec(), live, false).await;
+        let stored = load_all_indices(&dataset).await.unwrap();
+        persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+    }
+    let centroids = (0..RQ_TEST_DIM)
+        .map(|value| value as f32)
+        .chain((0..RQ_TEST_DIM).map(|value| value as f32 + 3000.0))
+        .collect::<arrow_array::Float32Array>();
+    let centroids = Arc::new(
+        arrow_array::FixedSizeListArray::try_new_from_values(centroids, RQ_TEST_DIM).unwrap(),
+    );
+    let mut rq = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
+    rq.rotation = Some(
+        RabitQuantizer::new::<Float32Type>(num_bits, RQ_TEST_DIM)
+            .metadata_ref()
+            .clone(),
+    );
+    let params = VectorIndexParams::with_ivf_rq_params(
+        MetricType::L2,
+        IvfBuildParams::try_with_centroids(2, centroids).unwrap(),
+        rq,
+    );
+    let mut staged = Vec::with_capacity(groups.len());
+    for group in groups {
+        let shard = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .fragments(group.clone())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        assert!(stores_row_major_rq_codes(&dataset, &shard).await);
+        staged.push(shard);
+    }
+    (dataset, staged)
+}
+
+async fn stores_row_major_rq_codes(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    let aux_path = dataset
+        .indices_dir()
+        .join(segment.uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
+        &dataset.table_state.object_store,
+        &aux_path,
+        0,
+    )
+    .await
+    .unwrap()
+}
+
+async fn append_vector_rows(mut dataset: Dataset, appends: i32) {
+    use lance_arrow::FixedSizeListArrayExt;
+
+    for append in 0..appends {
+        let values = (0..RQ_TEST_DIM).map(|value| (value + append) as f32);
+        let vectors = arrow_array::FixedSizeListArray::try_new_from_values(
+            values.collect::<arrow_array::Float32Array>(),
+            RQ_TEST_DIM,
+        )
+        .unwrap();
+        let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10_000 + append])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+}
+
+fn history_reads(dataset: &Dataset) -> usize {
+    dataset
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| {
+            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
+        })
+        .count()
+}
+
+/// Packs a merged segment that still holds row-major codes into a new
+/// segment, as a caller must before serving it.
+async fn pack_if_row_major(dataset: &Dataset, mut segment: IndexMetadata) -> IndexMetadata {
+    use crate::index::DatasetIndexInternalExt;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::RowAddrTranslator;
+
+    if !stores_row_major_rq_codes(dataset, &segment).await {
+        return segment;
+    }
+    let index = dataset
+        .open_vector_index_from_metadata("vector", &segment, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    segment.uuid = Uuid::new_v4();
+    let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
+    let files = crate::index::vector::ivf::remap_index_file_v3_with_budget(
+        dataset,
+        &segment.uuid,
+        index,
+        &identity,
+        "vector".to_string(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    segment.files = Some(files);
+    segment
+}
+
+/// The live fragments the committed `vector_idx` covers.
+async fn live_coverage(dataset: &Dataset) -> RoaringBitmap {
+    let index = &dataset.load_indices_by_name("vector_idx").await.unwrap()[0];
+    index.fragment_bitmap.as_ref().unwrap() & dataset.fragment_bitmap().as_ref()
+}
+
+async fn vector_of(dataset: &Dataset, id: i32) -> arrow_array::ArrayRef {
+    use arrow_array::cast::AsArray;
+
+    let batch = dataset
+        .scan()
+        .filter(&format!("id = {id}"))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    batch["vector"].as_fixed_size_list().value(0)
+}
+
+/// The ids nearest to `query`, found by the index alone if `indexed_only`.
+async fn nearest_ids(
+    dataset: &Dataset,
+    query: &dyn arrow_array::Array,
+    indexed_only: bool,
+) -> Vec<i32> {
+    let mut scan = dataset.scan();
+    scan.nearest("vector", query, 3).unwrap().nprobes(2);
+    if indexed_only {
+        scan.fast_search();
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    arrow_array::cast::AsArray::as_primitive::<Int32Type>(&batch["id"])
+        .values()
+        .to_vec()
+}
+
+/// A distributed IVF_RQ build, from one shard or several and merged on its
+/// build snapshot or a later one, is recorded against the merge snapshot.
+/// After many appends its commit check reads no table history, and it
+/// commits while another writer keeps appending.
+#[rstest::rstest]
+#[case::one_shard(vec![vec![0, 1, 2]], 1, 0)]
+#[case::one_shard_5_bits(vec![vec![0, 1, 2]], 5, 0)]
+#[case::two_shards(vec![vec![0, 1], vec![2]], 1, 0)]
+#[case::one_shard_merged_later(vec![vec![0, 1, 2]], 1, 3)]
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_without_reading_history(
+    #[case] groups: Vec<Vec<u32>>,
+    #[case] num_bits: u8,
+    #[case] appends_before_merge: i32,
+) {
+    let test_dir = TempStrDir::default();
+    let (built, staged) = staged_rq_shards(&test_dir, RqTable::Plain, &groups, num_bits).await;
+    append_vector_rows(built, appends_before_merge).await;
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    let (record, _) = read_staged_coverage_record(&read, &merged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot_version, read.manifest.version);
+    let segment = pack_if_row_major(&read, merged).await;
+
+    append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 20).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    latest.table_state.object_store.io_stats_incremental();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &segment,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    assert_eq!(history_reads(&latest), 0);
+
+    let writer = tokio::spawn(append_vector_rows(
+        Dataset::open(&test_dir).await.unwrap(),
+        10,
+    ));
+    read.commit_existing_index_segments("vector_idx", "vector", vec![segment])
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter([0, 1, 2])
+    );
+}
+
+/// A row moved by an update and a deleted fragment, between the build and a
+/// later merge or between the merge and the commit, are neither claimed nor
+/// served stale, while the index still finds a retained row.
+#[rstest::rstest]
+#[case::before_merge(RqTable::Plain, true)]
+#[case::before_merge_stable_row_ids(RqTable::StableRowIds, true)]
+#[case::before_commit(RqTable::Plain, false)]
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_the_same_coverage(
+    #[case] table: RqTable,
+    #[case] changes_before_merge: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let (built, staged) = staged_rq_shards(&test_dir, table, &[vec![0, 1, 2]], 1).await;
+    let moved = vector_of(&built, 0).await;
+    let change = || async {
+        let dataset = Arc::new(Dataset::open(&test_dir).await.unwrap());
+        let mut updated = UpdateBuilder::new(dataset)
+            .update_where("id = 0")
+            .unwrap()
+            .set("id", "100000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        // Fragment 2 holds ids 160..240.
+        Arc::make_mut(&mut updated)
+            .delete("id >= 160 AND id < 240")
+            .await
+            .unwrap();
+    };
+    if changes_before_merge {
+        change().await;
+    }
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    if !changes_before_merge {
+        change().await;
+    }
+    read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter([0, 1])
+    );
+    let ids = nearest_ids(&latest, moved.as_ref(), false).await;
+    assert_eq!(ids[0], 100000, "{ids:?}");
+    assert!(!ids.contains(&0), "{ids:?}");
+    let retained = vector_of(&latest, 5).await;
+    assert_eq!(nearest_ids(&latest, retained.as_ref(), true).await[0], 5);
+}
+
+/// A lone shard merges into a new packed segment that commits with a record
+/// and that the index alone searches, whether the remapper packs it (a
+/// plain table) or the merger does (stable row ids or fragment reuse). The
+/// remapper's output has the layout it writes for committed segments:
+/// centroids and empty partitions in the root, codes in the auxiliary file
+/// with their own pages per partition, and partition byte statistics.
+#[rstest::rstest]
+#[case::plain(RqTable::Plain)]
+#[case::stable_row_ids(RqTable::StableRowIds)]
+#[case::legacy_fragment_reuse(RqTable::LegacyFragmentReuse)]
+#[case::tagged_fragment_reuse(RqTable::TaggedFragmentReuse)]
+#[tokio::test]
+async fn test_a_lone_rq_shard_merges_into_a_packed_segment(#[case] table: RqTable) {
+    use crate::index::IndexScanStatisticsOptions;
+    use crate::index::loading::DatasetIndexInternalExt;
+    use crate::index::vector::ivf::v2::IVFIndex;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::VectorIndex;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+
+    let test_dir = TempStrDir::default();
+    let fragments = table.shard_fragments();
+    let (mut dataset, staged) =
+        staged_rq_shards(&test_dir, table, std::slice::from_ref(&fragments), 1).await;
+    let shard = staged[0].uuid;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_ne!(merged.uuid, shard);
+    assert!(!stores_row_major_rq_codes(&dataset, &merged).await);
+    let record = read_staged_coverage_record(&dataset, &merged)
+        .await
+        .unwrap();
+    assert!(record.is_some());
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged.clone()])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter(fragments)
+    );
+    let retained = vector_of(&latest, 5).await;
+    assert_eq!(nearest_ids(&latest, retained.as_ref(), true).await[0], 5);
+    if table != RqTable::Plain {
+        return;
+    }
+
+    let index = latest
+        .open_vector_index_from_metadata("vector", &merged, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let index = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap();
+    assert!(index.ivf_model().centroids.is_some());
+    assert!(index.ivf_model().lengths.iter().all(|length| *length == 0));
+    let storage = index.storage();
+    assert!(storage.ivf().centroids.is_none());
+    let filled_partitions = storage.ivf().lengths.iter().filter(|l| **l > 0).count();
+    assert!(filled_partitions > 1);
+    let code_pages = storage.reader().metadata().column_infos[0].page_infos.len();
+    assert!(code_pages >= filled_partitions);
+    let options = IndexScanStatisticsOptions::default()
+        .with_segment_stats(true)
+        .with_partition_bytes(true);
+    let stats = latest
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    assert!(
+        stats.segments[0]
+            .ivf
+            .as_ref()
+            .unwrap()
+            .partition_bytes
+            .is_some()
+    );
 }

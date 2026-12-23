@@ -5,6 +5,7 @@ use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::scorer::finite_doc_weight_upper_bound;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
 use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -583,9 +584,8 @@ pub(super) fn validate_no_impact_scorer_upper_bound(
             "global BM25 query weight for token {token:?} must be finite and non-negative, got {query_weight}"
         )));
     }
-    let has_finite_bound = scorer.doc_weight_upper_bound().is_some_and(|bound| {
-        bound.is_finite() && bound >= 0.0 && (query_weight * bound).is_finite()
-    });
+    let has_finite_bound = finite_doc_weight_upper_bound(scorer)
+        .is_some_and(|bound| (query_weight * bound).is_finite());
     if !has_finite_bound {
         return Err(Error::invalid_input(format!(
             "global BM25 scorer cannot provide a finite no-impact upper bound for token {token:?}"

@@ -78,7 +78,7 @@ pub use reader::UringReader;
 fn stream_range<R: Reader + 'static>(
     reader: R,
     range: Range<u64>,
-) -> BoxFuture<'static, object_store::Result<ByteStream>> {
+) -> BoxFuture<'static, crate::storage::Result<ByteStream>> {
     Box::pin(async move {
         range_length(&range)?;
         let chunk_size = (*DEFAULT_MAX_IOP_SIZE).clamp(1, isize::MAX as u64);

@@ -32,12 +32,14 @@ pub mod commit;
 #[doc(hidden)]
 pub mod execution;
 mod hooks;
+mod io_pool;
 #[doc(hidden)]
 pub mod planning;
 mod reader;
 pub mod remapping;
 #[doc(hidden)]
 pub mod repack;
+mod row_lineage;
 
 pub use column_layout::{FragmentColumnLayoutStats, column_layout_stats};
 pub use commit::{
@@ -68,6 +70,21 @@ use execution::{
     validate_grouped_rewrite_task,
 };
 use planning::validate_fragment_groups_preserve_index_boundaries;
+
+/// Progress through the task execution phase of one compaction plan.
+///
+/// Completed tasks have written their output, but their changes are not
+/// published until the compaction commit succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionProgress {
+    /// Number of successfully executed tasks.
+    pub completed_tasks: usize,
+    /// Total tasks in this plan.
+    pub total_tasks: usize,
+}
+
+/// Callback for compaction task progress. Keep callbacks short and non-blocking.
+pub type CompactionProgressCallback<'a> = dyn Fn(CompactionProgress) + Send + Sync + 'a;
 
 /// Merge small fragments and materialize deletions and overlays without
 /// reordering the rows within a task. See [CompactionOptions] for repacking
@@ -144,6 +161,7 @@ pub async fn execute_compaction_plan_with_output_bases(
         &plan.options,
         hooks,
         &scope.stages(),
+        None,
     )
     .await?;
     scope.finish();
@@ -158,6 +176,18 @@ pub async fn execute_compaction_plan_with_stages(
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
 ) -> Result<CompactionMetrics> {
+    execute_compaction_plan_with_progress(table, plan, hooks, stages, None).await
+}
+
+/// Execute a plan with an optional progress callback.
+#[doc(hidden)]
+pub async fn execute_compaction_plan_with_progress(
+    table: &mut Table,
+    plan: CompactionPlan,
+    hooks: &CompactionHooks<'_>,
+    stages: &StageReporter,
+    progress: Option<&CompactionProgressCallback<'_>>,
+) -> Result<CompactionMetrics> {
     execute_tasks_with_stages(
         table,
         plan.tasks.into_iter().map(|task| (task, None)).collect(),
@@ -165,6 +195,7 @@ pub async fn execute_compaction_plan_with_stages(
         &plan.options,
         hooks,
         stages,
+        progress,
     )
     .await
 }
@@ -176,6 +207,7 @@ async fn execute_tasks_with_stages(
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
+    progress: Option<&CompactionProgressCallback<'_>>,
 ) -> Result<CompactionMetrics> {
     if !hooks
         .remapper
@@ -196,6 +228,13 @@ async fn execute_tasks_with_stages(
         return Err(Error::invalid_input(
             "CompactionOptions::num_threads must be greater than 0 (use None for the default)",
         ));
+    }
+    let total_tasks = tasks.len();
+    if let Some(report) = progress {
+        report(CompactionProgress {
+            completed_tasks: 0,
+            total_tasks,
+        });
     }
     if tasks.is_empty() {
         return Ok(CompactionMetrics::default());
@@ -254,7 +293,15 @@ async fn execute_tasks_with_stages(
         let mut first_error = None;
         while let Some(result) = running.next().await {
             match result {
-                Ok(result) => results.push(result),
+                Ok(result) => {
+                    results.push(result);
+                    if let Some(report) = progress {
+                        report(CompactionProgress {
+                            completed_tasks: results.len(),
+                            total_tasks,
+                        });
+                    }
+                }
                 Err(error) if target_bases.is_empty() => return Err(error),
                 Err(error) => {
                     // Finish already-started tasks so all their outputs can be
@@ -292,3 +339,6 @@ async fn execute_tasks_with_stages(
     )
     .await
 }
+
+#[cfg(test)]
+mod pipeline_test;

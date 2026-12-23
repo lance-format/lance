@@ -10,11 +10,9 @@ use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::WrappingObjectStore;
-use object_store::ObjectStore;
-use object_store::list::PaginatedListStore;
+use lance_io::storage::{BackendWrapper, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::builder::DatasetBuilder;
@@ -75,20 +73,20 @@ struct ObserveBlobReads {
     observations: Arc<Mutex<Vec<usize>>>,
 }
 
-impl WrappingObjectStore for ObserveBlobReads {
-    fn wrap(&self, _prefix: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ObserveBlobReads {
+    fn wrap(&self, _prefix: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         store
     }
 
     fn wrap_external_blob(
         &self,
         _prefix: &str,
-        _unwrapped: Arc<dyn ObjectStore>,
-        store: Arc<dyn ObjectStore>,
-    ) -> Arc<dyn ObjectStore> {
+        _unwrapped: Arc<dyn StorageBackend>,
+        store: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         let pool = self.pool.clone();
         let observations = self.observations.clone();
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy(
             "observe_blob_reads",
             Arc::new(move |method, _| {
@@ -101,15 +99,7 @@ impl WrappingObjectStore for ObserveBlobReads {
                 Ok(())
             }),
         );
-        Arc::new(ProxyObjectStore::new(store, Arc::new(Mutex::new(policy))))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        store: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(store)
+        Arc::new(ProxyBackend::new(store, Arc::new(Mutex::new(policy))))
     }
 }
 
@@ -240,8 +230,7 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
     let observed_dataset = dataset.with_object_store_wrappers([Arc::new(ObserveBlobReads {
         pool: pool.clone(),
         observations: observations.clone(),
-    })
-        as Arc<dyn WrappingObjectStore>]);
+    }) as Arc<dyn BackendWrapper>]);
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool.clone())
         .build()

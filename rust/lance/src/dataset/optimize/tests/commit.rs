@@ -966,6 +966,112 @@ async fn test_rewrite_fri_vs_create_index_conflict(#[case] is_fresh_handle: bool
     assert_eq!(latest.manifest.fragments, expected_fragments);
     assert_eq!(load_all_indices(&latest).await.unwrap(), expected_indices);
 }
+
+#[tokio::test]
+async fn test_create_index_vs_committed_rewrite_fri_conflict() {
+    use crate::index::DatasetIndexExt;
+    use crate::index::vector::VectorIndexParams;
+    use futures::TryStreamExt;
+    use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
+    use lance_index::IndexType;
+    use lance_linalg::distance::MetricType;
+
+    async fn append_fragment(uri: &str, rows: u64) -> Dataset {
+        let reader = gen_batch()
+            .col("vec", array::rand_vec::<Float32Type>(Dimension::from(16)))
+            .into_reader_rows(RowCount::from(rows), BatchCount::from(1));
+        let params = WriteParams {
+            max_rows_per_file: rows as usize,
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        Dataset::write(reader, uri, Some(params)).await.unwrap()
+    }
+
+    let tmpdir = TempStrDir::default();
+    let uri = format!("file://{}", tmpdir.as_str());
+
+    // frag0 (256 rows) with a base IVF index.
+    let reader = gen_batch()
+        .col("vec", array::rand_vec::<Float32Type>(Dimension::from(16)))
+        .into_reader_rows(RowCount::from(256), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        &uri,
+        Some(WriteParams {
+            max_rows_per_file: 256,
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let index_params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50);
+    dataset
+        .create_index(&["vec"], IndexType::Vector, None, &index_params, true)
+        .await
+        .unwrap();
+
+    // Append frag1 (unindexed), snapshot a stale handle pointing here,
+    // then append frag2 (also unindexed).
+    dataset = append_fragment(&uri, 64).await;
+    let mut stale = dataset.clone();
+    dataset = append_fragment(&uri, 64).await;
+
+    // Plan, execute, and commit deferred compaction of [frag1, frag2] -> [frag3] FIRST.
+    let options = CompactionOptions {
+        defer_index_remap: true,
+        ..Default::default()
+    };
+    let plan = plan_compaction(&dataset, &options).await.unwrap();
+    assert!(!plan.tasks.is_empty());
+    let snapshot = dataset.clone();
+    let completed: Vec<RewriteResult> = futures::stream::iter(plan.tasks.into_iter())
+        .map(|task| rewrite_files(Cow::Borrowed(&snapshot), task, &options))
+        .buffer_unordered(1)
+        .try_collect()
+        .await
+        .unwrap();
+    commit_compaction(
+        &mut dataset,
+        completed,
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .unwrap();
+
+    let before_optimize = Dataset::open(&uri).await.unwrap();
+    let expected_fragments = before_optimize.manifest.fragments.clone();
+    let expected_indices = load_all_indices(&before_optimize).await.unwrap();
+    assert!(!frag_reuse_watermarks(&before_optimize).await.is_empty());
+
+    // Reverse order of test_rewrite_fri_vs_create_index_conflict: the stale
+    // optimize_indices builds a segment covering frag1 only, straddling the
+    // committed deferred rewrite group [frag1, frag2]. It must fail with a
+    // retryable conflict instead of committing a segment that breaks
+    // remap_column_index and pins the fragment reuse index permanently.
+    let err = stale
+        .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+        .await
+        .expect_err("optimize_indices should fail with retryable conflict");
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "unexpected error: {err}"
+    );
+
+    let mut latest = Dataset::open(&uri).await.unwrap();
+    assert_eq!(latest.manifest.fragments, expected_fragments);
+    assert_eq!(load_all_indices(&latest).await.unwrap(), expected_indices);
+
+    // Subsequent index remapping and FRI cleanup must succeed cleanly.
+    crate::dataset::optimize::remapping::remap_column_index(&mut latest, &["vec"], None)
+        .await
+        .unwrap();
+    cleanup_frag_reuse_index(&mut latest).await.unwrap();
+    assert!(frag_reuse_watermarks(&latest).await.is_empty());
+}
+
 /// Reproduce the distributed-compaction concurrent-delete data-resurrection bug.
 ///
 /// In the distributed (Spark) path the caller opens **two separate** `Dataset` handles:
@@ -1161,7 +1267,7 @@ async fn test_compaction_data_files_after_commit_failure(#[case] in_process: boo
     let mut dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(crate::dataset::ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1255,7 +1361,7 @@ async fn assert_blob_compaction_after_commit_failure(
     let mut dataset = DatasetBuilder::from_uri(format!("file-object-store://{path_prefix}{uri}"))
         .with_read_params(crate::dataset::ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1812,7 +1918,7 @@ impl CommitHandler for LandThenFail {
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &ObjectStore,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
@@ -1849,9 +1955,9 @@ impl CommitHandler for LandThenFail {
 
     async fn resolve_version_location(
         &self,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        object_store: &lance_io::object_store::ObjectStore,
     ) -> lance_core::Result<ManifestLocation> {
         match &self.action {
             AfterRewrite::DropIndex { fail_resolve: true }

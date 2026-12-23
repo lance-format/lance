@@ -11,7 +11,13 @@ use arrow_array::{RecordBatch, record_batch};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use lance_core::Error;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
+    StorageBackend,
+};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::{IndexMetadata, Manifest, Transaction as InlineTransaction, pb};
 use lance_table::io::commit::{
@@ -24,11 +30,6 @@ use lance_table_runtime::{
 };
 #[cfg(feature = "metrics")]
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use rstest::rstest;
 
 fn row_batch(val: i32) -> RecordBatch {
@@ -45,7 +46,7 @@ fn row_stream(val: i32) -> SendableRecordBatchStream {
 
 #[derive(Debug)]
 struct DelayStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     put_delay: Duration,
     list_delay: Duration,
     copy_delay: Duration,
@@ -58,13 +59,13 @@ impl Display for DelayStore {
 }
 
 #[async_trait::async_trait]
-impl object_store::ObjectStore for DelayStore {
+impl StorageBackend for DelayStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         if !self.put_delay.is_zero() {
             tokio::time::sleep(self.put_delay).await;
         }
@@ -75,15 +76,11 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
@@ -91,18 +88,18 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
+    ) -> StorageResult<Vec<Bytes>> {
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let delay = self.list_delay;
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
@@ -121,7 +118,7 @@ impl object_store::ObjectStore for DelayStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let delay = self.list_delay;
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
@@ -137,23 +134,38 @@ impl object_store::ObjectStore for DelayStore {
         )
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        if !self.list_delay.is_zero() {
+            tokio::time::sleep(self.list_delay).await;
+        }
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         if !self.list_delay.is_zero() {
             tokio::time::sleep(self.list_delay).await;
         }
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
         if !self.copy_delay.is_zero() {
             tokio::time::sleep(self.copy_delay).await;
         }
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -164,26 +176,18 @@ struct DelayWrapper {
     copy_delay: Duration,
 }
 
-impl WrappingObjectStore for DelayWrapper {
+impl BackendWrapper for DelayWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(DelayStore {
             inner: original,
             put_delay: self.put_delay,
             list_delay: self.list_delay,
             copy_delay: self.copy_delay,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -255,11 +259,7 @@ async fn overlap_commit_with_barrier_never_publishes_on_data_failure(
 
     // No stray .tmp manifest files should remain under _versions/.
     let versions_prefix = base.clone().join("_versions");
-    let entries: Vec<_> = store
-        .inner
-        .list(Some(&versions_prefix))
-        .collect::<Vec<_>>()
-        .await;
+    let entries: Vec<_> = store.list(Some(versions_prefix)).collect::<Vec<_>>().await;
     for entry in entries {
         let meta = entry.unwrap();
         assert!(
@@ -407,8 +407,7 @@ async fn overlap_data_manifest_happy_path_and_concurrent_conflicts(
                 .object_store(None)
                 .await
                 .unwrap()
-                .inner
-                .head(&p)
+                .stat(&p)
                 .await
                 .unwrap();
             assert_eq!(df.file_size_bytes.get().map(u64::from), Some(meta.size));
@@ -476,7 +475,7 @@ async fn overlap_data_manifest_happy_path_and_concurrent_conflicts(
                 .clone()
                 .join("data")
                 .join(df.path.as_str());
-            let bytes = store.inner.get(&p).await.unwrap().bytes().await.unwrap();
+            let bytes = store.read_one_all(&p).await.unwrap();
             assert_eq!(
                 df.file_size_bytes.get().map(u64::from),
                 Some(bytes.len() as u64)
@@ -496,7 +495,7 @@ async fn overlap_reduces_latency_under_simulated_remote_io(
         copy_delay: Duration::from_millis(5),
     });
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(delay_wrapper),
+        backend_wrappers: vec![delay_wrapper],
         ..Default::default()
     };
     let handler: Arc<dyn CommitHandler> = if use_rename {
@@ -563,7 +562,7 @@ async fn overlap_reduces_latency_under_simulated_remote_io(
 
 #[derive(Debug)]
 struct ControlledDataPutStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     data_put_delay: Duration,
     fail_data_put: Arc<AtomicBool>,
 }
@@ -575,19 +574,19 @@ impl Display for ControlledDataPutStore {
 }
 
 #[async_trait::async_trait]
-impl object_store::ObjectStore for ControlledDataPutStore {
+impl StorageBackend for ControlledDataPutStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         if location.as_ref().contains("/data/") {
             if !self.data_put_delay.is_zero() {
                 tokio::time::sleep(self.data_put_delay).await;
             }
             if self.fail_data_put.load(Ordering::Acquire) {
-                return Err(object_store::Error::Generic {
+                return Err(StorageError::Generic {
                     store: "controlled_test",
                     source: "injected deferred data PUT failure".into(),
                 });
@@ -600,15 +599,11 @@ impl object_store::ObjectStore for ControlledDataPutStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
@@ -616,18 +611,18 @@ impl object_store::ObjectStore for ControlledDataPutStore {
         &self,
         location: &Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
+    ) -> StorageResult<Vec<Bytes>> {
         self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -635,21 +630,33 @@ impl object_store::ObjectStore for ControlledDataPutStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
         &self,
         from: &Path,
         to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -659,25 +666,17 @@ struct ControlledDataPutWrapper {
     fail_data_put: Arc<AtomicBool>,
 }
 
-impl WrappingObjectStore for ControlledDataPutWrapper {
+impl BackendWrapper for ControlledDataPutWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(ControlledDataPutStore {
             inner: original,
             data_put_delay: self.data_put_delay,
             fail_data_put: self.fail_data_put.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -785,10 +784,10 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
     let session = Arc::new(TableSession::default());
     let fail_flag = Arc::new(AtomicBool::new(false));
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(ControlledDataPutWrapper {
+        backend_wrappers: vec![Arc::new(ControlledDataPutWrapper {
             data_put_delay: Duration::from_millis(30),
             fail_data_put: fail_flag.clone(),
-        })),
+        })],
         ..Default::default()
     };
 
@@ -891,7 +890,7 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
                     .clone()
                     .join("data")
                     .join(df.path.as_str());
-                let meta = store.inner.head(&p).await.unwrap();
+                let meta = store.stat(&p).await.unwrap();
                 assert_eq!(df.file_size_bytes.get().map(u64::from), Some(meta.size));
             }
         }
@@ -909,11 +908,11 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
     // table_a's collector would leave table_b's data file absent right after
     // execute_uncommitted returns.
     let delay_b = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(DelayWrapper {
+        backend_wrappers: vec![Arc::new(DelayWrapper {
             put_delay: Duration::from_millis(60),
             list_delay: Duration::ZERO,
             copy_delay: Duration::ZERO,
-        })),
+        })],
         ..Default::default()
     };
 
@@ -985,8 +984,7 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
                         .join("data")
                         .join(df.path.as_str());
                     let meta = store_b
-                        .inner
-                        .head(&p)
+                        .stat(&p)
                         .await
                         .expect("unrelated table_b data file must already be durable");
                     assert_eq!(df.file_size_bytes.get().map(u64::from), Some(meta.size));
@@ -1020,4 +1018,345 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
         .await
         .unwrap();
     assert_eq!(committed_a.version_id(), 2);
+}
+
+#[derive(Debug)]
+struct FailDataPutStore {
+    inner: Arc<dyn StorageBackend>,
+}
+
+impl Display for FailDataPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FailDataPutStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for FailDataPutStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StorageResult<PutResult> {
+        if location.as_ref().contains("/data/") && location.as_ref().ends_with(".lance") {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            return Err(StorageError::Generic {
+                store: "FailDataPutStore",
+                source: "injected detached/create data upload failure".into(),
+            });
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[derive(Debug)]
+struct FailDataPutWrapper;
+
+impl BackendWrapper for FailDataPutWrapper {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        Arc::new(FailDataPutStore { inner: original })
+    }
+}
+
+#[tokio::test]
+async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
+    use futures::TryStreamExt;
+    use lance_io::object_writer::{ObjectWriter, PendingSinglePutCollector};
+    use tokio::io::AsyncWriteExt;
+
+    let session = Arc::new(TableSession::default());
+    let fail_store_params = ObjectStoreParams {
+        backend_wrappers: vec![Arc::new(FailDataPutWrapper)],
+        ..Default::default()
+    };
+
+    // 1. New-dataset commit path (`CommitDestination::Uri`) must await pending uploads before publishing.
+    let create_uri = format!(
+        "memory://overlap_create_barrier_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let (fail_store, create_base) =
+        ObjectStore::from_uri_and_params(session.store_registry(), &create_uri, &fail_store_params)
+            .await
+            .unwrap();
+    let collector = PendingSinglePutCollector::new();
+    let mut writer = ObjectWriter::new(
+        &fail_store,
+        &create_base.clone().join("data").join("test.lance"),
+    )
+    .await
+    .unwrap()
+    .with_pending_single_put_collector(collector.clone());
+    writer.write_all(b"payload").await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    let batch = row_batch(1);
+    let schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
+    let create_txn = Transaction::new(
+        0,
+        Operation::Overwrite {
+            fragments: Vec::new(),
+            schema,
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+    let err = CommitBuilder::new(create_uri.as_str())
+        .with_store_params(fail_store_params.clone())
+        .with_session(session.clone())
+        .with_pending_data_uploads(Some(collector))
+        .execute(create_txn)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected detached/create data upload failure"),
+        "unexpected error: {err}"
+    );
+    let versions_prefix = create_base.clone().join("_versions");
+    let entries: Vec<ObjectMeta> = fail_store
+        .list(Some(versions_prefix))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        entries.is_empty(),
+        "new-dataset commit leaked manifests despite failed pending upload: {entries:?}"
+    );
+
+    // 2. Detached V2 commit path must also await pending uploads before publishing.
+    let detached_uri = format!(
+        "memory://overlap_detached_barrier_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let table = InsertBuilder::new(detached_uri.as_str())
+        .with_params(&WriteParams {
+            mode: WriteMode::Create,
+            enable_v2_manifest_paths: true,
+            session: Some(session.clone()),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(0)])
+        .await
+        .unwrap();
+    let table_store = table.object_store(None).await.unwrap();
+    let detached_versions = table.refs.base().clone().join("_versions");
+    let mut pre_entries: Vec<Path> = table_store
+        .list(Some(detached_versions.clone()))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    pre_entries.sort();
+
+    let (detached_fail_store, detached_base) = ObjectStore::from_uri_and_params(
+        session.store_registry(),
+        &detached_uri,
+        &fail_store_params,
+    )
+    .await
+    .unwrap();
+    let collector = PendingSinglePutCollector::new();
+    let mut writer = ObjectWriter::new(
+        &detached_fail_store,
+        &detached_base.clone().join("data").join("detached.lance"),
+    )
+    .await
+    .unwrap()
+    .with_pending_single_put_collector(collector.clone());
+    writer.write_all(b"payload").await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    let detached_txn = Transaction::new(
+        table.version_id(),
+        Operation::Append {
+            fragments: Vec::new(),
+        },
+        None,
+    );
+    let err = CommitBuilder::new(Arc::new(table))
+        .with_detached(true)
+        .with_pending_data_uploads(Some(collector))
+        .execute(detached_txn)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected detached/create data upload failure"),
+        "unexpected error: {err}"
+    );
+    let mut post_entries: Vec<Path> = table_store
+        .list(Some(detached_versions))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    post_entries.sort();
+    assert_eq!(
+        post_entries, pre_entries,
+        "detached commit published or leaked manifests despite failed pending upload"
+    );
+}
+
+#[derive(Debug)]
+struct FailingCompleteProgress;
+
+#[async_trait::async_trait]
+impl lance_table_runtime::write::progress::WriteFragmentProgress for FailingCompleteProgress {
+    async fn begin(&self, _fragment: &lance_table::format::Fragment) -> lance_core::Result<()> {
+        Ok(())
+    }
+
+    async fn complete(&self, _fragment: &lance_table::format::Fragment) -> lance_core::Result<()> {
+        Err(Error::internal("injected progress complete failure"))
+    }
+}
+
+#[tokio::test]
+async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_error() {
+    use futures::TryStreamExt;
+
+    let session = Arc::new(TableSession::default());
+    let wrapper = Arc::new(DelayWrapper {
+        put_delay: Duration::from_millis(50),
+        list_delay: Duration::ZERO,
+        copy_delay: Duration::ZERO,
+    });
+    let store_params = ObjectStoreParams {
+        backend_wrappers: vec![wrapper],
+        ..Default::default()
+    };
+    let uri = format!(
+        "memory://overlap_progress_cleanup_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let table = InsertBuilder::new(uri.as_str())
+        .with_params(&WriteParams {
+            mode: WriteMode::Create,
+            store_params: Some(store_params),
+            session: Some(session),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(1)])
+        .await
+        .unwrap();
+
+    let store = table.object_store(None).await.unwrap();
+    let data_prefix = table.refs.base().clone().join("data");
+    let mut pre_data_files: Vec<Path> = store
+        .list(Some(data_prefix.clone()))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    pre_data_files.sort();
+    assert_eq!(pre_data_files.len(), 1);
+
+    let err = InsertBuilder::new(Arc::new(table))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            overlap_data_manifest_write: true,
+            progress: Arc::new(FailingCompleteProgress),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(2)])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected progress complete failure"),
+        "unexpected error: {err}"
+    );
+
+    // Wait longer than `put_delay` to ensure no deferred upload lands after cleanup.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut post_data_files: Vec<Path> = store
+        .list(Some(data_prefix))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    post_data_files.sort();
+    assert_eq!(
+        post_data_files, pre_data_files,
+        "deferred single-PUT upload left an orphaned data file after progress.complete failure"
+    );
 }

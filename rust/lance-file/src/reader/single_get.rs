@@ -367,8 +367,8 @@ pub(super) mod tests {
     use lance_io::ReadBatchParams;
     use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjPath;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjPath;
 
     use crate::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
     use crate::version::ConcreteFileVersion;

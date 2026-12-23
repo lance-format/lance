@@ -37,6 +37,7 @@ pub(in crate::object_store) struct DynamicOpenDalStore {
     normalize_config: NormalizeConfigFn,
     build_store: BuildStoreFn,
     protected_keys: Vec<&'static str>,
+    fallback_option: Option<(&'static [&'static str], String)>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
     is_directory_view: bool,
 }
@@ -65,6 +66,7 @@ impl DynamicOpenDalStore {
             normalize_config,
             build_store,
             protected_keys: Vec::new(),
+            fallback_option: None,
             cache: Arc::new(RwLock::new(None)),
             is_directory_view: false,
         }
@@ -83,6 +85,18 @@ impl DynamicOpenDalStore {
         self
     }
 
+    /// Set `spellings[0]` to `value` after merging when no option uses any of
+    /// `spellings`, in any case. The value then never outranks an option the
+    /// provider returns under another spelling.
+    pub(in crate::object_store) fn with_fallback_option(
+        mut self,
+        spellings: &'static [&'static str],
+        value: Option<String>,
+    ) -> Self {
+        self.fallback_option = value.map(|value| (spellings, value));
+        self
+    }
+
     fn merge_options(
         &self,
         mut dynamic_options: HashMap<String, String>,
@@ -92,6 +106,15 @@ impl DynamicOpenDalStore {
         }
         let mut merged = self.base_options.as_ref().clone();
         merged.extend(dynamic_options);
+        if let Some((spellings, value)) = &self.fallback_option
+            && !merged.keys().any(|key| {
+                spellings
+                    .iter()
+                    .any(|spelling| key.eq_ignore_ascii_case(spelling))
+            })
+        {
+            merged.insert(spellings[0].to_string(), value.clone());
+        }
         merged
     }
 
@@ -124,6 +147,27 @@ impl DynamicOpenDalStore {
             store: store.clone(),
         });
         Ok(store)
+    }
+
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        let this = self.clone();
+        stream::once(async move {
+            this.current_store()
+                .await
+                .map_err(|e| this.map_store_error(e))
+        })
+        .map_ok(move |store| match offset.as_ref() {
+            Some(offset) => store.list_with_offset(prefix.as_ref(), offset),
+            None => store.list(prefix.as_ref()),
+        })
+        .try_flatten()
+        .boxed()
     }
 
     fn map_store_error(&self, error: lance_core::Error) -> object_store::Error {
@@ -216,16 +260,15 @@ impl OSObjectStore for DynamicOpenDalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let this = self.clone();
-        stream::once(async move {
-            this.current_store()
-                .await
-                .map_err(|e| this.map_store_error(e))
-        })
-        .map_ok(move |store| store.list(prefix.as_ref()))
-        .try_flatten()
-        .boxed()
+        self.list_files(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -323,7 +366,7 @@ mod tests {
         let dynamic = Arc::new(store);
         let (mut object_store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let object_store_mut = Arc::get_mut(&mut object_store).unwrap();
-        object_store_mut.inner = dynamic.clone();
+        object_store_mut.inner = crate::storage::backend::object_store::from_object_store(dynamic);
         first
             .put(
                 &Path::from("dataset/file"),

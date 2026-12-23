@@ -17,6 +17,7 @@ use lance::{
 use lance_file::version::LanceFileVersion;
 
 mod batch_vector_concurrent_opens;
+mod cleanup_fri_distributed_concurrency;
 mod clone_commit;
 mod count_pushdown;
 mod deep_clone_managed_blobs;
@@ -24,9 +25,12 @@ mod fts_append;
 mod fts_combined_fields_concurrency;
 mod fts_compound_stats_batching;
 mod fts_plan_reconstruction;
+mod fts_total_hits_concurrency;
+mod ivf_shuffle;
 mod json_write;
 mod label_list_optimize;
 mod mem_wal;
+mod mem_wal_pk_block_filter;
 mod optimize_concurrency;
 mod prefilter_union;
 #[cfg(feature = "slow_tests")]
@@ -39,6 +43,7 @@ mod topk_late_materialization;
 mod transaction_file;
 #[cfg(feature = "slow_tests")]
 mod utils;
+mod zonemap_statistics_concurrency;
 
 #[tokio::test]
 async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {

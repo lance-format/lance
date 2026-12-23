@@ -14,10 +14,11 @@ use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
 use lance_io::object_store::throttle::is_throttle_error;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
+use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Path;
+use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{DescribeTableRequest, Identity};
-use object_store::Error as ObjectStoreError;
-use object_store::path::Path;
+use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 
 use super::{DirectoryNamespace, TableStatus, manifest};
 
@@ -39,7 +40,7 @@ impl DirectoryNamespace {
             .write_manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -53,6 +54,37 @@ impl DirectoryNamespace {
             })
             .await?;
         Ok(Some(manifest_ns.clone()))
+    }
+
+    /// The manifest namespace to run a schema change on table `id` through, or
+    /// `None` when reads find that table by directory listing.
+    ///
+    /// Reads resolve a root table to its listed directory, either always or, in
+    /// migration mode, when the manifest does not have it. The change must reach
+    /// that same directory: the manifest may not know the table, or may register
+    /// its name at another location.
+    pub(super) async fn manifest_ns_for_schema_change(
+        &self,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<Arc<manifest::ManifestNamespace>>> {
+        let is_listed_root = self.table_discovery_mode.has_directory_listing()
+            && id.as_ref().is_some_and(|id| id.len() == 1);
+        if is_listed_root && !self.table_discovery_mode.uses_manifest_for_root() {
+            return Ok(None);
+        }
+        let manifest_ns = self.manifest_ns_for_write().await?;
+        if is_listed_root && let Some(manifest_ns) = &manifest_ns {
+            let request = TableExistsRequest {
+                id: id.clone(),
+                ..Default::default()
+            };
+            match manifest_ns.table_exists(request).await {
+                Ok(()) => {}
+                Err(e) if Self::is_manifest_table_absent_error(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(manifest_ns)
     }
 
     /// Lazily open the `__manifest` dataset (read-only) into the read cell.
@@ -77,7 +109,7 @@ impl DirectoryNamespace {
             .manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::open_from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -198,16 +230,18 @@ impl DirectoryNamespace {
                     })
                 })?;
 
-            let candidates: Vec<String> = page
+            // Keep the listed directory next to the name. Its segment is already in the form
+            // the store uses, percent-encoded on some (`t%5B1%5D.lance` for `t[1]` in memory),
+            // so deriving the path from the name again would encode it twice.
+            let candidates: Vec<(String, Path)> = page
                 .result
                 .common_prefixes
                 .iter()
                 .chain(page.result.objects.iter().map(|o| &o.location))
                 .filter_map(|p| {
-                    p.filename()?
-                        .trim_end_matches('/')
-                        .strip_suffix(".lance")
-                        .map(|name| name.to_string())
+                    let dir_name = p.parts().next_back()?;
+                    let table_name = dir_name.as_ref().strip_suffix(".lance")?.to_string();
+                    Some((table_name, self.base_path.clone().join(dir_name)))
                 })
                 .collect();
 
@@ -215,9 +249,13 @@ impl DirectoryNamespace {
             // for a deregistration marker), so this is linear in the number of listed entries;
             // run a bounded number concurrently rather than one at a time.
             let mut stream =
-                futures::stream::iter(candidates.into_iter().map(|table_name| async move {
-                    let status = self.check_table_status(&table_name).await?;
-                    Ok::<Option<String>, Error>((!status.is_deregistered).then_some(table_name))
+                futures::stream::iter(candidates.into_iter().map(|(table_name, dir)| async move {
+                    let status = self.check_table_status_at(&table_name, dir).await?;
+                    // An empty directory, such as one a drop left behind on a local store, is
+                    // not a table: `table_exists` fails for it too.
+                    Ok::<Option<String>, Error>(
+                        (status.exists && !status.is_deregistered).then_some(table_name),
+                    )
                 }))
                 .buffered(manifest::DECLARED_FILTER_CONCURRENCY);
 
@@ -302,13 +340,16 @@ impl DirectoryNamespace {
             .unwrap_or_else(|| "table id '<unknown>'".to_string())
     }
 
+    /// The URI to open the table `id` at, under the root resolved at build time.
     pub(super) async fn resolve_table_location(&self, id: &Option<Vec<String>>) -> Result<String> {
         let mut describe_req = DescribeTableRequest::new();
         describe_req.id = id.clone();
         describe_req.load_detailed_metadata = Some(false);
 
         // Use internal impl to avoid counting this as an external API call
-        let describe_resp = self.describe_table_impl(describe_req).await?;
+        let describe_resp = self
+            .describe_table_impl(describe_req, &self.resolved_root)
+            .await?;
 
         describe_resp.location.ok_or_else(|| {
             lance_core::Error::from(NamespaceError::TableNotFound {
@@ -483,6 +524,41 @@ impl DirectoryNamespace {
         .await
     }
 
+    /// The name of root table `id` when reads find it by directory listing but
+    /// the manifest does not have it, such as one written without the namespace.
+    /// The manifest alone would treat that name as free.
+    pub(super) async fn listed_table_missing_from_manifest(
+        &self,
+        manifest_ns: &manifest::ManifestNamespace,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<String>> {
+        if !self.table_discovery_mode.has_directory_listing()
+            || id.as_ref().is_none_or(|id| id.len() != 1)
+        {
+            return Ok(None);
+        }
+        // The manifest accepts names that no listed directory can have.
+        let Ok(table_name) = Self::table_name_from_id(id) else {
+            return Ok(None);
+        };
+        let status = self.check_table_status(&table_name).await?;
+        if !status.exists
+            || status.is_deregistered
+            || !self.table_has_actual_manifests(&table_name).await?
+        {
+            return Ok(None);
+        }
+        let request = TableExistsRequest {
+            id: id.clone(),
+            ..Default::default()
+        };
+        match manifest_ns.table_exists(request).await {
+            Ok(()) => Ok(None),
+            Err(e) if Self::is_manifest_table_absent_error(&e) => Ok(Some(table_name)),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) async fn filter_declared_tables(
         &self,
         tables: Vec<String>,
@@ -565,12 +641,14 @@ impl DirectoryNamespace {
     }
 
     pub(super) fn object_store_path_from_uri(&self, uri: &str) -> Result<Path> {
-        let registry = self
-            .session
+        ObjectStore::extract_path_from_uri(self.store_registry(), uri)
+    }
+
+    fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+        self.session
             .as_ref()
             .map(|session| session.store_registry())
-            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()));
-        ObjectStore::extract_path_from_uri(registry, uri)
+            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()))
     }
 
     /// Normalize and validate a branch selector: `None`, empty, and `main` mean
@@ -763,31 +841,62 @@ impl DirectoryNamespace {
         Ok(dataset)
     }
 
+    /// The location returned to callers for a root table. A relative root is
+    /// absolute here, so the location names this table from any directory.
     pub(super) fn table_full_uri(&self, table_name: &str) -> String {
-        format!("{}/{}.lance", self.root, table_name)
+        Self::table_uri_under(&self.root, table_name)
+    }
+
+    /// The URI to open a root table at, under the root resolved at build time.
+    pub(super) fn table_open_uri(&self, table_name: &str) -> String {
+        Self::table_uri_under(&self.resolved_root, table_name)
+    }
+
+    pub(super) fn table_uri_under(root: &str, table_name: &str) -> String {
+        format!("{root}/{table_name}.lance")
     }
 
     /// Get the object store path for a table (relative to base_path)
     pub(super) fn table_path(&self, table_name: &str) -> Path {
-        self.base_path
-            .clone()
-            .join(format!("{}.lance", table_name).as_str())
+        // Derive the directory name through the store's provider, as the writer
+        // does, so it names the directory the table was written to on every
+        // store. Joining the name directly would percent-encode characters such
+        // as `[`, `~` or non-ASCII letters, which the local and cloud providers
+        // keep as written. `construct_full_uri` encodes the name as one URI
+        // segment, so a `?` or `#` that manifest mode accepts stays part of the
+        // path. The name is joined to `base_path`, not to the resolved root,
+        // which moves with the current directory when the root is relative.
+        let dir_name = format!("{}.lance", table_name);
+        manifest::ManifestNamespace::provider_path_under_base(
+            self.store_registry(),
+            &self.root,
+            &self.base_path,
+            &dir_name,
+        )
+        .unwrap_or_else(|_| self.base_path.clone().join(dir_name.as_str()))
     }
 
     /// Get the reserved file path for a table
     pub(super) fn table_reserved_file_path(&self, table_name: &str) -> Path {
-        self.base_path
-            .clone()
-            .join(format!("{}.lance", table_name).as_str())
-            .join(".lance-reserved")
+        self.table_path(table_name).join(".lance-reserved")
     }
 
     /// Get the deregistered marker file path for a table
     pub(super) fn table_deregistered_file_path(&self, table_name: &str) -> Path {
-        self.base_path
+        self.table_path(table_name).join(".lance-deregistered")
+    }
+
+    /// The directory releases before the provider-derived [`Self::table_path`]
+    /// used for a table's `.lance-reserved` and `.lance-deregistered` markers,
+    /// when it differs from `table_path`. Those releases joined the name to
+    /// `base_path`, which percent-encodes characters such as `[` (`t%5B1%5D.lance`
+    /// for `t[1]`), while the table's data was written under the raw name.
+    pub(super) fn legacy_marker_dir(&self, table_name: &str) -> Option<Path> {
+        let legacy = self
+            .base_path
             .clone()
-            .join(format!("{}.lance", table_name).as_str())
-            .join(".lance-deregistered")
+            .join(format!("{}.lance", table_name).as_str());
+        (legacy != self.table_path(table_name)).then_some(legacy)
     }
 
     /// Atomically check table existence and deregistration status.
@@ -795,8 +904,34 @@ impl DirectoryNamespace {
     /// This performs a single directory listing to get a consistent snapshot of the
     /// table's state, avoiding race conditions between checking existence and
     /// checking deregistration status.
+    ///
+    /// Markers that an earlier release wrote to [`Self::legacy_marker_dir`] are
+    /// counted too, so a table declared or deregistered before an upgrade keeps
+    /// that state. Only the marker files are read there: other files under that
+    /// name belong to a different table.
     pub(crate) async fn check_table_status(&self, table_name: &str) -> Result<TableStatus> {
-        let table_path = self.table_path(table_name);
+        self.check_table_status_at(table_name, self.table_path(table_name))
+            .await
+    }
+
+    /// [`Self::check_table_status`] for a table whose directory is already known,
+    /// such as one found by listing.
+    async fn check_table_status_at(
+        &self,
+        table_name: &str,
+        table_path: Path,
+    ) -> Result<TableStatus> {
+        let mut status = self.read_table_dir_status(table_path).await?;
+        if let Some(legacy) = self.legacy_marker_dir(table_name) {
+            let legacy = self.read_table_dir_status(legacy).await?;
+            status.is_deregistered |= legacy.is_deregistered;
+            status.has_reserved_file |= legacy.has_reserved_file;
+            status.exists |= legacy.is_deregistered || legacy.has_reserved_file;
+        }
+        Ok(status)
+    }
+
+    async fn read_table_dir_status(&self, table_path: Path) -> Result<TableStatus> {
         match self.object_store.read_dir(table_path).await {
             Ok(entries) => {
                 let exists = !entries.is_empty();

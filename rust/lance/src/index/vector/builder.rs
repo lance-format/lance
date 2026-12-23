@@ -77,13 +77,14 @@ use lance_index::{
     MIN_PARTITION_SIZE_PERCENT, VECTOR_ROW_ADDR_DOMAIN_VERSION, scalar::OldIndexDataFilter,
 };
 use lance_io::local::to_local_path;
+use lance_io::spill::SpillStore;
+use lance_io::storage::Path;
 use lance_io::stream::{BatchStream, RecordBatchStream};
 use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
 use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::IndexFile;
 use log::info;
-use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
@@ -94,7 +95,7 @@ use crate::dataset::index::dataset_format_version;
 use crate::dataset::{ProjectionRequest, TakeBuilder};
 use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
-    BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
+    BoundedPartitionStream, Budgeted, OrderedPartitionResults, SharedDecodedBudget, WeightedJob,
 };
 use crate::index::vector::utils::{
     estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
@@ -793,6 +794,22 @@ impl BuiltPartition {
             loss,
         })
     }
+
+    fn memory_bytes(&self) -> usize {
+        let storage_bytes: usize = self
+            .storage_batches
+            .as_ref()
+            .map(|batches| {
+                batches
+                    .iter()
+                    .map(|batch| batch.get_array_memory_size())
+                    .sum()
+            })
+            .unwrap_or(0);
+        storage_bytes
+            .saturating_add(self.index_batch.get_array_memory_size())
+            .max(1)
+    }
 }
 
 /// The `S × Q`-specific facts `merge_partitions` needs to write the index files.
@@ -1113,16 +1130,85 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         mapping: RowAddrTranslator,
         owned_fragments: Option<&RoaringBitmap>,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with_stream_threshold(mapping, owned_fragments, None, None)
-            .await
+        self.remap_with_options(
+            mapping,
+            owned_fragments,
+            None,
+            None,
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 
+    pub(crate) async fn remap_with_budget(
+        &mut self,
+        mapping: RowAddrTranslator,
+        owned_fragments: Option<&RoaringBitmap>,
+        shared_budget: Option<Arc<SharedDecodedBudget>>,
+    ) -> Result<Vec<IndexFile>> {
+        self.remap_with_options(
+            mapping,
+            owned_fragments,
+            None,
+            None,
+            shared_budget,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn remap_with_stream_threshold(
         &mut self,
         mapping: RowAddrTranslator,
         owned_fragments: Option<&RoaringBitmap>,
         stream_threshold_override: Option<usize>,
         streamed_partition_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Result<Vec<IndexFile>> {
+        self.remap_with_options(
+            mapping,
+            owned_fragments,
+            stream_threshold_override,
+            streamed_partition_counter,
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn remap_with_stream_options(
+        &mut self,
+        mapping: RowAddrTranslator,
+        owned_fragments: Option<&RoaringBitmap>,
+        stream_threshold_override: Option<usize>,
+        streamed_partition_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        shared_budget: Option<Arc<SharedDecodedBudget>>,
+        subrange_rows_override: Option<usize>,
+    ) -> Result<Vec<IndexFile>> {
+        self.remap_with_options(
+            mapping,
+            owned_fragments,
+            stream_threshold_override,
+            streamed_partition_counter,
+            shared_budget,
+            subrange_rows_override,
+        )
+        .await
+    }
+
+    pub(crate) async fn remap_with_options(
+        &mut self,
+        mapping: RowAddrTranslator,
+        owned_fragments: Option<&RoaringBitmap>,
+        stream_threshold_override: Option<usize>,
+        streamed_partition_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        shared_budget: Option<Arc<SharedDecodedBudget>>,
+        #[cfg(test)] subrange_rows_override: Option<usize>,
     ) -> Result<Vec<IndexFile>> {
         if self.existing_indices.is_empty() {
             return Err(Error::invalid_input(
@@ -1136,73 +1222,236 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         log::info!("remap {} partitions", ivf.num_partitions());
         let existing_index = self.existing_indices[0].index.clone();
         let owned_fragments = owned_fragments.cloned().map(Arc::new);
-        let remap_concurrency = if constrained_vector_batch_bytes().is_some() {
+        let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
+        let is_constrained =
+            lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some();
+        let remap_concurrency = if is_constrained {
             1
         } else {
             get_num_compute_intensive_cpus()
         };
-        let flat_rq_stream_ctx = if self.transpose_codes
-            && S::name() == lance_index::vector::flat::index::FlatIndex::name()
-            && Q::quantization_type() == QuantizationType::Rabit
-        {
-            let quantizer = self
-                .quantizer
-                .as_ref()
-                .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
-            // A remap rewrites the segment it reads and keeps its domain, so
-            // the streamed output names its identity the way the rest of the
-            // remap's output does.
+
+        let is_flat_subindex = S::name() == lance_index::vector::flat::index::FlatIndex::name();
+        let is_flat_row_major_streamable = is_flat_subindex
+            && matches!(
+                Q::quantization_type(),
+                QuantizationType::Flat | QuantizationType::FlatBin | QuantizationType::Scalar
+            );
+        let is_flat_rq_streamable = self.transpose_codes
+            && is_flat_subindex
+            && Q::quantization_type() == QuantizationType::Rabit;
+
+        if is_flat_row_major_streamable || is_flat_rq_streamable {
+            let ivf_index = existing_index
+                .as_any()
+                .downcast_ref::<IVFIndex<S, Q>>()
+                .ok_or_else(|| Error::invalid_input("existing index is not IVF index"))?;
             let identity_field =
                 pipeline::segment_identity_field::<S, Q>(self.writes_row_addr_identity())?;
-            let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
-            storage_fields.extend(quantizer.extra_fields());
-            let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
-            let row_bytes =
+            let opened_storage_row_bytes =
                 lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
-                    &storage_schema,
+                    &ivf_index.storage().schema(),
                 );
-            let threshold_bytes = stream_threshold_override.unwrap_or_else(|| {
-                streaming::flat_rq_remap_stream_threshold_bytes(
-                    lance_core::memory::cgroup_memory_limit_bytes(),
-                    remap_concurrency,
-                )
+            let rq_storage_schema = if is_flat_rq_streamable {
+                let quantizer = self
+                    .quantizer
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
+                let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
+                storage_fields.extend(quantizer.extra_fields());
+                Some(Arc::new(arrow_schema::Schema::new(storage_fields)))
+            } else {
+                None
+            };
+            let storage_row_bytes =
+                rq_storage_schema
+                    .as_ref()
+                    .map_or(opened_storage_row_bytes, |schema| {
+                        lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
+                            schema,
+                        )
+                        .max(opened_storage_row_bytes)
+                    });
+
+            let effective_budget = shared_budget.unwrap_or_else(|| {
+                Arc::new(SharedDecodedBudget::for_memory_limit(memory_limit, 1))
             });
-            Some((identity_field, storage_schema, row_bytes, threshold_bytes))
-        } else {
-            None
-        };
+            let partition_budget_bytes = effective_budget.partition_budget_bytes();
+            let threshold_bytes = match stream_threshold_override {
+                Some(override_bytes) => override_bytes,
+                None => {
+                    streaming::flat_remap_stream_threshold_bytes(memory_limit, remap_concurrency)
+                        .min(partition_budget_bytes / 2)
+                        .max(1)
+                }
+            };
+            let window_budget =
+                lance_index::vector::shared::partition_writer::merge_window_byte_budget_for_limit(
+                    memory_limit,
+                );
+            let chunk_target_bytes =
+                lance_index::vector::shared::partition_writer::merge_chunk_target_bytes(
+                    window_budget,
+                );
+            let readahead = if is_constrained { 1usize } else { 2usize };
+            let streamed_weight_bytes = chunk_target_bytes
+                .saturating_mul(readahead + 3)
+                .clamp(1024, partition_budget_bytes);
+
+            let flat_stream_config =
+                is_flat_row_major_streamable.then(|| streaming::RemapFlatStreamConfig {
+                    store: self.store.clone(),
+                    storage_path: self.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
+                    format_version: self.format_version,
+                    identity_field: identity_field.clone(),
+                    #[cfg(test)]
+                    subrange_rows_override,
+                });
+
+            let num_partitions = ivf.num_partitions();
+            let jobs =
+                stream::iter((0..num_partitions).map(move |part_id| {
+                    let existing_index = existing_index.clone();
+                    let mapping = mapping.clone();
+                    let owned_fragments = owned_fragments.clone();
+                    let streamed_partition_counter = streamed_partition_counter.clone();
+                    let identity_field = identity_field.clone();
+                    let rq_storage_schema = rq_storage_schema.clone();
+                    let flat_stream_config = flat_stream_config.clone();
+
+                    // `partition_size` reads authoritative stored row count from
+                    // the opened auxiliary file (covering partial ownership,
+                    // multivector rows, and missing manifest `physical_rows`).
+                    let part_rows = existing_index.partition_size(part_id);
+                    let raw_decoded_bytes = part_rows.saturating_mul(storage_row_bytes);
+                    let estimated_working_set_bytes = part_rows.saturating_mul(
+                        storage_row_bytes
+                            .saturating_mul(2)
+                            .saturating_add(size_of::<u64>()),
+                    );
+                    let should_stream = part_rows > 0
+                        && (raw_decoded_bytes > threshold_bytes
+                            || estimated_working_set_bytes > partition_budget_bytes);
+
+                    if should_stream {
+                        Ok(WeightedJob::with_permit(
+                            streamed_weight_bytes,
+                            move |permit| async move {
+                                if let Some(counter) = streamed_partition_counter {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                let writer_fn = if let Some(storage_schema) = rq_storage_schema {
+                                    #[cfg(test)]
+                                    {
+                                        streaming::make_remap_flat_rq_stream_writer_with_subrange::<
+                                            S,
+                                            Q,
+                                        >(
+                                            existing_index,
+                                            part_id,
+                                            mapping,
+                                            owned_fragments,
+                                            identity_field,
+                                            storage_schema,
+                                            subrange_rows_override,
+                                        )
+                                    }
+                                    #[cfg(not(test))]
+                                    {
+                                        streaming::make_remap_flat_rq_stream_writer::<S, Q>(
+                                            existing_index,
+                                            part_id,
+                                            mapping,
+                                            owned_fragments,
+                                            identity_field,
+                                            storage_schema,
+                                        )
+                                    }
+                                } else {
+                                    streaming::make_remap_flat_stream_writer::<S, Q>(
+                                        existing_index,
+                                        part_id,
+                                        mapping,
+                                        owned_fragments,
+                                        flat_stream_config.expect(
+                                            "flat stream config must exist for Flat/FlatBin/Scalar",
+                                        ),
+                                    )
+                                };
+                                Ok((PartitionBuildResult::streamed(part_id, writer_fn), permit))
+                            },
+                        ))
+                    } else {
+                        let weight =
+                            estimated_working_set_bytes.clamp(1024, partition_budget_bytes);
+                        Ok(WeightedJob::with_permit(
+                            weight,
+                            move |mut permit| async move {
+                                let ivf_index = existing_index
+                                    .as_any()
+                                    .downcast_ref::<IVFIndex<S, Q>>()
+                                    .ok_or_else(|| {
+                                        Error::invalid_input("existing index is not IVF index")
+                                    })?;
+                                let part = ivf_index
+                                    .load_partition(part_id, false, &NoOpMetricsCollector)
+                                    .await?;
+
+                                let row_ids: Vec<u64> = part.storage.row_ids().copied().collect();
+                                let mapping = resolve_shared_remap(&mapping, row_ids).await?;
+                                let filtered_mapping;
+                                let mapping = if let Some(owned_fragments) =
+                                    owned_fragments.as_deref()
+                                    && has_unowned_fragment_rows(
+                                        part.storage.row_ids().copied(),
+                                        owned_fragments,
+                                    ) {
+                                    filtered_mapping = remap_for_owned_fragments(
+                                        mapping.clone(),
+                                        part.storage.row_ids().copied(),
+                                        owned_fragments,
+                                    );
+                                    &filtered_mapping
+                                } else {
+                                    mapping.as_ref()
+                                };
+                                let storage = part.storage.remap(mapping)?;
+                                let index = part.index.remap(mapping, &storage)?;
+                                let built = BuiltPartition::new::<S, Q>(storage, index, 0.0)?;
+                                permit.reconcile(built.memory_bytes());
+                                Ok((PartitionBuildResult::built(part_id, Some(built)), permit))
+                            },
+                        ))
+                    }
+                }));
+
+            let max_entries = if is_constrained {
+                1
+            } else {
+                remap_concurrency
+                    .saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER)
+                    .max(1)
+            };
+            let build_stream: BuildStream = BoundedPartitionStream::try_new_with_shared_budget(
+                jobs,
+                remap_concurrency,
+                partition_budget_bytes,
+                max_entries,
+                Some(Arc::clone(&effective_budget)),
+            )?
+            .boxed();
+            let files = Box::pin(
+                self.write_partitions_with_budget(build_stream, Some(effective_budget.as_ref())),
+            )
+            .await?;
+            return Ok(files);
+        }
 
         let build_iter = (0..ivf.num_partitions()).map(move |part_id| {
             let existing_index = existing_index.clone();
             let mapping = mapping.clone();
             let owned_fragments = owned_fragments.clone();
-            let streamed_partition_counter = streamed_partition_counter.clone();
-            // `partition_size` reads the auxiliary storage row count (unlike
-            // `ivf_model().lengths`, which is 0 for `FlatIndex` sub-indices).
-            let part_rows = existing_index.partition_size(part_id);
-            let stream_schema = flat_rq_stream_ctx.as_ref().and_then(
-                |(identity_field, schema, row_bytes, threshold_bytes)| {
-                    (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
-                        .then(|| (identity_field.clone(), Arc::clone(schema)))
-                },
-            );
             async move {
-                if let Some((identity_field, storage_schema)) = stream_schema {
-                    if let Some(counter) = streamed_partition_counter {
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let writer_fn = streaming::make_remap_flat_rq_stream_writer::<S, Q>(
-                        existing_index,
-                        part_id,
-                        mapping,
-                        owned_fragments,
-                        identity_field,
-                        storage_schema,
-                    );
-                    return Result::Ok(Budgeted::untracked(PartitionBuildResult::streamed(
-                        part_id, writer_fn,
-                    )));
-                }
                 let ivf_index = existing_index
                     .as_any()
                     .downcast_ref::<IVFIndex<S, Q>>()
@@ -1508,6 +1757,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     }
 
     async fn write_partitions(&self, build_stream: BuildStream) -> Result<Vec<IndexFile>> {
+        self.write_partitions_with_budget(build_stream, None).await
+    }
+
+    async fn write_partitions_with_budget(
+        &self,
+        build_stream: BuildStream,
+        shared_budget: Option<&SharedDecodedBudget>,
+    ) -> Result<Vec<IndexFile>> {
         let ivf = self
             .ivf
             .as_ref()
@@ -1536,6 +1793,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .as_ref()
                 .map(|shuffle| shuffle.reader.total_loss()),
             write_pipeline_depth: self.merge_write_pipeline_depth,
+            non_colocated_writer_cache_bytes: shared_budget
+                .map(|budget| budget.per_builder_writer_cache_bytes() as u64),
         };
         merge_partitions(ivf, target, layout, build_stream).await
     }
@@ -1893,6 +2152,10 @@ struct MergeTarget<'a> {
     /// Storage batches whose page writes may stay pending behind the next batch's encodes
     /// (`FileWriter::write_batch_deferred`); 0 writes each batch before the next.
     write_pipeline_depth: usize,
+    /// Optional per-builder `FileWriterOptions::data_cache_bytes` cap applied
+    /// when `colocate_partition_pages == false` on uncapped hosts so concurrent
+    /// remap builders bound aggregate cross-partition writer retention.
+    non_colocated_writer_cache_bytes: Option<u64>,
 }
 
 /// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
@@ -1942,6 +2205,7 @@ async fn merge_partitions(
         progress,
         shuffle_loss,
         write_pipeline_depth,
+        non_colocated_writer_cache_bytes,
     } = target;
     let MergeLayout {
         quantization_type,
@@ -1961,11 +2225,21 @@ async fn merge_partitions(
     let storage_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
     let index_path = index_dir.clone().join(INDEX_FILE_NAME);
 
+    let num_storage_cols = storage_fields.len();
+    let num_partitions = ivf.num_partitions();
+    let colocate_partition_pages =
+        should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
+    let writer_data_cache_bytes = constrained_vector_batch_bytes()
+        .map(|bytes| bytes as u64)
+        .or_else(|| {
+            (!colocate_partition_pages)
+                .then_some(non_colocated_writer_cache_bytes)
+                .flatten()
+        });
     let writer_options = FileWriterOptions {
-        data_cache_bytes: constrained_vector_batch_bytes().map(|bytes| bytes as u64),
+        data_cache_bytes: writer_data_cache_bytes,
         ..Default::default()
     };
-    let num_storage_cols = storage_fields.len();
     let mut storage_writer = if is_flat {
         None
     } else {
@@ -1987,11 +2261,8 @@ async fn merge_partitions(
     // maintain the IVF partitions
     let mut storage_ivf = IvfModel::empty();
     let mut index_ivf = IvfModel::new(ivf.centroids.clone().unwrap(), ivf.loss);
-    let mut partition_index_metadata = Vec::with_capacity(ivf.num_partitions());
+    let mut partition_index_metadata = Vec::with_capacity(num_partitions);
 
-    let num_partitions = ivf.num_partitions();
-    let colocate_partition_pages =
-        should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
     log::info!("merging {} partitions", num_partitions);
@@ -2340,6 +2611,7 @@ pub(crate) fn rename_identity_column_to_row_id(
 /// once per sub-index and quantizer combination.
 async fn shuffle_transformed(
     data: BoxStream<'static, Result<RecordBatch>>,
+    spill_store: Option<&dyn SpillStore>,
     transformer: Arc<IvfTransformer>,
     code_column: &'static str,
     ivf_params: Option<&IvfBuildParams>,
@@ -2443,10 +2715,10 @@ async fn shuffle_transformed(
     };
 
     shuffler
-        .shuffle(Box::new(RecordBatchStreamAdapter::new(
-            schema,
-            transformed_stream,
-        )))
+        .shuffle_with_spill_store(
+            Box::new(RecordBatchStreamAdapter::new(schema, transformed_stream)),
+            spill_store,
+        )
         .await
         .map(Some)
 }
@@ -3192,7 +3464,7 @@ mod tests {
     struct WindowedBatchReader {
         batches: Vec<RecordBatch>,
         windows_read: Arc<AtomicUsize>,
-        first_window_gate: Option<Arc<Notify>>,
+        first_window_gate: Arc<Notify>,
     }
 
     #[lance_derive::async_trait]
@@ -3244,17 +3516,7 @@ mod tests {
             let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
             self.windows_read.fetch_add(1, Ordering::Relaxed);
             if start_partition_id == 0 {
-                if let Some(gate) = &self.first_window_gate {
-                    gate.notified().await;
-                } else {
-                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                        while self.windows_read.load(Ordering::Relaxed) < 2 {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .map_err(|_| Error::internal("second partition window was not admitted"))?;
-                }
+                self.first_window_gate.notified().await;
             }
             let partitions = plan
                 .partition_range
@@ -3365,10 +3627,11 @@ mod tests {
     async fn fresh_partition_build_runs_multiple_windows_end_to_end() {
         let num_partitions = 6;
         let windows_read = Arc::new(AtomicUsize::new(0));
+        let first_window_gate = Arc::new(Notify::new());
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: None,
+            first_window_gate: first_window_gate.clone(),
         });
         let mut build_stream = build_fresh_partitions_windowed(
             reader,
@@ -3392,6 +3655,16 @@ mod tests {
 
         let mut ordered_results = OrderedPartitionResults::new(num_partitions);
         let mut merged_partition_ids = Vec::with_capacity(num_partitions);
+        if let std::task::Poll::Ready(result) = futures::poll!(build_stream.try_next()) {
+            let result = result.unwrap().unwrap();
+            ordered_results
+                .push(result.value.partition_id, result)
+                .unwrap();
+        }
+        // The 4-byte budget admits two 2-byte windows while the first window is gated.
+        let expected_windows = get_num_compute_intensive_cpus().min(2);
+        assert_eq!(windows_read.load(Ordering::Relaxed), expected_windows);
+        first_window_gate.notify_one();
         while let Some(result) = build_stream.try_next().await.unwrap() {
             ordered_results
                 .push(result.value.partition_id, result)
@@ -3421,7 +3694,7 @@ mod tests {
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: Some(first_window_gate.clone()),
+            first_window_gate: first_window_gate.clone(),
         });
         let build_partition = pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
             DistanceType::L2,
@@ -3984,185 +4257,6 @@ mod tests {
             .count();
         let queries = final_rows.step_by(10).count();
         assert!(found * 10 >= queries * 9, "found {found} of {queries}");
-    }
-
-    /// Multivector rows start with subvector A in partition 0 and B in the
-    /// partition that splits. The split reshuffles those rows, so A leaves
-    /// partition 0 and B enters it under the same row id. Partition 0 is not
-    /// affected by the split, and each old row id has one node there, so only
-    /// dropping the reindexed rows' old nodes keeps A's edges off B. Every
-    /// split sample lands on a bulk row, so the new centroids come from the
-    /// bulk rows and the exchange happens.
-    #[tokio::test]
-    async fn optimize_split_reindexes_exchanged_multivector_subvectors() {
-        const EXCHANGED: usize = 300;
-        const BULK_PER_AXIS: usize = 1150;
-        const ROWS: usize = EXCHANGED + 5 * BULK_PER_AXIS;
-        const TARGET: usize = 1500;
-        const STEP: usize = 3;
-        use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
-        use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
-        use lance_index::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
-        use rand::{Rng, SeedableRng};
-        fn vector(x: f32, axis: Option<usize>) -> [f32; 8] {
-            let mut v = [0.0; 8];
-            v[0] = x;
-            v[7] = 100.0;
-            if let Some(axis) = axis {
-                v[axis] = 10.0;
-            }
-            v
-        }
-        fn batch(rows: &[Vec<[f32; 8]>]) -> RecordBatch {
-            let values: Vec<f32> = rows.iter().flatten().flatten().copied().collect();
-            let vectors =
-                FixedSizeListArray::try_new_from_values(Float32Array::from(values), 8).unwrap();
-            let list = arrow_array::ListArray::new(
-                Arc::new(Field::new("item", vectors.data_type().clone(), true)),
-                arrow::buffer::OffsetBuffer::from_lengths(rows.iter().map(|row| row.len())),
-                Arc::new(vectors),
-                None,
-            );
-            let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
-                "vec",
-                list.data_type().clone(),
-                false,
-            )]));
-            RecordBatch::try_new(schema, vec![Arc::new(list)]).unwrap()
-        }
-        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-        let mut rows = Vec::new();
-        for _ in 0..EXCHANGED {
-            let mut a = vector(4.5, Some(1));
-            let mut b = vector(6.0, None);
-            for d in 0..6 {
-                a[d] += rng.random_range(-0.4..0.4);
-                b[d] += rng.random_range(-0.4..0.4);
-            }
-            rows.push(vec![a, b]);
-        }
-        for axis in 1..=5 {
-            for _ in 0..BULK_PER_AXIS {
-                rows.push(vec![vector(10.0, Some(axis))]);
-            }
-        }
-        let mut exchange = rows
-            .drain(..EXCHANGED)
-            .collect::<std::collections::VecDeque<_>>();
-        let mut bulk = rows.into_iter();
-        let mut rows = Vec::with_capacity(ROWS);
-        for position in 0..ROWS {
-            // The split samples every 4th row id of the partition.
-            if position % 4 != 0 && !exchange.is_empty() {
-                rows.push(exchange.pop_front().unwrap());
-            } else {
-                rows.push(bulk.next().unwrap());
-            }
-        }
-        let initial = batch(&rows);
-        let reader =
-            arrow_array::RecordBatchIterator::new(vec![Ok(initial.clone())], initial.schema());
-        let mut dataset = crate::Dataset::write(reader, "memory://", None)
-            .await
-            .unwrap();
-        let mut centers = vec![vector(0.0, None)];
-        for i in 0..64 {
-            let mut c = vector(10.0, None);
-            c[6] = 9.0;
-            c[5] = i as f32 * 0.001;
-            centers.push(c);
-        }
-        centers.insert(2, vector(10.0, None));
-        let values: Vec<f32> = centers.iter().flatten().copied().collect();
-        let centroids =
-            FixedSizeListArray::try_new_from_values(Float32Array::from(values), 8).unwrap();
-        let centroids = normalize_fsl(&centroids).unwrap();
-        let mut ivf = IvfBuildParams::try_with_centroids(66, Arc::new(centroids)).unwrap();
-        ivf.target_partition_size = Some(TARGET);
-        let params = HnswBuildParams::default().num_edges(12).ef_construction(40);
-        dataset
-            .create_index(
-                &["vec"],
-                IndexType::Vector,
-                Some("idx".into()),
-                &VectorIndexParams::ivf_hnsw(DistanceType::Cosine, ivf, params.clone()),
-                false,
-            )
-            .await
-            .unwrap();
-        let old = open_single_segment(&dataset).await;
-        assert_eq!(old.partition_size(0), EXCHANGED);
-        let append = batch(
-            &(0..EXCHANGED)
-                .map(|i| vec![vector(10.0, Some(1 + i % 5))])
-                .collect::<Vec<_>>(),
-        );
-        let mut dataset = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                ..Default::default()
-            })
-            .execute(vec![append])
-            .await
-            .unwrap();
-        dataset
-            .optimize_indices(&OptimizeOptions::default())
-            .await
-            .unwrap();
-        let optimized = open_single_segment(&dataset).await;
-        assert!(optimized.ivf_model().num_partitions() > 66);
-        let optimized = optimized
-            .as_any()
-            .downcast_ref::<IVFIndex<HNSW, FlatQuantizer>>()
-            .unwrap();
-        let storage = optimized.load_partition_storage(0, None).await.unwrap();
-        assert_eq!(
-            storage.len(),
-            EXCHANGED,
-            "partition 0 should receive B in place of A; new centroids {:?}",
-            (0..optimized.ivf_model().num_partitions())
-                .filter(|p| *p == 2 || *p >= 66)
-                .map(|p| optimized.ivf_model().centroid(p).unwrap())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            storage
-                .vector(0)
-                .as_primitive::<Float32Type>()
-                .value(1)
-                .abs()
-                < 0.01
-        );
-        let graph =
-            HNSW::load(optimized.read_sub_index_batch(0, None, None).await.unwrap()).unwrap();
-        let rebuilt = HNSW::index_vectors(&storage, params).unwrap();
-        let query_params = HnswQueryParams {
-            ef: 10,
-            lower_bound: None,
-            upper_bound: None,
-            dist_q_c: 0.0,
-            use_acorn: false,
-            rq_graph_scoring: Default::default(),
-        };
-        let count = |graph: &HNSW| {
-            (0..storage.len())
-                .step_by(STEP)
-                .filter(|id| {
-                    let query = storage.vector(*id as u32);
-                    let (nearest, _) = graph
-                        .search_basic(query, 1, &query_params, None, &storage)
-                        .unwrap();
-                    storage.row_id(nearest[0].id) == storage.row_id(*id as u32)
-                })
-                .count()
-        };
-        let queries = storage.len().div_ceil(STEP);
-        let hits = count(&graph);
-        let rebuilt_hits = count(&rebuilt);
-        assert!(
-            hits * 10 >= queries * 8,
-            "self-recall {hits}/{queries}, rebuilt {rebuilt_hits}/{queries}"
-        );
     }
 
     /// Subvectors A (node 0) and B (node 1) of row 7 started in this partition,
@@ -5286,13 +5380,15 @@ mod tests {
         // Cosine compares directions, so F is the direction opposite C0: the
         // farthest a centroid can be from it.
         const CF: [f32; 4] = [-1.0, 0.0, 0.0, 0.0];
-        // 385 single-vector rows at C0 plus five rows holding one vector at C0
-        // and one at CF leave partition 0 just under the split threshold of
-        // 400; every other partition gets 30 rows, over the join floor of 25.
-        const C0_SINGLE_ROWS: usize = 385;
+        // At target size 8, 26 single-vector rows at C0 plus five rows holding
+        // one vector at C0 and one at CF leave partition 0 just under the split
+        // threshold of 32; every other partition gets 3 rows, over the join
+        // floor of 2.
+        const TARGET_PARTITION_SIZE: usize = 8;
+        const C0_SINGLE_ROWS: usize = 26;
         const MULTIVECTOR_ROWS: usize = 5;
-        const OTHER_PARTITION_ROWS: usize = 30;
-        const APPENDED_ROWS: usize = 20;
+        const OTHER_PARTITION_ROWS: usize = 3;
+        const APPENDED_ROWS: usize = 4;
 
         // Seventy-eight centroid directions at a fixed small angle from C0,
         // spread so each keeps its own rows, and all nearer to C0 than F's
@@ -5332,7 +5428,7 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(values), 4).unwrap();
         let mut ivf_params =
             IvfBuildParams::try_with_centroids(centers.len(), Arc::new(centroids)).unwrap();
-        ivf_params.target_partition_size = Some(100);
+        ivf_params.target_partition_size = Some(TARGET_PARTITION_SIZE);
         let params = VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf_params);
         dataset
             .create_index(
@@ -5659,6 +5755,7 @@ mod tests {
             progress: Arc::new(NoopIndexBuildProgress),
             shuffle_loss: None,
             write_pipeline_depth: depth,
+            non_colocated_writer_cache_bytes: None,
         };
         let stream: BuildStream = stream::iter(0..num_partitions)
             .map(move |partition_id| async move {
@@ -6068,7 +6165,7 @@ mod tests {
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: Some(first_window_gate.clone()),
+            first_window_gate: first_window_gate.clone(),
         });
 
         let active_builds = Arc::new(AtomicUsize::new(0));

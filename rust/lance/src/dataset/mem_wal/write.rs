@@ -30,7 +30,12 @@ pub use backpressure::{
     ShardMemory,
 };
 pub use buffer::WriteBatchBuffer;
-pub use config::{MAX_WAL_FLUSH_INTERVAL, ShardWriterConfig, WriterOptions};
+pub(crate) use config::{
+    BLOB_UPLOAD_DEADLINE_KEY, MAX_IN_FLIGHT_WAL_PUTS_KEY, blob_table_settings, encode_millis,
+};
+pub use config::{
+    DEFAULT_BLOB_UPLOAD_DEADLINE, MAX_WAL_FLUSH_INTERVAL, ShardWriterConfig, WriterOptions,
+};
 pub(super) use schema::WriterSchema;
 pub use stats::{MemTableStats, WalStats, WriteStats, WriteStatsSnapshot};
 pub use writer::{FreezeFence, ShardWriter, WriteResult};

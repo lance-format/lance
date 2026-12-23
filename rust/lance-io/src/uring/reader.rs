@@ -8,6 +8,7 @@ use super::requests::IoRequest;
 use super::thread::{QueuedRequest, THREAD_SELECTOR, URING_THREADS};
 use super::{DEFAULT_URING_BLOCK_SIZE, DEFAULT_URING_IO_PARALLELISM, URING_BLOCK_SIZE};
 use crate::local::to_local_path;
+use crate::storage::{Error as StorageError, Path, Result as StorageResult};
 use crate::traits::{ByteStream, Reader, buffer_length, checked_usize};
 use crate::uring::requests::RequestState;
 use crate::utils::tracking_store::IOTracker;
@@ -16,7 +17,6 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
-use object_store::path::Path;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, ErrorKind};
@@ -123,7 +123,7 @@ impl UringReader {
         &self,
         offset: u64,
         length: usize,
-    ) -> Pin<Box<dyn Future<Output = object_store::Result<Bytes>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = StorageResult<Bytes>> + Send>> {
         if length == 0 {
             return futures::future::ready(Ok(Bytes::new())).boxed();
         }
@@ -157,7 +157,7 @@ impl UringReader {
                 URING_THREADS.initialization_errors.join("; ")
             };
             return Box::pin(async move {
-                Err(object_store::Error::Generic {
+                Err(StorageError::Generic {
                     store: "UringReader",
                     source: Box::new(io::Error::other(format!(
                         "no io_uring worker threads are available: {initialization_errors}"
@@ -173,7 +173,7 @@ impl UringReader {
 
         if !thread.is_alive.load(Ordering::Acquire) {
             return Box::pin(async move {
-                Err(object_store::Error::Generic {
+                Err(StorageError::Generic {
                     store: "UringReader",
                     source: Box::new(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -190,7 +190,7 @@ impl UringReader {
         {
             Ok(()) => Box::pin(UringReadFuture { request }),
             Err(_) => Box::pin(async move {
-                Err(object_store::Error::Generic {
+                Err(StorageError::Generic {
                     store: "UringReader",
                     source: Box::new(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -221,21 +221,21 @@ impl Reader for UringReader {
     }
 
     /// Returns the file size.
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
         Box::pin(async move { checked_usize(self.size) })
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
         Box::pin(async move { Ok(self.size) })
     }
 
     /// Read a range of bytes using io_uring.
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
     #[instrument(level = "debug", skip(self))]
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
         let io_tracker = self.io_tracker.clone();
         let path = self.handle.path.clone();
         let len = match buffer_length(&range) {
@@ -256,20 +256,17 @@ impl Reader for UringReader {
             .boxed()
     }
 
-    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_stream(&self) -> BoxFuture<'_, StorageResult<ByteStream>> {
         self.get_range_stream_u64(0..self.size)
     }
 
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         super::stream_range(self.clone(), range)
     }
 
     /// Read the entire file using io_uring.
     #[instrument(level = "debug", skip(self))]
-    fn get_all(&self) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'static, StorageResult<Bytes>> {
         let size = match buffer_length(&(0..self.size)) {
             Ok(size) => size,
             Err(error) => return futures::future::ready(Err(error)).boxed(),

@@ -25,7 +25,7 @@ pub(crate) use marker::{MarkerFileError, put_marker_file_atomic};
 
 use lance::session::Session;
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
@@ -229,7 +229,12 @@ impl TableDiscoveryMode {
 /// - `gs://` locations use GCP OAuth2 tokens
 /// - `az://` locations use Azure SAS tokens
 pub struct DirectoryNamespace {
+    /// The root the returned locations are built from: the root as given, or for
+    /// a relative or `~` root, the absolute path it resolved to at build time.
     root: String,
+    /// `root` resolved once at build time; the store, the catalog and the tables are
+    /// opened from it.
+    resolved_root: String,
     storage_options: Option<HashMap<String, String>>,
     session: Option<Arc<Session>>,
     object_store: Arc<ObjectStore>,

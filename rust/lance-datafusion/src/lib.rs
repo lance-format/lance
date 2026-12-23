@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 pub mod aggregate;
+#[doc(hidden)]
+pub mod cast_preservation;
 pub use lance_datafusion_exec::chunker;
 pub mod dataframe;
 #[cfg(feature = "datagen")]

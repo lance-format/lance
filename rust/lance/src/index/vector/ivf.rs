@@ -54,7 +54,6 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{
     Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
-    utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
 use lance_derive::async_trait;
@@ -90,7 +89,7 @@ use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index, IndexMetadata,
-    IndexType, MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT,
+    IndexType,
     optimize::OptimizeOptions,
     pb,
     vector::{
@@ -105,7 +104,10 @@ use lance_index::{
         },
     },
 };
+#[cfg(test)]
+use lance_index::{MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 use lance_io::{
     ReadBatchParams,
@@ -121,12 +123,10 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{IndexFile, IndexMetadata as TableIndexMetadata};
 use log::{info, warn};
 use num_traits::{AsPrimitive, Float, FromPrimitive};
-use object_store::path::Path;
 use prost::Message;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
-use serde::Serialize;
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -140,17 +140,36 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod builder;
-mod compatibility;
+pub(crate) mod compaction_model;
+pub(crate) mod compatibility;
 mod coreset_algo;
+pub(crate) mod descriptor;
 pub mod io;
 mod partition_serde;
+mod retention;
+pub(crate) use retention::{
+    PlanningModelByteBudget, QuantizerFingerprint, SteadyStateRebalanceAccumulator,
+    VectorQuerySummary, VectorSegmentModelRef, quantizer_dimension,
+    validate_vector_query_summary_against_first, vector_models_match,
+    vector_models_share_merge_model,
+};
 pub(crate) mod search_memory;
 mod shape;
+pub(crate) use shape::{
+    VectorSegmentPlanningInfo, inspect_vector_segment_planning_model,
+    inspect_vector_segment_query_summary,
+};
+pub(crate) mod statistics;
+pub(crate) use statistics::maybe_centroids_for_stats;
+pub use statistics::{
+    IvfIndexPartitionStatistics, IvfIndexStatistics, LANCE_INCLUDE_VECTOR_CENTROIDS_ENV,
+};
 mod streaming_hamming;
 pub mod v2;
 
+pub(crate) use compaction_model::{CompactionModelSnapshot, CompactionQuantizer};
 pub use compatibility::VectorQueryContract;
-pub(crate) use compatibility::validate_committed_vector_segments;
+pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects
@@ -385,13 +404,13 @@ impl std::fmt::Debug for IVFIndex {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SegmentRebalanceCandidate {
-    segment_id: Uuid,
-    score: usize,
-    created_at_ms: i64,
+pub(super) struct SegmentRebalanceCandidate {
+    pub(super) segment_id: Uuid,
+    pub(super) score: usize,
+    pub(super) created_at_ms: i64,
 }
 
-fn candidate_is_better(
+pub(super) fn candidate_is_better(
     candidate: SegmentRebalanceCandidate,
     current_best: Option<SegmentRebalanceCandidate>,
 ) -> bool {
@@ -433,6 +452,7 @@ pub(crate) enum SteadyStateRebalance {
 /// collapse every delta into a handful of partitions. That merge needs the
 /// segments to share one model, so segments with different centroids (whose
 /// partition ids do not even correspond) are never joined.
+#[cfg(test)]
 pub(crate) fn select_steady_state_rebalance(
     logical_index: &LogicalIvfView<'_>,
     compatibility: VectorSegmentCompatibility,
@@ -521,19 +541,13 @@ enum VectorModelMismatch {
     QuantizerMetadata,
 }
 
-fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
+pub(super) fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
     let ivf_dimension = index.ivf_model().dimension();
     if ivf_dimension != 0 {
         return ivf_dimension;
     }
 
-    match index.quantizer() {
-        Quantizer::Flat(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::FlatBin(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::Product(quantizer) => quantizer.dimension,
-        Quantizer::Scalar(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::Rabit(quantizer) => quantizer.metadata(None).rotated_dim(),
-    }
+    quantizer_dimension(&index.quantizer())
 }
 
 pub(crate) fn validate_vector_query_compatibility(
@@ -543,45 +557,10 @@ pub(crate) fn validate_vector_query_compatibility(
     let Some(first) = indices.first() else {
         return Ok(());
     };
-
-    let first_metric = first.metric_type();
-    let first_dimension = vector_index_dimension(first.as_ref());
-    let first_index_type = first.sub_index_type();
-    let first_quantizer = first.quantizer();
-    let first_quantizer_type = first_quantizer.quantization_type();
-
+    let reference = compatibility::VectorQueryCompatibility::from_index(first.as_ref());
     for (idx, index) in indices.iter().enumerate().skip(1) {
-        if index.metric_type() != first_metric {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has metric {:?}, expected {:?}",
-                index.metric_type(),
-                first_metric
-            )));
-        }
-        let dimension = vector_index_dimension(index.as_ref());
-        if dimension != first_dimension {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has dimension {dimension}, expected {first_dimension}"
-            )));
-        }
-        let index_type = index.sub_index_type();
-        if std::mem::discriminant(&index_type.0) != std::mem::discriminant(&first_index_type.0)
-            || index_type.1 != first_index_type.1
-        {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has type {:?}, expected {:?}",
-                index_type, first_index_type
-            )));
-        }
-
-        let quantizer = index.quantizer();
-        if quantizer.quantization_type() != first_quantizer_type {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has quantizer {:?}, expected {:?}",
-                quantizer.quantization_type(),
-                first_quantizer_type
-            )));
-        }
+        let actual = compatibility::VectorQueryCompatibility::from_index(index.as_ref());
+        reference.validate_segment(idx, &actual, operation)?;
     }
 
     Ok(())
@@ -614,6 +593,7 @@ fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModel
     None
 }
 
+#[cfg(test)]
 fn vector_segments_share_merge_model(
     left: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
     right: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
@@ -631,6 +611,7 @@ fn vector_segments_share_merge_model(
 /// segments a rebalancing append sums partition sizes over and merges when a
 /// partition needs adjustment. Zero when the newest segment is in the legacy
 /// format, whose writer keeps the partitions it is given.
+#[cfg(test)]
 pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>) -> usize {
     let segments = logical_index.segments().collect::<Vec<_>>();
     let Some(&newest) = segments.last() else {
@@ -648,6 +629,7 @@ pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>)
 
 /// Partition a logical vector index into groups that remain acceptable to the
 /// distributed merger after compaction remaps their row addresses.
+#[cfg(test)]
 pub(crate) fn compaction_vector_segment_merge_groups(
     logical_index: &LogicalIvfView<'_>,
 ) -> Vec<Vec<Uuid>> {
@@ -693,6 +675,7 @@ pub(crate) fn compaction_vector_segment_merge_groups(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn vector_segment_compatibility(
     logical_index: &LogicalIvfView<'_>,
     operation: &str,
@@ -723,7 +706,7 @@ fn validate_shared_vector_model(indices: &[Arc<dyn VectorIndex>], operation: &st
     }
 }
 
-fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
+pub(super) fn shared_quantizer_model(left: &Quantizer, right: &Quantizer) -> bool {
     match (left, right) {
         (Quantizer::Flat(left), Quantizer::Flat(right)) => {
             left.metadata(None).dim == right.metadata(None).dim
@@ -1353,101 +1336,30 @@ async fn optimize_ivf_pq_indices(
     ))
 }
 
-#[derive(Serialize)]
-pub struct IvfIndexPartitionStatistics {
-    size: u32,
-}
-
-#[derive(Serialize)]
-pub struct IvfIndexStatistics {
-    index_type: String,
-    uuid: String,
-    uri: String,
-    metric_type: String,
-    num_partitions: usize,
-    sub_index: serde_json::Value,
-    partitions: Vec<IvfIndexPartitionStatistics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    centroids: Option<Vec<Vec<f32>>>,
-    loss: Option<f64>,
-    index_file_version: IndexFileVersion,
-}
-
-/// Environment variable controlling whether vector index statistics include
-/// the centroid vectors. When unset, centroids are still included for
-/// backward compatibility, but a one-time warning is logged. Set to a truthy
-/// value (e.g. `1`, `true`) to keep the current behavior without the warning,
-/// or any other value (e.g. `0`, `false`) to omit centroids from stats.
-pub const LANCE_INCLUDE_VECTOR_CENTROIDS_ENV: &str = "LANCE_INCLUDE_VECTOR_CENTROIDS";
-
-/// Read the centroids for inclusion in index stats, honoring
-/// `LANCE_INCLUDE_VECTOR_CENTROIDS`.
-///
-/// - If the env var is set to a truthy value (per `parse_env_as_bool`),
-///   returns the converted centroids.
-/// - If the env var is set to any other value, returns `Ok(None)` without
-///   reading the centroids.
-/// - If unset, returns the converted centroids and logs a one-time
-///   deprecation warning that the default will change in a future release.
-pub(crate) fn maybe_centroids_for_stats(
-    centroids: &FixedSizeListArray,
-) -> Result<Option<Vec<Vec<f32>>>> {
-    use std::sync::Once;
-    static WARN_ONCE: Once = Once::new();
-
-    if std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).is_err() {
-        WARN_ONCE.call_once(|| {
-            warn!(
-                "Vector index statistics currently include centroids, which can use \
-                 significant memory for large indexes. In a future release, centroids \
-                 will be excluded from statistics by default. Set {}=true to preserve \
-                 the current behavior (and silence this warning), or {}=false to opt \
-                 in to the new behavior now.",
-                LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, LANCE_INCLUDE_VECTOR_CENTROIDS_ENV
-            );
-        });
+impl IVFIndex {
+    pub(super) fn write_statistics_json(&self, out: &mut Vec<u8>) -> Result<String> {
+        let centroids_arr = self.ivf.centroids.as_ref().unwrap();
+        let include_centroids = statistics::include_vector_centroids_in_stats();
+        if include_centroids {
+            statistics::validate_centroids_for_stats(centroids_arr)?;
+        }
+        let index_type = self.index_type().to_string();
+        let sub_index = self.sub_index.statistics()?;
+        statistics::write_ivf_statistics_json(
+            index_type.clone(),
+            self.uuid.to_string(),
+            to_local_path(self.reader.path()),
+            self.metric_type.to_string(),
+            self.ivf.num_partitions(),
+            sub_index,
+            |part_id| self.ivf.partition_size(part_id) as u32,
+            include_centroids.then_some(centroids_arr),
+            self.ivf.loss(),
+            IndexFileVersion::Legacy,
+            out,
+        )?;
+        Ok(index_type)
     }
-    if !parse_env_as_bool(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, true) {
-        return Ok(None);
-    }
-    Ok(Some(centroids_to_vectors(centroids)?))
-}
-
-fn centroids_to_vectors(centroids: &FixedSizeListArray) -> Result<Vec<Vec<f32>>> {
-    centroids
-        .iter()
-        .map(|v| {
-            if let Some(row) = v {
-                match row.data_type() {
-                    DataType::Float16 => Ok(row
-                        .as_primitive::<Float16Type>()
-                        .values()
-                        .iter()
-                        .map(|v| v.to_f32())
-                        .collect::<Vec<_>>()),
-                    DataType::Float32 => Ok(row.as_primitive::<Float32Type>().values().to_vec()),
-                    DataType::Float64 => Ok(row
-                        .as_primitive::<Float64Type>()
-                        .values()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect::<Vec<_>>()),
-                    DataType::UInt8 => Ok(row
-                        .as_primitive::<UInt8Type>()
-                        .values()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect::<Vec<_>>()),
-                    _ => Err(Error::index(format!(
-                        "IVF centroids must be FixedSizeList of floating number, got: {}",
-                        row.data_type()
-                    ))),
-                }
-            } else {
-                Err(Error::index("Invalid centroid".to_string()))
-            }
-        })
-        .collect()
 }
 
 #[async_trait]
@@ -2398,18 +2310,24 @@ fn remap_boxed<'a, S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     mut builder: IvfIndexBuilder<S, Q>,
     mapping: &'a RowAddrTranslator,
     owned_fragments: Option<&'a RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Pin<Box<impl Future<Output = Result<Vec<IndexFile>>> + Send + 'a>> {
-    Box::pin(async move { builder.remap_with(mapping.clone(), owned_fragments).await })
+    Box::pin(async move {
+        builder
+            .remap_with_budget(mapping.clone(), owned_fragments, shared_budget)
+            .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn remap_index_file_v3(
+pub(crate) async fn remap_index_file_v3_with_budget(
     dataset: &Dataset,
     new_uuid: &Uuid,
     index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     column: String,
     owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
     let dataset = dataset.clone();
     let index_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -2423,6 +2341,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2433,6 +2352,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2448,6 +2368,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2458,6 +2379,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2468,6 +2390,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2478,6 +2401,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2488,6 +2412,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2498,6 +2423,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2508,6 +2434,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2519,6 +2446,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2529,6 +2457,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2724,10 +2653,32 @@ pub async fn write_ivf_pq_file_from_existing_index(
 }
 
 /// Merge one caller-defined group of source segments into a single segment.
+/// `coverage_withdrawn` says the caller withdrew unproven fragments from an
+/// input's coverage, whose rows the merge must then drop.
 pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
+    coverage_withdrawn: bool,
 ) -> Result<TableIndexMetadata> {
+    // A lone distributed RQ shard still stores row-major codes. Pack it into a
+    // new segment the commit can record, as a merge of several shards would.
+    let merge_lone_segment = match segments.as_slice() {
+        [segment] => is_row_major_rq_shard(dataset, segment).await?,
+        _ => false,
+    };
+    // The remapper reads the shard through the query opener, which translates
+    // addresses through fragment reuse, and writes row addresses; the merger
+    // keeps the shard's own identities. So pack with the remapper only on a
+    // table with neither fragment reuse nor stable row ids.
+    if merge_lone_segment
+        && !dataset.manifest.uses_stable_row_ids()
+        && crate::index::loading::find_frag_reuse_index_meta(dataset)
+            .await?
+            .is_none()
+    {
+        let segment = segments.into_iter().next().unwrap();
+        return pack_row_major_rq_shard(dataset, segment, coverage_withdrawn).await;
+    }
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2756,6 +2707,7 @@ pub(crate) async fn merge_segments(
         segments,
         Some(row_filters),
         lance_index::progress::noop_progress(),
+        merge_lone_segment,
     )
     .await
 }
@@ -2772,6 +2724,7 @@ pub(crate) async fn merge_remapped_segments(
         segments,
         None,
         lance_index::progress::noop_progress(),
+        false,
     )
     .await
 }
@@ -2806,6 +2759,7 @@ pub(crate) async fn merge_segments_with_progress(
         segments,
         Some(row_filters),
         progress,
+        false,
     )
     .await
 }
@@ -2816,6 +2770,7 @@ async fn merge_segments_inner(
     segments: Vec<TableIndexMetadata>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    merge_lone_segment: bool,
 ) -> Result<TableIndexMetadata> {
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
@@ -2829,7 +2784,7 @@ async fn merge_segments_inner(
             aliased.uuid
         )));
     }
-    if segments.len() == 1 {
+    if segments.len() == 1 && !merge_lone_segment {
         return Ok(segments.into_iter().next().unwrap());
     }
 
@@ -2883,6 +2838,83 @@ async fn merge_segments_inner(
     Ok(merged_segment)
 }
 
+/// Whether `segment` is an IVF_RQ shard still holding row-major codes. HNSW
+/// variants are left out: a lone HNSW shard keeps its graph as built.
+async fn is_row_major_rq_shard(dataset: &Dataset, segment: &TableIndexMetadata) -> Result<bool> {
+    use lance_index::pb::vector_index_details::Compression;
+
+    let is_ivf_rq = match segment.index_details.as_deref() {
+        Some(details) => super::details::decode_vector_details(details)
+            .ok()
+            .flatten()
+            .is_some_and(|details| {
+                details.hnsw_index_config.is_none()
+                    && matches!(details.compression, Some(Compression::Rq(_)))
+            }),
+        None => false,
+    };
+    // A segment in another base is not this dataset's to rewrite.
+    if !is_ivf_rq || segment.base_id.is_some() {
+        return Ok(false);
+    }
+    let Some(auxiliary_file) = segment
+        .files
+        .iter()
+        .flatten()
+        .find(|file| file.path == INDEX_AUXILIARY_FILE_NAME)
+    else {
+        return Ok(false);
+    };
+    let aux_path = dataset
+        .indices_dir()
+        .join(segment.uuid.to_string())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
+        &dataset.table_state.object_store,
+        &aux_path,
+        auxiliary_file.size_bytes,
+    )
+    .await
+}
+
+/// Packs a lone row-major RQ shard with the remapper that rewrites committed
+/// segments, so it gets their layout. If coverage was withdrawn, rows outside
+/// the remaining coverage are dropped.
+async fn pack_row_major_rq_shard(
+    dataset: &Dataset,
+    mut segment: TableIndexMetadata,
+    coverage_withdrawn: bool,
+) -> Result<TableIndexMetadata> {
+    let field_id = *segment
+        .fields
+        .first()
+        .ok_or_else(|| Error::index(format!("Segment '{}' is missing field ids", segment.uuid)))?;
+    let column = dataset.schema().field_path(field_id)?;
+    let index = dataset
+        .open_vector_index_from_metadata(&column, &segment, &NoOpMetricsCollector)
+        .await?;
+    let keep_fragments = segment
+        .fragment_bitmap
+        .as_ref()
+        .filter(|_| coverage_withdrawn);
+    let uuid = Uuid::new_v4();
+    let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
+    let files = remap_index_file_v3_with_budget(
+        dataset,
+        &uuid,
+        index,
+        &identity,
+        column,
+        keep_fragments,
+        None,
+    )
+    .await?;
+    segment.uuid = uuid;
+    segment.files = Some(files);
+    segment.created_at = Some(chrono::Utc::now());
+    Ok(segment)
+}
+
 /// Merge the selected input segments into `final_dir`.
 ///
 /// The caller defines the source segment group explicitly. This helper reads
@@ -2899,10 +2931,7 @@ async fn merge_segments_to_dir(
 ) -> Result<Vec<IndexFile>> {
     reset_final_segment_dir(object_store, final_dir).await?;
 
-    debug_assert!(
-        segments.len() > 1,
-        "merge helper should only be used for multi-source groups"
-    );
+    debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
     let aux_paths = segments
         .iter()

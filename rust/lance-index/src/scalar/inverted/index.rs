@@ -85,7 +85,7 @@ use super::{
     },
     iter::PlainPostingListIterator,
     query::*,
-    scorer::{B, IndexBM25Scorer, K1, Scorer, idf},
+    scorer::{IndexBM25Scorer, K1, Scorer, bm25_length_norm, bm25_tf_factor, idf},
 };
 use crate::progress::IndexBuildProgress;
 use crate::scalar::inverted::scorer::MemBM25Scorer;
@@ -115,6 +115,11 @@ mod posting_list;
 mod posting_prewarm;
 mod posting_reader;
 mod prewarm;
+mod residual_text;
+#[doc(hidden)]
+pub use residual_text::{
+    AdmittedFtsDocument, AdmittedFtsVocabulary, AdmittedResidualDocView, AdmittedResidualScanner,
+};
 mod scan_statistics;
 mod scheduling;
 mod search;

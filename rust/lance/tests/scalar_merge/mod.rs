@@ -15,7 +15,7 @@ use lance::{
 };
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::{
-    IndexType,
+    IndexParams, IndexType,
     optimize::OptimizeOptions,
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
 };
@@ -45,26 +45,42 @@ async fn wide_merge_with_limited_descriptors() -> Result<()> {
     let values = StringArray::from_iter_values((0..1024).map(|i| format!("value{i:08}")));
     let batch = RecordBatch::try_from_iter([("name", Arc::new(values) as ArrayRef)])?;
     let rows = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
-    let mut ds = Dataset::write(rows(), dir.as_str(), None).await?;
-    ds.create_index(
-        &["name"],
-        IndexType::BTree,
-        Some("names".into()),
-        &ScalarIndexParams::default(),
-        false,
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(
+            std::iter::repeat_n(batch.clone(), SEGMENTS).map(Ok),
+            batch.schema(),
+        ),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: batch.num_rows(),
+            ..Default::default()
+        }),
     )
     .await?;
-    ds.create_index(
-        &["name"],
-        IndexType::Inverted,
-        Some("words".into()),
-        &InvertedIndexParams::default().num_workers(1),
-        false,
-    )
-    .await?;
-    for _ in 1..SEGMENTS {
-        ds.append(rows(), None).await?;
-        ds.optimize_indices(&OptimizeOptions::append()).await?;
+    let fragment_ids = ds
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect::<Vec<_>>();
+    assert_eq!(fragment_ids.len(), SEGMENTS);
+    let btree = ScalarIndexParams::default();
+    let inverted = InvertedIndexParams::default().num_workers(1);
+    let indices: [(&str, IndexType, &dyn IndexParams); 2] = [
+        ("names", IndexType::BTree, &btree),
+        ("words", IndexType::Inverted, &inverted),
+    ];
+    for (name, index_type, params) in indices {
+        let mut segments = Vec::with_capacity(SEGMENTS);
+        for &fragment_id in &fragment_ids {
+            segments.push(
+                ds.create_index_builder(&["name"], index_type, params)
+                    .fragments(vec![fragment_id])
+                    .execute_uncommitted()
+                    .await?,
+            );
+        }
+        ds.commit_existing_index_segments(name, "name", segments)
+            .await?;
     }
     // Exercise the new-data input as well as all committed segments.
     ds.append(rows(), None).await?;

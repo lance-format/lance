@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -13,6 +12,7 @@ use lance_io::object_store::{
     ObjectStoreParams, ObjectStoreRegistry, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
     uri_to_url,
 };
+use lance_io::storage::Path;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateTableVersionRequest, DescribeTableRequest, DescribeTableVersionRequest,
@@ -20,11 +20,10 @@ use lance_namespace::models::{
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
 use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags, VersionTimestamps,
+    ManifestLocation, ManifestNamingScheme, RegisteredManifest, RegisteredManifestPages,
+    VersionTagResolver, VersionTags, VersionTimestamps,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_with_size};
-use object_store::path::Path;
-use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
 use url::{Position, Url};
 
 use lance_namespace::error::NamespaceError;
@@ -54,6 +53,14 @@ fn is_version_not_found(e: &lance_core::Error) -> bool {
         return matches!(ns_err, NamespaceError::TableVersionNotFound { .. });
     }
     false
+}
+
+/// Whether a namespace `TableVersion.version` (`i64`) encodes a detached
+/// manifest version (bit 63 set in `u64`, excluding `STAGED_VERSION = u64::MAX`,
+/// which maps to `-1` in `i64`).
+fn is_detached_table_version(version: i64) -> bool {
+    let raw = version as u64;
+    lance_table::format::is_detached_version(raw) && raw != lance_table::format::STAGED_VERSION
 }
 
 #[derive(Debug)]
@@ -142,25 +149,52 @@ impl LanceNamespaceExternalManifestStore {
     }
 
     async fn latest_version(&self, base_uri: &str) -> Result<Option<TableVersion>> {
-        let request = ListTableVersionsRequest {
+        let mut request = ListTableVersionsRequest {
             id: Some(self.table_id.clone()),
             descending: Some(true),
             limit: Some(1),
             branch: self.branch_for_base(base_uri)?,
             ..Default::default()
         };
-
-        let response = match self.namespace_client.list_table_versions(request).await {
-            Ok(response) => response,
-            // A chain that does not exist yet (e.g. probing a branch location
-            // before the branch is created) has no latest version; the
-            // ExternalManifestStore contract reports that as None, not an
-            // error, so existence checks can treat it as a missing dataset.
-            Err(e) if is_chain_not_found(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-
-        Ok(response.versions.into_iter().next())
+        let mut seen = HashSet::new();
+        loop {
+            let is_first_page = request.page_token.is_none();
+            let response = match self
+                .namespace_client
+                .list_table_versions(request.clone())
+                .await
+            {
+                Ok(response) => response,
+                // A chain that does not exist yet (e.g. probing a branch location
+                // before the branch is created) has no latest version; the
+                // ExternalManifestStore contract reports that as None, not an
+                // error, so existence checks can treat it as a missing dataset.
+                Err(e) if is_first_page && is_chain_not_found(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            for record in response.versions {
+                if is_detached_table_version(record.version) {
+                    continue;
+                }
+                if record.version <= 0 {
+                    return Err(Error::invalid_input(format!(
+                        "Expected positive version number for {base_uri}, got version {}",
+                        record.version
+                    )));
+                }
+                return Ok(Some(record));
+            }
+            let Some(next) = response.page_token.filter(|token| !token.is_empty()) else {
+                return Ok(None);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "Version page did not advance while looking up latest version for {base_uri}"
+                )));
+            }
+            request.page_token = Some(next);
+            request.limit = Some(16);
+        }
     }
 
     fn manifest_location(version: u64, record: TableVersion) -> Result<ManifestLocation> {
@@ -239,13 +273,13 @@ impl LanceNamespaceExternalManifestStore {
         Ok(())
     }
 
-    async fn registered_timestamp(
+    async fn registered_manifest(
         &self,
         base: &Path,
         branch: Option<&str>,
         store: &ObjectStore,
         record: TableVersion,
-    ) -> Result<DateTime<Utc>> {
+    ) -> Result<(ManifestLocation, lance_table::format::Manifest)> {
         let version = record.version as u64;
         let mut location = Self::manifest_location(version, record)?;
         // Outside the table root the path alone cannot tie this object to the
@@ -267,7 +301,7 @@ impl LanceNamespaceExternalManifestStore {
                 location.path
             )));
         }
-        // As-of is read-only. Never run the staged-manifest finalizer. Only a
+        // History is read-only. Never run the staged-manifest finalizer. Only a
         // canonical key can move to its counterpart during a naming migration.
         let (manifest, size) =
             match read_manifest_with_size(store, &location.path, location.size).await {
@@ -293,7 +327,8 @@ impl LanceNamespaceExternalManifestStore {
                 location.size, location.path, manifest.version, manifest.branch
             )));
         }
-        Ok(manifest.timestamp())
+        location.size = Some(size);
+        Ok((location, manifest))
     }
 
     async fn tagged_manifest(
@@ -330,7 +365,7 @@ impl LanceNamespaceExternalManifestStore {
             )));
         }
         let mut location = Self::manifest_location(version as u64, record)?;
-        let meta = store.inner.head(&location.path).await?;
+        let meta = store.stat(&location.path).await?;
         if let Some(size) = location.size
             && size != meta.size
         {
@@ -463,14 +498,14 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         self.namespace_client.versions_derived_from_storage()
     }
 
-    fn registered_timestamps<'a>(
+    fn registered_pages<'a>(
         &'a self,
         base: &'a Path,
         uri: &'a str,
         store: &'a ObjectStore,
         registry: Arc<ObjectStoreRegistry>,
         params: Option<&'a ObjectStoreParams>,
-    ) -> Option<VersionTimestamps<'a>> {
+    ) -> Option<RegisteredManifestPages<'a>> {
         if self.versions_derived_from_storage() {
             return None;
         }
@@ -536,22 +571,47 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     skipped.clear();
                 }
                 let continuation = next.map(|token| (Some(token), previous, skipped));
-                let reads = stream::iter(page.versions)
-                    .map(move |record| {
-                        let branch = branch.clone();
-                        async move {
-                            let version = record.version as u64;
-                            let timestamp = self
-                                .registered_timestamp(base, branch.as_deref(), store, record)
-                                .await;
-                            Ok::<_, Error>((version, timestamp))
-                        }
-                    })
-                    .buffered(store.io_parallelism().min(PAGE_SIZE));
-                Ok(Some((reads, continuation)))
+                let reads = stream::iter(page.versions).map(move |record| {
+                    let branch = branch.clone();
+                    let version = record.version as u64;
+                    let read: RegisteredManifest<'a> = Box::pin(async move {
+                        self.registered_manifest(base, branch.as_deref(), store, record)
+                            .await
+                    });
+                    Ok::<_, Error>((version, read))
+                });
+                Ok(Some((reads.boxed(), continuation)))
             }
         });
-        Some(pages.try_flatten().boxed())
+        Some(pages.boxed())
+    }
+
+    fn registered_timestamps<'a>(
+        &'a self,
+        base: &'a Path,
+        uri: &'a str,
+        store: &'a ObjectStore,
+        registry: Arc<ObjectStoreRegistry>,
+        params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        let pages = self.registered_pages(base, uri, store, registry, params)?;
+        // Prefetch timestamps within one catalog page. A match must not
+        // request the continuation or surface an error from a later page.
+        Some(
+            pages
+                .map_ok(move |page| {
+                    page.map(|entry| async move {
+                        let (version, read) = entry?;
+                        Ok((
+                            version,
+                            read.await.map(|(_, manifest)| manifest.timestamp()),
+                        ))
+                    })
+                    .buffered(store.io_parallelism().min(16))
+                })
+                .try_flatten()
+                .boxed(),
+        )
     }
 
     async fn resolve_version_tags(
@@ -712,6 +772,9 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
                 .list_table_versions(request.clone())
                 .await?;
             for record in page.versions {
+                if is_detached_table_version(record.version) {
+                    continue;
+                }
                 if record.version <= 0 || previous.is_some_and(|p| record.version >= p) {
                     return Err(Error::invalid_input(format!(
                         "Expected descending version history for {base_uri}, got version {} after {previous:?}",
@@ -758,6 +821,8 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             // the remaining window at once, honoring any server-side cap.
             if let Some(last) = previous {
                 request.limit = Some(i32::try_from(last as u64 - since - 1).unwrap_or(i32::MAX));
+            } else {
+                request.limit = Some(16);
             }
         }
         if previous.is_none() {
@@ -776,7 +841,7 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         staging_path: &Path,
         size: u64,
         e_tag: Option<String>,
-        _object_store: &dyn OSObjectStore,
+        _object_store: &ObjectStore,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<ManifestLocation> {
         // create_table_version reads staging manifest and writes to final location
@@ -1141,6 +1206,166 @@ mod tests {
                 "a real failure must propagate, got: {:?}",
                 record
             );
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedPages {
+        pages: std::sync::Mutex<std::collections::VecDeque<ListTableVersionsResponse>>,
+        limits: std::sync::Mutex<Vec<Option<i32>>>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for ScriptedPages {
+        fn namespace_id(&self) -> String {
+            "scripted".into()
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: ListTableVersionsRequest,
+        ) -> Result<ListTableVersionsResponse> {
+            self.limits.lock().unwrap().push(request.limit);
+            Ok(self.pages.lock().unwrap().pop_front().unwrap())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::leading_detached(
+        vec![(vec![-2], Some("p2")), (vec![-5, 7], None)],
+        Ok(Some(7)),
+        vec![Some(1), Some(16)],
+    )]
+    #[case::detached_only(
+        vec![(vec![-2], None)],
+        Ok(None),
+        vec![Some(1)],
+    )]
+    #[case::detached_cycle(
+        vec![(vec![-2], Some("p1")), (vec![-3], Some("p1"))],
+        Err("did not advance"),
+        vec![Some(1), Some(16)],
+    )]
+    #[case::empty_with_token(
+        vec![(vec![], Some("p1")), (vec![7], None)],
+        Ok(Some(7)),
+        vec![Some(1), Some(16)],
+    )]
+    #[case::staged_sentinel(
+        vec![(vec![-1], None)],
+        Err("version -1"),
+        vec![Some(1)],
+    )]
+    #[case::zero_version(
+        vec![(vec![0], None)],
+        Err("version 0"),
+        vec![Some(1)],
+    )]
+    #[tokio::test]
+    async fn latest_version_skips_detached_pages_and_rejects_invalid_versions(
+        #[case] raw_pages: Vec<(Vec<i64>, Option<&str>)>,
+        #[case] expected: std::result::Result<Option<u64>, &str>,
+        #[case] expected_limits: Vec<Option<i32>>,
+    ) {
+        let ver = |n| TableVersion::new(n, format!("data/t.lance/registered/{n}.manifest"));
+        let pages = raw_pages
+            .into_iter()
+            .map(|(vs, token)| {
+                let mut resp = ListTableVersionsResponse::new(vs.into_iter().map(ver).collect());
+                resp.page_token = token.map(str::to_string);
+                resp
+            })
+            .collect();
+        let catalog = Arc::new(ScriptedPages {
+            pages: std::sync::Mutex::new(pages),
+            limits: std::sync::Mutex::new(Vec::new()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog.clone(),
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let actual = store.get_latest_version("data/t.lance").await;
+        match expected {
+            Ok(want) => assert_eq!(actual.unwrap().map(|(v, _)| v), want),
+            Err(needle) => {
+                let err = actual.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                assert!(err.to_string().contains(needle), "{err}");
+            }
+        }
+        assert_eq!(*catalog.limits.lock().unwrap(), expected_limits);
+    }
+
+    #[rstest::rstest]
+    #[case::leading_detached(
+        vec![(vec![-2], Some("p2")), (vec![-9, 7, 5], None)],
+        Ok(vec![7, 5]),
+    )]
+    #[case::filtered_page(
+        vec![(vec![7], Some("p2")), (vec![], Some("p3")), (vec![6, 5], None)],
+        Ok(vec![7, 6, 5]),
+    )]
+    #[case::empty_cycle(
+        vec![(vec![7], Some("p2")), (vec![], Some("p3")), (vec![], Some("p2"))],
+        Err("Repeated version page token"),
+    )]
+    #[case::interleaved_detached(
+        vec![(vec![7], Some("p2")), (vec![6, -42, 5], None)],
+        Ok(vec![7, 6, 5]),
+    )]
+    #[case::trailing_detached(
+        vec![(vec![3], Some("p2")), (vec![2, -2], None)],
+        Ok(vec![3, 2]),
+    )]
+    #[case::detached_only(
+        vec![(vec![-2], None)],
+        Err("No registered versions"),
+    )]
+    #[case::detached_cycle(
+        vec![(vec![-2], Some("p1")), (vec![-3], Some("p1"))],
+        Err("Repeated version page token"),
+    )]
+    #[tokio::test]
+    async fn managed_commit_window_skips_detached_versions(
+        #[case] raw_pages: Vec<(Vec<i64>, Option<&str>)>,
+        #[case] expected: std::result::Result<Vec<u64>, &str>,
+    ) {
+        let ver = |n| TableVersion::new(n, format!("data/t.lance/registered/{n}.manifest"));
+        let since = if raw_pages[0].0 == [3] { 0 } else { 4 };
+        let pages = raw_pages
+            .into_iter()
+            .map(|(vs, token)| {
+                let mut resp = ListTableVersionsResponse::new(vs.into_iter().map(ver).collect());
+                resp.page_token = token.map(str::to_string);
+                resp
+            })
+            .collect();
+        let catalog = Arc::new(ScriptedPages {
+            pages: std::sync::Mutex::new(pages),
+            limits: std::sync::Mutex::new(Vec::new()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog,
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let actual = store.list_versions("data/t.lance", Some(since)).await;
+        match expected {
+            Ok(want) => {
+                let got = actual
+                    .unwrap()
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| l.version)
+                    .collect::<Vec<_>>();
+                assert_eq!(got, want);
+            }
+            Err(needle) => {
+                let err = actual.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                assert!(err.to_string().contains(needle), "{err}");
+            }
         }
     }
 }

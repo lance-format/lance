@@ -337,6 +337,9 @@ mod tests {
             DataType::LargeUtf8,
             DataType::Binary,
             DataType::LargeBinary,
+            DataType::new_fixed_size_list(DataType::Utf8, 3, true),
+            DataType::new_fixed_size_list(DataType::Boolean, 3, true),
+            DataType::new_fixed_size_list(DataType::Int32, 0, true),
         ] {
             page.enable_sharding_for(&leaf);
             let tasks = page.schedule_ranges(&ranges, &io).unwrap();
@@ -510,15 +513,19 @@ mod tests {
         Direct,
         Struct,
         ListOfStruct,
+        FixedSizeList,
     }
 
     #[rstest::rstest]
     #[case::direct(ListShape::Direct)]
     #[case::struct_list(ListShape::Struct)]
     #[case::list_struct_list(ListShape::ListOfStruct)]
+    #[case::list_fixed_size_list(ListShape::FixedSizeList)]
     #[tokio::test]
     async fn test_miniblock_split_load_round_trip_and_midstream_fault(#[case] shape: ListShape) {
-        use arrow_array::{Array, ArrayRef, Int16Array, ListArray, StructArray, cast::AsArray};
+        use arrow_array::{
+            Array, ArrayRef, FixedSizeListArray, Int16Array, ListArray, StructArray, cast::AsArray,
+        };
         use arrow_buffer::{NullBuffer, OffsetBuffer};
         use arrow_select::concat::concat;
         use std::collections::{HashSet, VecDeque};
@@ -583,6 +590,11 @@ mod tests {
 
         // Build a nullable List<Int16> array with nulls, non-null empty lists,
         // short rows that share chunks, and a wide row spanning >= 3 chunks.
+        let dimension = if shape == ListShape::FixedSizeList {
+            3
+        } else {
+            1
+        };
         let mut values = Vec::<i16>::new();
         let mut lengths = Vec::<usize>::new();
         let mut valid = Vec::<bool>::new();
@@ -613,20 +625,30 @@ mod tests {
             };
             valid.push(is_valid);
             lengths.push(len);
-            for j in 0..len {
+            for j in 0..len * dimension {
                 values.push(((row_idx * 997 + j * 13 + 7) % 30000) as i16 - 15000);
             }
         }
-        let item_field = Arc::new(ArrowField::new("item", DataType::Int16, true));
+        let mut values: ArrayRef = Arc::new(Int16Array::from(values));
+        if shape == ListShape::FixedSizeList {
+            values = Arc::new(FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", DataType::Int16, true)),
+                dimension as i32,
+                values,
+                None,
+            ));
+        }
+        let leaf = values.data_type().clone();
+        let item_field = Arc::new(ArrowField::new("item", leaf.clone(), true));
         let list_field = ArrowField::new("series", DataType::List(item_field.clone()), true);
         let mut input: ArrayRef = Arc::new(ListArray::new(
             item_field,
             OffsetBuffer::from_lengths(lengths),
-            Arc::new(Int16Array::from(values)),
+            values,
             Some(NullBuffer::from(valid)),
         ));
 
-        if shape != ListShape::Direct {
+        if matches!(shape, ListShape::Struct | ListShape::ListOfStruct) {
             input = Arc::new(StructArray::new(
                 vec![list_field].into(),
                 vec![input],
@@ -643,7 +665,7 @@ mod tests {
             ));
         }
         let path = match shape {
-            ListShape::Direct => VecDeque::from([0]),
+            ListShape::Direct | ListShape::FixedSizeList => VecDeque::from([0]),
             ListShape::Struct | ListShape::ListOfStruct => VecDeque::from([0, 0]),
         };
         let field = ArrowField::new("data", input.data_type().clone(), true);
@@ -708,7 +730,7 @@ mod tests {
         let mut scheduler =
             MiniBlockScheduler::try_new(&offsets_and_sizes, 7, None, mini_block, &decompressors)
                 .unwrap();
-        scheduler.enable_sharding_for(&DataType::Int16);
+        scheduler.enable_sharding_for(&leaf);
 
         let init_io: Arc<dyn EncodingsIo> = BytesRecordingIo::new(raw_bytes.clone(), None);
         let init = scheduler.init_layout().unwrap();

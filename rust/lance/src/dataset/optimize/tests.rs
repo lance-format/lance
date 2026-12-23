@@ -14,6 +14,7 @@ mod index_remap;
 mod lineage;
 mod overlays;
 mod planning;
+mod progress;
 mod repack;
 pub mod undeferrable_withdrawal;
 mod vector;
@@ -552,7 +553,7 @@ impl CommitHandler for RaceBeforeRewrite {
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &ObjectStore,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
@@ -1205,7 +1206,6 @@ async fn assert_index_answers(dataset: &Dataset, cases: &[(&str, Vec<i32>)]) {
 #[derive(Clone, Copy, Debug)]
 enum RaceOutcome {
     Committed,
-    Rejected,
     ConflictThenRejected,
 }
 

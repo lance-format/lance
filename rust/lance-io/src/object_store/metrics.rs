@@ -5,7 +5,7 @@
 //!
 //! Two layers cooperate:
 //!
-//! * [`MeteredObjectStore`] wraps any [`object_store::ObjectStore`] and records
+//! * [`MeteredBackend`] wraps any [`StorageBackend`] and records
 //!   per-operation request counts, transferred bytes, latency, errors, and the
 //!   number of requests currently in flight. It works for every store
 //!   regardless of backend.
@@ -16,7 +16,7 @@
 //!   every retried response, which a store-level wrapper cannot observe.
 //!
 //! The two layers have different coverage: every store gets the request-level
-//! metrics from [`MeteredObjectStore`], but only the native cloud stores get
+//! metrics from [`MeteredBackend`], but only the native cloud stores get
 //! the HTTP-level throttle metrics. Opendal-backed stores (tos, oss, etc.)
 //! bypass `object_store`'s HTTP client, so there is no place to install the
 //! connector for them.
@@ -27,8 +27,7 @@
 //! request-level metrics themselves through
 //! [`IOTracker::begin_io`](crate::utils::tracking_store::IOTracker::begin_io).
 //! The two are installed together, so a store either publishes for all of its
-//! IO or for none of it. A store built by calling a provider's `new_store`
-//! directly, bypassing both `ObjectStore` constructors — as
+//! IO or for none of it. A store built outside the registry — as
 //! [`ObjectStore::local`](crate::object_store::ObjectStore::local) and
 //! [`ObjectStore::memory`](crate::object_store::ObjectStore::memory) do — is in
 //! the "none of it" case.
@@ -64,13 +63,11 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    UploadPart,
-};
 use url::Url;
+
+use crate::storage::{
+    Error as StorageError, PaginatedListOptions, PaginatedListResult, Result as StorageResult,
+};
 
 /// Total number of object store requests, labelled by `operation` and `base`.
 pub const METRIC_REQUESTS: &str = "lance_object_store_requests_total";
@@ -262,7 +259,7 @@ pub fn record_request<T>(
     operation: &'static str,
     start: Instant,
     bytes: u64,
-    result: &OSResult<T>,
+    result: &StorageResult<T>,
 ) {
     record_outcome(base, operation, start, bytes, result.is_err());
 }
@@ -321,73 +318,68 @@ impl Drop for InFlightGuard {
 }
 
 #[derive(Debug)]
-pub struct MeteredObjectStore {
-    target: Arc<dyn object_store::ObjectStore>,
+pub struct MeteredBackend {
+    target: Arc<dyn crate::storage::StorageBackend>,
     base: String,
 }
 
-impl std::fmt::Display for MeteredObjectStore {
+impl std::fmt::Display for MeteredBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MeteredObjectStore({})", self.target)
+        write!(f, "MeteredBackend({})", self.target)
     }
 }
 
 #[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
-impl object_store::ObjectStore for MeteredObjectStore {
+impl crate::storage::StorageBackend for MeteredBackend {
     async fn put_opts(
         &self,
-        location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        location: &crate::storage::Path,
+        bytes: crate::storage::PutPayload,
+        opts: crate::storage::PutOptions,
+    ) -> crate::storage::Result<crate::storage::PutResult> {
         let size = bytes.content_length() as u64;
         let _in_flight = InFlightGuard::new(&self.base, "put");
         let start = Instant::now();
         let result = self.target.put_opts(location, bytes, opts).await;
-        record_request(&self.base, "put", start, size, &result);
+        record_outcome(&self.base, "put", start, size, result.is_err());
         result
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        // Creating the upload is a request of its own, and the only one in
-        // this store that went unrecorded: its parts, completion and abort
-        // are all metered already.
+        location: &crate::storage::Path,
+        opts: crate::storage::PutMultipartOptions,
+    ) -> crate::storage::Result<Box<dyn crate::storage::MultipartUpload>> {
         let _in_flight = InFlightGuard::new(&self.base, "create_multipart");
         let start = Instant::now();
         let result = self.target.put_multipart_opts(location, opts).await;
-        record_request(&self.base, "create_multipart", start, 0, &result);
+        record_outcome(&self.base, "create_multipart", start, 0, result.is_err());
         let upload = result?;
-        Ok(Box::new(MeteredMultipartUpload {
+        Ok(Box::new(MeteredBackendMultipartUpload {
             target: upload,
             base: self.base.clone(),
         }))
     }
 
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        // `head()` is implemented as a `get_opts` call with `head = true`, so we
-        // distinguish it here to keep HEAD and GET as separate operations.
+    async fn get_opts(
+        &self,
+        location: &crate::storage::Path,
+        options: crate::storage::GetOptions,
+    ) -> crate::storage::Result<crate::storage::GetResult> {
         let is_head = options.head;
         let operation = if is_head { "head" } else { "get" };
         let in_flight = InFlightGuard::new(&self.base, operation);
         let start = Instant::now();
         let result = self.target.get_opts(location, options).await;
 
-        // A HEAD transfers only metadata, and errors carry no payload, so both
-        // are recorded immediately. `get_opts` only resolves once the response
-        // headers arrive; the body is streamed afterwards, so for a successful
-        // GET we defer recording until the body has been drained (see below).
         if is_head || result.is_err() {
-            record_request(&self.base, operation, start, 0, &result);
+            record_outcome(&self.base, operation, start, 0, result.is_err());
             return result;
         }
 
         let result = result.expect("checked to be Ok above");
-        Ok(meter_get_result(
+        Ok(meter_backend_get_result(
             result,
             self.base.clone(),
             start,
@@ -395,7 +387,11 @@ impl object_store::ObjectStore for MeteredObjectStore {
         ))
     }
 
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn get_ranges(
+        &self,
+        location: &crate::storage::Path,
+        ranges: &[Range<u64>],
+    ) -> crate::storage::Result<Vec<Bytes>> {
         let _in_flight = InFlightGuard::new(&self.base, "get");
         let start = Instant::now();
         let result = self.target.get_ranges(location, ranges).await;
@@ -403,27 +399,20 @@ impl object_store::ObjectStore for MeteredObjectStore {
             Ok(parts) => parts.iter().map(|b| b.len() as u64).sum(),
             Err(_) => 0,
         };
-        record_request(&self.base, "get", start, bytes, &result);
+        record_outcome(&self.base, "get", start, bytes, result.is_err());
         result
     }
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
+        locations: BoxStream<'static, crate::storage::Result<crate::storage::Path>>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::Path>> {
         let base = self.base.clone();
-        // Count one logical delete request per call, matching `list`: a single
-        // `delete_stream` maps to one batched request on stores that support it
-        // (e.g. S3's `DeleteObjects`), so counting per yielded path would
-        // over-count. Errors are still recorded per failing path.
         record_count(&self.base, "delete");
         let in_flight = InFlightGuard::new(&self.base, "delete");
         self.target
             .delete_stream(locations)
             .map(move |result| {
-                // Reference `in_flight` so this `move` closure captures (owns)
-                // the guard, keeping the gauge raised until the stream is
-                // dropped (a move closure only captures the variables it uses).
                 let _in_flight = &in_flight;
                 if result.is_err() {
                     record_error(&base, "delete");
@@ -433,9 +422,12 @@ impl object_store::ObjectStore for MeteredObjectStore {
             .boxed()
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    fn list(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
         record_count(&self.base, "list");
-        meter_list_stream(
+        meter_backend_list_stream(
             self.target.list(prefix),
             self.base.clone(),
             InFlightGuard::new(&self.base, "list"),
@@ -444,54 +436,76 @@ impl object_store::ObjectStore for MeteredObjectStore {
 
     fn list_with_offset(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        prefix: Option<&crate::storage::Path>,
+        offset: &crate::storage::Path,
+    ) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
         record_count(&self.base, "list");
-        meter_list_stream(
+        meter_backend_list_stream(
             self.target.list_with_offset(prefix, offset),
             self.base.clone(),
             InFlightGuard::new(&self.base, "list"),
         )
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&crate::storage::Path>,
+    ) -> crate::storage::Result<crate::storage::ListResult> {
         let _in_flight = InFlightGuard::new(&self.base, "list");
         let start = Instant::now();
         let result = self.target.list_with_delimiter(prefix).await;
-        record_request(&self.base, "list", start, 0, &result);
+        record_outcome(&self.base, "list", start, 0, result.is_err());
         result
     }
 
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        let _in_flight = InFlightGuard::new(&self.base, "list_paginated");
+        let start = Instant::now();
+        let result = self.target.list_paginated(prefix, options).await;
+        if !matches!(&result, Err(StorageError::NotSupported { .. })) {
+            record_request(&self.base, "list_paginated", start, 0, &result);
+        }
+        result
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::CopyOptions,
+    ) -> crate::storage::Result<()> {
         let _in_flight = InFlightGuard::new(&self.base, "copy");
         let start = Instant::now();
         let result = self.target.copy_opts(from, to, opts).await;
-        record_request(&self.base, "copy", start, 0, &result);
+        record_outcome(&self.base, "copy", start, 0, result.is_err());
         result
     }
 
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+    async fn rename_opts(
+        &self,
+        from: &crate::storage::Path,
+        to: &crate::storage::Path,
+        opts: crate::storage::RenameOptions,
+    ) -> crate::storage::Result<()> {
         let _in_flight = InFlightGuard::new(&self.base, "rename");
         let start = Instant::now();
         let result = self.target.rename_opts(from, to, opts).await;
-        record_request(&self.base, "rename", start, 0, &result);
+        record_outcome(&self.base, "rename", start, 0, result.is_err());
         result
     }
 }
 
-/// Count errors yielded while draining a list stream. The request itself is
-/// counted once when the stream is created (a single LIST may return many items).
-fn meter_list_stream(
-    stream: BoxStream<'static, OSResult<ObjectMeta>>,
+fn meter_backend_list_stream(
+    stream: BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>>,
     base: String,
     in_flight: InFlightGuard,
-) -> BoxStream<'static, OSResult<ObjectMeta>> {
+) -> BoxStream<'static, crate::storage::Result<crate::storage::ObjectMeta>> {
     stream
         .map(move |result| {
-            // Reference `in_flight` so this `move` closure captures (owns) the
-            // guard: a move closure only captures the variables it uses, and
-            // holding it here keeps the gauge raised until the stream is dropped.
             let _in_flight = &in_flight;
             if result.is_err() {
                 record_error(&base, "list");
@@ -501,20 +515,16 @@ fn meter_list_stream(
         .boxed()
 }
 
-/// Wrap a successful GET so the request is recorded once its body has been
-/// fully read, capturing the true transfer duration and byte count rather than
-/// the time-to-first-byte and declared range. For payloads without a body
-/// stream (e.g. a local file handle) the request is recorded immediately.
-fn meter_get_result(
-    mut result: GetResult,
+fn meter_backend_get_result(
+    mut result: crate::storage::GetResult,
     base: String,
     start: Instant,
     in_flight: InFlightGuard,
-) -> GetResult {
+) -> crate::storage::GetResult {
     match result.payload {
-        GetResultPayload::Stream(stream) => {
-            result.payload = GetResultPayload::Stream(
-                MeteredGetStream {
+        crate::storage::GetResultPayload::Stream(stream) => {
+            result.payload = crate::storage::GetResultPayload::Stream(
+                MeteredBackendGetStream {
                     inner: stream,
                     base,
                     start,
@@ -527,7 +537,6 @@ fn meter_get_result(
             );
             result
         }
-        // No body stream to observe (e.g. a local file), so record now.
         other => {
             let bytes = result.range.end - result.range.start;
             record_outcome(&base, "get", start, bytes, false);
@@ -537,10 +546,8 @@ fn meter_get_result(
     }
 }
 
-/// Stream wrapper over a GET body that records the request (count, duration,
-/// bytes, errors) once the body is fully drained or the stream is dropped.
-struct MeteredGetStream {
-    inner: BoxStream<'static, OSResult<Bytes>>,
+struct MeteredBackendGetStream {
+    inner: BoxStream<'static, crate::storage::Result<Bytes>>,
     base: String,
     start: Instant,
     bytes: u64,
@@ -549,7 +556,7 @@ struct MeteredGetStream {
     _in_flight: InFlightGuard,
 }
 
-impl MeteredGetStream {
+impl MeteredBackendGetStream {
     fn record(&mut self) {
         if self.recorded {
             return;
@@ -559,8 +566,8 @@ impl MeteredGetStream {
     }
 }
 
-impl Stream for MeteredGetStream {
-    type Item = OSResult<Bytes>;
+impl Stream for MeteredBackendGetStream {
+    type Item = crate::storage::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.inner.poll_next_unpin(cx) {
@@ -581,25 +588,21 @@ impl Stream for MeteredGetStream {
     }
 }
 
-impl Drop for MeteredGetStream {
+impl Drop for MeteredBackendGetStream {
     fn drop(&mut self) {
-        // Records the partial transfer if the body was dropped before it drained.
         self.record();
     }
 }
 
 #[derive(Debug)]
-struct MeteredMultipartUpload {
-    target: Box<dyn MultipartUpload>,
+struct MeteredBackendMultipartUpload {
+    target: Box<dyn crate::storage::MultipartUpload>,
     base: String,
 }
 
 #[lance_derive::async_trait]
-impl MultipartUpload for MeteredMultipartUpload {
-    fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        // Each part upload is a distinct request, recorded under the `put_part`
-        // operation with the same count / bytes / latency / error set as a
-        // unary put.
+impl crate::storage::MultipartUpload for MeteredBackendMultipartUpload {
+    fn put_part(&mut self, data: crate::storage::PutPayload) -> crate::storage::UploadPart {
         let base = self.base.clone();
         let size = data.content_length() as u64;
         let inner = self.target.put_part(data);
@@ -607,39 +610,37 @@ impl MultipartUpload for MeteredMultipartUpload {
             let _in_flight = InFlightGuard::new(&base, "put_part");
             let start = Instant::now();
             let result = inner.await;
-            record_request(&base, "put_part", start, size, &result);
+            record_outcome(&base, "put_part", start, size, result.is_err());
             result
         }
         .boxed()
     }
 
-    async fn complete(&mut self) -> OSResult<PutResult> {
-        // Completing a multipart upload issues its own request that can throttle
-        // or fail, so it is metered like any other operation.
+    async fn complete(&mut self) -> crate::storage::Result<crate::storage::PutResult> {
         let _in_flight = InFlightGuard::new(&self.base, "complete_multipart");
         let start = Instant::now();
         let result = self.target.complete().await;
-        record_request(&self.base, "complete_multipart", start, 0, &result);
+        record_outcome(&self.base, "complete_multipart", start, 0, result.is_err());
         result
     }
 
-    async fn abort(&mut self) -> OSResult<()> {
+    async fn abort(&mut self) -> crate::storage::Result<()> {
         let _in_flight = InFlightGuard::new(&self.base, "abort_multipart");
         let start = Instant::now();
         let result = self.target.abort().await;
-        record_request(&self.base, "abort_multipart", start, 0, &result);
+        record_outcome(&self.base, "abort_multipart", start, 0, result.is_err());
         result
     }
 }
 
-pub trait ObjectStoreMetricsExt {
-    /// Wrap this store so its operations publish metrics under the given `base` label.
-    fn metered(self, base: String) -> Arc<dyn object_store::ObjectStore>;
+pub trait StorageBackendMetricsExt {
+    /// Wrap this backend so its operations publish metrics under the given `base` label.
+    fn metered(self, base: String) -> Arc<dyn crate::storage::StorageBackend>;
 }
 
-impl ObjectStoreMetricsExt for Arc<dyn object_store::ObjectStore> {
-    fn metered(self, base: String) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(MeteredObjectStore { target: self, base })
+impl StorageBackendMetricsExt for Arc<dyn crate::storage::StorageBackend> {
+    fn metered(self, base: String) -> Arc<dyn crate::storage::StorageBackend> {
+        Arc::new(MeteredBackend { target: self, base })
     }
 }
 
@@ -648,7 +649,7 @@ impl ObjectStoreMetricsExt for Arc<dyn object_store::ObjectStore> {
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 mod http {
     use super::*;
-    use crate::object_store::throttle::Transport;
+    use crate::storage::transport::Transport;
     use object_store::client::{
         ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
     };
@@ -855,19 +856,24 @@ mod tests {
     use lance_core::utils::tempfile::TempStdDir;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use object_store::memory::InMemory;
-    use object_store::{ObjectStoreExt, PutPayload};
     use tokio::io::AsyncWriteExt;
     use url::Url;
 
     use crate::object_store::ObjectStore as LanceObjectStore;
+    use crate::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, Path,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, StorageBackend,
+        UploadPart,
+    };
     use crate::traits::Writer;
 
     fn payload(data: &[u8]) -> PutPayload {
-        PutPayload::from_bytes(Bytes::copy_from_slice(data))
+        PutPayload::from(Bytes::copy_from_slice(data))
     }
 
-    fn metered_store() -> Arc<dyn object_store::ObjectStore> {
-        (Arc::new(InMemory::new()) as Arc<dyn object_store::ObjectStore>).metered("memory".into())
+    fn metered_store() -> Arc<dyn StorageBackend> {
+        crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()))
+            .metered("memory".into())
     }
 
     /// A single materialized snapshot of recorded metrics. It must be taken
@@ -1016,8 +1022,9 @@ mod tests {
         // No env var is set in the test process, so the default `scheme` mode
         // applies: the full prefix collapses to just the scheme.
         let recorded = capture_metrics(|| async {
-            let store = (Arc::new(InMemory::new()) as Arc<dyn object_store::ObjectStore>)
-                .metered("s3$my-bucket".into());
+            let store =
+                crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()))
+                    .metered("s3$my-bucket".into());
             store.put(&Path::from("a"), payload(b"x")).await.unwrap();
         });
 
@@ -1361,8 +1368,8 @@ mod tests {
     #[test]
     fn test_multipart_part_error_is_counted() {
         let recorded = capture_metrics(|| async {
-            let store = (Arc::new(FailingStreamStore) as Arc<dyn object_store::ObjectStore>)
-                .metered("memory".into());
+            let store =
+                (Arc::new(FailingStreamStore) as Arc<dyn StorageBackend>).metered("memory".into());
             let mut upload = store.put_multipart(&Path::from("a/big")).await.unwrap();
             let _ = upload.put_part(payload(b"data")).await;
         });
@@ -1492,7 +1499,7 @@ mod tests {
                 let store = (Arc::new(BlockingStore {
                     started: started.clone(),
                     release,
-                }) as Arc<dyn object_store::ObjectStore>)
+                }) as Arc<dyn StorageBackend>)
                     .metered("memory".into());
 
                 let path = Path::from("a/b");
@@ -1521,12 +1528,12 @@ mod tests {
     #[test]
     fn test_streaming_errors_are_counted() {
         let recorded = capture_metrics(|| async {
-            let delete_store = (Arc::new(FailingStreamStore) as Arc<dyn object_store::ObjectStore>)
-                .metered("memory".into());
+            let delete_store =
+                (Arc::new(FailingStreamStore) as Arc<dyn StorageBackend>).metered("memory".into());
             let _ = delete_store.delete(&Path::from("a/b")).await;
 
-            let list_store = (Arc::new(FailingStreamStore) as Arc<dyn object_store::ObjectStore>)
-                .metered("memory".into());
+            let list_store =
+                (Arc::new(FailingStreamStore) as Arc<dyn StorageBackend>).metered("memory".into());
             let _: Vec<_> = list_store.list(None).collect().await;
         });
 
@@ -1668,25 +1675,15 @@ mod tests {
         });
     }
 
-    /// A store handed in by the caller is metered like one built by the registry.
+    /// A store provided by a custom provider is metered like one built by a built-in provider.
     #[test]
     fn test_caller_supplied_store_is_metered() {
         let recorded = capture_metrics(|| async {
-            #[allow(deprecated)]
-            let params = crate::object_store::ObjectStoreParams {
-                object_store: Some((
-                    Arc::new(InMemory::new()) as Arc<dyn object_store::ObjectStore>,
-                    Url::parse("memory:///").unwrap(),
-                )),
-                ..Default::default()
-            };
-            let (store, _) = LanceObjectStore::from_uri_and_params(
-                Arc::new(crate::object_store::ObjectStoreRegistry::default()),
-                "memory:///",
-                &params,
-            )
-            .await
-            .unwrap();
+            let backend =
+                crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()));
+            let config = crate::storage::BackendConfig::new(backend, "memory");
+            let store = crate::utils::testing::TestObjectStoreProvider(config)
+                .build(Url::parse("memory:///").unwrap(), &Default::default());
             store.put(&Path::from("a"), b"hello").await.unwrap();
         });
 
@@ -1700,31 +1697,43 @@ mod tests {
         );
     }
 
-    /// `ObjectStore::new` is how `DatasetBuilder` wraps a caller-supplied store,
-    /// so it must meter both halves of the store: the operations that go through
-    /// `inner`, and the local ones that bypass it. Metering only one half would
-    /// report a partial picture that reads like a complete one.
     #[test]
-    fn test_store_built_from_new_is_metered() {
+    fn test_standalone_stores_skip_registry_instrumentation() {
+        let tmp = TempStdDir::default();
+        let path = Path::from_absolute_path(tmp.join("payload")).unwrap();
+        let recorded = capture_metrics(|| async {
+            for store in [LanceObjectStore::local(), LanceObjectStore::memory()] {
+                // Exercise the backend directly. The native local writer maintains
+                // its own I/O counters independently of the registry.
+                store.put_payload(&path, "hello".into()).await.unwrap();
+                assert_eq!(store.read_range(&path, 0..5).await.unwrap(), "hello");
+                let stats = store.io_stats_snapshot();
+                assert_eq!((stats.write_iops, stats.read_iops), (0, 0));
+            }
+        });
+        assert!(
+            !recorded
+                .iter()
+                .any(|(key, _)| key.name() == METRIC_REQUESTS)
+        );
+    }
+
+    /// A local store built through the registry must meter both halves of the
+    /// store: the operations that go through `inner`, and the local ones that
+    /// bypass it. Metering only one half would report a partial picture that
+    /// reads like a complete one.
+    #[test]
+    fn test_store_built_from_registry_is_metered() {
         let tmp = TempStdDir::default();
         let recorded = capture_metrics(|| async {
-            let store = LanceObjectStore::new(
-                Arc::new(object_store::local::LocalFileSystem::new()),
-                Url::parse("file:///").unwrap(),
-                None,
-                None,
-                false,
-                false,
-                1,
-                3,
-                None,
-            );
-            let path = Path::from_absolute_path(tmp.join("a.bin")).unwrap();
+            let (store, path) = LanceObjectStore::from_uri(tmp.join("a.bin").to_str().unwrap())
+                .await
+                .unwrap();
             // put and open bypass `inner` and publish for themselves.
             store.put(&path, b"hello").await.unwrap();
             let reader = store.open(&path).await.unwrap();
             assert_eq!(reader.get_all().await.unwrap().len(), 5);
-            // delete goes through `inner`, so only MeteredObjectStore can count it.
+            // delete goes through `inner`, so only MeteredBackend can count it.
             store.delete(&path).await.unwrap();
         });
 
@@ -1750,21 +1759,21 @@ mod tests {
         }
     }
 
-    fn test_error() -> object_store::Error {
-        object_store::Error::Generic {
+    fn test_error() -> StorageError {
+        StorageError::Generic {
             store: "FailingStreamStore",
             source: "injected failure".into(),
         }
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for FailingStreamStore {
+    impl StorageBackend for FailingStreamStore {
         async fn put_opts(
             &self,
             _location: &Path,
             _bytes: PutPayload,
             _opts: PutOptions,
-        ) -> OSResult<PutResult> {
+        ) -> StorageResult<PutResult> {
             unimplemented!()
         }
 
@@ -1772,22 +1781,34 @@ mod tests {
             &self,
             _location: &Path,
             _opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             Ok(Box::new(FailingUpload))
         }
 
-        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> OSResult<GetResult> {
+        async fn get_opts(
+            &self,
+            _location: &Path,
+            _options: GetOptions,
+        ) -> StorageResult<GetResult> {
+            unimplemented!()
+        }
+
+        async fn get_ranges(
+            &self,
+            _location: &Path,
+            _ranges: &[Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
             unimplemented!()
         }
 
         fn delete_stream(
             &self,
-            _locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
+            _locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             futures::stream::once(async { Err(test_error()) }).boxed()
         }
 
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             futures::stream::once(async { Err(test_error()) }).boxed()
         }
 
@@ -1795,15 +1816,30 @@ mod tests {
             &self,
             _prefix: Option<&Path>,
             _offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> OSResult<ListResult> {
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
             unimplemented!()
         }
 
-        async fn copy_opts(&self, _from: &Path, _to: &Path, _opts: CopyOptions) -> OSResult<()> {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            Err(StorageError::NotSupported {
+                source: "native pagination is unavailable".into(),
+            })
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _opts: CopyOptions,
+        ) -> StorageResult<()> {
             unimplemented!()
         }
 
@@ -1812,7 +1848,7 @@ mod tests {
             _from: &Path,
             _to: &Path,
             _opts: RenameOptions,
-        ) -> OSResult<()> {
+        ) -> StorageResult<()> {
             unimplemented!()
         }
     }
@@ -1828,11 +1864,11 @@ mod tests {
             async { Err(test_error()) }.boxed()
         }
 
-        async fn complete(&mut self) -> OSResult<PutResult> {
+        async fn complete(&mut self) -> StorageResult<PutResult> {
             unimplemented!()
         }
 
-        async fn abort(&mut self) -> OSResult<()> {
+        async fn abort(&mut self) -> StorageResult<()> {
             unimplemented!()
         }
     }
@@ -1852,13 +1888,13 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for BlockingStore {
+    impl StorageBackend for BlockingStore {
         async fn put_opts(
             &self,
             _location: &Path,
             _bytes: PutPayload,
             _opts: PutOptions,
-        ) -> OSResult<PutResult> {
+        ) -> StorageResult<PutResult> {
             unimplemented!()
         }
 
@@ -1866,24 +1902,36 @@ mod tests {
             &self,
             _location: &Path,
             _opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             unimplemented!()
         }
 
-        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> OSResult<GetResult> {
+        async fn get_opts(
+            &self,
+            _location: &Path,
+            _options: GetOptions,
+        ) -> StorageResult<GetResult> {
             self.started.notify_one();
             self.release.notified().await;
             unreachable!("release is never signalled in the test")
         }
 
-        fn delete_stream(
+        async fn get_ranges(
             &self,
-            _locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
+            _location: &Path,
+            _ranges: &[Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
             unimplemented!()
         }
 
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
+            unimplemented!()
+        }
+
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
@@ -1891,15 +1939,30 @@ mod tests {
             &self,
             _prefix: Option<&Path>,
             _offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> OSResult<ListResult> {
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
             unimplemented!()
         }
 
-        async fn copy_opts(&self, _from: &Path, _to: &Path, _opts: CopyOptions) -> OSResult<()> {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            Err(StorageError::NotSupported {
+                source: "native pagination is unavailable".into(),
+            })
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _opts: CopyOptions,
+        ) -> StorageResult<()> {
             unimplemented!()
         }
 
@@ -1908,8 +1971,55 @@ mod tests {
             _from: &Path,
             _to: &Path,
             _opts: RenameOptions,
-        ) -> OSResult<()> {
+        ) -> StorageResult<()> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn test_metered_backend_records_put_get_and_skips_unsupported_pagination() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+                    object_store::memory::InMemory::new(),
+                ))
+                .metered("mem".to_string());
+                let path = Path::from("metered/obj");
+                backend
+                    .put(&path, PutPayload::from_static(b"abcd"))
+                    .await
+                    .unwrap();
+                let data = backend.get(&path).await.unwrap().bytes().await.unwrap();
+                assert_eq!(data.as_ref(), b"abcd");
+                let err = backend
+                    .list_paginated(Some("metered"), PaginatedListOptions::default())
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, StorageError::NotSupported { .. }));
+            });
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        let request_ops: Vec<_> = snapshot
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name() == METRIC_REQUESTS)
+            .filter_map(|(key, _, _, _)| {
+                key.key()
+                    .labels()
+                    .find(|l| l.key() == "operation")
+                    .map(|l| l.value().to_string())
+            })
+            .collect();
+        assert!(request_ops.contains(&"put".to_string()), "{request_ops:?}");
+        assert!(request_ops.contains(&"get".to_string()), "{request_ops:?}");
+        assert!(
+            !request_ops.contains(&"list_paginated".to_string()),
+            "{request_ops:?}"
+        );
     }
 }

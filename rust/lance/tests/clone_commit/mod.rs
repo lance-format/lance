@@ -46,7 +46,7 @@ impl CommitHandler for GatedCloneCommitHandler {
 
     async fn resolve_latest_location(
         &self,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &ObjectStore,
     ) -> Result<ManifestLocation> {
         if !self.before_commit {
@@ -61,7 +61,7 @@ impl CommitHandler for GatedCloneCommitHandler {
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         object_store: &ObjectStore,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,

@@ -20,7 +20,6 @@ use datafusion::{
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, utils::address::RowAddress};
-use lance_index::prefilter::FilterLoader;
 use lance_select::{
     IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
 };
@@ -55,17 +54,18 @@ impl PrefilterUnionExec {
     /// Construct a scoped mask source, coalescing each input to one partition.
     ///
     /// `scalar` must emit one exact [`IndexExprResult`] batch in `format`.
-    /// `missing`, when present, emits `_rowid` values from the remaining evaluated
-    /// fragments, and the scalar mask's physical addresses are converted to row
-    /// IDs to be combined with them. Without `missing` the mask is emitted in
-    /// the row-address domain. The output batch is tagged with its domain
-    /// either way; read it with [`IndexExprResult::deserialize`]. `scope`
-    /// bounds the scalar mask; `coverage` records every evaluated fragment,
-    /// including the missing branch. Both children use the same immutable
-    /// dataset snapshot.
-    /// Child order for codecs is scalar first, followed by the optional row-ID input.
+    /// `missing`, when present, emits the `_rowaddr` or `_rowid` values of the
+    /// matches in the remaining evaluated fragments. With `_rowaddr`, or without
+    /// `missing`, the mask is emitted in the row-address domain. With `_rowid`
+    /// the scalar mask's physical addresses are converted to row IDs to be
+    /// combined with them. The output batch is tagged with its domain either
+    /// way; read it with [`IndexExprResult::deserialize`]. `scope` bounds the
+    /// scalar mask; `coverage` records every
+    /// evaluated fragment, including the missing branch. Both children use
+    /// the same immutable dataset snapshot.
+    /// Child order for codecs is scalar first, followed by the optional `missing` input.
     /// An empty `scope` removes all scalar matches: without `missing` the result
-    /// is an exact empty mask; with `missing` its row-ID matches are retained.
+    /// is an exact empty mask; with `missing` its matches are retained.
     /// The scalar child is still executed and validated in either case.
     ///
     /// ```
@@ -270,10 +270,19 @@ impl ExecutionPlan for PrefilterUnionExec {
             .as_ref()
             .map(|child| child.execute(0, context))
             .transpose()?;
-        // The `missing` child emits row ids, so with one the scalar mask has to
-        // join it in that domain. Without one nothing here needs row ids, and
-        // the mask stays in the address domain the scalar index produced it in.
-        let domain = if missing.is_some() || !self.dataset.manifest().uses_stable_row_ids() {
+        // A `missing` child that emits row ids forces the scalar mask to join
+        // it in that domain. Otherwise nothing here needs row ids, and the mask
+        // stays in the address domain the scalar index produced it in. The
+        // child's domain comes from the same rule its loader tags the mask
+        // with, so the two cannot disagree.
+        let missing_domain = self
+            .missing
+            .as_ref()
+            .map(|child| FilteredRowIdsToPrefilter::domain(&child.schema()))
+            .transpose()?;
+        let domain = if missing_domain == Some(MaskDomain::RowId)
+            || !self.dataset.manifest().uses_stable_row_ids()
+        {
             MaskDomain::RowId
         } else {
             MaskDomain::RowAddress
@@ -335,11 +344,13 @@ impl ExecutionPlan for PrefilterUnionExec {
             };
             let missing_future = async {
                 match missing {
-                    Some(stream) => {
-                        Box::new(FilteredRowIdsToPrefilter::new(stream).with_metrics(&metrics, 0))
-                            .load()
-                            .await
-                    }
+                    // Its identifiers are in `domain`, or, without stable
+                    // row ids, are addresses equal to their row ids.
+                    Some(stream) => FilteredRowIdsToPrefilter::new(stream)
+                        .with_metrics(&metrics, 0)
+                        .load()
+                        .await
+                        .map(|missing| missing.mask),
                     None => Ok(Arc::new(RowAddrMask::allow_nothing())),
                 }
             };
@@ -382,7 +393,7 @@ mod tests {
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
-    use lance_core::ROW_ID;
+    use lance_core::{ROW_ADDR, ROW_ID};
     use lance_datagen::{array, gen_batch};
     use rstest::rstest;
 
@@ -506,15 +517,17 @@ mod tests {
             [0, 1].into_iter().collect(),
             format,
         );
+        // The union reads its domain from the child's schema, so a child
+        // without an identity column is rejected before anything runs.
         let error = invalid
             .execute(0, Arc::new(TaskContext::default()))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap_err();
+            .err()
+            .expect("a missing child without an identity column must be rejected");
         assert!(matches!(error, DataFusionError::External(_)));
         assert!(
-            error.to_string().contains("missing row id column"),
+            error
+                .to_string()
+                .contains("neither a _rowaddr nor a _rowid column"),
             "{error}"
         );
         let scalar =
@@ -571,16 +584,18 @@ mod tests {
 
     /// A shared index segment can list matches outside the requested scope
     /// (e.g. it covers more fragments than this node was asked to restrict
-    /// to). With a `missing` child the reverse (address -> id) conversion must
-    /// restrict to the scope's physical addresses first, or it pays
-    /// per-fragment row-id-sequence/deletion-vector I/O for fragments the
-    /// result discards anyway. Without one the mask stays in the address
-    /// domain and none of that I/O happens at all.
+    /// to). With a `missing` child that emits row ids the reverse (address ->
+    /// id) conversion must restrict to the scope's physical addresses first,
+    /// or it pays per-fragment row-id-sequence/deletion-vector I/O for
+    /// fragments the result discards anyway. Without one, or with one that
+    /// emits row addresses, the mask stays in the address domain and none of
+    /// that I/O happens at all.
     #[rstest]
-    #[case::row_ids_with_missing_child(true)]
-    #[case::row_addrs_without_missing_child(false)]
+    #[case::row_ids_from_missing_child(Some(ROW_ID))]
+    #[case::row_addrs_from_missing_child(Some(ROW_ADDR))]
+    #[case::row_addrs_without_missing_child(None)]
     #[tokio::test]
-    async fn scoped_union_reads_only_scoped_deletions(#[case] has_missing: bool) {
+    async fn scoped_union_reads_only_scoped_deletions(#[case] missing_column: Option<&str>) {
         use crate::dataset::ReadParams;
         use crate::dataset::builder::DatasetBuilder;
         use lance_core::utils::tempfile::TempStrDir;
@@ -611,7 +626,7 @@ mod tests {
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
                     store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(io.clone()),
+                        backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -638,13 +653,20 @@ mod tests {
         .unwrap();
         let scalar =
             MemorySourceConfig::try_new_exec(&[vec![mask]], format.schema().clone(), None).unwrap();
-        let missing = has_missing.then(|| {
-            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                ROW_ID,
-                arrow_schema::DataType::UInt64,
-                true,
-            )]));
-            MemorySourceConfig::try_new_exec(&[vec![]], schema, None).unwrap()
+        // An uncovered fragment's match, when the child identifies it by address.
+        let missing_addr = u64::from(RowAddress::new_from_parts(2, 1));
+        let missing = missing_column.map(|column| {
+            let rows = if column == ROW_ADDR {
+                vec![missing_addr]
+            } else {
+                vec![]
+            };
+            let batch = arrow_array::RecordBatch::try_from_iter([(
+                column,
+                Arc::new(arrow_array::UInt64Array::from(rows)) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None).unwrap()
                 as Arc<dyn ExecutionPlan>
         });
         let union = Arc::new(PrefilterUnionExec::new(
@@ -665,14 +687,16 @@ mod tests {
             .unwrap();
         let (result, _) = IndexExprResult::deserialize(&batches[0]).unwrap();
         let reads = io.incremental_stats();
-        if !has_missing {
+        if missing_column != Some(ROW_ID) {
             // Fragment 1 is the only fragment in scope. Its deleted row is
             // still named: the consumer's own deletion mask removes it.
             assert_eq!(result.domain, MaskDomain::RowAddress);
             assert_eq!(
                 result.upper,
                 RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-                    (0..4).map(|offset| u64::from(RowAddress::new_from_parts(1, offset)))
+                    (0..4)
+                        .map(|offset| u64::from(RowAddress::new_from_parts(1, offset)))
+                        .chain(missing_column.map(|_| missing_addr))
                 ))
             );
             assert!(

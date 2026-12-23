@@ -14,6 +14,7 @@ use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::dataset::refs::{BranchReservation, Branches};
+use crate::index::vector::ivf::PrevalidatedVectorContracts;
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -76,10 +77,12 @@ pub struct CommitBuilder<'a> {
     dataset: Option<Arc<Dataset>>,
     session: Option<Arc<Session>>,
     local_built_indices: Vec<IndexMetadata>,
+    prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
 }
 
 pub use lance_table_runtime::commit::{
-    CommitArtifacts, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    CommitArtifacts, CommitDecision, CommitStats, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    ReadSnapshot,
 };
 
 impl<'a> CommitBuilder<'a> {
@@ -90,12 +93,14 @@ impl<'a> CommitBuilder<'a> {
                 dataset: Some(dataset),
                 session: None,
                 local_built_indices: Vec::new(),
+                prevalidated_vector_contracts: None,
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
                 dataset: None,
                 session: None,
                 local_built_indices: Vec::new(),
+                prevalidated_vector_contracts: None,
             },
         }
     }
@@ -168,6 +173,14 @@ impl<'a> CommitBuilder<'a> {
 
     pub(crate) fn with_exact_storage_format(mut self, storage_format: ConcreteFileVersion) -> Self {
         self.inner = self.inner.with_exact_storage_format(storage_format);
+        self
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.inner = self.inner.with_pending_data_uploads(pending);
         self
     }
 
@@ -514,6 +527,37 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Commit only to the table and branch that `snapshot` was read from.
+    ///
+    /// A transaction names the version it read by number. If the table or branch
+    /// was deleted and recreated since, that number can name a version the writer
+    /// never saw. With a snapshot, the commit then fails. Versions committed since
+    /// the snapshot are handled as in any other commit.
+    ///
+    /// # Errors
+    ///
+    /// - [`crate::Error::DatasetNotFound`] if the table was deleted or recreated, or
+    ///   [`crate::Error::RefConflict`] if only one of the two tables has a table UUID.
+    /// - [`crate::Error::RefNotFound`] if the branch was deleted or recreated. This includes
+    ///   a branch that was deleted with its table.
+    /// - [`crate::Error::VersionNotFound`] if the version that was read was removed. If the
+    ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`crate::Error::InvalidInput`] if the transaction read another version, or the
+    ///   destination is another branch.
+    /// - [`crate::Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
+    ///   and [`Self::execute_with_decision`].
+    ///
+    /// Storage cannot check the history and write the manifest in one step. If the
+    /// branch is recreated between the two, the version can be written although the
+    /// commit returns [`crate::Error::RefNotFound`]. If the table is recreated between
+    /// the two, a commit to the main branch can succeed.
+    ///
+    /// See [`Dataset::read_snapshot`] for an example.
+    pub fn with_read_snapshot(mut self, snapshot: ReadSnapshot) -> Self {
+        self.inner = self.inner.with_read_snapshot(snapshot);
+        self
+    }
+
     pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.inner = self.inner.with_expected_latest_version(version);
         self
@@ -533,6 +577,14 @@ impl<'a> CommitBuilder<'a> {
 
     pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
         self.local_built_indices = indices;
+        self
+    }
+
+    pub(crate) fn with_prevalidated_vector_contracts(
+        mut self,
+        contracts: PrevalidatedVectorContracts,
+    ) -> Self {
+        self.prevalidated_vector_contracts = Some(contracts);
         self
     }
 
@@ -588,6 +640,7 @@ impl<'a> CommitBuilder<'a> {
             dataset: Some(dataset),
             session: self.session.clone(),
             local_built_indices: self.local_built_indices.clone(),
+            prevalidated_vector_contracts: self.prevalidated_vector_contracts.clone(),
         }
     }
 
@@ -631,21 +684,37 @@ impl<'a> CommitBuilder<'a> {
         Ok(Dataset::from_committed_table(table, session))
     }
 
+    /// [`Self::execute`], also returning what the conflict resolver counted for
+    /// this commit.
+    pub(crate) async fn execute_with_stats(
+        self,
+        transaction: Transaction,
+    ) -> Result<(Dataset, CommitStats)> {
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), None);
+        let (table, stats) =
+            Box::pin(inner.execute_with_lifecycle_and_stats(transaction, Some(hook.as_ref())))
+                .await?;
+        Ok((Dataset::from_committed_table(table, session), stats))
+    }
+
     fn into_runtime(
         self,
         read_version: Option<u64>,
         lock: Option<InitialHistoryLock>,
     ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
-        let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
-            .or_else(|| destination_session.clone())
+            .or_else(|| self.dataset.as_ref().map(|dataset| dataset.session.clone()))
             .unwrap_or_default();
         let hook = Arc::new(
-            LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+            LanceCommitHook::new(session.clone())
                 .with_read_dataset(self.dataset, read_version)
                 .with_initial_history_lock(lock)
-                .with_local_built_indices(self.local_built_indices),
+                .with_local_built_indices(self.local_built_indices)
+                .with_prevalidated_vector_contracts(self.prevalidated_vector_contracts),
         );
         let inner = self
             .inner
@@ -709,7 +778,7 @@ mod tests {
     use lance_table::transaction::{Operation, UpdateMap, resolve_arrow_field_ids};
     use std::time::Duration;
 
-    use object_store::throttle::ThrottleConfig;
+    use lance_io::utils::testing::DelayConfig;
 
     use crate::utils::test::ThrottledStoreWrapper;
 
@@ -933,7 +1002,7 @@ mod tests {
             &self,
             _manifest: &mut Manifest,
             _indices: Option<Vec<IndexMetadata>>,
-            _base_path: &object_store::path::Path,
+            _base_path: &lance_io::storage::Path,
             _object_store: &ObjectStore,
             _manifest_writer: ManifestWriter,
             _naming_scheme: ManifestNamingScheme,
@@ -1103,7 +1172,7 @@ mod tests {
         // We need throttled to correctly count num hops. Otherwise, memory store
         // returns synchronously, and each request is 1 hop.
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(5),
                 wait_get_per_call: Duration::from_millis(5),
                 wait_put_per_call: Duration::from_millis(5),
@@ -1112,7 +1181,7 @@ mod tests {
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             session: Some(session.clone()),
@@ -1260,14 +1329,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_triggers() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_secs(5),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1299,14 +1368,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_applies_to_execute_batch() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_secs(5),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1343,14 +1412,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_commit_timeout_none_disables() {
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_put_per_call: Duration::from_millis(200),
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1429,7 +1498,7 @@ mod tests {
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             object_store: &ObjectStore,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
@@ -1464,14 +1533,14 @@ mod tests {
         let catch_up_latency = Duration::from_millis(400);
         let retry_timeout = Duration::from_millis(300);
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: catch_up_latency,
                 ..Default::default()
             },
         });
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1677,7 +1746,7 @@ mod tests {
         // Make `list` artificially slow per entry so a full listing would be
         // obvious; HEAD/GET/PUT stay fast.
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_entry: Duration::from_millis(50),
                 wait_get_per_call: Duration::from_millis(1),
                 wait_put_per_call: Duration::from_millis(1),
@@ -1687,7 +1756,7 @@ mod tests {
         let session = Arc::new(Session::default());
         let write_params = WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(throttled),
+                backend_wrappers: vec![throttled],
                 list_is_lexically_ordered: Some(false),
                 ..Default::default()
             }),
@@ -1848,5 +1917,100 @@ mod tests {
             .unwrap();
         assert_eq!(indexed, plain);
         assert_eq!(indexed.num_rows(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_commit_with_session_rebinds_caches() {
+        let old_session = Arc::new(Session::default());
+        let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let dataset = InsertBuilder::new("memory://commit_session_rebind")
+            .with_params(&WriteParams {
+                session: Some(old_session.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let old_metadata_size_before = old_session.metadata_cache().cache().size().await;
+        let old_index_size_before = old_session.index_cache.size().await;
+
+        let new_session = Arc::new(Session::new(
+            1024 * 1024,
+            1024 * 1024,
+            old_session.store_registry(),
+        ));
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::UpdateConfig {
+                config_updates: Some(UpdateMap {
+                    update_entries: vec![("k", "v").into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        );
+        let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_session(new_session.clone())
+            .execute(transaction)
+            .await
+            .unwrap();
+        let committed_table = committed.table_view().to_table();
+
+        assert!(Arc::ptr_eq(&committed.session(), &new_session));
+        assert!(Arc::ptr_eq(
+            &committed_table.session(),
+            &new_session.table_session
+        ));
+
+        let tx_key = lance_table_runtime::caches::ManifestTransactionKey::new(
+            &committed.table_state.object_store,
+            &committed.table_state.manifest_location,
+        )
+        .unwrap();
+        assert!(
+            new_session
+                .metadata_cache()
+                .for_dataset(committed.uri())
+                .get_with_key(&tx_key)
+                .await
+                .is_some(),
+            "committed transaction must be cached in the override session's metadata_cache"
+        );
+        assert!(
+            committed
+                .table_state
+                .metadata_cache
+                .get_with_key(&tx_key)
+                .await
+                .is_some(),
+            "committed transaction must be readable from committed.table_state.metadata_cache"
+        );
+        assert_eq!(
+            old_session.metadata_cache().cache().size().await,
+            old_metadata_size_before,
+            "commit with override session must not populate old session's metadata_cache"
+        );
+        assert_eq!(
+            old_session.index_cache.size().await,
+            old_index_size_before,
+            "commit with override session must not populate old session's index_cache"
+        );
+
+        let table_index_epoch_before = committed_table.index_cache().backend_clear_epoch();
+        let ds_index_epoch_before = committed.index_cache.backend_clear_epoch();
+        new_session.index_cache.clear().await;
+        assert_ne!(
+            committed_table.index_cache().backend_clear_epoch(),
+            table_index_epoch_before,
+            "committed_table.index_cache() must be backed by the override session's index_cache"
+        );
+        assert_ne!(
+            committed.index_cache.backend_clear_epoch(),
+            ds_index_epoch_before,
+            "committed.index_cache must be backed by the override session's index_cache"
+        );
     }
 }

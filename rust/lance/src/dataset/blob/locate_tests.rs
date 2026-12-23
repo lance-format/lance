@@ -10,8 +10,8 @@ use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BlobKind};
 use lance_core::utils::blob::blob_path;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+
+use lance_io::storage::Path;
 
 use super::locate::{BlobLocator, StoredBlob, data_file_key_from_path};
 use super::test_util::create_multi_base_blob_v2_fixture;

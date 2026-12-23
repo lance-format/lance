@@ -100,7 +100,10 @@ impl CommitBuilder<'_> {
                 return Ok(table.clone());
             };
             let version = target.manifest.version;
-            let builder = self.with_branch_appends(version, serde_json::to_string(&range)?)?;
+            // Copying files can outlive the table that owned this version number.
+            let builder = self
+                .with_read_snapshot(target.read_snapshot().await?)
+                .with_branch_appends(version, serde_json::to_string(&range)?)?;
             let (fragments, artifacts) = stage(target, source, selected).await?;
             let tx = Transaction::new(version, Operation::Append { fragments }, None);
             builder
@@ -396,7 +399,7 @@ async fn stage_file(
             let actual = store.canonicalize_local_path(&path).await?;
             same_key && root.is_some_and(|root| Some(root.join(&file.path)) == actual)
         } else {
-            same_key && !store.is_local() && Arc::ptr_eq(&store.inner, &destination.inner)
+            same_key && !store.is_local() && store.same_backend(destination)
         };
         if owned {
             let size = store.size(&path).await?;

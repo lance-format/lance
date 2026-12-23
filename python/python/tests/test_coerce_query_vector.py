@@ -72,6 +72,18 @@ def test_coerce_numpy_batch_owns_values(contiguous, dtype):
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
 
 
+@pytest.mark.parametrize("target", [pa.float32(), pa.float64()])
+def test_list_batch_matches_individual_queries(target):
+    rows = [[1, 2.5, None], [0.0, float("nan"), 1.0 + 2**-24]]
+    query, dim = _coerce_query_vector(rows, target_element_type=target)
+
+    assert dim == 3
+    assert query.type == pa.list_(target)
+    for vector, row in zip(query, rows):
+        expected, _ = _coerce_query_vector(row, target_element_type=target)
+        assert vector.values.equals(expected)
+
+
 def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
     matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
     with np.errstate(all="raise"):
@@ -514,7 +526,20 @@ def int8_dataset(tmp_path):
             }
         ),
         tmp_path / "int8_vectors",
+        max_rows_per_file=2,
     )
+
+
+@pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
+def test_int8_batch_owns_values(contiguous):
+    matrix = np.array([[-128, 0, 127], [3, 0, -2]], dtype=np.int8)[::-1, ::2]
+    if contiguous:
+        matrix = np.ascontiguousarray(matrix)
+    query, dim = _coerce_query_vector(matrix, target_element_type=pa.int8())
+    matrix[:] = 0
+
+    assert dim == 2
+    assert query.equals(pa.array([[3, -2], [-128, 127]], type=pa.list_(pa.int8())))
 
 
 @pytest.mark.parametrize(
@@ -523,8 +548,14 @@ def int8_dataset(tmp_path):
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64())),
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64(), 2)),
         np.array([[3, -2], [-5, 4]], dtype=np.float32),
+        np.array([[3, -2], [-5, 4]], dtype=np.int8),
     ],
-    ids=["arrow_list_int64", "arrow_fixed_size_list_int64", "numpy_float32_matrix"],
+    ids=[
+        "arrow_list_int64",
+        "arrow_fixed_size_list_int64",
+        "numpy_float32_matrix",
+        "numpy_int8_matrix",
+    ],
 )
 def test_batch_nearest_on_int8_vectors(int8_dataset, queries):
     batch = int8_dataset.to_table(

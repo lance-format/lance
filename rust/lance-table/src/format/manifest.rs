@@ -10,8 +10,8 @@ use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{
     encoding::populate_schema_dictionaries, reader::FileReader as V1FileReader,
 };
+use lance_io::storage::Path;
 use lance_io::traits::{ProtoStruct, Reader};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Timestamp;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,7 +22,9 @@ use uuid::Uuid;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
-use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
+use crate::feature_flags::{
+    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -209,6 +211,18 @@ impl Manifest {
         self.reader_feature_flags & crate::feature_flags::FLAG_MANAGED_BLOBS != 0
     }
 
+    /// Whether fragment records for this manifest live in a fragment tree.
+    ///
+    /// Reader feature flag bit 12 ([`FLAG_FRAGMENT_TREE`]) is the bit the format
+    /// assigns to that layout: the fragments list is empty and the records live
+    /// in the protobuf `fragment_tree`. This runtime does not keep the tree.
+    /// Readers reject the flag, and decoding a manifest drops the field, so the
+    /// value here is only that reader bit. The same bit on the writer flags is
+    /// the writer requirement and does not by itself relocate the records.
+    pub fn uses_fragment_tree(&self) -> bool {
+        self.reader_feature_flags & FLAG_FRAGMENT_TREE != 0
+    }
+
     /// Whether this table has activated version 1 zone write seeds.
     pub fn has_zone_write_seeds(&self) -> bool {
         self.reader_feature_flags & crate::feature_flags::FLAG_ZONE_WRITE_SEEDS != 0
@@ -352,7 +366,7 @@ impl Manifest {
                 & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
-            transaction_file: Some(transaction_file),
+            transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
             transaction_section: None,
             fragment_offsets: self.fragment_offsets.clone(),
             next_row_id: self.next_row_id,
@@ -1636,8 +1650,8 @@ impl SelfDescribingFileReader for V1FileReader {
 #[cfg(test)]
 mod tests {
     use crate::feature_flags::{
-        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_USE_V2_FORMAT_DEPRECATED,
+        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_TREE,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata};
@@ -1857,6 +1871,8 @@ mod tests {
             Some(7),
             "the overlay's data file resolves against the parent as well"
         );
+        // An empty name means that there is no transaction file.
+        assert_eq!(cloned.transaction_file, None);
     }
 
     #[test]
@@ -2715,5 +2731,18 @@ mod tests {
             Some(100)
         );
         assert_eq!(manifest.find_present_fragment(8).map(|f| f.id), Some(8));
+    }
+
+    #[test]
+    fn uses_fragment_tree_reads_the_reader_flag_bit() {
+        let mut manifest = manifest_with_fragments(vec![]);
+        assert!(!manifest.uses_fragment_tree());
+
+        // The writer bit is the writer requirement. It does not relocate records.
+        manifest.writer_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(!manifest.uses_fragment_tree());
+
+        manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(manifest.uses_fragment_tree());
     }
 }
