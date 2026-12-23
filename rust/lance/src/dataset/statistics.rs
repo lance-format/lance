@@ -3627,6 +3627,73 @@ mod tests {
         );
     }
 
+    /// Concurrent calls over the same segments, each through its own store, must
+    /// all finish when only one segment fits the limit at a time. With a cache
+    /// they also wait for each other's loads.
+    #[rstest::rstest]
+    #[case::cached(crate::session::Session::default())]
+    #[case::uncached(crate::session::Session::new(0, 0, Default::default()))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_concurrent_request_stores(
+        #[case] session: crate::session::Session,
+    ) {
+        use std::time::Duration;
+
+        const CALLS: usize = 16;
+        const ROWS: usize = 4096;
+        let dir = TempStrDir::default();
+        build_two_segment_int64_zonemap_dataset_with_counts(&dir, ROWS, ROWS).await;
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(session))
+            .load()
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        let estimate = AdaptiveZoneMapSizing::new().estimate_bytes(
+            zonemap_file_size_bytes(&segs[0]),
+            u64::MAX,
+            true,
+        );
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(estimate), None));
+        let start = Arc::new(tokio::sync::Barrier::new(CALLS));
+
+        let calls = (0..CALLS).map(|_| {
+            let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+            let ds = ds.with_object_store_wrappers([
+                store as Arc<dyn lance_io::object_store::WrappingObjectStore>
+            ]);
+            let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                try_fold_zonemap_segments_with_limiter(
+                    &ds,
+                    &segs.iter().collect::<Vec<_>>(),
+                    |_| Ok("x".to_string()),
+                    limiter,
+                    0usize,
+                    |_, opened| {
+                        let index = opened.as_any().downcast_ref::<ZoneMapIndex>().unwrap();
+                        Ok(index.zones_as_batch()?.num_rows())
+                    },
+                    |rows, projected| Ok(rows + projected?),
+                )
+                .await
+            })
+        });
+        let rows = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::try_join_all(calls),
+        )
+        .await
+        .expect("concurrent calls must not deadlock")
+        .unwrap();
+        for rows in rows {
+            assert_eq!(rows.unwrap(), 2 * ROWS);
+        }
+        assert!(limiter.budget.stats().waited > Duration::ZERO);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum SharedLimiterExclusionCase {
         UnknownFilesNone,

@@ -21,6 +21,7 @@ use lance_datagen::{array, gen_batch};
 use lance_index::INDEX_FILE_NAME;
 use lance_index::IndexType;
 use lance_index::metrics::LocalMetricsCollector;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::registry::ScalarIndexCacheKey;
 use lance_index::scalar::{
     FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams, inverted::InvertedIndex,
@@ -538,6 +539,109 @@ async fn test_request_wrappers_reuse_cached_scalar_index(
     assert_eq!(open_reads[1..], [0, 0], "{measured}");
     assert_eq!(query_reads[1..], [0, 0], "{measured}");
     assert_eq!(concurrent_loads, 1, "{measured}");
+}
+
+/// An index loaded by one request and reused by another must read what is no
+/// longer cached through the second request's store.
+#[rstest]
+#[case::zone_map_nulls("zonemap", r#"{"rows_per_zone": 16}"#, Some("value IS NULL"))]
+#[case::bloom_filter("bloomfilter", "{}", Some("value = 7"))]
+#[case::bloom_filter_nulls("bloomfilter", "{}", Some("value IS NULL"))]
+#[case::list_element(
+    "listelement",
+    r#"{"keys": ["label", "score"]}"#,
+    Some("any_element(value, 'label = ''l3'' AND score = 8')")
+)]
+#[case::minhash_lsh(
+    "minhashlsh",
+    r#"{"num_hashes": 16, "num_bands": 4, "shingle_size": 2}"#,
+    None
+)]
+#[tokio::test]
+async fn test_reused_scalar_index_reads_through_current_store(
+    #[case] index_type: &str,
+    #[case] params: &str,
+    #[case] filter: Option<&str>,
+) {
+    let test_dir = TempStrDir::default();
+    let (field, values) = wrapper_reuse_column(index_type);
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::new(index_type.to_string())
+        .with_params(&serde_json::from_str::<serde_json::Value>(params).unwrap());
+    let name = Some("idx".to_owned());
+    dataset
+        .create_index(&["value"], IndexType::Scalar, name, &params, true)
+        .await
+        .unwrap();
+    let uuid = dataset.load_indices_by_name("idx").await.unwrap()[0].uuid;
+    let dataset = DatasetBuilder::from_uri(test_dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+
+    let query = |request: Dataset| async move {
+        let mut scan = request.scan();
+        if let Some(filter) = filter {
+            scan.filter(filter).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        } else {
+            let query = MinHashQuery::new("document 7 reads segment 0", "value");
+            scan.minhash_search(query)
+                .unwrap()
+                .limit(Some(5), None)
+                .unwrap();
+        }
+        scan.try_into_batch().await.unwrap()
+    };
+    let [(request_a, store_a), (request_b, store_b)] = [(); 2].map(|_| {
+        let store = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
+        let request =
+            dataset.with_object_store_wrappers([store.clone() as Arc<dyn WrappingObjectStore>]);
+        (request, store)
+    });
+    let expected = query(request_a).await;
+    assert!(expected.num_rows() > 0);
+    assert!(!store_a.requests.lock().unwrap().is_empty());
+
+    // Evict everything but the index itself, then hand it to request B.
+    let cache = dataset.index_cache.for_index(&uuid, None);
+    let cached = cache
+        .get_unsized_with_key(&ScalarIndexCacheKey)
+        .await
+        .unwrap();
+    cache.clear().await;
+    dataset.table_state.metadata_cache.clear().await;
+    cache
+        .insert_unsized_with_key(&ScalarIndexCacheKey, cached)
+        .await;
+    store_a.requests.lock().unwrap().clear();
+    store_a.revoked.store(true, Ordering::Relaxed);
+    let metrics = LocalMetricsCollector::default();
+    request_b
+        .open_scalar_index("value", &uuid, &metrics)
+        .await
+        .unwrap();
+    assert_eq!(metrics.index_loads.load(Ordering::Relaxed), 0);
+    store_b.requests.lock().unwrap().clear();
+
+    assert_eq!(query(request_b).await, expected);
+    let reads_b = store_b.requests.lock().unwrap().clone();
+    assert!(
+        reads_b.iter().any(|method| method.starts_with("get")),
+        "the query must read the evicted data through store B: {reads_b:?}"
+    );
+    let reads_a = store_a.requests.lock().unwrap().clone();
+    assert!(reads_a.is_empty(), "store A was used again: {reads_a:?}");
 }
 
 /// The same reuse after a compaction whose row addresses the index still has to
