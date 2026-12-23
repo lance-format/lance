@@ -1879,6 +1879,7 @@ enum CoveringConflictSite {
     /// The index, on a tagged table, over an `alter_columns` cast.
     IndexOverCast,
     IndexOverUntaggedCast,
+    CastOverIndex,
     IndexOverProjection,
     IndexOverDataReplacement,
     DataReplacementOverIndex,
@@ -1968,6 +1969,21 @@ impl CoveringConflictSite {
                 };
                 (rebase, change)
             }
+            Self::CastOverIndex => {
+                let kept: Vec<i32> = [KEYED, CARRIED, UNRELATED]
+                    .into_iter()
+                    .filter(|field| *field != changed)
+                    .collect();
+                // A cast moves the column to a new field id.
+                let merge = Operation::Merge {
+                    fragments: vec![],
+                    schema: schema.project_by_ids(&kept, true),
+                    preserves_nullability: true,
+                };
+                let mut rebase = rebase_of(merge);
+                rebase.read_schema = Some(schema);
+                (rebase, create_index)
+            }
             Self::IndexOverDataReplacement => (rebase_of(create_index), replacement),
             Self::DataReplacementOverIndex => (rebase_of(replacement), create_index),
             Self::IndexOverFoldedOverlay => {
@@ -2022,6 +2038,7 @@ impl CoveringConflictSite {
 #[rstest::rstest]
 #[case::index_over_cast(CoveringConflictSite::IndexOverCast)]
 #[case::index_over_untagged_cast(CoveringConflictSite::IndexOverUntaggedCast)]
+#[case::cast_over_index(CoveringConflictSite::CastOverIndex)]
 #[case::index_over_projection(CoveringConflictSite::IndexOverProjection)]
 #[case::index_over_data_replacement(CoveringConflictSite::IndexOverDataReplacement)]
 #[case::data_replacement_over_index(CoveringConflictSite::DataReplacementOverIndex)]

@@ -35,6 +35,9 @@ use crate::{Dataset, Error};
 #[derive(Clone, Debug)]
 pub(super) struct DelayedDeletionReads {
     delay: Duration,
+    dir: &'static str,
+    only_path: Option<String>,
+    gate: Option<tokio::sync::watch::Receiver<bool>>,
     stats: Arc<DeletionReadStats>,
 }
 
@@ -49,6 +52,32 @@ impl DelayedDeletionReads {
     pub(super) fn new(delay: Duration) -> Self {
         Self {
             delay,
+            dir: DELETIONS_DIR,
+            only_path: None,
+            gate: None,
+            stats: Arc::new(DeletionReadStats::default()),
+        }
+    }
+
+    pub(super) fn new_for_data(delay: Duration) -> Self {
+        Self {
+            delay,
+            dir: "data",
+            only_path: None,
+            gate: None,
+            stats: Arc::new(DeletionReadStats::default()),
+        }
+    }
+
+    pub(super) fn new_for_file_gated(
+        path: String,
+        gate: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            delay: Duration::ZERO,
+            dir: "data",
+            only_path: Some(path),
+            gate: Some(gate),
             stats: Arc::new(DeletionReadStats::default()),
         }
     }
@@ -57,7 +86,7 @@ impl DelayedDeletionReads {
         self.stats.paths.lock().unwrap().len()
     }
 
-    fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.stats.peak.load(Ordering::SeqCst)
     }
 }
@@ -83,12 +112,23 @@ struct DelayedDeletionReadStore {
 
 impl DelayedDeletionReadStore {
     async fn count_and_delay(&self, location: &Path) {
-        if location.parts().any(|part| part.as_ref() == DELETIONS_DIR) {
+        let matches_dir = location.parts().any(|part| part.as_ref() == self.probe.dir);
+        let matches_file = self
+            .probe
+            .only_path
+            .as_deref()
+            .is_none_or(|path| location.filename() == Some(path));
+        if matches_dir && matches_file {
             let stats = &self.probe.stats;
             stats.paths.lock().unwrap().push(location.clone());
             let in_flight = stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             stats.peak.fetch_max(in_flight, Ordering::SeqCst);
-            tokio::time::sleep(self.probe.delay).await;
+            if let Some(gate) = &self.probe.gate {
+                let mut rx = gate.clone();
+                let _ = rx.wait_for(|&open| open).await;
+            } else {
+                tokio::time::sleep(self.probe.delay).await;
+            }
             stats.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -169,7 +209,7 @@ impl StorageBackend for DelayedDeletionReadStore {
     }
 }
 
-async fn write_dataset(uri: &str, num_fragments: i32) {
+pub(super) async fn write_dataset(uri: &str, num_fragments: i32) {
     let batch = record_batch!(("id", Int32, (0..num_fragments * 4).collect::<Vec<_>>())).unwrap();
     let schema = batch.schema();
     let mut dataset = Dataset::write(
@@ -186,7 +226,11 @@ async fn write_dataset(uri: &str, num_fragments: i32) {
     dataset.delete("id % 4 = 0").await.unwrap();
 }
 
-async fn open_dataset(uri: &str, parallelism: usize, reads: Arc<DelayedDeletionReads>) -> Dataset {
+pub(super) async fn open_dataset(
+    uri: &str,
+    parallelism: usize,
+    reads: Arc<DelayedDeletionReads>,
+) -> Dataset {
     DatasetBuilder::from_uri(uri)
         .with_store_params(ObjectStoreParams {
             io_parallelism: Some(parallelism),

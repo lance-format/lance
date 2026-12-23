@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import pickle
 import sqlite3
@@ -152,6 +153,11 @@ def batch_udf(
     function is called once for each batch in the dataset. The function should
     not modify the input batch, but instead create a new batch with the new
     columns added.
+
+    Without a ``checkpoint_file``, batches from different fragments may reach the
+    function out of order. Batches within a fragment stay in order, and calls never
+    overlap. Do not rely on state that assumes dataset order, such as a running row
+    counter. To get batches in dataset order, set ``checkpoint_file``.
 
     Parameters
     ----------
@@ -306,8 +312,12 @@ def normalize_transform(
                 sample_batch, pd.DataFrame
             ):
                 sample_batch = pa.RecordBatch.from_pandas(sample_batch)
-            udf_like.output_schema = sample_batch.schema
-            udf_like._is_schema_inferred = True
+            # The inferred schema belongs to this data source, so keep it off
+            # the caller's UDF, which may be applied to another one.
+            inferred = copy.copy(udf_like)
+            inferred.output_schema = sample_batch.schema
+            inferred._is_schema_inferred = True
+            return inferred
 
         return udf_like
     elif isinstance(udf_like, dict):

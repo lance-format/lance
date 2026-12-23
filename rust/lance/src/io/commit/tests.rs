@@ -39,8 +39,8 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::{CleanupPolicyBuilder, auto_cleanup_hook};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{
-    CommitBuilder, DeleteBuilder, InsertBuilder, MergeInsertBuilder, UpdateBuilder, WhenMatched,
-    WhenNotMatched, WriteMode, WriteParams,
+    ColumnAlteration, CommitBuilder, DeleteBuilder, InsertBuilder, MergeInsertBuilder,
+    UpdateBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
@@ -331,6 +331,68 @@ async fn test_staged_delete_rejects_cleaned_history(
         latest.count_rows(None).await.unwrap(),
         if is_compaction { 8 } else { 7 }
     );
+}
+
+/// A cleaned-up version may hold the index a stale cast would drop. A merge
+/// over fragments was already refused for the history gap. This table has
+/// none.
+#[tokio::test]
+async fn test_stale_cast_rejects_cleaned_history_on_empty_table() {
+    let vector_type =
+        |item_type| DataType::FixedSizeList(Arc::new(ArrowField::new("item", item_type, true)), 16);
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "vector",
+        vector_type(DataType::Float32),
+        true,
+    )]));
+    let reader = RecordBatchIterator::new(
+        Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+        schema,
+    );
+    let mut stale = Dataset::write(reader, "memory://", None).await.unwrap();
+    assert!(stale.get_fragments().is_empty());
+
+    let mut latest = stale.clone();
+    let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+    latest
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    let index_version = latest.version().version;
+    let latest = CommitBuilder::new(Arc::new(latest))
+        .execute(Transaction::new(
+            index_version,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        ))
+        .await
+        .unwrap();
+    let stats = latest
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .versions(vec![index_version])
+                .unwrap()
+                .build(),
+        )
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(stats.old_versions, 1);
+
+    let cast = ColumnAlteration::new("vector".into()).cast_to(vector_type(DataType::Float16));
+    let error = stale.alter_columns(&[cast]).await.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("versions [{index_version}]")),
+        "{error}"
+    );
+    assert_eq!(latest.latest_version_id().await.unwrap(), index_version + 1);
+    assert_eq!(latest.load_indices().await.unwrap().len(), 1);
 }
 
 #[rstest::rstest]

@@ -1242,7 +1242,7 @@ async fn managed_commit_uses_registered_history(
             .unwrap();
         (CommitBuilder::new(dest), staged)
     };
-    let (mut commit, staged) = stage(base).await;
+    let (mut commit, mut staged) = stage(base).await;
     if !managed {
         commit = commit.with_commit_handler(writer.commit_handler());
     }
@@ -1319,14 +1319,40 @@ async fn managed_commit_uses_registered_history(
         assert!(message.contains("rebuild the transaction"), "{err}");
     };
     let before = catalog.create_table_version_calls();
+    let supplied = async || {
+        DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+            .await
+            .unwrap()
+            .with_serialized_manifest(&competing.manifest().serialized())
+            .unwrap()
+            .load()
+            .await
+            .unwrap()
+    };
     match history {
+        CommitHistory::Refreshed => {
+            let mut parent = supplied().await;
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 99])).unwrap()
+            );
+            let (stale, wrong) = stage(parent.clone()).await;
+            parent.checkout_latest().await.unwrap();
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 6])).unwrap()
+            );
+            // Refreshing one handle must not rebind a previously staged write.
+            assert_stale_base(stale.execute(wrong).await.unwrap_err());
+            assert_eq!(catalog.create_table_version_calls(), before);
+            (commit, staged) = stage(parent).await;
+        }
         CommitHistory::Unregistered
         | CommitHistory::Reconfigured
         | CommitHistory::Unkeyed
         | CommitHistory::Serialized
-        | CommitHistory::Refreshed
         | CommitHistory::Republished => {
-            let mut parent = match history {
+            let parent = match history {
                 CommitHistory::Reconfigured => competing
                     .reconfigure(DatasetRuntimeConfig {
                         commit_handler: Some(writer.commit_handler()),
@@ -1336,21 +1362,9 @@ async fn managed_commit_uses_registered_history(
                     .unwrap(),
                 // The registration still points at the original key, now containing [3, 99].
                 CommitHistory::Republished => writer.clone(),
-                CommitHistory::Serialized | CommitHistory::Refreshed => {
-                    DatasetBuilder::from_namespace(catalog.clone(), id.clone())
-                        .await
-                        .unwrap()
-                        .with_serialized_manifest(&competing.manifest().serialized())
-                        .unwrap()
-                        .load()
-                        .await
-                        .unwrap()
-                }
+                CommitHistory::Serialized => supplied().await,
                 _ => competing,
             };
-            if matches!(history, CommitHistory::Refreshed) {
-                parent.checkout_latest().await.unwrap();
-            }
             let (mut commit, mut wrong) = stage(parent).await;
             if matches!(
                 history,

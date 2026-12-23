@@ -41,11 +41,28 @@ enum Term<'a> {
     Other,
 }
 
+/// Prepare the `IN` lists of a predicate for DataFusion's simplifier, which
+/// would otherwise change the rows it matches.
+///
+/// `expr` must be type-coerced, because list items are compared as values.
+pub fn protect_memberships(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> Result<Expr>,
+) -> Result<Expr> {
+    // Group compatible memberships before DataFusion shortens small IN lists
+    // to equality/OR expressions and loses their set structure.
+    let expr = simplify_membership_regions(expr, simplify)?;
+    // DataFusion's rules for memberships left side by side lose NULLs and
+    // compare list items that are columns by name.
+    preserve_membership_semantics(expr, schema, simplify)
+}
+
 /// Group separated memberships within each AND/OR region before simplification.
 ///
 /// Replacements are applied together: moving one column's predicates must not
 /// expose an unsafe group on another column to DataFusion's set algebra.
-pub fn simplify_membership_regions(
+fn simplify_membership_regions(
     mut expr: Expr,
     simplify: &impl Fn(Expr) -> Result<Expr>,
 ) -> Result<Expr> {
@@ -65,7 +82,7 @@ pub fn simplify_membership_regions(
 ///
 /// This pass combines the lists itself, so that no pair the rules mishandle is
 /// left for the simplifier.
-pub fn preserve_membership_semantics(
+fn preserve_membership_semantics(
     expr: Expr,
     schema: &DFSchema,
     simplify: &impl Fn(Expr) -> Result<Expr>,

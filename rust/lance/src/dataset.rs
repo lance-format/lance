@@ -2997,6 +2997,40 @@ impl Dataset {
         Ok(version)
     }
 
+    /// Open the highest retained version matching an embedder's timestamp predicate.
+    /// The table registration must remain stable throughout lookup and checkout.
+    #[doc(hidden)]
+    pub async fn checkout_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<Self>, E>> {
+        let mut selected = None;
+        let version = self
+            .version_as_of_matching(|timestamp| {
+                selected = Some(timestamp);
+                matches_timestamp(timestamp)
+            })
+            .await?;
+        let version = match version {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+
+        // The main branch has no generation identifier. A replacement can
+        // reuse a version number between the comparison and numbered lookup.
+        let snapshot = self.checkout_version(version).await?;
+        if snapshot.uuid() != self.uuid()
+            || snapshot.version_id() != version
+            || Some(snapshot.manifest().timestamp()) != selected
+        {
+            return Err(Error::VersionNotFound {
+                message: format!("version {version} changed during as-of checkout"),
+            });
+        }
+        Ok(Ok(Some(snapshot)))
+    }
+
     /// Get one page of versions in the current version history.
     ///
     /// Versions are ordered ascending by version, or descending when `descending`
@@ -4217,6 +4251,9 @@ impl Dataset {
     /// the cast. The old column data will not be immediately deleted. To remove
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
+    ///
+    /// A field under a column with an Arrow extension type cannot be renamed,
+    /// because the extension type fixes the column's storage layout.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4242,6 +4279,10 @@ impl Dataset {
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
+    ///
+    /// A field under a column with an Arrow extension type cannot be dropped
+    /// while the column stays, because the extension type fixes the column's
+    /// storage layout. Drop the whole column instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.

@@ -1019,7 +1019,6 @@ impl ResidentColumn {
     /// keep, and be charged, the whole column.
     pub(crate) fn copy_rows(&self, rows: &UInt64Array) -> Result<ArrayRef> {
         let offsets = rows.values();
-        // The page split below relies on the order.
         if !offsets.is_sorted() {
             return Err(Error::invalid_input(
                 "rows read from resident columns must ascend",
@@ -1033,23 +1032,16 @@ impl ResidentColumn {
                 self.values.len()
             )));
         }
-        let mut pieces = Vec::new();
-        let mut start = 0;
-        let mut page = 0;
-        while start < offsets.len() {
-            let first = offsets[start];
-            page += self.page_ends[page..].partition_point(|&end| end <= first);
-            let page_end = self.page_ends.get(page).copied().unwrap_or(u64::MAX);
-            let len = offsets[start..].partition_point(|&row| row < page_end);
-            let piece = take(self.values.as_ref(), &rows.slice(start, len), None)?;
-            pieces.push(piece);
-            start += len;
+        if offsets.is_empty() {
+            return Ok(new_empty_array(self.values.data_type()));
         }
-        match pieces.len() {
-            0 => Ok(new_empty_array(self.values.data_type())),
-            1 => Ok(pieces.swap_remove(0)),
-            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false),
-        }
+        // `arrow_select::take::take` gathers directly into exact-sized buffers
+        // for non-null fixed-width and fixed-size-list columns, avoiding the
+        // intermediate per-page arrays and second copy of a page-by-page concat.
+        // `exact_array` keeps that buffer without copying and only reallocates
+        // if an Arrow layout ever over-allocates.
+        let taken = take(self.values.as_ref(), rows, None)?;
+        exact_array(&[&taken], false)
     }
 }
 
@@ -1794,6 +1786,111 @@ mod tests {
                 arrow_select::concat::concat(&[pages[0].as_ref(), pages[1].as_ref()]).unwrap();
             assert_eq!(copied.as_ref(), read.as_ref(), "{rows:?}");
             assert_eq!(copied.get_buffer_memory_size(), rows.len() * 4, "{rows:?}");
+        }
+    }
+
+    /// Reference page-by-page copy implementation matching the original
+    /// `copy_rows` algorithm, used as an equivalence oracle in unit tests.
+    fn copy_rows_oracle(column: &ResidentColumn, rows: &UInt64Array) -> ArrayRef {
+        let offsets = rows.values();
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        let mut page = 0;
+        while start < offsets.len() {
+            let first = offsets[start];
+            page += column.page_ends[page..].partition_point(|&end| end <= first);
+            let page_end = column.page_ends.get(page).copied().unwrap_or(u64::MAX);
+            let len = offsets[start..].partition_point(|&row| row < page_end);
+            let piece = take(column.values.as_ref(), &rows.slice(start, len), None).unwrap();
+            pieces.push(piece);
+            start += len;
+        }
+        match pieces.len() {
+            0 => new_empty_array(column.values.data_type()),
+            1 => pieces.swap_remove(0),
+            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false).unwrap(),
+        }
+    }
+
+    #[test]
+    fn copy_rows_matches_paged_oracle_across_types_and_boundaries() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use arrow_schema::Field;
+
+        let page_ends = vec![40, 40, 100];
+        let f32_col = ResidentColumn {
+            values: Arc::new(Float32Array::from_iter_values((0..100).map(|r| r as f32))),
+            page_ends: page_ends.clone(),
+        };
+        let f32_null_col = ResidentColumn {
+            values: Arc::new(Float32Array::from(
+                (0..100)
+                    .map(|r| (r % 5 != 0).then_some(r as f32))
+                    .collect::<Vec<_>>(),
+            )),
+            page_ends: page_ends.clone(),
+        };
+        let width = 16i32;
+        let fsl_bytes: Vec<u8> = (0..100 * width as usize).map(|i| (i % 251) as u8).collect();
+        let fsl_col = ResidentColumn {
+            values: Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::UInt8, false)),
+                width,
+                Arc::new(UInt8Array::from(fsl_bytes)),
+                None,
+            )),
+            page_ends,
+        };
+
+        let cases: &[Vec<u64>] = &[
+            vec![],
+            vec![0],
+            vec![3, 7, 8, 39],
+            vec![5, 5, 39, 40, 40, 99],
+            (30..60).collect(),
+            (0..100).collect(),
+        ];
+
+        for (label, col, exact_bytes_per_row) in [
+            ("f32", &f32_col, Some(4usize)),
+            ("f32_nullable", &f32_null_col, None),
+            ("fsl16", &fsl_col, Some(width as usize)),
+        ] {
+            for case in cases {
+                let rows = UInt64Array::from(case.clone());
+                let actual = col.copy_rows(&rows).unwrap();
+                let expected = copy_rows_oracle(col, &rows);
+                assert_eq!(actual.as_ref(), expected.as_ref(), "{label} {case:?}");
+                if let Some(bpr) = exact_bytes_per_row {
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size(),
+                        "{label} mem mismatch for {case:?}"
+                    );
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        case.len() * bpr,
+                        "{label} exact size mismatch for {case:?}"
+                    );
+                } else {
+                    // For nullable columns, `arrow_select::concat` in the paged
+                    // oracle can round up buffers, so a single `take` allocates
+                    // no more memory than the paged path.
+                    assert!(
+                        actual.get_buffer_memory_size() <= expected.get_buffer_memory_size(),
+                        "{label} mem regressed for {case:?}: {} > {}",
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size()
+                    );
+                }
+            }
+            for bad in [vec![5, 100], vec![7, 5]] {
+                let err = col.copy_rows(&UInt64Array::from(bad.clone())).unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidInput { .. }),
+                    "{label} {bad:?}: {err}"
+                );
+            }
         }
     }
 
