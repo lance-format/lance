@@ -1966,6 +1966,7 @@ impl InvertedPartition {
             posting_batch_rows,
             read_chunk_target_bytes,
             None,
+            None,
             lance_core::memory::cgroup_memory_limit_bytes().is_some(),
         )
         .await
@@ -1985,6 +1986,7 @@ impl InvertedPartition {
         posting_batch_rows: usize,
         read_chunk_target_bytes: u64,
         explicit_budget_bytes: Option<u64>,
+        write_buffer_bytes: Option<u64>,
         strict_memory_limit: bool,
     ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
         if self.is_legacy() {
@@ -2057,6 +2059,17 @@ impl InvertedPartition {
             let docs_resident_bytes = docs.deep_size_of();
             let removed_docs_bytes = removed.len().saturating_mul(4);
             let tokens_resident_bytes = self.tokens.deep_size_of();
+            let target_schema = inverted_list_schema_for_version_with_block_size(
+                with_position,
+                format_version,
+                block_size,
+            );
+            let physical_posting_cols = 4usize
+                + usize::from(target_schema.field_with_name(IMPACT_COL).is_ok()) * 2
+                + usize::from(with_position) * 3;
+            let writer_retained_bytes = write_buffer_bytes
+                .and_then(|b| usize::try_from(b).ok())
+                .unwrap_or_else(|| physical_posting_cols.saturating_mul(8 << 20));
             let raw_budget = explicit_budget_bytes
                 .and_then(|b| usize::try_from(b).ok())
                 .or_else(|| {
@@ -2067,7 +2080,8 @@ impl InvertedPartition {
             let budget = raw_budget.saturating_sub(
                 docs_resident_bytes
                     .saturating_add(removed_docs_bytes)
-                    .saturating_add(tokens_resident_bytes),
+                    .saturating_add(tokens_resident_bytes)
+                    .saturating_add(writer_retained_bytes),
             );
             let docs_arc = Arc::new(docs);
             let removed_arc = Arc::new(removed);

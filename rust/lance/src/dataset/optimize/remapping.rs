@@ -5683,20 +5683,35 @@ mod tests {
                     .is_some()
             );
 
-            // Exact phrase query `"alpha beta"` must match only surviving rows
-            // where `id % 4 == 0 && id % 8 != 0` (50 rows out of 400).
+            // Explicit PhraseQuery `"alpha beta"` must match ONLY surviving rows
+            // where `id % 4 == 0 && id % 8 != 0` (exact 50 IDs, not OR matches on `alpha`).
+            use lance_index::scalar::inverted::query::{FtsQuery, PhraseQuery};
             let phrase_batch = reopened
                 .scan()
                 .full_text_search(
-                    lance_index::scalar::FullTextSearchQuery::new("\"alpha beta\"".to_owned())
-                        .with_column("text".to_owned())
-                        .unwrap(),
+                    lance_index::scalar::FullTextSearchQuery::new_query(FtsQuery::Phrase(
+                        PhraseQuery::new("alpha beta".to_owned()),
+                    ))
+                    .with_column("text".to_owned())
+                    .unwrap(),
                 )
                 .unwrap()
                 .try_into_batch()
                 .await
                 .unwrap();
-            assert_eq!(phrase_batch.num_rows(), 50);
+            let mut got_ids: Vec<i32> = phrase_batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            got_ids.sort_unstable();
+            let expected_ids: Vec<i32> = (0..400i32)
+                .filter(|id| id % 4 == 0 && id % 8 != 0)
+                .collect();
+            assert_eq!(got_ids, expected_ids);
         }
 
         /// Component D's snapshot cache must read raw physical index metadata
@@ -5753,15 +5768,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let mut empty_changed = Vec::new();
-            RoaringTreemap::new()
-                .serialize_into(&mut empty_changed)
-                .unwrap();
+            let mut changed = RoaringTreemap::new();
+            for frag_id in 0u64..2 {
+                for row_offset in 0u64..2 {
+                    changed.insert((frag_id << 32) | row_offset);
+                }
+            }
+            let mut changed_bytes = Vec::new();
+            changed.serialize_into(&mut changed_bytes).unwrap();
             let details = FragReuseIndexDetails {
                 versions: vec![FragReuseVersion {
                     dataset_version: dataset.manifest.version,
                     groups: vec![FragReuseGroup {
-                        changed_row_addrs: empty_changed,
+                        changed_row_addrs: changed_bytes,
                         old_frags: vec![
                             FragDigest::from(&dataset.manifest.fragments[0]),
                             FragDigest::from(&dataset.manifest.fragments[1]),
@@ -5799,8 +5818,11 @@ mod tests {
                 .err()
                 .expect("partial-coverage rewrite group must return Error::InvalidInput");
             assert!(
-                matches!(err, Error::InvalidInput { .. }),
-                "expected Error::InvalidInput, got {err:?}"
+                matches!(err, Error::InvalidInput { .. })
+                    && err
+                        .to_string()
+                        .contains("split of indexed and non-indexed data"),
+                "expected partial-coverage Error::InvalidInput, got {err:?}"
             );
         }
     }

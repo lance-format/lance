@@ -43,7 +43,7 @@ use crate::scalar::{IndexBinaryReader, IndexFile, IndexReader, IndexStore};
 
 /// Sliding window size (2 MiB) for streaming oversized position payloads via
 /// `IndexBinaryReader::read_slices` without materializing the full value.
-pub(in crate::scalar::inverted) const WINDOW_READ_BYTES: usize = 2 * 1024 * 1024;
+const WINDOW_READ_BYTES: usize = 2 * 1024 * 1024;
 
 /// Streaming window for reading `LENGTH_COL` during Stage 1 planning (256 KiB).
 const LENGTH_SCAN_WINDOW_ROWS: usize = 65_536;
@@ -2490,10 +2490,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_mem_store() -> Arc<LanceIndexStore> {
-        Arc::new(LanceIndexStore::new(
+        Arc::new(LanceIndexStore::with_format_version(
             Arc::new(ObjectStore::memory()),
             object_store::path::Path::from("index"),
             Arc::new(LanceCache::no_cache()),
+            lance_file::version::ConcreteFileVersion::V2_2,
         ))
     }
 
@@ -2610,6 +2611,7 @@ mod tests {
         batches_written: AtomicUsize,
         total_rows_written: AtomicUsize,
         max_batch_rows: AtomicUsize,
+        peak_batch_memory_bytes: AtomicUsize,
         finish_called: AtomicUsize,
         fail_write_at_batch: Option<usize>,
         fail_on_finish: bool,
@@ -2631,6 +2633,9 @@ mod tests {
             self.observer
                 .max_batch_rows
                 .fetch_max(batch.num_rows(), Ordering::SeqCst);
+            self.observer
+                .peak_batch_memory_bytes
+                .fetch_max(batch.get_array_memory_size(), Ordering::SeqCst);
             if idx == 0
                 && let Some((entered, release)) = &self.observer.stall_first_batch
             {
@@ -3132,15 +3137,21 @@ mod tests {
             InvertedListFormatVersion::V2.posting_tail_codec(),
             128,
         );
-        // Doc 0 has 64 positions (to be deleted); Doc 1 has 64 groups alternating
-        // 1-bit (delta=1) and 10-bit (delta=600) so source is ~5.7 KiB while
-        // shifted output expands to ~10.2 KiB.
+        // Doc 0 (64 x delta=1, to be deleted) + Doc 1 prefix (64 x delta=1) form
+        // aligned 1-bit Group 0 (17 B), followed by 63 aligned groups alternating
+        // 10-bit (delta=600, 161 B) and 1-bit (delta=1, 17 B):
+        //   source = 32 * 17 + 32 * 161 = 5,696 B
+        // Deleting Doc 0 shifts every group by 64 positions so all 63 full groups
+        // contain 64 deltas of 600 and expand to 10-bit (~10,207 B, ~1.79x).
         let doc0_pos: Vec<u32> = (0..64u32).collect();
         exp_pb.add(0, PositionRecorder::Position(doc0_pos.into()));
-        let mut doc1_pos = Vec::with_capacity(64 * 128);
-        let mut cur = 0u32;
-        for g in 0..64u32 {
-            let step = if g % 2 == 0 { 1 } else { 600 };
+        let mut doc1_pos = Vec::with_capacity(64 + 63 * 128);
+        for i in 0..64u32 {
+            doc1_pos.push(i);
+        }
+        let mut cur = 63u32;
+        for g in 0..63u32 {
+            let step = if g % 2 == 0 { 600 } else { 1 };
             for _ in 0..128 {
                 cur += step;
                 doc1_pos.push(cur);
@@ -3156,13 +3167,13 @@ mod tests {
         )
         .await;
         let raw_exp = exp_reader.reader.get().await.unwrap();
-        let src_pos_len = raw_exp
+        let src_probe = raw_exp
             .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
             .await
             .unwrap()
-            .unwrap()
-            .len() as usize;
-        // Choose posting_batch_bytes so `src_pos_len < half_batch < src_pos_len * 2`.
+            .expect("V2.2 store must expose IndexBinaryReader for COMPRESSED_POSITION_COL");
+        let src_pos_len = src_probe.len() as usize;
+        // Choose posting_batch_bytes so `src_pos_len < half_batch < dst_pos_len`.
         let half_batch = src_pos_len + src_pos_len / 4;
         let batch_bytes = half_batch * 2;
         assert!(src_pos_len < half_batch && src_pos_len * 2 > half_batch);
@@ -3209,6 +3220,20 @@ mod tests {
         .unwrap() else {
             panic!("expected Completed");
         };
+        let dst_reader = edst_store
+            .open_index_file(&posting_file_path(0))
+            .await
+            .unwrap();
+        let dst_pos_len = dst_reader
+            .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
+            .await
+            .unwrap()
+            .expect("remapped V2.2 file must expose IndexBinaryReader")
+            .len() as usize;
+        assert!(
+            dst_pos_len > half_batch && dst_pos_len > src_pos_len,
+            "deleting doc 0 must expand PackedDelta output past half_batch: src={src_pos_len}, half={half_batch}, dst={dst_pos_len}"
+        );
         assert_eq!(
             estats.oversized_tokens, 1,
             "regrouping-expanded PackedDelta row must route through oversized_gate"
@@ -3386,6 +3411,31 @@ mod tests {
         )
         .await
         .unwrap();
+
+        assert!(
+            reader1
+                .reader
+                .get()
+                .await
+                .unwrap()
+                .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
+                .await
+                .unwrap()
+                .is_some(),
+            "reader1 must exercise Windowed binary reader path"
+        );
+        assert!(
+            fallback_reader2
+                .reader
+                .get()
+                .await
+                .unwrap()
+                .try_prepare_binary_value(COMPRESSED_POSITION_COL, 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "fallback_reader2 must exercise ArrowFallback path"
+        );
 
         let removed = vec![0u32, 10, 128, 300];
         let mut remapped_docs = docs.clone();
@@ -3601,6 +3651,13 @@ mod tests {
         assert!(
             obs.batches_written.load(Ordering::SeqCst) > 1,
             "preflight flush must split tokens into multiple batches under tight posting_batch_bytes"
+        );
+        assert!(obs.max_batch_rows.load(Ordering::SeqCst) <= 1024);
+        let peak_batch_bytes = obs.peak_batch_memory_bytes.load(Ordering::SeqCst);
+        let max_expected_batch_bytes = (6 * 1024 + 1024 * 64) * 2;
+        assert!(
+            peak_batch_bytes > 0 && peak_batch_bytes <= max_expected_batch_bytes,
+            "each emitted batch must stay within R5-2 retained-capacity envelope: peak={peak_batch_bytes}, bound={max_expected_batch_bytes}"
         );
         assert_eq!(obs.finish_called.load(Ordering::SeqCst), 1);
 

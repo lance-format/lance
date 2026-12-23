@@ -86,10 +86,6 @@ impl PostingListBatchBuilder {
         self.impacts.is_some()
     }
 
-    pub(super) fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
     /// Total allocated capacity across all value, offset (`i32`/`i64`),
     /// validity, and primitive buffers held by this builder.
     ///

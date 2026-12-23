@@ -550,39 +550,65 @@ impl DocSet {
         Ok(docs)
     }
 
-    /// Load scoring columns for remap without building or sorting the reverse
-    /// `inv` lookup table (16 B/doc + sort scratch), which remap never reads.
+    /// Load scoring columns for remap in bounded 65,536-row windows without
+    /// building or sorting the reverse `inv` lookup table (16 B/doc + sort
+    /// scratch), which remap never reads, and without holding the entire Arrow
+    /// input batch simultaneously with the output vectors.
     pub(crate) async fn load_for_remap(reader: Arc<dyn IndexReader>) -> Result<Self> {
+        const DOC_LOAD_WINDOW_ROWS: usize = 65_536;
+
         let identity = docs_identity_column_of(reader.as_ref())?;
-        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
-        let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
-        let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
-        let num_rows = row_id_col.len();
-        if num_tokens_col.len() != num_rows {
-            return Err(Error::index(format!(
-                "FTS doc_set length mismatch: {} row ids vs {} num_tokens",
-                num_rows,
-                num_tokens_col.len()
-            )));
-        }
-        let mut doc_indices = Vec::new();
-        for rank in 0.. {
-            let column_name = doc_index_storage_column(rank);
-            let Some(column) = batch.column_by_name(&column_name) else {
-                break;
-            };
-            let values = column.as_primitive::<datatypes::UInt32Type>();
-            if values.len() != num_rows {
+        let coord_fields = super::super::stored_document_coordinates(reader.schema());
+        let coord_names: Vec<&str> = coord_fields.iter().map(|f| f.name.as_str()).collect();
+        let mut columns = Vec::with_capacity(2 + coord_names.len());
+        columns.push(identity);
+        columns.push(NUM_TOKEN_COL);
+        columns.extend(coord_names.iter().copied());
+
+        let total_rows = reader.num_rows();
+        let mut row_ids = Vec::with_capacity(total_rows);
+        let mut num_tokens = Vec::with_capacity(total_rows);
+        let mut doc_indices: Vec<Vec<u32>> = (0..coord_names.len())
+            .map(|_| Vec::with_capacity(total_rows))
+            .collect();
+        let mut total_tokens = 0u64;
+
+        for win_start in (0..total_rows).step_by(DOC_LOAD_WINDOW_ROWS) {
+            let win_end = (win_start + DOC_LOAD_WINDOW_ROWS).min(total_rows);
+            let batch = reader
+                .read_range(win_start..win_end, Some(&columns))
+                .await?;
+            let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
+            let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
+            let batch_rows = row_id_col.len();
+            if num_tokens_col.len() != batch_rows {
                 return Err(Error::index(format!(
-                    "FTS doc_set coordinate column {column_name} length mismatch: expected {num_rows}, got {}",
-                    values.len()
+                    "FTS doc_set length mismatch: {} row ids vs {} num_tokens",
+                    batch_rows,
+                    num_tokens_col.len()
                 )));
             }
-            doc_indices.push(values.values().to_vec());
+            row_ids.extend_from_slice(row_id_col.values());
+            let tokens_slice = num_tokens_col.values();
+            num_tokens.extend_from_slice(tokens_slice);
+            for &t in tokens_slice.iter() {
+                total_tokens = total_tokens.saturating_add(t as u64);
+            }
+            for (rank, col_name) in coord_names.iter().enumerate() {
+                let column = batch.column_by_name(col_name).ok_or_else(|| {
+                    Error::index(format!("FTS doc_set missing coordinate column {col_name}"))
+                })?;
+                let values = column.as_primitive::<datatypes::UInt32Type>();
+                if values.len() != batch_rows {
+                    return Err(Error::index(format!(
+                        "FTS doc_set coordinate column {col_name} length mismatch: expected {batch_rows}, got {}",
+                        values.len()
+                    )));
+                }
+                doc_indices[rank].extend_from_slice(values.values());
+            }
         }
-        let row_ids = row_id_col.values().to_vec();
-        let num_tokens = num_tokens_col.values().to_vec();
-        let total_tokens = num_tokens.iter().map(|&x| x as u64).sum();
+
         Ok(Self {
             row_ids,
             num_tokens: NumTokens::Owned(num_tokens),
