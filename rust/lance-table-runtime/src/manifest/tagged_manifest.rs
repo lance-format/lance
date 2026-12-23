@@ -69,6 +69,31 @@ pub(super) async fn read_version_record(
         .commit_handler
         .resolve_version_location(&state.base, version, &store.inner)
         .await?;
+    let record = read_record_at(state, &location, |manifest, _| {
+        if manifest.branch != view.manifest.branch || manifest.version != version {
+            return Err(Error::corrupt_file(
+                location.path.clone(),
+                format!(
+                    "expected {:?}@{version}, found {:?}@{}",
+                    view.manifest.branch, manifest.branch, manifest.version
+                ),
+            ));
+        }
+        Ok(())
+    })
+    .await?;
+    view.ensure_branch_exists().await?;
+    Ok(record)
+}
+
+/// Read an inline transaction and its manifest from the same object response.
+/// Check the selected identity before following any sidecar reference.
+pub async fn read_record_at(
+    state: &TableState,
+    location: &ManifestLocation,
+    validate: impl Fn(&Manifest, u64) -> Result<()>,
+) -> Result<VersionTransaction> {
+    let store = &state.object_store;
     let mut range = GetRange::Suffix(store.block_size().max(20) as u64);
     // A small tail can require widening first to the manifest, then to its
     // inline transaction. Reparse the footer on each read: offsets alone do
@@ -109,15 +134,7 @@ pub(super) async fn read_version_record(
         }
         let pos = (header - observed.start) as usize;
         let manifest: Manifest = read_struct_from_buf(&tail.slice(pos..tail.len() - 16))?;
-        if manifest.branch != view.manifest.branch || manifest.version != version {
-            return Err(Error::corrupt_file(
-                location.path.clone(),
-                format!(
-                    "expected {:?}@{version}, found {:?}@{}",
-                    view.manifest.branch, manifest.branch, manifest.version
-                ),
-            ));
-        }
+        validate(&manifest, observed.end)?;
         let transaction = if let Some(offset) = manifest.transaction_section {
             let offset = offset as u64;
             if offset.checked_add(4).is_none_or(|end| end > header) {
@@ -139,14 +156,13 @@ pub(super) async fn read_version_record(
         } else {
             None
         };
-        view.ensure_branch_exists().await?;
         return Ok(VersionTransaction {
-            version,
+            version: manifest.version,
             timestamp: manifest.timestamp(),
             transaction,
         });
     }
-    Err(changed(&location))
+    Err(changed(location))
 }
 
 pub(super) async fn read_range(

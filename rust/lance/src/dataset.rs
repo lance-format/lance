@@ -46,7 +46,9 @@ use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
-pub use lance_table_runtime::{Version, VersionRef, VersionTransaction};
+pub use lance_table_runtime::{
+    TransactionHistoryPage, TransactionSummary, Version, VersionRef, VersionTransaction,
+};
 use object_store::path::Path;
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
@@ -1272,6 +1274,44 @@ impl Dataset {
     /// ```
     pub async fn read_transaction_by_version(&self, version: u64) -> Result<Option<Transaction>> {
         self.table_view().read_transaction_by_version(version).await
+    }
+
+    /// Audit retained transactions on this branch, newest first.
+    ///
+    /// The first page starts at the checked-out attached version. Pass the last
+    /// version as the exclusive `before_version` on the same handle to resume.
+    /// The bound cannot exceed the checked-out version plus one. Zero `limit`
+    /// performs no I/O. Each page lists history anew, so cleanup can change
+    /// later pages or cause a read error.
+    ///
+    /// Gaps are inclusive ranges of unlisted numbers below the bound through
+    /// the last entry, extending to 1 only on a short page (including an empty
+    /// page). They do not establish why a number is absent. Use this for audit,
+    /// never for replay. Only requested transaction properties are returned.
+    /// Missing or unreadable referenced records fail the page.
+    ///
+    /// ```no_run
+    /// # use lance_core::Result;
+    /// # use lance::Dataset;
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let keys = ["job_id".to_owned()];
+    /// let page = ds.transaction_history(10, None, &keys).await?;
+    /// if let Some(last) = page.entries.last() {
+    ///     let next = ds.transaction_history(10, Some(last.version), &keys).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn transaction_history(
+        &self,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: &[String],
+    ) -> Result<TransactionHistoryPage> {
+        self.ensure_published()?;
+        self.table_view()
+            .transaction_history(limit, before_version, property_keys)
+            .await
     }
 
     /// List transactions for the dataset, up to a maximum number.

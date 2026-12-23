@@ -2548,6 +2548,53 @@ impl Dataset {
         versions.iter().map(|v| version_to_py(py, v)).collect()
     }
 
+    #[pyo3(signature = (limit, before_version = None, property_keys = None))]
+    fn transaction_history(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.transaction_history(
+                    limit,
+                    before_version,
+                    property_keys.as_deref().unwrap_or_default(),
+                ),
+            )?
+            .infer_error()?;
+        let entries = PyList::empty(py);
+        for row in page.entries {
+            let entry = PyDict::new(py);
+            entry.set_item("version", row.version)?;
+            entry.set_item(
+                "timestamp",
+                row.timestamp.timestamp_nanos_opt().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Timestamp out of range for version {}",
+                        row.version
+                    ))
+                })?,
+            )?;
+            entry.set_item("operation", row.operation)?;
+            entry.set_item("transaction_properties", row.transaction_properties)?;
+            entries.append(entry)?;
+        }
+        let result = PyDict::new(py);
+        result.set_item("entries", entries)?;
+        result.set_item(
+            "gaps",
+            page.gaps
+                .into_iter()
+                .map(|gap| gap.into_inner())
+                .collect::<Vec<_>>(),
+        )?;
+        result.into_py_any(py)
+    }
+
     fn _version_as_of(
         &self,
         py: Python<'_>,

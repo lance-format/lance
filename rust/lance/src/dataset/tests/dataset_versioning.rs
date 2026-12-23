@@ -950,6 +950,8 @@ async fn test_versions_before_rejects_changed_table_uuid(
     let error = dataset.versions_before(2, None).await.unwrap_err();
     assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     assert!(error.to_string().contains("expected table UUID"), "{error}");
+    let error = dataset.transaction_history(1, None, &[]).await.unwrap_err();
+    assert!(error.to_string().contains("expected table UUID"), "{error}");
 }
 
 #[tokio::test]
@@ -1497,6 +1499,8 @@ async fn test_copy_of_detached_version_is_rejected(
         .checkout_version(reference(detached_version))
         .await
         .unwrap();
+    let error = staged.transaction_history(1, None, &[]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     staged.restore().await.unwrap();
     let restored = staged.version().version;
     let copied = match copy {
