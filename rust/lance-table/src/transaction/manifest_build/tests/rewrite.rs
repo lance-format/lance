@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS};
+use crate::feature_flags::Feature;
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 
 /// Exercises `ParentFragmentLookup::Unsorted` on legacy out-of-order parents
@@ -248,8 +248,8 @@ async fn test_rewrite_build_manifest_reuses_encoded_fragments_and_clears_deletio
         DataStorageFormat::new(ConcreteFileVersion::V2_0),
         HashMap::new(),
     );
-    base.reader_feature_flags = crate::feature_flags::FLAG_DELETION_FILES;
-    base.writer_feature_flags = crate::feature_flags::FLAG_DELETION_FILES;
+    *base.reader_feature_word_mut() = crate::feature_flags::Feature::DeletionFiles.mask();
+    *base.writer_feature_word_mut() = crate::feature_flags::Feature::DeletionFiles.mask();
     base.update_max_fragment_id();
     write_manifest_message(&mut base).await;
 
@@ -274,11 +274,11 @@ async fn test_rewrite_build_manifest_reuses_encoded_fragments_and_clears_deletio
     assert_eq!(cached_fragment_ids(&next), vec![0, 3]);
     assert_eq!(next.fragments[1].files.len(), 1);
     assert_eq!(
-        next.reader_feature_flags & crate::feature_flags::FLAG_DELETION_FILES,
+        next.reader_feature_word() & crate::feature_flags::Feature::DeletionFiles.mask(),
         0
     );
     assert_eq!(
-        next.writer_feature_flags & crate::feature_flags::FLAG_DELETION_FILES,
+        next.writer_feature_word() & crate::feature_flags::Feature::DeletionFiles.mask(),
         0
     );
 }
@@ -380,9 +380,11 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
         DataStorageFormat::new(ConcreteFileVersion::V2_0),
         HashMap::new(),
     );
-    base.reader_feature_flags = FLAG_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX;
-    base.writer_feature_flags =
-        FLAG_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX | FLAG_OBJECT_METADATA;
+    *base.reader_feature_word_mut() =
+        Feature::StableRowIds.mask() | Feature::FragmentReuseIndex.mask();
+    *base.writer_feature_word_mut() = Feature::StableRowIds.mask()
+        | Feature::FragmentReuseIndex.mask()
+        | Feature::ObjectMetadata.mask();
     base.next_row_id = 16;
     base.clustering = vec![crate::format::ClusteringDefinition {
         id: 2,
@@ -497,5 +499,8 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
             .iter()
             .any(|i| i.name == FRAG_REUSE_INDEX_NAME && i.uuid == next_fri.uuid)
     );
-    assert_ne!(next.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+    assert_ne!(
+        next.writer_feature_word() & Feature::ObjectMetadata.mask(),
+        0
+    );
 }

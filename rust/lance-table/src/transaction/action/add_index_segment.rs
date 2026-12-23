@@ -611,7 +611,7 @@ impl TryFrom<IndexMetadata> for AddIndexSegmentParts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::FLAG_OBJECT_METADATA;
+    use crate::feature_flags::Feature;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
     use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
     use crate::transaction::action::test_support::frag_reuse::{
@@ -709,10 +709,13 @@ mod tests {
         assert_eq!(index.clustering_id, clustering_id);
         assert_eq!(index.metadata, metadata);
         assert_eq!(
-            next.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            next.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
             clustering_id.is_some() || has_metadata
         );
-        assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_eq!(
+            next.reader_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
     }
 
     /// The stated minor version is recorded on a table that tracks minor
@@ -729,7 +732,8 @@ mod tests {
     ) {
         let mut manifest = backed_manifest();
         if tracked {
-            manifest.writer_feature_flags |= crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+            *manifest.writer_feature_word_mut() |=
+                crate::feature_flags::Feature::IndexMinorVersions.mask();
         }
         let mut actions = Vec::new();
         if opt_in {

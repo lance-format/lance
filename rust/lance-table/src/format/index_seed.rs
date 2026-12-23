@@ -5,6 +5,8 @@
 
 use std::{io::Cursor, sync::Arc};
 
+use crate::feature_flags::Feature;
+
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use bytes::Bytes;
@@ -42,15 +44,31 @@ pub trait IndexSeedWriter: Send + std::fmt::Debug {
     /// (zone map seeds append the `rows_per_zone` they were collected with).
     fn schema_metadata_value(&self, buf_index: u32) -> String;
 
-    /// The dataset feature flags a reader must support to interpret the seeds
-    /// this writer produces, as bits of both `reader_feature_flags` and
-    /// `writer_feature_flags`.
+    /// The table features a reader must support to interpret the seeds
+    /// this writer produces.
     ///
-    /// The write path embeds a seed only when the dataset snapshot already
-    /// carries these bits, so a manifest never references a seed its bits do
-    /// not announce. Zero (the default) means the format needs no flag.
+    /// The write path embeds a seed only when the dataset snapshot already has
+    /// these features, so a manifest never references a seed its features do not
+    /// announce. Empty (the default) means the format needs none.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::Feature;
+    ///
+    /// fn required_features() -> &'static [Feature] {
+    ///     &[Feature::ZoneWriteSeeds]
+    /// }
+    /// ```
+    fn required_features(&self) -> &[Feature] {
+        &[]
+    }
+
+    /// [`Self::required_features`] as bits of the stored feature flag words. The
+    /// write path still honors an implementation that returns more than that.
+    #[deprecated(since = "17.0.0", note = "implement required_features instead")]
     fn required_feature_flags(&self) -> u64 {
-        0
+        self.required_features()
+            .iter()
+            .fold(0, |flags, feature| flags | feature.mask())
     }
 }
 
