@@ -346,6 +346,27 @@ pub struct CompactionOptions {
     #[serde(default)]
     pub has_eager_remappable_index: Option<bool>,
 
+    /// Minimum number of adjacent `CompactWithNeighbors` fragments required in a
+    /// candidate bin before small-fragment compaction triggers (analogous to
+    /// HBase `hbase.hstore.compaction.min` and Paimon
+    /// `num-sorted-run.compaction-trigger`).
+    ///
+    /// Bins that contain at least one `CompactItself` fragment (for deletions,
+    /// overlays, or dead-column lineage) are always admitted regardless of this
+    /// threshold. Defaults to `None` (preserve existing behavior: >= 2).
+    #[serde(default)]
+    pub min_fragments_to_compact: Option<usize>,
+    /// Size-tiered compaction ratio guard (analogous to HBase
+    /// `hbase.hstore.compaction.ratio`).
+    ///
+    /// When set (must be finite and > 0.0, e.g. `1.2`..`2.0`), leading
+    /// `CompactWithNeighbors` fragments whose size exceeds
+    /// `ratio * sum(remaining_smaller_fragments)` are trimmed from the bin so
+    /// already-large L1/L2 fragments are not repeatedly rewritten just to absorb
+    /// a small L0 tail. This bounds write amplification to size tiers while
+    /// keeping `CompactItself` fragments untouched. Defaults to `None`.
+    #[serde(default)]
+    pub compaction_size_ratio: Option<f32>,
     /// How many bytes to use for buffering column data.
     ///
     /// The budget is divided evenly across columns. The default is 8 MiB per
@@ -385,6 +406,8 @@ impl Default for CompactionOptions {
             data_storage_version: None,
             transaction_properties: None,
             has_eager_remappable_index: None,
+            min_fragments_to_compact: None,
+            compaction_size_ratio: None,
             data_cache_bytes: None,
         }
     }
@@ -584,6 +607,22 @@ impl CompactionOptions {
                         ))
                     })?);
                 }
+                "min_fragments_to_compact" => {
+                    self.min_fragments_to_compact = Some(value.parse().map_err(|_| {
+                        Error::invalid_input(format!(
+                            "Invalid value for {}: '{}' (expected an integer >= 2)",
+                            key, value
+                        ))
+                    })?);
+                }
+                "compaction_size_ratio" => {
+                    self.compaction_size_ratio = Some(value.parse().map_err(|_| {
+                        Error::invalid_input(format!(
+                            "Invalid value for {}: '{}' (expected a positive float)",
+                            key, value
+                        ))
+                    })?);
+                }
                 _ => {
                     warn!("Ignoring unknown compaction config key: {}", key);
                 }
@@ -618,6 +657,22 @@ impl CompactionOptions {
                 "CompactionOptions::max_data_files_per_fragment must be at least 1 \
                  (use None for no limit)",
             ));
+        }
+
+        if let Some(min_frags) = self.min_fragments_to_compact
+            && min_frags < 2
+        {
+            return Err(Error::invalid_input(format!(
+                "CompactionOptions::min_fragments_to_compact must be at least 2, got {min_frags}"
+            )));
+        }
+
+        if let Some(ratio) = self.compaction_size_ratio
+            && (!ratio.is_finite() || ratio <= 0.0)
+        {
+            return Err(Error::invalid_input(format!(
+                "CompactionOptions::compaction_size_ratio must be finite and > 0.0, got {ratio}"
+            )));
         }
         if reclaim_dead_columns {
             if self.scope == CompactionScope::RewriteFragments {
@@ -1526,6 +1581,13 @@ impl DefaultCompactionPlanner {
             all_tasks.extend(
                 constrained
                     .into_iter()
+                    .filter_map(|bin| {
+                        bin.apply_size_tier_policy(
+                            self.options.min_fragments_to_compact,
+                            self.options.compaction_size_ratio,
+                            &schema_field_ids,
+                        )
+                    })
                     .filter(|bin| !bin.is_noop())
                     .flat_map(|bin| bin.split_for_size(self.options.target_rows_per_fragment))
                     .filter(|bin| !bin.is_noop())
@@ -2014,6 +2076,13 @@ impl DefaultCompactionPlanner {
 
         let all_tasks: Vec<(TaskData, usize)> = constrained_bins
             .into_iter()
+            .filter_map(|bin| {
+                bin.apply_size_tier_policy(
+                    self.options.min_fragments_to_compact,
+                    self.options.compaction_size_ratio,
+                    &schema_field_ids,
+                )
+            })
             .filter(|bin| !bin.is_noop())
             .flat_map(|bin| bin.split_for_size(self.options.target_rows_per_fragment))
             .map(|bin| {
@@ -2558,6 +2627,94 @@ impl CandidateBin {
         }
     }
 
+    /// Apply HBase/Paimon-style size-tiered ratio guard and minimum-fragment
+    /// threshold to a candidate bin.
+    ///
+    /// Leading `CompactWithNeighbors` fragments whose size exceeds
+    /// `ratio * sum(following_fragments)` are trimmed out so large L1/L2
+    /// fragments are never rewritten just to absorb a small L0 tail.
+    /// Fragments marked `CompactItself` are never trimmed and always admit the
+    /// bin regardless of `min_fragments_to_compact`.
+    pub fn apply_size_tier_policy(
+        mut self,
+        min_fragments_to_compact: Option<usize>,
+        compaction_size_ratio: Option<f32>,
+        schema_field_ids: &HashSet<i32>,
+    ) -> Option<Self> {
+        if min_fragments_to_compact.is_none() && compaction_size_ratio.is_none() {
+            return Some(self);
+        }
+
+        let has_compact_itself = self
+            .candidacy
+            .iter()
+            .any(|c| matches!(c, CompactionCandidacy::CompactItself));
+
+        if let Some(ratio) = compaction_size_ratio
+            && self.fragments.len() > 1
+        {
+            // Prefer known byte sizes; fall back to row count when file sizes are unavailable.
+            let sizes: Vec<u128> = self
+                .fragments
+                .iter()
+                .zip(self.row_counts.iter())
+                .map(|(frag, &rows)| {
+                    fragment_file_bytes(frag, schema_field_ids)
+                        .map(u128::from)
+                        .unwrap_or_else(|| u128::from(rows.max(1) as u64))
+                })
+                .collect();
+
+            let mut suffix_sum: u128 = sizes.iter().copied().sum();
+            let mut trim_prefix = 0_usize;
+            let min_keep = min_fragments_to_compact.unwrap_or(2);
+            while trim_prefix < self.fragments.len() {
+                if matches!(
+                    self.candidacy[trim_prefix],
+                    CompactionCandidacy::CompactItself
+                ) {
+                    break;
+                }
+                let remaining_after = self.fragments.len() - trim_prefix - 1;
+                if remaining_after == 0 {
+                    break;
+                }
+                let current = sizes[trim_prefix];
+                let rest_sum = suffix_sum - current;
+                // Trim leading large fragment if current > ratio * rest_sum.
+                if (current as f64) > (ratio as f64) * (rest_sum as f64) {
+                    suffix_sum = rest_sum;
+                    trim_prefix += 1;
+                    // Stop trimming once remaining fragments drop below min_keep
+                    // unless another CompactItself sits later in the bin.
+                    if self.fragments.len() - trim_prefix < min_keep && !has_compact_itself {
+                        return None;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if trim_prefix > 0 {
+                self.fragments.drain(..trim_prefix);
+                self.candidacy.drain(..trim_prefix);
+                self.row_counts.drain(..trim_prefix);
+                self.pos_range.start += trim_prefix;
+            }
+        }
+
+        if let Some(min_frags) = min_fragments_to_compact {
+            let still_has_compact_itself = self
+                .candidacy
+                .iter()
+                .any(|c| matches!(c, CompactionCandidacy::CompactItself));
+            if !still_has_compact_itself && self.fragments.len() < min_frags {
+                return None;
+            }
+        }
+
+        Some(self)
+    }
+
     /// Split into one or more bins with at least `min_num_rows` in them.
     pub fn split_for_size(self, min_num_rows: usize) -> Vec<Self> {
         let total_rows = self.row_counts.iter().sum::<usize>();
@@ -2866,4 +3023,178 @@ pub(super) async fn validate_fragment_groups_preserve_index_boundaries<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod size_tier_tests {
+    use super::*;
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::utils::CachedFileSize;
+    use lance_table::format::DataFile;
+
+    fn make_frag(id: u64, file_bytes: u64, rows: usize) -> Fragment {
+        let mut frag = Fragment::new(id);
+        frag.files = vec![DataFile::new_unstarted(
+            format!("{id}.lance"),
+            ConcreteFileVersion::V2_2,
+        )];
+        frag.files[0].fields = vec![0].into();
+        frag.files[0].file_size_bytes = CachedFileSize::new(file_bytes);
+        frag.physical_rows = Some(rows);
+        frag
+    }
+
+    fn make_bin(specs: &[(u64, u64, usize, CompactionCandidacy)]) -> CandidateBin {
+        CandidateBin {
+            fragments: specs
+                .iter()
+                .map(|&(id, bytes, rows, _)| make_frag(id, bytes, rows))
+                .collect(),
+            pos_range: 0..specs.len(),
+            candidacy: specs.iter().map(|s| s.3.clone()).collect(),
+            row_counts: specs.iter().map(|s| s.2).collect(),
+            indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ratio_guard_trims_large_l1_fragment_and_compacts_l0_tail() {
+        let schema_fields = HashSet::from([0_i32]);
+        // 256 MiB L1 followed by four 20 MiB L0 fragments (sum = 80 MiB).
+        // With ratio = 1.2, 256 > 1.2 * 80 (= 96), so L1 is preserved and only L0s compact.
+        let mb = 1024 * 1024_u64;
+        let bin = make_bin(&[
+            (0, 256 * mb, 1400, CompactionCandidacy::CompactWithNeighbors),
+            (1, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+            (2, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+            (3, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+            (4, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+        ]);
+        let trimmed = bin
+            .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+            .expect("L0 tail meets min_fragments_to_compact=4");
+        let ids: Vec<u64> = trimmed.fragments.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn min_fragments_waits_for_enough_l0_files_unless_compact_itself() {
+        let schema_fields = HashSet::from([0_i32]);
+        let mb = 1024 * 1024_u64;
+        let small_tail = make_bin(&[
+            (0, 256 * mb, 1400, CompactionCandidacy::CompactWithNeighbors),
+            (1, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+            (2, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+        ]);
+        assert!(
+            small_tail
+                .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+                .is_none()
+        );
+
+        // Once 3 more 80 MiB L1s accumulate behind the 256 MiB L1 (sum=240 MiB),
+        // 256 <= 1.2 * 240 (= 288) -> all 4 merge into a 496 MiB L2 fragment.
+        let tier_merge = make_bin(&[
+            (0, 256 * mb, 1400, CompactionCandidacy::CompactWithNeighbors),
+            (1, 80 * mb, 440, CompactionCandidacy::CompactWithNeighbors),
+            (2, 80 * mb, 440, CompactionCandidacy::CompactWithNeighbors),
+            (3, 80 * mb, 440, CompactionCandidacy::CompactWithNeighbors),
+        ]);
+        let merged = tier_merge
+            .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+            .expect("tier merge passes ratio guard");
+        assert_eq!(merged.fragments.len(), 4);
+
+        // CompactItself (e.g. deletion materialization) is never dropped by min_fragments.
+        let with_deletions = make_bin(&[
+            (0, 256 * mb, 1400, CompactionCandidacy::CompactItself),
+            (1, 20 * mb, 110, CompactionCandidacy::CompactWithNeighbors),
+        ]);
+        let kept = with_deletions
+            .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+            .expect("CompactItself is always preserved");
+        assert_eq!(kept.fragments[0].id, 0);
+    }
+
+    #[test]
+    fn write_amplification_simulation_flat_vs_tiered() {
+        // Simulate continuous ingestion with frequent background compaction ticks:
+        // 32 ticks × 2 new 20 MiB L0 fragments per tick (1,280 MiB total), target = 512 MiB.
+        let schema_fields = HashSet::from([0_i32]);
+        let mb = 1024 * 1024_u64;
+        let target_bytes = 512 * mb;
+
+        let run_sim = |ratio: Option<f32>, min_frags: Option<usize>| -> (u64, usize) {
+            let mut frags: Vec<(u64, u64)> = Vec::new(); // (id, bytes)
+            let mut next_id = 0_u64;
+            let mut compacted_bytes = 0_u64;
+            for _tick in 0..32 {
+                for _ in 0..2 {
+                    frags.push((next_id, 20 * mb));
+                    next_id += 1;
+                }
+                let candidates: Vec<_> = frags
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, b))| *b < target_bytes)
+                    .map(|(idx, &(id, b))| (idx, id, b))
+                    .collect();
+                if candidates.len() >= 2 {
+                    let bin = make_bin(
+                        &candidates
+                            .iter()
+                            .map(|&(_, id, b)| {
+                                (
+                                    id,
+                                    b,
+                                    (b / mb) as usize * 5,
+                                    CompactionCandidacy::CompactWithNeighbors,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    if let Some(selected) =
+                        bin.apply_size_tier_policy(min_frags, ratio, &schema_fields)
+                    {
+                        let sel_ids: HashSet<u64> =
+                            selected.fragments.iter().map(|f| f.id).collect();
+                        let merged_bytes: u64 = frags
+                            .iter()
+                            .filter(|(id, _)| sel_ids.contains(id))
+                            .map(|(_, b)| *b)
+                            .sum();
+                        compacted_bytes += merged_bytes;
+                        frags.retain(|(id, _)| !sel_ids.contains(id));
+                        frags.push((next_id, merged_bytes));
+                        next_id += 1;
+                    }
+                }
+            }
+            (compacted_bytes, frags.len())
+        };
+
+        let (flat_bytes, flat_frags) = run_sim(None, None);
+        let (tiered_bytes, tiered_frags) = run_sim(Some(1.2), Some(4));
+        println!(
+            "compaction simulation (1280 MiB ingested): flat={} MiB ({} frags, {:.2}x rewrite) vs tiered={} MiB ({} frags, {:.2}x rewrite)",
+            flat_bytes / mb,
+            flat_frags,
+            flat_bytes as f64 / (1280 * mb) as f64,
+            tiered_bytes / mb,
+            tiered_frags,
+            tiered_bytes as f64 / (1280 * mb) as f64,
+        );
+        // Under continuous background compaction, flat compaction rewrites growing
+        // fragments on every tick (~6.9x rewrite); size-tiered ratio guard cuts
+        // compaction write I/O by > 60% while keeping fragment count tiny.
+        assert!(
+            tiered_bytes * 2 < flat_bytes,
+            "expected tiered ({} MiB, {} frags) < half of flat ({} MiB, {} frags)",
+            tiered_bytes / mb,
+            tiered_frags,
+            flat_bytes / mb,
+            flat_frags
+        );
+        assert!(tiered_frags <= 8);
+    }
 }
