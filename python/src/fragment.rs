@@ -29,7 +29,7 @@ use lance::dataset::{
     InsertBuilder, NewColumnTransform, OverlayWriter as LanceOverlayWriter, UpdateJoinOptions,
     UpdateJoinStrategy, WriteParams,
 };
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, Schema};
 use lance_core::is_system_column;
 use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
@@ -39,7 +39,7 @@ use lance_table::format::{
 };
 use lance_table::io::deletion::deletion_file_path;
 use pyo3::basic::CompareOp;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyBytes, PyList, PyTuple};
 use pyo3::{exceptions::*, types::PyDict};
 use pyo3::{intern, prelude::*};
 use roaring::RoaringBitmap;
@@ -52,6 +52,31 @@ use crate::utils::{PyLance, export_vec, extract_vec};
 use crate::{Dataset, Scanner, rt};
 
 type UpdateColumnsResult = (PyLance<Fragment>, Vec<u32>, Option<Vec<u8>>);
+
+/// Serialize the schema a staged fragment was written with, for transport
+/// from the writer to the committer as [`FragmentMetadata.schema_witness`].
+pub(crate) fn schema_to_witness_bytes(schema: &Schema) -> Vec<u8> {
+    use prost::Message;
+    let pb_schema = lance_file::format::pb::Schema {
+        fields: lance_file::datatypes::Fields::from(schema).0,
+        metadata: schema
+            .metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone().into_bytes()))
+            .collect(),
+    };
+    pb_schema.encode_to_vec()
+}
+
+/// Reconstruct the writer's schema from [`FragmentMetadata.schema_witness`]
+/// bytes. Schema-level metadata is not needed for the validation and is
+/// dropped.
+pub(crate) fn witness_bytes_to_schema(bytes: &[u8]) -> lance_core::Result<Schema> {
+    use prost::Message;
+    let pb_schema = lance_file::format::pb::Schema::decode(bytes)
+        .map_err(|err| Error::invalid_input(format!("invalid schema witness bytes: {err}")))?;
+    Schema::try_from(&lance_file::datatypes::Fields(pb_schema.fields))
+}
 
 fn update_columns_result(
     result: FragmentUpdateColumnsResult,
@@ -206,7 +231,7 @@ impl FileFragment {
         fragment_id: Option<usize>,
         reader: &Bound<PyAny>,
         kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<PyLance<Fragment>> {
+    ) -> PyResult<(PyLance<Fragment>, Vec<u8>)> {
         let params = if let Some(kw_params) = kwargs {
             get_write_params(kw_params, dataset_uri)?
         } else {
@@ -217,12 +242,19 @@ impl FileFragment {
 
         reader.py().detach(|| {
             rt().runtime.block_on(async move {
-                let metadata =
-                    LanceFragment::create(dataset_uri, fragment_id.unwrap_or(0), batches, params)
-                        .await
-                        .map_err(|err| PyIOError::new_err(err.to_string()))?;
+                // The schema witness travels with the fragment metadata from
+                // writer to committer so an append can reject a mismapped
+                // fragment; it is never persisted in the fragment itself.
+                let (metadata, schema) = LanceFragment::create_with_witness(
+                    dataset_uri,
+                    fragment_id.unwrap_or(0),
+                    batches,
+                    params,
+                )
+                .await
+                .map_err(|err| PyIOError::new_err(err.to_string()))?;
 
-                Ok(PyLance(metadata))
+                Ok((PyLance(metadata), schema_to_witness_bytes(&schema)))
             })
         })
     }
@@ -837,7 +869,7 @@ fn do_write_fragments(
     dest: PyWriteDest,
     reader: &Bound<PyAny>,
     kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Transaction> {
+) -> PyResult<(Transaction, Schema)> {
     let batches = convert_reader(reader)?;
 
     let params = match kwargs {
@@ -849,7 +881,7 @@ fn do_write_fragments(
         Some(reader.py()),
         InsertBuilder::new(dest.as_dest())
             .with_params(&params)
-            .execute_uncommitted_stream(batches),
+            .execute_uncommitted_stream_with_witness(batches),
     )?
     .map_err(|err| PyIOError::new_err(err.to_string()))
 }
@@ -861,7 +893,8 @@ pub fn write_fragments(
     reader: &Bound<'_, PyAny>,
     kwargs: Option<&Bound<PyDict>>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let written = do_write_fragments(dest, reader, kwargs)?;
+    let py = reader.py();
+    let (written, witness_schema) = do_write_fragments(dest, reader, kwargs)?;
 
     let get_fragments = |operation| match operation {
         Operation::Overwrite { fragments, .. } => Ok(fragments),
@@ -871,7 +904,12 @@ pub fn write_fragments(
     let fragments =
         get_fragments(written.operation).map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
 
-    export_vec(reader.py(), &fragments)
+    let exported = export_vec(py, &fragments)?;
+    let witness = PyBytes::new(py, &schema_to_witness_bytes(&witness_schema));
+    for fragment in &exported {
+        fragment.bind(py).setattr("_schema_witness", &witness)?;
+    }
+    Ok(exported)
 }
 
 #[pyfunction(name = "_write_fragments_transaction")]
@@ -881,9 +919,21 @@ pub fn write_fragments_transaction<'py>(
     reader: &'py Bound<'py, PyAny>,
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let written = do_write_fragments(dest, reader, kwargs)?;
+    let py = reader.py();
+    let (written, witness_schema) = do_write_fragments(dest, reader, kwargs)?;
 
-    PyLance(written).into_pyobject(reader.py())
+    let transaction = PyLance(written).into_pyobject(py)?;
+    // The witness rides on the transaction's fragments so a commit can validate
+    // them without the writer being involved again.
+    let witness = PyBytes::new(py, &schema_to_witness_bytes(&witness_schema));
+    if let Ok(operation) = transaction.getattr("operation")
+        && let Ok(fragments) = operation.getattr("fragments")
+    {
+        for fragment in fragments.try_iter()? {
+            fragment?.setattr("_schema_witness", &witness)?;
+        }
+    }
+    Ok(transaction)
 }
 
 fn convert_reader(reader: &Bound<PyAny>) -> PyResult<Box<dyn RecordBatchReader + Send + 'static>> {
@@ -1295,6 +1345,9 @@ impl<'py> IntoPyObject<'py> for PyLance<&Fragment> {
             overlays,
             self.0.clustering_id,
             self.0.metadata.clone(),
+            // Fragments read back from a dataset have no schema witness; only
+            // freshly staged ones carry it in memory.
+            py.None(),
         ))
     }
 }

@@ -124,10 +124,28 @@ impl<'a> FragmentCreateBuilder<'a> {
         source: impl StreamingWriteSource,
         id: Option<u64>,
     ) -> Result<Fragment> {
+        let (fragment, _) = self.write_with_witness(source, id).await?;
+        Ok(fragment)
+    }
+
+    /// Write a fragment, returning the schema it was written with alongside it.
+    ///
+    /// The schema is the writer's witness for
+    /// [`Fragment::validate_schema_witness`]: a committer that receives staged
+    /// fragments out-of-band can check the writer's field-id mapping against
+    /// the target dataset before appending, instead of finding a misaligned
+    /// column later as a decode error.
+    #[doc(hidden)]
+    pub async fn write_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+        id: Option<u64>,
+    ) -> Result<(Fragment, Schema)> {
         let scope = OperationScope::start(ObservedOperation::Write, || None)?;
         let stage = scope.stages().start("write_fragments");
         let prepared = self.prepare_write(source).await?;
         let id = id.unwrap_or_default();
+        let schema = prepared.schema.clone();
         let fragment = if prepared.version == ConcreteFileVersion::V1 {
             self.write_v1_impl(prepared, id).await
         } else {
@@ -135,7 +153,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         }?;
         stage.complete();
         scope.finish();
-        Ok(fragment)
+        Ok((fragment, schema))
     }
 
     /// Write multi fragment which separated by max_rows_per_file.
@@ -143,6 +161,18 @@ impl<'a> FragmentCreateBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Vec<Fragment>> {
+        let (fragments, _) = self.write_fragments_with_witness(source).await?;
+        Ok(fragments)
+    }
+
+    /// Write multi fragment which separated by max_rows_per_file, returning
+    /// the schema they were written with alongside them. See
+    /// [`Self::write_with_witness`].
+    #[doc(hidden)]
+    pub async fn write_fragments_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(Vec<Fragment>, Schema)> {
         let scope = OperationScope::start(ObservedOperation::Write, || None)?;
         let stage = scope.stages().start("write_fragments");
         let mut prepared = self.prepare_write(source).await?;
@@ -154,6 +184,7 @@ impl<'a> FragmentCreateBuilder<'a> {
                 &prepared.base_path,
             )
             .await?;
+        let schema = prepared.schema.clone();
         let fragments = write_fragments_direct(
             prepared.version,
             prepared.existing_dataset.as_ref(),
@@ -173,7 +204,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         .await?;
         stage.complete();
         scope.finish();
-        Ok(fragments)
+        Ok((fragments, schema))
     }
 
     async fn prepare_write(

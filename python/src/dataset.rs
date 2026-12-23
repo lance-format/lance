@@ -149,6 +149,131 @@ type PyBlobBytes = Option<Py<PyBytes>>;
 type PyReadBlob = (u64, PyBlobBytes);
 type PyReadBlobRange = (usize, u64, PyBlobBytes);
 
+/// Decode the schema witness of every fragment of an `Append` operation.
+///
+/// Fragments written with the same schema share one decoded schema, so a
+/// coordinator staging many fragments with one write schema holds a single
+/// copy instead of one per fragment.
+fn append_witnesses(
+    operation: &Bound<'_, PyAny>,
+    fragment_count: usize,
+    decoded: &mut HashMap<Vec<u8>, Arc<lance_core::datatypes::Schema>>,
+) -> PyResult<Option<Vec<Option<Arc<lance_core::datatypes::Schema>>>>> {
+    let mut witnesses: Vec<Option<Arc<lance_core::datatypes::Schema>>> =
+        Vec::with_capacity(fragment_count);
+    for fragment in operation.getattr("fragments")?.try_iter()? {
+        let bytes: Option<Vec<u8>> = fragment?.getattr("schema_witness")?.extract()?;
+        match bytes {
+            Some(bytes) => {
+                let witness = match decoded.get(&bytes) {
+                    Some(witness) => witness.clone(),
+                    None => {
+                        let witness = Arc::new(
+                            crate::fragment::witness_bytes_to_schema(&bytes).infer_error()?,
+                        );
+                        decoded.insert(bytes, witness.clone());
+                        witness
+                    }
+                };
+                witnesses.push(Some(witness));
+            }
+            None => witnesses.push(None),
+        }
+    }
+    Ok(witnesses.iter().any(Option::is_some).then_some(witnesses))
+}
+
+/// Check every witnessed fragment of an `Append` against `target`.
+fn validate_append_witnesses(
+    fragments: &[Fragment],
+    witnesses: &[Option<Arc<lance_core::datatypes::Schema>>],
+    target: &lance_core::datatypes::Schema,
+) -> lance_core::Result<()> {
+    for (fragment, witness) in fragments.iter().zip(witnesses) {
+        if let Some(witness) = witness {
+            fragment.validate_schema_witness(witness, target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build the pre-publication check for witnessed append fragments.
+///
+/// The commit runs it against the manifest an attempt would publish, after
+/// rebasing and before any transaction file or manifest is written. Failures
+/// are also recorded so the binding can report them as `ValueError` while
+/// leaving every other commit error on its existing path.
+#[allow(clippy::type_complexity)]
+fn witness_pre_publication_check(
+    fragments: Vec<Fragment>,
+    witnesses: Vec<Option<Arc<lance_core::datatypes::Schema>>>,
+    error_out: Arc<Mutex<Option<String>>>,
+) -> Arc<dyn Fn(&Manifest) -> lance_core::Result<()> + Send + Sync> {
+    Arc::new(move |manifest: &Manifest| {
+        let result = validate_append_witnesses(&fragments, &witnesses, &manifest.schema);
+        if let Err(error) = &result
+            && let Ok(mut slot) = error_out.lock()
+        {
+            *slot = Some(error.to_string());
+        }
+        result
+    })
+}
+
+/// Open the snapshot a commit transaction was staged against.
+///
+/// The transaction's field ids are resolved against this snapshot before the
+/// commit runs; the witness check itself runs against the published manifest.
+fn open_destination(
+    dest: &PyWriteDest,
+    object_store_params: Option<ObjectStoreParams>,
+    commit_handler: Option<Arc<dyn CommitHandler>>,
+    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+) -> PyResult<Option<Arc<LanceDataset>>> {
+    match dest {
+        PyWriteDest::Dataset(dataset) => Ok(Some(dataset.ds.clone())),
+        PyWriteDest::Uri(uri) => rt()
+            .block_on(None, async {
+                let mut builder = DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
+                    store_options: object_store_params,
+                    commit_handler,
+                    ..Default::default()
+                });
+                if let Some(params) = base_store_params {
+                    for (path, options) in params {
+                        builder = builder.with_base_store_params(path, options);
+                    }
+                }
+                match builder.load().await {
+                    Ok(dataset) => Ok(Some(Arc::new(dataset))),
+                    Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })?
+            .map_err(|err| PyIOError::new_err(err.to_string())),
+    }
+}
+
+fn open_commit_snapshot(
+    dest: &PyWriteDest,
+    read_version: u64,
+    object_store_params: Option<ObjectStoreParams>,
+    commit_handler: Option<Arc<dyn CommitHandler>>,
+    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+) -> PyResult<Option<Arc<LanceDataset>>> {
+    let dataset = open_destination(dest, object_store_params, commit_handler, base_store_params)?;
+    let dataset = match dataset {
+        Some(dataset) if read_version != 0 && dataset.version_id() != read_version => {
+            let checked_out = rt()
+                .block_on(None, dataset.checkout_version(read_version))?
+                .map_err(|err| PyIOError::new_err(err.to_string()))?;
+            Some(Arc::new(checked_out))
+        }
+        dataset => dataset,
+    };
+    Ok(dataset)
+}
+
 /// The table root of a dataset opened at `uri`. A branch dataset is reopened at
 /// its branch uri, so the branch recorded in the serialized manifest is stripped.
 fn table_root_uri(uri: &str, manifest: Option<&[u8]>) -> PyResult<String> {
@@ -3871,6 +3996,22 @@ impl Dataset {
             _ => None,
         };
         let is_arrow = input_schema.is_some_and(|schema| !schema.is_instance_of::<LanceSchema>());
+
+        // The schema witness travels with each staged fragment from the writer
+        // to the committer (in memory or through pickling; it is never
+        // persisted). A fragment that carries one is validated against the
+        // manifest this commit publishes, so a fragment written from a
+        // mismapped field-id-to-column mapping is rejected instead of silently
+        // misaligned. Each fragment validates against its own decoded witness:
+        // identical schemas can serialize differently (schema metadata is a
+        // protobuf map), so the payloads themselves are never compared.
+        let mut decoded_witnesses = HashMap::new();
+        let append_witnesses = match &rust_transaction.operation {
+            Operation::Append { fragments } => {
+                append_witnesses(&operation, fragments.len(), &mut decoded_witnesses)?
+            }
+            _ => None,
+        };
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
@@ -3916,62 +4057,50 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
-        let read_dataset = if is_arrow {
-            rt().block_on(Some(transaction.py()), async {
-                let dataset = match &dest {
-                    PyWriteDest::Dataset(dataset) => Some(dataset.ds.clone()),
-                    PyWriteDest::Uri(uri) => {
-                        let mut builder =
-                            DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
-                                store_options: object_store_params.clone(),
-                                commit_handler: commit_handler.clone(),
-                                ..Default::default()
-                            });
-                        if let Some(params) = &base_store_params {
-                            for (path, options) in params {
-                                builder = builder.with_base_store_params(path, options.clone());
-                            }
-                        }
-                        match builder.load().await {
-                            Ok(dataset) => Some(Arc::new(dataset)),
-                            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
-                            Err(error) => return Err(error),
-                        }
-                    }
-                };
-                let dataset = match dataset {
-                    Some(dataset)
-                        if rust_transaction.read_version != 0
-                            && dataset.version_id() != rust_transaction.read_version =>
-                    {
-                        Some(Arc::new(
-                            dataset
-                                .checkout_version(rust_transaction.read_version)
-                                .await?,
-                        ))
-                    }
-                    dataset => dataset,
-                };
-                resolve_arrow_field_ids(
-                    dataset.as_ref().map(|dataset| dataset.manifest()),
-                    &mut rust_transaction.operation,
-                )?;
-                Ok::<_, Error>(dataset)
-            })?
-            .infer_error()?
+        let detached = detached.unwrap_or(false);
+        let read_dataset = if is_arrow || append_witnesses.is_some() {
+            let dataset = open_commit_snapshot(
+                &dest,
+                rust_transaction.read_version,
+                object_store_params.clone(),
+                commit_handler.clone(),
+                base_store_params.clone(),
+            )?;
+            resolve_arrow_field_ids(
+                dataset.as_ref().map(|dataset| dataset.manifest()),
+                &mut rust_transaction.operation,
+            )
+            .infer_error()?;
+            dataset
         } else {
             None
         };
         let destination = read_dataset
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
+
         let mut builder = CommitBuilder::new(destination)
             .enable_table_uuid(enable_table_uuid)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
-            .with_detached(detached.unwrap_or(false))
+            .with_detached(detached)
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout)
             .with_base_store_params(base_store_params);
+
+        // Validate each witnessed append against the manifest this attempt
+        // would publish. The check runs after rebasing and before any write, so
+        // a schema change between admission and publication is still caught and
+        // a retry revalidates the manifest it would actually build.
+        let witness_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let (Some(witnesses), Operation::Append { fragments }) =
+            (&append_witnesses, &rust_transaction.operation)
+        {
+            builder = builder.with_pre_publication(witness_pre_publication_check(
+                fragments.clone(),
+                witnesses.clone(),
+                witness_error.clone(),
+            ));
+        }
 
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
@@ -4004,12 +4133,18 @@ impl Dataset {
             builder = builder.with_commit_handler(commit_handler);
         }
 
-        let ds = rt()
-            .block_on(
-                commit_lock.map(|cl| cl.py()),
-                builder.execute(rust_transaction),
-            )?
-            .io_or_timeout_error()?;
+        let ds = match rt().block_on(
+            commit_lock.map(|cl| cl.py()),
+            builder.execute(rust_transaction),
+        )? {
+            Ok(dataset) => dataset,
+            Err(error) => {
+                if let Some(message) = witness_error.lock().ok().and_then(|mut slot| slot.take()) {
+                    return Err(PyValueError::new_err(message));
+                }
+                return Err(error).io_or_timeout_error();
+            }
+        };
 
         let uri = ds.uri().to_string();
         Ok(Self {
@@ -4024,7 +4159,7 @@ impl Dataset {
     #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None, base_store_params = None))]
     fn commit_batch(
         dest: PyWriteDest,
-        transactions: Vec<PyLance<Transaction>>,
+        transactions: &Bound<'_, PyAny>,
         commit_lock: Option<&Bound<'_, PyAny>>,
         storage_options: Option<HashMap<String, String>>,
         enable_v2_manifest_paths: Option<bool>,
@@ -4053,14 +4188,69 @@ impl Dataset {
             })
             .transpose()?;
 
+        let base_store_params =
+            crate::storage_options::base_store_params_from_options(base_store_params);
+
+        let detached = detached.unwrap_or(false);
+
+        // Collect all transactions and witnesses before the batch builds its
+        // merged manifest: the input may be a lazy iterable whose later
+        // elements observe a schema change committed while it is iterated.
+        // One decoded-payload cache is shared by the whole batch so a
+        // coordinator holding one transaction per worker retains one schema
+        // per distinct witness instead of one per transaction.
+        let mut decoded = HashMap::new();
+        let mut pending = Vec::new();
+        for transaction in transactions.try_iter()? {
+            let transaction = transaction?;
+            let rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
+            let witnesses = if let Operation::Append { fragments } = &rust_transaction.operation {
+                let operation = transaction.getattr("operation")?;
+                append_witnesses(&operation, fragments.len(), &mut decoded)?
+            } else {
+                None
+            };
+            pending.push((rust_transaction, witnesses));
+        }
+
+        // Flatten the batch exactly as the merged append will: fragments in
+        // transaction order, with `None` for transactions that carry no witness.
+        let mut all_appends = true;
+        let mut rust_transactions = Vec::with_capacity(pending.len());
+        let mut batch_fragments: Vec<Fragment> = Vec::new();
+        let mut batch_witnesses: Vec<Option<Arc<lance_core::datatypes::Schema>>> = Vec::new();
+        for (rust_transaction, witnesses) in pending {
+            match &rust_transaction.operation {
+                Operation::Append { fragments } => {
+                    match witnesses {
+                        Some(witnesses) => batch_witnesses.extend(witnesses),
+                        None => batch_witnesses.extend((0..fragments.len()).map(|_| None)),
+                    }
+                    batch_fragments.extend(fragments.iter().cloned());
+                }
+                _ => all_appends = false,
+            }
+            rust_transactions.push(rust_transaction);
+        }
+
         let mut builder = CommitBuilder::new(dest.as_dest())
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
-            .with_detached(detached.unwrap_or(false))
+            .with_detached(detached)
             .with_max_retries(max_retries.unwrap_or(20))
             .with_timeout(commit_timeout)
-            .with_base_store_params(crate::storage_options::base_store_params_from_options(
-                base_store_params,
+            .with_base_store_params(base_store_params);
+
+        // Validate the merged append against the manifest the batch actually
+        // publishes. `execute_batch` merges the inputs and rebases them, so this
+        // is the one schema that interprets every fragment.
+        let witness_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if all_appends && batch_witnesses.iter().any(Option::is_some) {
+            builder = builder.with_pre_publication(witness_pre_publication_check(
+                batch_fragments,
+                batch_witnesses,
+                witness_error.clone(),
             ));
+        }
 
         if let Some(store_params) = object_store_params {
             builder = builder.with_store_params(store_params);
@@ -4070,14 +4260,15 @@ impl Dataset {
             builder = builder.with_commit_handler(commit_handler);
         }
 
-        let transactions = transactions
-            .into_iter()
-            .map(|transaction| transaction.0)
-            .collect();
-
-        let res = rt()
-            .block_on(None, builder.execute_batch(transactions))?
-            .io_or_timeout_error()?;
+        let res = match rt().block_on(None, builder.execute_batch(rust_transactions))? {
+            Ok(res) => res,
+            Err(error) => {
+                if let Some(message) = witness_error.lock().ok().and_then(|mut slot| slot.take()) {
+                    return Err(PyValueError::new_err(message));
+                }
+                return Err(error).io_or_timeout_error();
+            }
+        };
         let uri = res.dataset.uri().to_string();
         let ds = Self {
             ds: Arc::new(res.dataset),

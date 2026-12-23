@@ -4873,6 +4873,135 @@ def test_fragment_object_metadata_round_trips_through_append(tmp_path: Path):
     assert kept.deletion_file is not None
 
 
+def test_append_rejects_fragment_schema_witness_mismatch(tmp_path: Path):
+    """A staged fragment written from a mismapped schema is rejected on append.
+
+    Reproduces #7146: a distributed writer assigns field ids from its own
+    column order, and appending those fragments by field id would silently
+    misalign columns. The schema witness returned by ``LanceFragment.create``
+    lets the committer detect the mismatch; nothing is persisted in the
+    fragment itself.
+    """
+    import pickle
+
+    dataset_dir = tmp_path / "dataset"
+    work_dir = tmp_path / "work"
+
+    table = pa.table({"id": [1, 2], "name": ["a", "b"], "count": [10, 20]})
+    dataset = lance.write_dataset(table, dataset_dir)
+
+    # The writer's order is (id=0, count=1, name=2) instead of the dataset's
+    # (id=0, name=1, count=2).
+    wrong = pa.table({"id": [3], "count": [30], "name": ["c"]})
+    fragment = lance.fragment.LanceFragment.create(str(work_dir), wrong)
+    assert fragment.schema_witness is not None
+    assert fragment.metadata == {}
+
+    # The witness survives the worker -> committer trip through pickle.
+    restored = pickle.loads(pickle.dumps(fragment))
+    assert restored.schema_witness == fragment.schema_witness
+
+    # Either mismapped id can be reported first: the writer's ids 1 and 2
+    # both differ in type from the dataset's.
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(
+            dataset,
+            lance.LanceOperation.Append([restored]),
+            read_version=dataset.version,
+        )
+
+    # A fragment staged with the dataset's schema passes the check, and the
+    # append reads back aligned. It is staged inside the dataset directory
+    # because its relative data paths resolve there.
+    matching = pa.table({"id": [4], "name": ["d"], "count": [40]})
+    fragment = lance.fragment.LanceFragment.create(str(dataset_dir), matching)
+    dataset = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append([fragment]),
+        read_version=dataset.version,
+    )
+    assert dataset.to_table()["name"].to_pylist() == ["a", "b", "d"]
+    assert dataset.to_table()["count"].to_pylist() == [10, 20, 40]
+
+    # Fragment metadata read back from a dataset carries no witness and keeps
+    # the legacy unvalidated behavior.
+    assert all(f.metadata.schema_witness is None for f in dataset.get_fragments())
+
+
+def test_write_fragments_returns_witnessed_fragments(tmp_path: Path):
+    """``write_fragments`` stages witnessed fragments for both return forms.
+
+    Reproduces the #7146 path: a coordinator writes fragments with
+    ``write_fragments`` and appends the result. Fragments staged from a schema
+    whose field ids do not match the dataset are rejected; matching ones append
+    and read back aligned.
+    """
+    dataset_dir = tmp_path / "dataset"
+    table = pa.table({"id": [1, 2], "name": ["a", "b"], "count": [10, 20]})
+    dataset = lance.write_dataset(table, dataset_dir)
+
+    # The writer's order is (id=0, count=1, name=2) instead of the dataset's
+    # (id=0, name=1, count=2).
+    wrong = pa.table({"id": [3], "count": [30], "name": ["c"]})
+    fragments = lance.fragment.write_fragments(
+        wrong, str(tmp_path / "work_list"), mode="create"
+    )
+    assert len(fragments) == 1
+    assert fragments[0].schema_witness is not None
+    # Read-only: only the writer can set the witness, so a caller cannot drop it.
+    with pytest.raises(AttributeError):
+        fragments[0].schema_witness = None
+
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(
+            dataset,
+            lance.LanceOperation.Append(fragments),
+            read_version=dataset.version,
+        )
+
+    # The transaction form carries the witness too. A create-mode write returns
+    # an Overwrite transaction, so commit it into its own destination and check
+    # the witness travelled with its fragments.
+    new_table = pa.table({"id": [4], "name": ["d"], "count": [40]})
+    transaction = lance.fragment.write_fragments(
+        new_table, str(tmp_path / "work_tx"), mode="create", return_transaction=True
+    )
+    assert transaction.operation.fragments[0].schema_witness is not None
+    other = lance.LanceDataset.commit(str(tmp_path / "work_tx"), transaction)
+    assert other.to_table()["name"].to_pylist() == ["d"]
+
+    matching = pa.table({"id": [5], "name": ["e"], "count": [50]})
+    fragments = lance.fragment.write_fragments(matching, dataset, mode="append")
+    dataset = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+    )
+    assert dataset.to_table()["name"].to_pylist() == ["a", "b", "e"]
+
+
+def test_append_accepts_equal_schemas_with_different_witness_bytes(tmp_path: Path):
+    """Equal worker schemas must append even if their witnesses differ as bytes.
+
+    Schema metadata is a protobuf map, so identical schemas need not serialize
+    to identical payloads. Each fragment is validated against its own decoded
+    witness instead of comparing payloads across fragments.
+    """
+    table = pa.table({"value": [1]}).replace_schema_metadata(
+        {b"source": b"worker", b"revision": b"1", b"application": b"example"}
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    fragments = [
+        lance.fragment.LanceFragment.create(tmp_path, table) for _ in range(32)
+    ]
+    appended = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+    )
+    assert appended.count_rows() == 33
+
+
 def test_nonzero_clustering_reference_reaches_rust_validation(tmp_path: Path):
     """A nonzero clustering_id crosses Python -> Rust on fragments and indices.
 
@@ -5246,6 +5375,310 @@ def test_commit_batch_append():
     assert isinstance(merged_txn, lance.Transaction)
     assert isinstance(merged_txn.operation, lance.LanceOperation.Append)
     assert merged_txn.operation.fragments == fragments2 + fragments3
+
+
+def test_batch_commit_must_validate_witness(tmp_path: Path):
+    """`commit_batch` applies the same schema-witness check as a single commit."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "name": ["a"], "count": [10]}), uri
+    )
+    staged = lance.fragment.write_fragments(
+        pa.table({"id": [2], "count": [20], "name": ["b"]}),
+        work,
+        mode="create",
+        return_transaction=True,
+    )
+    fragments = staged.operation.fragments
+    assert fragments[0].schema_witness is not None
+    # Make the staged files reachable from the destination, so a missing check
+    # would publish a misaligned version instead of failing on a missing file.
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    transaction = lance.Transaction(
+        dataset.version, lance.LanceOperation.Append(fragments)
+    )
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(dataset, transaction)
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(dataset, [transaction])
+    assert lance.dataset(uri).version == 1
+
+
+def test_batch_witness_uses_publication_schema(tmp_path: Path):
+    """Batch validation resolves the publication schema, not a stale handle."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    cached = lance.write_dataset(pa.table({"id": [1]}), uri)
+    current = lance.dataset(uri)
+    current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+    assert cached.version == 1 and current.version == 2
+
+    fragments = lance.fragment.write_fragments(
+        pa.table({"id": [2], "count": [20], "name": ["b"]}),
+        work,
+        mode="create",
+    )
+    assert fragments[0].schema_witness is not None
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    transaction = lance.Transaction(2, lance.LanceOperation.Append(fragments))
+
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(cached, transaction)
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(cached, [transaction])
+    assert lance.dataset(uri).version == 2
+
+
+def test_batch_validates_against_publication_schema(tmp_path: Path):
+    """A batch validates every transaction against the schema it publishes onto."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    cached = lance.write_dataset(pa.table({"id": [1]}), uri)
+    first = lance.fragment.write_fragments(pa.table({"id": [2]}), cached)
+    old_tx = lance.Transaction(1, lance.LanceOperation.Append(first))
+
+    current = lance.dataset(uri)
+    current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+    wrong = lance.fragment.write_fragments(
+        pa.table({"id": [3], "count": [30], "name": ["c"]}),
+        work,
+        mode="create",
+    )
+    assert first[0].schema_witness is not None
+    assert wrong[0].schema_witness is not None
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    new_tx = lance.Transaction(2, lance.LanceOperation.Append(wrong))
+
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(cached, new_tx)
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(cached, [old_tx, new_tx])
+    assert lance.dataset(uri).version == 2
+
+
+def test_stale_read_version_is_validated_against_publication_schema(tmp_path: Path):
+    """A stale read version cannot hide columns added since it was read."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    cached = lance.write_dataset(pa.table({"id": [1]}), uri)
+    current = lance.dataset(uri)
+    current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+
+    # A valid append staged on v2 keeps the dataset's column order.
+    good = lance.fragment.write_fragments(
+        pa.table({"id": [2], "name": ["b"], "count": [20]}), uri
+    )
+    good_tx = lance.Transaction(2, lance.LanceOperation.Append(good))
+
+    # The same data in the writer's own order, committed with a stale read
+    # version: validation must use the schema it will be published under.
+    wrong = lance.fragment.write_fragments(
+        pa.table({"id": [3], "count": [30], "name": ["c"]}), work, mode="create"
+    )
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    stale_tx = lance.Transaction(1, lance.LanceOperation.Append(wrong))
+
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit(cached, stale_tx)
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(cached, [good_tx, stale_tx])
+    assert lance.dataset(uri).version == 2
+
+
+@pytest.mark.parametrize("destination", ["uri", "cached"])
+def test_snapshot_published_during_iteration(tmp_path: Path, destination):
+    """A schema change published while the transaction iterable is consumed."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    cached = lance.write_dataset(pa.table({"id": [1]}), uri)
+    first = lance.fragment.write_fragments(pa.table({"id": [2]}), cached)
+    old_tx = lance.Transaction(1, lance.LanceOperation.Append(first))
+
+    def transactions():
+        yield old_tx
+        current = lance.dataset(uri)
+        current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+        wrong = lance.fragment.write_fragments(
+            pa.table({"id": [3], "count": [30], "name": ["c"]}), work, mode="create"
+        )
+        shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+        yield lance.Transaction(2, lance.LanceOperation.Append(wrong))
+
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(
+            uri if destination == "uri" else cached, transactions()
+        )
+    assert lance.dataset(uri).version == 2
+
+
+def test_detached_batch_validates_against_publication_base(tmp_path: Path):
+    """A detached batch validates against the destination it publishes onto.
+
+    The transaction's read version names a detached manifest, but a batch
+    publishes onto the destination table it is handed. Validation therefore
+    uses the destination's schema, and a dropped column is left to the append
+    conflict resolver.
+    """
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    lance.write_dataset(pa.table({"id": [1]}), uri)
+    current = lance.dataset(uri)
+    current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+    assert current.version == 2
+
+    matching = lance.fragment.write_fragments(
+        pa.table({"id": [2], "name": ["b"], "count": [20]}), current
+    )
+    detached = current.commit(
+        current.uri,
+        lance.LanceOperation.Append(matching),
+        read_version=current.version,
+        detached=True,
+    )
+    assert (detached.version & (1 << 63)) != 0
+
+    wrong = lance.fragment.write_fragments(
+        pa.table({"id": [3], "count": [30], "name": ["c"]}), work, mode="create"
+    )
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    transaction = lance.Transaction(
+        detached.version, lance.LanceOperation.Append(wrong)
+    )
+
+    # The cached destination still maps the same field ids to other columns.
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(current, [transaction], detached=True)
+
+    # Once the destination has dropped those columns, the fragment's extra
+    # field ids are not part of the publication schema. The append is allowed
+    # and the published version stays readable.
+    current.drop_columns(["name", "count"])
+    assert lance.dataset(uri).version == 3
+    result = lance.LanceDataset.commit_batch(current, [transaction], detached=True)[
+        "dataset"
+    ]
+    assert result.schema.names == ["id"]
+    assert lance.dataset(uri, version=result.version).to_table()["id"].to_pylist() == [
+        1,
+        3,
+    ]
+
+
+@pytest.mark.parametrize("entrypoint", ["single", "batch"])
+@pytest.mark.parametrize("destination", ["uri", "cached"])
+def test_witness_rechecked_after_concurrent_add(
+    tmp_path: Path, entrypoint, destination
+):
+    """A schema change after validation cannot publish a misaligned append."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    cached = lance.write_dataset(pa.table({"id": [1]}), uri)
+    fragments = lance.fragment.write_fragments(
+        pa.table({"id": [2], "count": [20], "name": ["b"]}), work, mode="create"
+    )
+    assert fragments[0].schema_witness is not None
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    transaction = lance.Transaction(1, lance.LanceOperation.Append(fragments))
+    attempts = []
+
+    @contextlib.contextmanager
+    def commit_lock(version):
+        attempts.append(version)
+        if len(attempts) == 1:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import lance,sys; d=lance.dataset(sys.argv[1]); "
+                    "d.add_columns({'name':'CAST(id AS STRING)','count':'id + 10'}); "
+                    "assert d.version == 2",
+                    str(uri),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+        yield
+
+    dest = uri if destination == "uri" else cached
+    try:
+        if entrypoint == "single":
+            result = lance.LanceDataset.commit(
+                dest, transaction, commit_lock=commit_lock
+            )
+        else:
+            result = lance.LanceDataset.commit_batch(
+                dest, [transaction], commit_lock=commit_lock
+            )["dataset"]
+    except (ValueError, OSError):
+        assert lance.dataset(uri).version == 2
+        return
+    assert attempts == [2, 3]
+    # A successful publish must be readable: the revalidation either rebased
+    # the append under the schema that now owns those ids or rejected it.
+    lance.dataset(uri, version=result.version).to_table()
+
+
+@pytest.mark.parametrize("destination", ["uri", "cached"])
+def test_detached_batch_with_different_schema_histories(tmp_path: Path, destination):
+    """Fragments staged on different detached bases must not be merged blindly."""
+    uri = tmp_path / "dataset"
+    lance.write_dataset(pa.table({"id": [1]}), uri)
+    snapshots = []
+    for table in [
+        pa.table({"id": [2], "name": ["a"], "count": [20]}),
+        pa.table({"id": [3], "count": [30], "name": ["b"]}),
+    ]:
+        transaction = lance.fragment.write_fragments(
+            table, uri, mode="overwrite", return_transaction=True
+        )
+        ds = lance.LanceDataset.commit(uri, transaction, detached=True)
+        assert ds.to_table() == table
+        snapshots.append((ds, table))
+    snapshots.sort(key=lambda entry: entry[0].version)
+    transactions = [
+        lance.fragment.write_fragments(table, ds, return_transaction=True)
+        for ds, table in snapshots
+    ]
+    assert all(tx.operation.fragments[0].schema_witness for tx in transactions)
+    dest = uri if destination == "uri" else snapshots[0][0]
+    try:
+        result = lance.LanceDataset.commit_batch(dest, transactions, detached=True)[
+            "dataset"
+        ]
+    except (ValueError, OSError):
+        return
+    with pytest.raises(pa.ArrowInvalid, match="Expected 2 buffers"):
+        lance.dataset(uri, version=result.version).to_table()
+    assert lance.dataset(uri).version == 1
+    pytest.fail(
+        "per-input witnesses matched different detached schemas but merged "
+        "output is unreadable"
+    )
+
+
+def test_detached_batch_uses_actual_destination_schema(tmp_path: Path):
+    """A detached batch publishes onto the destination, so validate there."""
+    uri, work = tmp_path / "dataset", tmp_path / "work"
+    original = lance.write_dataset(pa.table({"id": [1]}), uri)
+    detached = lance.LanceDataset.commit(
+        uri,
+        lance.LanceOperation.Append(
+            lance.fragment.write_fragments(pa.table({"id": [2]}), original)
+        ),
+        read_version=1,
+        detached=True,
+    )
+    current = lance.dataset(uri)
+    current.add_columns({"name": "CAST(id AS STRING)", "count": "id + 10"})
+    fragments = lance.fragment.write_fragments(
+        pa.table({"id": [3], "count": [30], "name": ["c"]}), work, mode="create"
+    )
+    assert fragments[0].schema_witness is not None
+    shutil.copytree(work / "data", uri / "data", dirs_exist_ok=True)
+    transaction = lance.Transaction(
+        detached.version, lance.LanceOperation.Append(fragments)
+    )
+
+    single = lance.LanceDataset.commit(current, transaction, detached=True)
+    assert single.schema.names == ["id"]
+    with pytest.raises(ValueError, match="field id"):
+        lance.LanceDataset.commit_batch(current, [transaction], detached=True)
+    assert lance.dataset(uri).version == 2
 
 
 def test_delete_with_commit(tmp_path: Path):

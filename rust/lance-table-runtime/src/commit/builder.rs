@@ -12,7 +12,7 @@ use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
-    ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
+    ClusteringDefinition, DataStorageFormat, Manifest, ManifestBuildConfig, is_detached_version,
 };
 use lance_table::io::commit::{
     CommitConfig, CommitHandler, ManifestNamingScheme, commit_handler_from_url,
@@ -170,6 +170,9 @@ pub struct CommitBuilder<'a> {
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    /// Check run against the manifest each attempt is about to publish.
+    #[allow(clippy::type_complexity)]
+    pre_publication: Option<Arc<dyn Fn(&Manifest) -> Result<()> + Send + Sync>>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -209,6 +212,7 @@ impl<'a> CommitBuilder<'a> {
             allow_composite_operations: false,
             expected_latest_version: None,
             pending_data_uploads: None,
+            pre_publication: None,
         }
     }
 
@@ -655,6 +659,17 @@ impl<'a> CommitBuilder<'a> {
     /// new datasets ignore it.
     pub fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
+        self
+    }
+
+    /// Validate the manifest an attempt is about to publish.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn with_pre_publication(
+        mut self,
+        check: Arc<dyn Fn(&Manifest) -> Result<()> + Send + Sync>,
+    ) -> Self {
+        self.pre_publication = Some(check);
         self
     }
 
@@ -1253,6 +1268,7 @@ impl<'a> CommitBuilder<'a> {
                 )
                 .with_retry_timeout(self.retry_timeout);
                 options.publication = Some(publication);
+                options.pre_publication = self.pre_publication.clone();
                 commit_detached_transaction(
                     dataset,
                     object_store.as_ref(),
@@ -1276,6 +1292,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
                 options.publication = Some(publication);
+                options.pre_publication = self.pre_publication.clone();
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }

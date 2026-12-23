@@ -580,16 +580,29 @@ impl<'a> InsertBuilder<'a> {
         &self,
         source: impl StreamingWriteSource,
     ) -> Result<Transaction> {
+        let (transaction, _) = self.execute_uncommitted_stream_with_witness(source).await?;
+        Ok(transaction)
+    }
+
+    /// [`Self::execute_uncommitted_stream`], also returning the schema the
+    /// fragments were written with. The committer validates that schema against
+    /// its snapshot before appending the fragments.
+    #[doc(hidden)]
+    pub async fn execute_uncommitted_stream_with_witness(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(Transaction, Schema)> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
             .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
             .await?;
+        let witness = written.schema.clone();
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
-        Ok(transaction)
+        Ok((transaction, witness))
     }
 
     async fn write_uncommitted_fragments_stream_impl(
