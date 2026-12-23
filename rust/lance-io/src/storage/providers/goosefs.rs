@@ -56,8 +56,9 @@ const STORAGE_OPTION_KEYS: &[&str] = &[
 ///   share one store and each request carries its own object key.
 /// - Path extraction relies on the default [`StorageProvider::extract_path`]
 ///   implementation, which returns the URL path (percent-decoded) as the key
-///   passed to `Storage::get`, `put`, etc. — mirroring how `s3://bucket/k`
-///   yields key `k`.
+///   passed to [`Storage::read_object`](crate::storage::Storage::read_object)
+///   and [`Storage::put`](crate::storage::Storage::put). For example,
+///   `goosefs://host:9200/k` yields the key `k`.
 ///
 /// Supported configuration keys (via `storage_options` or environment variables,
 /// resolved with priority: `storage_options` > env var > URL authority > default).
