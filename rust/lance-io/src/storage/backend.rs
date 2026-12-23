@@ -35,6 +35,22 @@ pub trait BackendWrapper: std::fmt::Debug + Send + Sync {
         original: Arc<dyn StorageBackend>,
     ) -> Arc<dyn StorageBackend>;
 
+    /// Wrap the provider's directory-removal view, when available.
+    ///
+    /// Lance uses the returned view for single-path deletes through
+    /// [`StorageBackend::delete_stream`]. The supplied view interprets each path
+    /// as a directory marker and applies the provider's path encoding.
+    ///
+    /// The default calls [`Self::wrap`] so existing path rewrites, access checks,
+    /// and metrics also apply to marker cleanup.
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_backend: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        self.wrap(store_prefix, directory_backend)
+    }
+
     /// Wrap a backend used to read mutable, externally owned blob payloads.
     ///
     /// The default retains `wrapped`, including authorization and observation.
@@ -49,6 +65,25 @@ pub trait BackendWrapper: std::fmt::Debug + Send + Sync {
         wrapped: Arc<dyn StorageBackend>,
     ) -> Arc<dyn StorageBackend> {
         wrapped
+    }
+
+    /// Apply a wrapper to the regular and external views of one physical store.
+    /// Shared inputs are wrapped once.
+    #[doc(hidden)]
+    fn wrap_with_external_blobs(
+        &self,
+        store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+        external: Arc<dyn StorageBackend>,
+    ) -> (Arc<dyn StorageBackend>, Arc<dyn StorageBackend>) {
+        let wrapped = self.wrap(store_prefix, original.clone());
+        let external_wrapped = if Arc::ptr_eq(&original, &external) {
+            wrapped.clone()
+        } else {
+            self.wrap(store_prefix, external.clone())
+        };
+        let external = self.wrap_external_blob(store_prefix, external, external_wrapped);
+        (wrapped, external)
     }
 }
 

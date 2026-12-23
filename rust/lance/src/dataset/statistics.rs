@@ -36,7 +36,7 @@ use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
 use roaring::RoaringBitmap;
 
 use super::index::IndexReadSchedulers;
@@ -47,7 +47,7 @@ use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
     DatasetIndexExt,
     loading::{DatasetIndexInternalExt, load_all_indices},
-    scalar::open_scalar_index_for_pruning_admitted,
+    scalar::{open_scalar_index_for_pruning, open_scalar_index_for_pruning_admitted},
 };
 
 impl Dataset {
@@ -573,6 +573,17 @@ impl<'a> DatasetStatistics<'a> {
         index_name: &str,
         fragment_ids: Option<&[u32]>,
     ) -> Result<RecordBatch> {
+        let limiter = zonemap_stats_limiter_for_dataset(self.dataset);
+        self.bitmap_value_counts_with_limiter(index_name, fragment_ids, limiter)
+            .await
+    }
+
+    async fn bitmap_value_counts_with_limiter(
+        &self,
+        index_name: &str,
+        fragment_ids: Option<&[u32]>,
+        limiter: Arc<ZoneMapStatsLimiter>,
+    ) -> Result<RecordBatch> {
         let dataset = self.dataset;
         let indices = dataset.load_indices().await?;
         let segments: Vec<_> = indices
@@ -606,16 +617,11 @@ impl<'a> DatasetStatistics<'a> {
 
         let mut value_type: Option<DataType> = None;
         let mut counts: HashMap<(u32, CountKey), u64> = HashMap::new();
-        for idx in &segments {
-            let Some(field_id) = idx.keyed_field() else {
-                return Err(Error::invalid_input(format!(
-                    "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
-                    idx.uuid
-                )));
-            };
-            let field_path = dataset.schema().field_path(field_id)?;
-            let (segment_type, address_domain, value_bitmaps) =
-                load_segment_value_bitmaps(dataset, idx, &field_path, stable_row_ids).await?;
+        let mut merge_segment = |(segment_type, segment_counts): (
+            DataType,
+            HashMap<(u32, CountKey), u64>,
+        )|
+         -> Result<()> {
             match &value_type {
                 Some(existing) if existing != &segment_type => {
                     return Err(Error::invalid_input(format!(
@@ -625,22 +631,98 @@ impl<'a> DatasetStatistics<'a> {
                 None => value_type = Some(segment_type),
                 Some(_) => {}
             }
+            for (key, count) in segment_counts {
+                *counts.entry(key).or_insert(0) += count;
+            }
+            Ok(())
+        };
 
-            // Apply coverage after remapping so leftover postings from a
-            // withdrawn fragment are dropped in the current fragment domain.
-            let segment_filter =
-                segment_fragment_filter(fragment_filter.as_ref(), idx.fragment_bitmap.as_ref());
-            for (value, bitmap) in value_bitmaps {
-                let key = CountKey::from_scalar(&value);
-                add_bitmap_counts(
-                    &bitmap,
-                    &key,
-                    address_domain,
-                    segment_filter.as_ref(),
+        if segments.len() <= 1 {
+            if let Some(idx) = segments.first() {
+                let Some(field_id) = idx.keyed_field() else {
+                    return Err(Error::invalid_input(format!(
+                        "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                        idx.uuid
+                    )));
+                };
+                let field_path = dataset.schema().field_path(field_id)?;
+                let loaded = load_and_fold_bitmap_segment(
+                    dataset,
+                    idx,
+                    &field_path,
+                    stable_row_ids,
+                    None,
+                    fragment_filter.as_ref(),
                     &physical_rows,
                     row_id_index.as_deref(),
-                    &mut counts,
-                )?;
+                )
+                .await?;
+                merge_segment(loaded)?;
+            }
+        } else {
+            // Reuse one manifest index listing across all segments so manifests
+            // without an ETag do not re-read storage on every segment open, and
+            // share read schedulers per resolved object store.
+            let stored = load_all_indices(dataset).await?;
+            let stored = stored.as_slice();
+            let concurrency = segment_open_concurrency(dataset, &segments).await?;
+            let schedulers = IndexReadSchedulers::default();
+            let schedulers = &schedulers;
+            let limiter = &limiter;
+            let limit = limiter.budget.limit();
+            let is_constrained = limiter.is_constrained();
+            let fragment_filter = fragment_filter.as_ref();
+            let physical_rows = &physical_rows;
+            let row_id_index = row_id_index.as_deref();
+            let futures: Vec<_> = segments
+                .iter()
+                .copied()
+                .map(|idx| async move {
+                    let Some(field_id) = idx.keyed_field() else {
+                        return Err(Error::invalid_input(format!(
+                            "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                            idx.uuid
+                        )));
+                    };
+                    let field_path = dataset.schema().field_path(field_id)?;
+                    let file_bytes = bitmap_lookup_file_size_bytes(idx);
+                    let estimate = bitmap_segment_estimate_bytes(file_bytes, limit, is_constrained);
+
+                    // Strict lock hierarchy: acquire the constrained concurrency slot
+                    // BEFORE reserving on the shared `BudgetReader`.
+                    let _slot = match &limiter.constrained_slots {
+                        Some(sem) => Some(
+                            Arc::clone(sem)
+                                .acquire_owned()
+                                .await
+                                .expect("bitmap stats semaphore is never closed"),
+                        ),
+                        None => None,
+                    };
+                    let _reservation = limiter.reader.admission().reserve_when(|| Some(estimate)).await;
+
+                    // Fold postings and drop decoded bitmaps, opened index, and budget
+                    // guards inside the future before yielding into `buffered(concurrency)`.
+                    let folded = load_and_fold_bitmap_segment(
+                        dataset,
+                        idx,
+                        &field_path,
+                        stable_row_ids,
+                        Some((stored, schedulers)),
+                        fragment_filter,
+                        physical_rows,
+                        row_id_index,
+                    )
+                    .await;
+                    drop(_reservation);
+                    drop(_slot);
+                    folded
+                })
+                .collect();
+
+            let mut stream = std::pin::pin!(stream::iter(futures).buffered(concurrency));
+            while let Some(loaded) = stream.try_next().await? {
+                merge_segment(loaded)?;
             }
         }
 
@@ -761,6 +843,61 @@ fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
     null_addrs.row_addrs().map(|addrs| addrs.count())
 }
 
+/// Cap concurrent transaction / row-id sequence loads in `zone_null_rows`
+/// history fallback to bound in-flight metadata behind a slow or failing head
+/// read on high-parallelism object stores.
+const MAX_ZONE_NULL_HISTORY_CONCURRENCY: usize = 16;
+
+async fn load_rewrite_fragments_for_versions(
+    dataset: &Dataset,
+    version_numbers: Vec<u64>,
+    fragments: &mut HashMap<u32, Fragment>,
+) -> Result<()> {
+    let concurrency = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY);
+    let load_rewrite_fragments = |version_number: u64| async move {
+        let Some(transaction) = dataset.read_transaction_by_version(version_number).await? else {
+            return Ok::<Option<Vec<Fragment>>, Error>(None);
+        };
+        let Operation::Rewrite { groups, .. } = transaction.operation else {
+            return Ok(None);
+        };
+        let old_fragments = groups
+            .into_iter()
+            .flat_map(|group| group.old_fragments)
+            .collect::<Vec<_>>();
+        Ok(Some(old_fragments))
+    };
+    if version_numbers.len() > 1 && concurrency > 1 {
+        let mut tx_stream = stream::iter(
+            version_numbers
+                .into_iter()
+                .map(load_rewrite_fragments)
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(maybe_old_fragments) = tx_stream.try_next().await? {
+            if let Some(old_fragments) = maybe_old_fragments {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    } else {
+        for version_number in version_numbers {
+            if let Some(old_fragments) = load_rewrite_fragments(version_number).await? {
+                for fragment in old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn remaining_fragments_for_row_ids<'a>(
     dataset: &Dataset,
     cache: &'a mut Option<HashMap<u32, Fragment>>,
@@ -770,20 +907,13 @@ async fn remaining_fragments_for_row_ids<'a>(
         for fragment in dataset.fragments().iter() {
             fragments.insert(fragment.id as u32, fragment.clone());
         }
-        for version in dataset.versions().await? {
-            let Some(transaction) = dataset.read_transaction_by_version(version.version).await?
-            else {
-                continue;
-            };
-            let Operation::Rewrite { groups, .. } = transaction.operation else {
-                continue;
-            };
-            for group in groups {
-                for fragment in group.old_fragments {
-                    fragments.entry(fragment.id as u32).or_insert(fragment);
-                }
-            }
-        }
+        let version_numbers = dataset
+            .versions()
+            .await?
+            .into_iter()
+            .map(|version| version.version)
+            .collect();
+        load_rewrite_fragments_for_versions(dataset, version_numbers, &mut fragments).await?;
         *cache = Some(fragments);
     }
     cache.as_ref().ok_or_else(|| {
@@ -809,7 +939,71 @@ async fn stable_row_ids_from_remaining_fragments(
     if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
     }
-    let mut sequences = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut to_load = Vec::new();
+    for (fragment_id, _) in aliased_nulls.iter() {
+        let fragment = fragments.get(fragment_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
+            ))
+        })?;
+        if seen.insert(*fragment_id) {
+            to_load.push((*fragment_id, fragment));
+        }
+    }
+    let mut sequences = HashMap::with_capacity(to_load.len());
+    let concurrency = if to_load.len() > 1 {
+        let storage = dataset.table_view().storage();
+        let mut min_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+        let mut seen_bases = HashSet::new();
+        for (_, fragment) in &to_load {
+            if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+                && let Ok(Some(data_file)) = fragment.row_lineage_file(ROW_ID_FIELD_ID)
+                && let Some(base_id) = data_file.base_id
+                && seen_bases.insert(base_id)
+                && let Ok(store) = storage
+                    .object_store(Some(base_id), &dataset.manifest.base_paths)
+                    .await
+            {
+                min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+            }
+        }
+        min_parallelism
+            .min(to_load.len())
+            .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY)
+    } else {
+        1
+    };
+    if to_load.len() > 1 && concurrency > 1 {
+        let mut seq_stream = stream::iter(
+            to_load
+                .into_iter()
+                .map(|(fragment_id, fragment)| async move {
+                    load_row_id_sequence(dataset, fragment)
+                        .await
+                        .map(|sequence| (fragment_id, sequence))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .buffered(concurrency);
+        while let Some(result) = seq_stream.next().await {
+            match result {
+                Ok((fragment_id, sequence)) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    } else {
+        for (fragment_id, fragment) in to_load {
+            match load_row_id_sequence(dataset, fragment).await {
+                Ok(sequence) => {
+                    sequences.insert(fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
     let mut row_ids = Vec::new();
     for (fragment_id, selection) in aliased_nulls.iter() {
         let fragment = fragments.get(fragment_id).ok_or_else(|| {
@@ -817,14 +1011,6 @@ async fn stable_row_ids_from_remaining_fragments(
                 "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
             ))
         })?;
-        if !sequences.contains_key(fragment_id) {
-            match load_row_id_sequence(dataset, fragment).await {
-                Ok(sequence) => {
-                    sequences.insert(*fragment_id, sequence);
-                }
-                Err(_) => return Ok(None),
-            }
-        }
         let Some(sequence) = sequences.get(fragment_id) else {
             return Ok(None);
         };
@@ -917,7 +1103,7 @@ async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Re
 
 /// Compute the tightest `io_parallelism` across the distinct object stores
 /// backing `segments`, resolving bases in manifest traversal order.
-async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
+async fn segment_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
     if segments.len() <= 1 {
         return Ok(1);
     }
@@ -1244,7 +1430,7 @@ where
     // an ETag do not re-read storage on every segment open.
     let stored = load_all_indices(dataset).await?;
     let stored = stored.as_slice();
-    let concurrency = zonemap_open_concurrency(dataset, segments).await?;
+    let concurrency = segment_open_concurrency(dataset, segments).await?;
     let schedulers = IndexReadSchedulers::default();
     let schedulers = &schedulers;
     let resolve_field_path = &resolve_field_path;
@@ -1362,15 +1548,77 @@ impl CountKey {
     }
 }
 
+fn bitmap_lookup_file_size_bytes(idx: &IndexMetadata) -> u64 {
+    idx.files
+        .as_deref()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|f| f.path == lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
+        })
+        .map_or(0, |f| f.size_bytes)
+}
+
+fn bitmap_segment_estimate_bytes(file_bytes: u64, limit: u64, is_constrained: bool) -> u64 {
+    if file_bytes > 0 {
+        file_bytes.saturating_mul(4).max(MIN_ZONEMAP_ESTIMATE_BYTES)
+    } else if is_constrained {
+        limit
+    } else {
+        (limit / 5).max(MIN_ZONEMAP_ESTIMATE_BYTES)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_and_fold_bitmap_segment(
+    dataset: &Dataset,
+    idx: &lance_table::format::IndexMetadata,
+    field_path: &str,
+    stable_row_ids: bool,
+    shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
+    fragment_filter: Option<&HashSet<u32>>,
+    physical_rows: &HashMap<u32, u64>,
+    row_id_index: Option<&lance_table::rowids::RowIdIndex>,
+) -> Result<(DataType, HashMap<(u32, CountKey), u64>)> {
+    let (segment_type, address_domain, value_bitmaps) =
+        load_segment_value_bitmaps(dataset, idx, field_path, stable_row_ids, shared).await?;
+    // Apply coverage after remapping so leftover postings from a
+    // withdrawn fragment are dropped in the current fragment domain.
+    let segment_filter = segment_fragment_filter(fragment_filter, idx.fragment_bitmap.as_ref());
+    let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
+    for (value, bitmap) in value_bitmaps {
+        let key = CountKey::from_scalar(&value);
+        add_bitmap_counts(
+            &bitmap,
+            &key,
+            address_domain,
+            segment_filter.as_ref(),
+            physical_rows,
+            row_id_index,
+            &mut segment_counts,
+        )?;
+    }
+    Ok((segment_type, segment_counts))
+}
+
 async fn load_segment_value_bitmaps(
     dataset: &Dataset,
     idx: &lance_table::format::IndexMetadata,
     field_path: &str,
     stable_row_ids: bool,
+    shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
 ) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
-    let opened = dataset
-        .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
-        .await?;
+    let opened = match shared {
+        Some((stored, schedulers)) => {
+            open_scalar_index_for_pruning(dataset, field_path, idx, stored, Some(schedulers))
+                .await?
+        }
+        None => {
+            dataset
+                .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?
+        }
+    };
     let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
         return Err(Error::invalid_input(format!(
             "bitmap_value_counts: index segment {} is not a BitmapIndex",
@@ -1689,11 +1937,18 @@ mod tests {
         StringArray, UInt64Array, record_batch, types::Int8Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use futures::stream::BoxStream;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_encoding::decoder::DecoderPlugins;
     use lance_file::reader::{FileReader, FileReaderOptions};
     use lance_file::version::LanceFileVersion;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StoreResult, StorageBackend,
+    };
     use lance_table::format::DataFile;
 
     use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -2653,6 +2908,304 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug)]
+    struct DelayedTxStoreWrapper {
+        delay: std::time::Duration,
+        fail_versions: Vec<u64>,
+        armed: Arc<AtomicBool>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DelayedTxStoreWrapper {
+        fn new(delay: std::time::Duration, fail_versions: Vec<u64>) -> Self {
+            Self {
+                delay,
+                fail_versions,
+                armed: Arc::new(AtomicBool::new(false)),
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn arm_and_reset(&self) {
+            self.reads.store(0, Ordering::SeqCst);
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak.store(0, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl BackendWrapper for DelayedTxStoreWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(DelayedTxStore {
+                target: original,
+                probe: self.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedTxStore {
+        target: Arc<dyn StorageBackend>,
+        probe: DelayedTxStoreWrapper,
+    }
+
+    impl std::fmt::Display for DelayedTxStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DelayedTxStore")
+        }
+    }
+
+    impl DelayedTxStore {
+        fn tx_version(location: &Path) -> Option<u64> {
+            let mut parts = location.parts();
+            while let Some(part) = parts.next() {
+                match part.as_ref() {
+                    "_transactions" => {
+                        let filename = parts.next()?;
+                        let prefix = filename.as_ref().split('-').next()?;
+                        return prefix.parse::<u64>().ok();
+                    }
+                    "_versions" => {
+                        let filename = parts.next()?;
+                        return lance_table::io::commit::ManifestNamingScheme::V2
+                            .parse_version(filename.as_ref())
+                            .or_else(|| {
+                                lance_table::io::commit::ManifestNamingScheme::V1
+                                    .parse_version(filename.as_ref())
+                            });
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        async fn on_tx_read(&self, location: &Path) -> StoreResult<()> {
+            if !self.probe.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let Some(version) = Self::tx_version(location) else {
+                return Ok(());
+            };
+            self.probe.reads.fetch_add(1, Ordering::SeqCst);
+            let current = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.peak.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.probe.delay).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.probe.fail_versions.contains(&version) {
+                return Err(StorageError::Generic {
+                    store: "DelayedTxStore",
+                    source: format!("injected tx error for version {version}").into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl StorageBackend for DelayedTxStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.target.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            self.on_tx_read(location).await?;
+            self.target.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StoreResult<Vec<bytes::Bytes>> {
+            self.on_tx_read(location).await?;
+            self.target.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.target.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
+            self.target.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: RenameOptions,
+        ) -> StoreResult<()> {
+            self.target.rename_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_loads_transactions_concurrently() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 10).await;
+        cleanup_retaining(&dataset, 11).await;
+
+        let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
+        let params = lance_io::object_store::ObjectStoreParams {
+            backend_wrappers: vec![Arc::new(probe.clone())],
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let io_parallelism = reopened.table_state.object_store.io_parallelism().max(1);
+        let version_numbers: Vec<u64> = reopened
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        load_rewrite_fragments_for_versions(&reopened, version_numbers, &mut fragments)
+            .await
+            .unwrap();
+        assert!(probe.reads.load(Ordering::SeqCst) >= 2);
+        let peak = probe.peak.load(Ordering::SeqCst);
+        if io_parallelism >= 2 {
+            assert!(
+                peak >= 2,
+                "expected concurrent transaction reads, got peak={peak} (io_parallelism={io_parallelism})"
+            );
+        }
+        assert!(
+            peak <= io_parallelism,
+            "peak in-flight transaction reads {peak} exceeded io_parallelism {io_parallelism}"
+        );
+        probe.armed.store(false, Ordering::SeqCst);
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_preserves_first_transaction_error() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 6).await;
+        cleanup_retaining(&dataset, 7).await;
+
+        let versions: Vec<u64> = dataset
+            .versions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        assert!(versions.len() >= 4);
+        let earlier = versions[1];
+        let later = versions[versions.len() - 1];
+
+        let probe =
+            DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
+        let params = lance_io::object_store::ObjectStoreParams {
+            backend_wrappers: vec![Arc::new(probe.clone())],
+            ..Default::default()
+        };
+        let uri = format!("file-object-store://{}", dir.as_ref().replace('\\', "/"));
+        let reopened = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+            .with_store_params(params)
+            .load()
+            .await
+            .unwrap();
+        let mut fragments = HashMap::new();
+        probe.arm_and_reset();
+        let err =
+            load_rewrite_fragments_for_versions(&reopened, vec![earlier, later], &mut fragments)
+                .await
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("version {earlier}")),
+            "expected earliest failing version {earlier}, got: {msg}"
+        );
+    }
+
     async fn write_status_dataset(
         uri: &str,
         enable_stable_row_ids: bool,
@@ -3150,8 +3703,533 @@ mod tests {
         fn check(dataset: &Dataset) {
             assert_send(dataset.statistics().column_value_range("id"));
             assert_send(dataset.statistics().zone_statistics("id_idx"));
+            assert_send(dataset.statistics().bitmap_value_counts("id_bitmap", None));
+            assert_send(dataset.statistics().zone_null_rows("x_zonemap"));
         }
         let _ = check;
+    }
+
+    #[derive(Debug)]
+    struct BitmapOutOfOrderReads {
+        first: Path,
+        second: Path,
+        second_failed: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[derive(Debug, Default)]
+    struct BitmapReadProbe {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        head_in_flight: std::sync::atomic::AtomicUsize,
+        head_peak: std::sync::atomic::AtomicUsize,
+        lookup_reads: std::sync::atomic::AtomicUsize,
+        hold_until: usize,
+        out_of_order_reads: Option<BitmapOutOfOrderReads>,
+    }
+
+    impl BitmapReadProbe {
+        fn new(hold_until: usize) -> Self {
+            Self {
+                hold_until,
+                ..Default::default()
+            }
+        }
+
+        fn reset(&self) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.peak.store(0, Ordering::SeqCst);
+            self.head_in_flight.store(0, Ordering::SeqCst);
+            self.head_peak.store(0, Ordering::SeqCst);
+            self.lookup_reads.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct BitmapReadWrapper(Arc<BitmapReadProbe>);
+
+    impl BackendWrapper for BitmapReadWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            store: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(ObservedBitmapStore {
+                store,
+                probe: self.0.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedBitmapStore {
+        store: Arc<dyn StorageBackend>,
+        probe: Arc<BitmapReadProbe>,
+    }
+
+    impl std::fmt::Display for ObservedBitmapStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ObservedBitmapStore({})", self.store)
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl StorageBackend for ObservedBitmapStore {
+        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            let is_lookup =
+                path.filename() == Some(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME);
+            if !is_lookup {
+                return self.store.get_opts(path, options).await;
+            }
+
+            if let Some(reads) = &self.probe.out_of_order_reads {
+                if path == &reads.second {
+                    reads.second_failed.send_replace(true);
+                    return Err(StorageError::NotFound {
+                        path: path.to_string(),
+                        source: "injected missing bitmap lookup".into(),
+                    });
+                }
+                if path == &reads.first {
+                    let mut rx = reads.second_failed.subscribe();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        rx.wait_for(|failed| *failed),
+                    )
+                    .await;
+                }
+                return self.store.get_opts(path, options).await;
+            }
+
+            if options.head {
+                let in_flight = self.probe.head_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.probe.head_peak.fetch_max(in_flight, Ordering::SeqCst);
+                if self.probe.hold_until > 1 {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+                        while self.probe.head_peak.load(Ordering::SeqCst) < self.probe.hold_until {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await;
+                }
+                let result = self.store.get_opts(path, options).await;
+                self.probe.head_in_flight.fetch_sub(1, Ordering::SeqCst);
+                return result;
+            }
+
+            self.probe.lookup_reads.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.peak.fetch_max(in_flight, Ordering::SeqCst);
+            if self.probe.hold_until > 1 {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+                    while self.probe.peak.load(Ordering::SeqCst) < self.probe.hold_until {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+            }
+            let result = self.store.get_opts(path, options).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StoreResult<Vec<bytes::Bytes>> {
+            self.store.get_ranges(location, ranges).await
+        }
+
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.store.put_opts(path, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.store.put_multipart_opts(path, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.store.delete_stream(paths)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.store.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.store.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
+            self.store.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StoreResult<()> {
+            self.store.rename_opts(from, to, options).await
+        }
+    }
+
+    async fn write_multi_segment_bitmap_dataset(uri: &str, num_segments: usize) -> Dataset {
+        let values = ["A", "B", "C", "D"];
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("status", DataType::Utf8, true),
+            ArrowField::new("id", DataType::Int32, false),
+        ]));
+        let mut status_vals = Vec::with_capacity(num_segments * 4);
+        let mut id_vals = Vec::with_capacity(num_segments * 4);
+        for seg in 0..num_segments {
+            for row in 0..4usize {
+                status_vals.push(if row == 3 {
+                    None
+                } else {
+                    Some(values[(seg + row) % values.len()])
+                });
+                id_vals.push((seg * 4 + row) as i32);
+            }
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(status_vals)) as ArrayRef,
+                Arc::new(arrow_array::Int32Array::from(id_vals)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), num_segments);
+
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::Bitmap,
+        );
+        let mut segments = Vec::with_capacity(num_segments);
+        for frag in 0..num_segments {
+            segments.push(
+                dataset
+                    .create_index_builder(&["status"], lance_index::IndexType::Bitmap, &params)
+                    .name("status_bitmap".to_string())
+                    .fragments(vec![frag as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("status_bitmap", "status", segments)
+            .await
+            .unwrap();
+        dataset
+    }
+
+    #[rstest::rstest]
+    #[case::limited(1, 1, 1)]
+    #[case::pair(2, 2, 2)]
+    #[case::overlapping(4, 2, 4)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_loads_segments_concurrently_within_cap(
+        #[case] io_parallelism: usize,
+        #[case] expected_min: usize,
+        #[case] expected_max: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 6).await;
+        let version = dataset.version_id();
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+
+        let probe = Arc::new(BitmapReadProbe::new(io_parallelism));
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(io_parallelism),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        probe.reset();
+        let actual = counts_map(
+            &cold
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let peak = probe.peak.load(Ordering::SeqCst);
+        assert_eq!(actual, expected);
+        assert!(
+            probe.lookup_reads.load(Ordering::SeqCst) >= 6,
+            "expected at least one lookup read per segment"
+        );
+        assert!(
+            (expected_min..=expected_max).contains(&peak),
+            "bitmap_value_counts peak {peak} not in {expected_min}..={expected_max}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_respects_shallow_clone_source_cap() {
+        let base_uri = format!("shared-memory://bitmap-base-{}/table", uuid::Uuid::new_v4());
+        let clone_dir = TempStrDir::default();
+        let mut source = write_multi_segment_bitmap_dataset(&base_uri, 4).await;
+        let source_version = source.version_id();
+        let expected = counts_map(
+            &source
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+
+        source
+            .shallow_clone(clone_dir.as_str(), source_version, None)
+            .await
+            .unwrap();
+
+        let probe = Arc::new(BitmapReadProbe::new(2));
+        let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(2),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
+                ..Default::default()
+            })
+            .with_base_store_params(
+                &base_uri,
+                lance_io::object_store::ObjectStoreParams {
+                    io_parallelism: Some(1),
+                    backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
+
+        let segs = clone.load_indices_by_name("status_bitmap").await.unwrap();
+        assert_eq!(segs.len(), 4);
+        assert!(segs.iter().all(|s| s.base_id.is_some()));
+
+        probe.reset();
+        let actual = counts_map(
+            &clone
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(
+            probe.peak.load(Ordering::SeqCst),
+            1,
+            "bitmap_value_counts must cap concurrency at source store io_parallelism=1"
+        );
+        assert!(
+            probe.head_peak.load(Ordering::SeqCst) <= 1,
+            "cold HEAD requests must also respect source store io_parallelism=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_first_error_order_is_deterministic() {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 2).await;
+        let version = dataset.version_id();
+        let segments = dataset.load_indices_by_name("status_bitmap").await.unwrap();
+        assert_eq!(segments.len(), 2);
+        let lookup_path = |seg: &IndexMetadata| {
+            dataset
+                .indices_dir()
+                .join(seg.uuid.to_string())
+                .join(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
+        };
+        let [first, second] = [lookup_path(&segments[0]), lookup_path(&segments[1])];
+        let store = dataset.object_store(None).await.unwrap();
+        store.delete(&first).await.unwrap();
+        store.delete(&second).await.unwrap();
+
+        let (second_failed, _rx) = tokio::sync::watch::channel(false);
+        let probe = Arc::new(BitmapReadProbe {
+            out_of_order_reads: Some(BitmapOutOfOrderReads {
+                first: first.clone(),
+                second,
+                second_failed,
+            }),
+            ..Default::default()
+        });
+        let cold = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(2),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(probe))],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        let err = cold
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(first.as_ref()),
+            "expected segment 0 error path {}, got: {err}",
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_budget_bounds_concurrency_and_allows_oversized() {
+        let dir = TempStrDir::default();
+        let dataset = write_multi_segment_bitmap_dataset(dir.as_str(), 4).await;
+        let version = dataset.version_id();
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let segs = dataset.load_indices_by_name("status_bitmap").await.unwrap();
+        let est = bitmap_segment_estimate_bytes(
+            bitmap_lookup_file_size_bytes(&segs[0]),
+            MIN_ZONEMAP_ESTIMATE_BYTES,
+            true,
+        );
+
+        // Tight budget fitting exactly one segment serializes concurrent opens.
+        let tight_limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(est), None));
+        let tight_probe = Arc::new(BitmapReadProbe::new(2));
+        let tight_ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(4),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        tight_probe.reset();
+        let tight_actual = counts_map(
+            &tight_ds
+                .statistics()
+                .bitmap_value_counts_with_limiter("status_bitmap", None, Arc::clone(&tight_limiter))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(tight_actual, expected);
+        assert_eq!(tight_probe.peak.load(Ordering::SeqCst), 1);
+        assert!(
+            tight_limiter.budget.stats().waited > std::time::Duration::ZERO,
+            "expected tight budget to serialize segments"
+        );
+        assert_eq!(tight_limiter.budget.reserved_bytes(), 0);
+
+        // Budget smaller than a single segment's estimate still completes without deadlock.
+        let oversized_limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(est / 2), None));
+        let oversized_probe = Arc::new(BitmapReadProbe::new(2));
+        let oversized_ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(crate::session::Session::new(
+                0,
+                0,
+                Default::default(),
+            )))
+            .with_version(version)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(4),
+                backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&oversized_probe)))],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        oversized_probe.reset();
+        let oversized_actual = counts_map(
+            &tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                oversized_ds.statistics().bitmap_value_counts_with_limiter(
+                    "status_bitmap",
+                    None,
+                    Arc::clone(&oversized_limiter),
+                ),
+            )
+            .await
+            .expect("oversized segment must not deadlock under reserve_when")
+            .unwrap(),
+        );
+        assert_eq!(oversized_actual, expected);
+        assert_eq!(oversized_probe.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(oversized_limiter.budget.reserved_bytes(), 0);
     }
 
     #[test]
@@ -3627,6 +4705,71 @@ mod tests {
         );
     }
 
+    /// Concurrent calls over the same segments, each through its own store, must
+    /// all finish when only one segment fits the limit at a time. With a cache
+    /// they also wait for each other's loads.
+    #[rstest::rstest]
+    #[case::cached(crate::session::Session::default())]
+    #[case::uncached(crate::session::Session::new(0, 0, Default::default()))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_shared_limiter_concurrent_request_stores(
+        #[case] session: crate::session::Session,
+    ) {
+        use std::time::Duration;
+
+        const CALLS: usize = 16;
+        const ROWS: usize = 4096;
+        let dir = TempStrDir::default();
+        build_two_segment_int64_zonemap_dataset_with_counts(&dir, ROWS, ROWS).await;
+        let ds = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(session))
+            .load()
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("x_zonemap").await.unwrap();
+        let estimate = AdaptiveZoneMapSizing::new().estimate_bytes(
+            zonemap_file_size_bytes(&segs[0]),
+            u64::MAX,
+            true,
+        );
+        let limiter = Arc::new(ZoneMapStatsLimiter::for_limits(Some(estimate), None));
+        let start = Arc::new(tokio::sync::Barrier::new(CALLS));
+
+        let calls = (0..CALLS).map(|_| {
+            let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+            let ds = ds.with_object_store_wrappers([store as Arc<dyn BackendWrapper>]);
+            let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                try_fold_zonemap_segments_with_limiter(
+                    &ds,
+                    &segs.iter().collect::<Vec<_>>(),
+                    |_| Ok("x".to_string()),
+                    limiter,
+                    0usize,
+                    |_, opened| {
+                        let index = opened.as_any().downcast_ref::<ZoneMapIndex>().unwrap();
+                        Ok(index.zones_as_batch()?.num_rows())
+                    },
+                    |rows, projected| Ok(rows + projected?),
+                )
+                .await
+            })
+        });
+        let rows = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::try_join_all(calls),
+        )
+        .await
+        .expect("concurrent calls must not deadlock")
+        .unwrap();
+        for rows in rows {
+            assert_eq!(rows.unwrap(), 2 * ROWS);
+        }
+        assert!(limiter.budget.stats().waited > Duration::ZERO);
+        assert_eq!(limiter.budget.reserved_bytes(), 0);
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum SharedLimiterExclusionCase {
         UnknownFilesNone,
@@ -3865,10 +5008,13 @@ mod tests {
                         // Hold `opened` (and the admission reservation) on this worker
                         // thread while the other independently spawned task runs on a
                         // separate worker thread. Wakes immediately if overlap occurs,
-                        // or after 50ms when serialized by the limiter.
-                        let (mut guard, _) = cvar
-                            .wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
-                            .unwrap();
+                        // or after 50ms when serialized by the limiter. The other
+                        // task may be queued on this worker, waiting for this load,
+                        // so hand the queue over while blocking.
+                        let (mut guard, _) = tokio::task::block_in_place(|| {
+                            cvar.wait_timeout_while(guard, Duration::from_millis(50), |c| *c < 2)
+                        })
+                        .unwrap();
                         let cur_after = *guard;
                         peak_admitted.fetch_max(cur_after, Ordering::SeqCst);
                         if is_seg0 || seg0_active.load(Ordering::SeqCst) > 0 {

@@ -11,8 +11,8 @@ use crate::dataset::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry, uri_to_url};
+use lance_io::storage::Path;
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
@@ -91,10 +91,8 @@ pub(super) fn may_be_same_location(
     if path == *base {
         return true;
     }
-    let local = object_store::local::LocalFileSystem::new();
     let identify = |path: &Path| {
-        local
-            .path_to_filesystem(path)
+        lance_io::local::path_to_filesystem(path)
             .ok()
             .and_then(|path| directory_identity(&path))
     };

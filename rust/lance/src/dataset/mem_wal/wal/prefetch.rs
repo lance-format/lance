@@ -17,9 +17,8 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::strong_etag;
+use lance_io::storage::{GetOptions, Path};
 use lance_io::traits::ByteStream;
-use object_store::GetOptions;
-use object_store::path::Path;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -380,7 +379,10 @@ async fn prefetch_entry(
 ) -> PrefetchedEntry {
     let store = &tailer.object_store;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new().with_range(Some(0..max_entry_bytes));
+    let options = GetOptions {
+        range: Some(0..max_entry_bytes),
+        ..Default::default()
+    };
     used_prefetch.store(true, Ordering::Relaxed);
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return PrefetchedEntry::Defer;
@@ -428,9 +430,11 @@ async fn read_oversized_tail(
 
     let store = &tailer.object_store;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new()
-        .with_if_match(Some(etag.to_string()))
-        .with_range(Some(prefix_end..total_size));
+    let options = GetOptions {
+        if_match: Some(etag.to_string()),
+        range: Some(prefix_end..total_size),
+        ..Default::default()
+    };
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return TailOutcome::Defer;
     };

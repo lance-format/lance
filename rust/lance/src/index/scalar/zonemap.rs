@@ -26,9 +26,9 @@ use lance_index::scalar::{
     CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
 };
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};

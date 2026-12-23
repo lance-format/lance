@@ -8,7 +8,7 @@ use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use prost::Message;
 use prost_types::Any;
 

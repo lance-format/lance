@@ -569,7 +569,7 @@ async fn make_spilled_srid_dataset(
 async fn open_tracked_dataset(uri: &str, session: Arc<Session>) -> (Arc<Dataset>, Arc<IOTracker>) {
     let tracker = Arc::new(IOTracker::default());
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(tracker.clone()),
+        backend_wrappers: vec![tracker.clone()],
         ..Default::default()
     };
     let ds = DatasetBuilder::from_uri(uri)
@@ -1541,7 +1541,7 @@ async fn test_update_staging_blob_v2_srid_zero_untouched_carriers() {
         DatasetBuilder::from_uri(&dataset_uri)
             .with_session(Arc::new(Session::default()))
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .with_base_store_params(&ext_base_uri, ObjectStoreParams::default())
@@ -1590,7 +1590,7 @@ async fn test_update_staging_blob_v2_srid_zero_untouched_carriers() {
         DatasetBuilder::from_uri(&dataset_uri)
             .with_session(Arc::new(Session::default()))
             .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker2.clone()),
+                backend_wrappers: vec![tracker2.clone()],
                 ..Default::default()
             })
             .with_base_store_params(&ext_base_uri, ObjectStoreParams::default())

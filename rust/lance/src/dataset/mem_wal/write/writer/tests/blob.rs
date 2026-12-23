@@ -482,7 +482,6 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
 /// List generation directory names (`*_gen_*`) present directly under `shard_dir`.
 async fn generation_dirs(store: &ObjectStore, shard_dir: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = store
-        .inner
         .list_with_delimiter(Some(shard_dir))
         .await
         .unwrap()
@@ -2255,10 +2254,10 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use chrono::TimeDelta;
     use lance_core::datatypes::BlobHandling;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::version::LanceFileVersion;
     use lance_index::mem_wal::{CompactedSsTable, ShardStatus};
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use lance_table::system_index::mem_wal::new_mem_wal_index_meta;
     use mock_instant::thread_local::MockClock;
@@ -2266,33 +2265,11 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    #[derive(Debug)]
-    struct TestWrapper {
-        policy: Arc<std::sync::Mutex<ProxyObjectStorePolicy>>,
-    }
-    impl WrappingObjectStore for TestWrapper {
-        fn wrap(
-            &self,
-            _storage_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
-    }
-
     let day = Duration::from_secs(24 * 60 * 60);
     let mut clock = Duration::from_secs(1_700_000_000);
     MockClock::set_system_time(clock);
 
-    let policy = Arc::new(std::sync::Mutex::new(ProxyObjectStorePolicy::new()));
+    let policy = Arc::new(std::sync::Mutex::new(ProxyBackendPolicy::new()));
     let times = Arc::new(std::sync::Mutex::new(HashMap::new()));
     {
         let mut p = policy.lock().unwrap();
@@ -2319,9 +2296,10 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     }
 
     let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(TestWrapper {
-            policy: policy.clone(),
-        })),
+        backend_wrappers: vec![Arc::new(TestBackendWrapper::new({
+            let policy = policy.clone();
+            move |inner| Arc::new(ProxyBackend::new(inner, policy.clone()))
+        }))],
         ..Default::default()
     };
 
@@ -2408,7 +2386,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         .collect();
     assert_eq!(live_blobs.len(), 1);
     let live_blob_path = live_blobs[0].clone();
-    let live_rel_path: object_store::path::Path = live_blob_path
+    let live_rel_path: Path = live_blob_path
         .prefix_match(&base_path)
         .expect("live blob under base_path")
         .collect();
@@ -2672,38 +2650,19 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     use crate::utils::temporal::utc_now;
     use arrow_array::RecordBatchIterator;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use mock_instant::thread_local::MockClock;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[derive(Debug)]
-    struct Proxy(Arc<Mutex<ProxyObjectStorePolicy>>);
-    impl WrappingObjectStore for Proxy {
-        fn wrap(
-            &self,
-            _prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-        }
-        fn wrap_paginated(
-            &self,
-            _prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
-    }
-
     let start = Duration::from_secs(1_700_000_000);
     MockClock::set_system_time(start);
     // Date objects by the mocked clock, and stall six minutes before the WAL PUT.
-    let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+    let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
     let times = Arc::new(Mutex::new(HashMap::new()));
     let delay_wal = Arc::new(AtomicBool::new(false));
     {
@@ -2751,7 +2710,9 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         &format!("file-object-store://{}", tmp.as_str()),
         Some(WriteParams {
             store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(Proxy(policy))),
+                backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |inner| {
+                    Arc::new(ProxyBackend::new(inner, policy.clone()))
+                }))],
                 ..Default::default()
             }),
             data_storage_version: Some(LanceFileVersion::V2_2),

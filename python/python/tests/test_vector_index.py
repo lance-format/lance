@@ -41,6 +41,170 @@ from lance.util import (  # noqa: E402
 from lance.vector import vec_to_table  # noqa: E402
 
 
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_FLAT", "l2"),
+        ("IVF_PQ", "cosine"),
+        ("IVF_PQ", "dot"),
+        ("IVF_SQ", "l2"),
+        ("IVF_RQ", "cosine"),
+        ("IVF_HNSW_FLAT", "l2"),
+        ("IVF_HNSW_PQ", "cosine"),
+        ("IVF_HNSW_PQ", "dot"),
+        ("IVF_HNSW_SQ", "l2"),
+        ("IVF_HNSW_RQ", "cosine"),
+    ],
+)
+@pytest.mark.parametrize("raw_rust", [False, True])
+@pytest.mark.parametrize("train", [False, True])
+def test_create_index_rejects_unsupported_int8(
+    tmp_path, monkeypatch, index_type, metric, raw_rust, train
+):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array([[1] * 8, None], pa.list_(pa.int8(), 8))}),
+        tmp_path / "data.lance",
+        max_rows_per_file=1,
+    )
+    trainer = Mock(side_effect=AssertionError("preflight must run before training"))
+    monkeypatch.setattr("lance.vector.one_pass_train_ivf_pq_on_accelerator", trainer)
+    with pytest.raises(ValueError, match=f"{index_type}.*{metric}.*Int8"):
+        if raw_rust:
+            dataset._ds.create_index(
+                ["v"],
+                index_type,
+                None,
+                False,
+                train,
+                None,
+                {"metric_type": metric, "num_partitions": 1, "num_sub_vectors": 2},
+            )
+        else:
+            dataset.create_index(
+                "v",
+                index_type,
+                metric=metric,
+                train=train,
+                num_partitions=1,
+                num_sub_vectors=2,
+                accelerator="cuda",
+            )
+    trainer.assert_not_called()
+    assert dataset.describe_indices() == []
+
+
+@pytest.mark.parametrize("vectors", [[], [None], [None, []], [[[None]]]])
+def test_create_index_rejects_int8_multivectors(tmp_path, vectors):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array(vectors, pa.list_(pa.list_(pa.int8(), 1)))}),
+        tmp_path / "data.lance",
+    )
+    with pytest.raises(ValueError, match="IVF_FLAT.*cosine.*Int8"):
+        dataset.create_index("v", "IVF_FLAT", metric="cosine", num_partitions=1)
+
+
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_PQ", "l2"),
+        ("IVF_RQ", "l2"),
+        ("IVF_RQ", "dot"),
+        ("IVF_HNSW_PQ", "l2"),
+        ("IVF_HNSW_RQ", "l2"),
+        ("IVF_HNSW_RQ", "dot"),
+    ],
+)
+def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array([[1] * 8, None], pa.list_(pa.int8(), 8))}),
+        tmp_path / "data.lance",
+        max_rows_per_file=1,
+    )
+    dataset.create_index(
+        "v",
+        index_type,
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=2,
+        num_bits=4,
+        train=False,
+    )
+    indices = dataset.describe_indices()
+    assert len(indices) == 1
+    assert indices[0].field_names == ["v"]
+    assert dataset.stats.index_stats("v_idx")["num_indexed_rows"] == 0
+
+
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_PQ", "l2"),
+        ("IVF_RQ", "l2"),
+        ("IVF_RQ", "dot"),
+        ("IVF_HNSW_PQ", "l2"),
+        ("IVF_HNSW_RQ", "l2"),
+        ("IVF_HNSW_RQ", "dot"),
+    ],
+)
+@pytest.mark.parametrize("refine_factor", [None, 2])
+@pytest.mark.parametrize("index_mode", ["complete", "appended"])
+def test_query_supported_int8_index(
+    tmp_path, index_type, metric, refine_factor, index_mode
+):
+    vectors = np.random.default_rng(13509).integers(
+        -64, 64, size=(66, 8), dtype=np.int8
+    )
+    table = pa.table(
+        {
+            "id": np.arange(65),
+            "vector": pa.array(vectors[:64].tolist() + [None], pa.list_(pa.int8(), 8)),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=33)
+    dataset.create_index(
+        "vector",
+        index_type,
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=4,
+        num_bits=4,
+    )
+    query_ids = [0, 1]
+    if index_mode == "appended":
+        dataset = lance.write_dataset(
+            pa.table(
+                {
+                    "id": [65],
+                    "vector": pa.array([vectors[65].tolist()], pa.list_(pa.int8(), 8)),
+                }
+            ),
+            dataset.uri,
+            mode="append",
+        )
+        query_ids[1] = 65
+    queries = vectors[query_ids]
+    nearest = {"metric": metric, "nprobes": 2, "refine_factor": refine_factor}
+    for query in queries:
+        scanner = dataset.scanner(
+            columns=["id"],
+            nearest={"column": "vector", "q": query, "k": 5, **nearest},
+        )
+        assert "ANNSubIndex" in scanner.explain_plan()
+        actual = scanner.to_table()
+        expected = dataset.to_table(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": query,
+                "k": 5,
+                "metric": metric,
+                "use_index": False,
+            },
+        )
+        assert len(set(actual["id"].to_pylist()) & set(expected["id"].to_pylist())) >= 3
+    _assert_batch_matches_single_queries(dataset, queries, k=5, nearest_kwargs=nearest)
+
+
 @pytest.mark.parametrize("query_scale", [0.25, 4.0])
 def test_dot_auto_probe_overrides(tmp_path, monkeypatch, query_scale):
     centroids = np.eye(16, dtype=np.float32)
@@ -1287,6 +1451,38 @@ def test_validate_vector_index_null_vectors(tmp_path):
     dataset = lance.write_dataset(tbl, tmp_path)
     dataset = dataset.create_index("vector", index_type="IVF_FLAT", num_partitions=1)
     validate_vector_index(dataset, "vector")
+
+
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+def test_torch_cpu_index_preserves_matmul_precision(tmp_path, precision):
+    import subprocess
+
+    pytest.importorskip("torch")
+    path = tmp_path / "data"
+    vectors = np.random.default_rng(42).standard_normal((320, 16), dtype=np.float32)
+    lance.write_dataset(vec_to_table(vectors), path)
+    # The precision policy is process-wide, including settings inherited by backends.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+import torch
+
+torch.set_float32_matmul_precision(sys.argv[2])
+lance.dataset(sys.argv[1]).create_index(
+    "vector", index_type="IVF_PQ", num_partitions=1, num_sub_vectors=2,
+    accelerator=torch.device("cpu"), one_pass_ivfpq=True,
+)
+assert torch.get_float32_matmul_precision() == sys.argv[2]
+""",
+            str(path),
+            precision,
+        ],
+        check=True,
+    )
 
 
 @pytest.mark.parametrize(

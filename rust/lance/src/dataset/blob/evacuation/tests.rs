@@ -232,10 +232,7 @@ async fn replacement_rejects_wrong_footer_count() {
     )
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(
-        &other.inner,
-        &dataset.table_state.object_store.inner
-    ));
+    assert!(!other.same_backend(&dataset.table_state.object_store));
     let first = &dataset.manifest.fragments[0].files[0];
     let bytes = dataset
         .table_state
@@ -485,7 +482,7 @@ async fn failed_second_rewrite_reclaims_staged_files() {
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
             store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()

@@ -83,7 +83,7 @@ impl EncodedFileInput {
     }
 
     /// The path used to read this input.
-    pub fn path(&self) -> &object_store::path::Path {
+    pub fn path(&self) -> &lance_io::storage::Path {
         self.scheduler.reader().path()
     }
 
@@ -321,7 +321,7 @@ fn validate_blob_field(
     array: &ArrayRef,
     selected: &[bool],
     blob_ids: Option<&Range<u32>>,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
 ) -> Result<()> {
     if field.is_blob() {
         let descriptors = array.as_struct();
@@ -1133,7 +1133,7 @@ where
 /// # use lance_core::Result;
 /// # use lance_file::concat::{concat_files, EncodedFileInput, FileConcatOptions, FileConcatResult, FileConcatTarget};
 /// # use lance_io::object_store::ObjectStore;
-/// # use object_store::path::Path;
+/// # use lance_io::storage::Path;
 /// # async fn stitch(
 /// #     target: &FileConcatTarget,
 /// #     inputs: &[EncodedFileInput],
@@ -1284,20 +1284,20 @@ mod tests {
     use futures::future::{BoxFuture, ready};
     use lance_core::{deepsize::DeepSizeOf, utils::tempfile::TempObjFile};
     use lance_encoding::encoder::{EncodingOptions, encode_batch};
+    use lance_io::storage::Path;
     use lance_io::{
         object_store::{ObjectStore, ObjectStoreParams},
         scheduler::{ScanScheduler, SchedulerConfig},
         traits::{Reader, Writer},
         utils::CachedFileSize,
     };
-    use object_store::{ObjectStoreExt, path::Path};
     use tokio::{io::AsyncWriteExt, sync::Notify};
 
     use super::*;
 
     async fn write_file(
         store: &Arc<ObjectStore>,
-        path: &object_store::path::Path,
+        path: &lance_io::storage::Path,
         version: ConcreteFileVersion,
         values: &[i32],
     ) -> Arc<Schema> {
@@ -1317,7 +1317,7 @@ mod tests {
 
     async fn input(
         store: Arc<ObjectStore>,
-        path: &object_store::path::Path,
+        path: &lance_io::storage::Path,
         expected_num_rows: u64,
     ) -> EncodedFileInput {
         let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
@@ -1903,14 +1903,14 @@ mod tests {
             2
         }
 
-        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
             Box::pin(ready(Ok(self.bytes.len())))
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             let bytes = self.bytes.slice(range);
             let later_read_started = self.later_read_started.clone();
             let is_first = self.is_first;
@@ -1924,7 +1924,7 @@ mod tests {
             })
         }
 
-        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
             Box::pin(ready(Ok(self.bytes.clone())))
         }
     }
@@ -1945,7 +1945,7 @@ mod tests {
             let mut part = DataFilePart::open(input(store.clone(), &path, 3).await, None, None)
                 .await
                 .unwrap();
-            let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            let bytes = store.read_one_all(&path).await.unwrap();
             let reader = Arc::new(OrderedTestReader {
                 path,
                 bytes,

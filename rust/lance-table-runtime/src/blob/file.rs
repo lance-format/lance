@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use tokio::sync::{Mutex, OnceCell, oneshot};
 
 use lance_core::datatypes::BlobKind;

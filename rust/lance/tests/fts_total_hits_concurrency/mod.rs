@@ -23,11 +23,12 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::InvertedIndexParams;
 use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
+use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
 
 const SEGMENTS: usize = 8;
@@ -89,8 +90,12 @@ impl FtsReadProbe {
     }
 }
 
-impl WrappingObjectStore for FtsReadProbe {
-    fn wrap(&self, _store_prefix: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for FtsReadProbe {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(FtsReadProbeStore {
             inner: original,
             state: self.state.clone(),
@@ -98,19 +103,11 @@ impl WrappingObjectStore for FtsReadProbe {
             track_deletions: self.track_deletions,
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct FtsReadProbeStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     state: Arc<ProbeState>,
     hold_until_segments: usize,
     track_deletions: bool,
@@ -123,7 +120,7 @@ impl fmt::Display for FtsReadProbeStore {
 }
 
 #[async_trait]
-impl ObjectStore for FtsReadProbeStore {
+impl StorageBackend for FtsReadProbeStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -165,7 +162,7 @@ impl ObjectStore for FtsReadProbeStore {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                return Err(object_store::Error::NotFound {
+                return Err(StorageError::NotFound {
                     path: location.to_string(),
                     source: Box::new(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -218,6 +215,14 @@ impl ObjectStore for FtsReadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
@@ -229,12 +234,32 @@ impl ObjectStore for FtsReadProbeStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -294,7 +319,7 @@ async fn open_cold_with_probe(
 ) -> Dataset {
     let params = ObjectStoreParams {
         io_parallelism: Some(io_parallelism),
-        object_store_wrapper: Some(probe),
+        backend_wrappers: vec![probe],
         ..Default::default()
     };
     DatasetBuilder::from_uri(uri)
@@ -404,7 +429,7 @@ async fn test_fts_total_hits_respects_tighter_remote_base_cap() {
     };
     let base_params = ObjectStoreParams {
         io_parallelism: Some(2),
-        object_store_wrapper: Some(base_probe.clone()),
+        backend_wrappers: vec![base_probe.clone()],
         ..Default::default()
     };
     let ds = DatasetBuilder::from_uri(clone_dir.as_str())

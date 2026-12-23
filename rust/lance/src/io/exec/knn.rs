@@ -18,6 +18,7 @@ use arrow_array::{
     builder::{ListBuilder, UInt32Builder},
     cast::AsArray,
 };
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
@@ -217,6 +218,7 @@ pub async fn apply_auto_probe_policy(
     raise_budget_for_prefilter(
         query,
         index,
+        Some(index.num_rows()),
         prefilter,
         segment_prefilter,
         centroid_distances,
@@ -229,12 +231,14 @@ pub async fn apply_auto_probe_policy(
 async fn raise_budget_for_prefilter(
     query: &mut Query,
     index: &dyn VectorIndex,
+    index_rows: Option<u64>,
     prefilter: &dyn PreFilter,
     segment_prefilter: &dyn PreFilter,
     centroid_distances: &[f32],
 ) -> DataFusionResult<()> {
     if let Some(budget) =
-        FilteredProbeBudget::from_prefilter(query, index, prefilter, segment_prefilter).await?
+        FilteredProbeBudget::from_prefilter(query, index, index_rows, prefilter, segment_prefilter)
+            .await?
     {
         budget.apply(query, centroid_distances, index.metric_type());
     }
@@ -263,14 +267,23 @@ pub fn check_segment_contract(
     }
 }
 
-/// Normalize a single query vector for a cosine index, returning `query` unchanged
-/// for other metrics.
+/// Widen Int8 queries for Float32 index models and normalize cosine queries.
 pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+    let mut query = query;
+    if query.key.data_type() == &DataType::Int8
+        && index
+            .ivf_model()
+            .centroids_array()
+            .is_some_and(|centroids| centroids.value_type() == DataType::Float32)
+    {
+        // Int8 builds train Float32 centroids and quantizers. Widen only the ANN
+        // query; exact refinement and unindexed rows still use the Int8 column.
+        query.key = cast(query.key.as_ref(), &DataType::Float32)?;
+    }
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
 
-    let mut query = query;
     let key = normalize_arrow(&query.key)
         .map_err(|e| DataFusionError::Execution(format!("Failed to normalize query: {e}")))?
         .0;
@@ -310,8 +323,9 @@ pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<d
 /// `query.key` holds `query_count` vectors of length `dim` concatenated, so each
 /// vector must be normalized **independently** — normalizing the whole buffer
 /// would divide every vector by a single global norm that depends on the other
-/// queries in the batch, corrupting per-query cosine distances. Returns the
-/// query unchanged for non-cosine metrics.
+/// queries in the batch, corrupting per-query cosine distances. The
+/// same element-type conversion as [`normalize_query_for_index`] applies to
+/// non-cosine queries.
 pub fn normalize_batch_query_for_index(
     index: &dyn VectorIndex,
     mut query: Query,
@@ -319,7 +333,7 @@ pub fn normalize_batch_query_for_index(
     dim: usize,
 ) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
-        return Ok(query);
+        return normalize_query_for_index(index, query);
     }
 
     let normalized: Vec<ArrayRef> = (0..query_count)
@@ -2446,6 +2460,19 @@ fn delta_segment_efs(
         .collect())
 }
 
+/// The rows of the fragments that `index` covers, deleted or not, or `None` when
+/// the manifest does not record them.
+fn covered_rows(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {
+    let covered = index.fragment_bitmap.as_ref()?;
+    dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|fragment| covered.contains(fragment.id as u32))
+        .map(|fragment| fragment.physical_rows.map(|rows| rows as u64))
+        .sum()
+}
+
 async fn prefilter_for_segment(
     dataset: Arc<Dataset>,
     index: &IndexMetadata,
@@ -3610,9 +3637,12 @@ impl ANNIvfSubIndexExec {
     /// prefilter is still being evaluated, so it covers the budget of an
     /// unfiltered query. Searching the rest before the late search keeps it ahead
     /// of the barrier where the deltas add up the rows they found.
+    ///
+    /// `index_rows` are the rows of the segment, `None` if unknown.
     #[allow(clippy::too_many_arguments)]
     fn filtered_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
+        index_rows: Option<u64>,
         mut query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
@@ -3634,6 +3664,7 @@ impl ANNIvfSubIndexExec {
             raise_budget_for_prefilter(
                 &mut query,
                 index.as_ref(),
+                index_rows,
                 global_prefilter.as_ref(),
                 prefilter.as_ref(),
                 q_c_dists.values(),
@@ -4860,6 +4891,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             );
                             let late_search = Self::filtered_search_with_rq_context(
                                 raw_index.clone(),
+                                Some(raw_index.num_rows()),
                                 query,
                                 part_ids,
                                 q_c_dists,
@@ -5040,8 +5072,15 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             rq_query_context.clone(),
                             memory.clone(),
                         );
+                        // The index of a multivector column has an entry per vector.
+                        let index_rows = if state.distinct_rows.is_some() {
+                            covered_rows(&ds, index_metadata)
+                        } else {
+                            Some(raw_index.num_rows())
+                        };
                         let late_search = Self::filtered_search_with_rq_context(
                             raw_index.clone(),
+                            index_rows,
                             query,
                             part_ids,
                             q_c_dists,
@@ -7592,6 +7631,7 @@ mod tests {
         );
         ANNIvfSubIndexExec::filtered_search_with_rq_context(
             index,
+            Some(64),
             query,
             Arc::new(UInt32Array::from_iter_values(0..64)),
             Arc::new(Float32Array::from(vec![0.1; 64])),
@@ -8967,6 +9007,12 @@ mod tests {
         // Half of this fragment is deleted.
         let half_dead = segment_over(&dataset, Some(RoaringBitmap::from_iter([9])));
         let indices = [small.clone(), base.clone(), half_dead.clone()];
+        assert_eq!(
+            indices
+                .each_ref()
+                .map(|index| covered_rows(&dataset, index)),
+            [Some(100), Some(800), Some(100)]
+        );
 
         let mut query = base_query();
         query.ef = Some(128);
@@ -9002,6 +9048,7 @@ mod tests {
 
         // Without a fragment bitmap the segment's rows are unknown.
         let unknown = segment_over(&dataset, None);
+        assert_eq!(covered_rows(&dataset, &unknown), None);
         assert!(
             delta_segment_efs(&dataset, &[base, unknown], &query)
                 .unwrap()
@@ -9010,6 +9057,7 @@ mod tests {
         let mut uncounted = dataset.clone();
         Arc::make_mut(&mut Arc::make_mut(&mut uncounted.manifest).fragments)[8].physical_rows =
             None;
+        assert_eq!(covered_rows(&uncounted, &small), None);
         assert!(
             delta_segment_efs(&uncounted, &indices, &query)
                 .unwrap()

@@ -315,7 +315,7 @@ fn ivf_centroids_from_proto(ivf: &pb::Ivf) -> Result<Option<FixedSizeListArray>>
 async fn open_sibling_index_reader(
     object_store: &lance_io::object_store::ObjectStore,
     sched: &Arc<ScanScheduler>,
-    idx_path: &object_store::path::Path,
+    idx_path: &lance_io::storage::Path,
 ) -> Result<Option<V2Reader>> {
     if !object_store.exists(idx_path).await? {
         return Ok(None);
@@ -363,7 +363,7 @@ fn read_rq_shard_metadata(
 #[doc(hidden)]
 pub async fn rq_shard_stores_row_major_codes(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_path: &object_store::path::Path,
+    aux_path: &lance_io::storage::Path,
     size_bytes: u64,
 ) -> Result<bool> {
     let sched = ScanScheduler::new(
@@ -428,7 +428,7 @@ fn merger_file_writer_options() -> FileWriterOptions {
 /// Create and initialize a unified writer for FLAT storage.
 pub async fn init_writer_for_flat(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    aux_out: &lance_io::storage::Path,
     d0: usize,
     item_type: &DataType,
     dt: DistanceType,
@@ -464,7 +464,7 @@ pub async fn init_writer_for_flat(
 /// `buffer_index` in the metadata to point at the new location.
 pub async fn init_writer_for_pq(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     pm: &ProductQuantizationMetadata,
     format_version: ConcreteFileVersion,
@@ -510,7 +510,7 @@ pub async fn init_writer_for_pq(
 /// Create and initialize a unified writer for SQ storage.
 pub async fn init_writer_for_sq(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     sq_meta: &ScalarQuantizationMetadata,
     format_version: ConcreteFileVersion,
@@ -564,7 +564,7 @@ fn rq_output_schema(
 /// Create and initialize a unified writer for RQ storage.
 pub async fn init_writer_for_rq(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     rq_meta: &RabitQuantizationMetadata,
     format_version: ConcreteFileVersion,
@@ -1272,8 +1272,8 @@ fn filter_batch_to_owned_rows(
 /// or bounds are rejected because codes are copied without requantization.
 pub async fn merge_partial_vector_auxiliary_files(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
     merge_partial_vector_auxiliary_files_inner(
@@ -1290,8 +1290,8 @@ pub async fn merge_partial_vector_auxiliary_files(
 /// Merge auxiliary files while retaining only rows owned by each source segment.
 pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
@@ -1315,8 +1315,8 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
 
 async fn merge_partial_vector_auxiliary_files_inner(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
@@ -1335,8 +1335,8 @@ async fn merge_partial_vector_auxiliary_files_inner(
 
 async fn merge_partial_vector_auxiliary_files_with_config(
     object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
@@ -2412,9 +2412,9 @@ mod tests {
     use lance_file::writer::FileWriterOptions as V2WriterOptions;
     use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
     use lance_io::utils::CachedFileSize;
     use lance_linalg::distance::DistanceType;
-    use object_store::path::Path;
     use prost::Message;
 
     use crate::vector::bq::RQRotationType;

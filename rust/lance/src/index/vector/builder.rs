@@ -84,13 +84,13 @@ use lance_index::{
 };
 use lance_io::local::to_local_path;
 use lance_io::spill::SpillStore;
+use lance_io::storage::Path;
 use lance_io::stream::{BatchStream, RecordBatchStream};
 use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
 use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::IndexFile;
 use log::info;
-use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};

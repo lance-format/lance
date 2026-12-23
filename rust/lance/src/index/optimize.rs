@@ -2151,7 +2151,7 @@ mod tests {
     use lance_linalg::distance::MetricType;
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_testing::datagen::generate_random_array;
-    use object_store::ObjectStoreExt;
+
     use prost::Message;
 
     use crate::dataset::builder::DatasetBuilder;
@@ -3331,7 +3331,6 @@ mod tests {
                 .join(STAGED_COVERAGE_FILE);
             base.table_state
                 .object_store
-                .inner
                 .delete(&receipt)
                 .await
                 .unwrap();

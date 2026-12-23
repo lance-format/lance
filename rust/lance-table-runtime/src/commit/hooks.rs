@@ -4,11 +4,11 @@
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Operation;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use crate::Table;

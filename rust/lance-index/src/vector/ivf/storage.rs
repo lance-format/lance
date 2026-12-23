@@ -278,8 +278,8 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_core::datatypes::Schema;
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_table::format::SelfDescribingFileReader;
-    use object_store::path::Path;
 
     use crate::pb;
 

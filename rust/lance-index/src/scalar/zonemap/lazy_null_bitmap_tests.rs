@@ -1234,3 +1234,335 @@ async fn test_batch_remapper_data_type_null_and_disabled_null_bitmap() {
     assert!(!no_bm_res.is_exact());
     assert_eq!(no_bm_counters.global_buffer_reads.load(Ordering::SeqCst), 0);
 }
+
+#[derive(Debug)]
+struct IdentityBatchRemapper;
+
+#[async_trait]
+impl BatchRowIdRemapper for IdentityBatchRemapper {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+        Ok(row_ids.iter().copied().map(Some).collect())
+    }
+
+    fn returns_fragment_unchanged(&self, _fragment_id: u32) -> bool {
+        true
+    }
+}
+
+#[derive(Default)]
+struct PreloadConcurrencyCounters {
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+    global_buffer_reads: AtomicUsize,
+}
+
+struct PreloadTrackingReader {
+    inner: Arc<dyn IndexReader>,
+    counters: Arc<PreloadConcurrencyCounters>,
+    delay_ms: u64,
+    error_message: Option<String>,
+}
+
+#[async_trait]
+impl IndexReader for PreloadTrackingReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.inner.read_record_batch(n, batch_size).await
+    }
+
+    async fn read_global_buffer(&self, index: u32) -> Result<Bytes> {
+        self.counters
+            .global_buffer_reads
+            .fetch_add(1, Ordering::SeqCst);
+        let current = self.counters.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.counters
+            .peak_in_flight
+            .fetch_max(current, Ordering::SeqCst);
+        if self.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+        }
+        let result = if let Some(msg) = &self.error_message {
+            Err(Error::io(msg.clone()))
+        } else {
+            self.inner.read_global_buffer(index).await
+        };
+        self.counters.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    async fn read_range(
+        &self,
+        range: Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        self.inner.read_range(range, projection).await
+    }
+
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+}
+
+#[derive(Clone)]
+struct PreloadTrackingStore {
+    inner: Arc<dyn IndexStore>,
+    counters: Arc<PreloadConcurrencyCounters>,
+    io_parallelism: usize,
+    delay_ms: u64,
+    error_message: Option<String>,
+}
+
+impl std::fmt::Debug for PreloadTrackingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreloadTrackingStore")
+            .field("io_parallelism", &self.io_parallelism)
+            .field("delay_ms", &self.delay_ms)
+            .finish()
+    }
+}
+
+impl DeepSizeOf for PreloadTrackingStore {
+    fn deep_size_of_children(&self, context: &mut DeepSizeContext) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for PreloadTrackingStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.io_parallelism
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.inner.open_index_file(name).await?;
+        Ok(Arc::new(PreloadTrackingReader {
+            inner: reader,
+            counters: self.counters.clone(),
+            delay_ms: self.delay_ms,
+            error_message: self.error_message.clone(),
+        }))
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+            counters: self.counters.clone(),
+            io_parallelism: self.io_parallelism,
+            delay_ms: self.delay_ms,
+            error_message: self.error_message.clone(),
+        })
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            counters: self.counters.clone(),
+            io_parallelism: self.io_parallelism,
+            delay_ms: self.delay_ms,
+            error_message: self.error_message.clone(),
+        })
+    }
+
+    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+#[tokio::test]
+async fn test_merge_zonemap_preloads_null_bitmaps_concurrently_respects_min_cap() {
+    for (src_parallelisms, dest_parallelism, expected_cap) in [
+        (vec![8usize, 2, 16, 8, 8], 4usize, 2usize),
+        (vec![16usize, 16, 16, 16, 16], 3usize, 3usize),
+    ] {
+        let counters = Arc::new(PreloadConcurrencyCounters::default());
+        let mut _dirs = Vec::new();
+        let mut indices = Vec::new();
+        let mut filters = Vec::new();
+        let mut expected_nulls = RowAddrTreeMap::new();
+        let remapper: Arc<dyn BatchRowIdRemapper> = Arc::new(IdentityBatchRemapper);
+
+        for (frag_id, &src_par) in src_parallelisms.iter().enumerate() {
+            let frag = frag_id as u32;
+            let dir = TempObjDir::default();
+            let inner = new_local_store(&dir);
+            train_int_zonemap(
+                inner.as_ref(),
+                ZoneMapIndexBuilderParams::new(4),
+                vec![(
+                    u64::from(frag),
+                    vec![
+                        None,
+                        Some(frag_id as i32 * 10 + 1),
+                        None,
+                        Some(frag_id as i32 * 10 + 3),
+                    ],
+                )],
+            )
+            .await;
+            expected_nulls.insert(u64::from(frag) << 32);
+            expected_nulls.insert((u64::from(frag) << 32) | 2);
+
+            let wrapped = Arc::new(PreloadTrackingStore {
+                inner,
+                counters: counters.clone(),
+                io_parallelism: src_par,
+                delay_ms: 30,
+                error_message: None,
+            });
+            let idx = ZoneMapIndex::load_with_remapping(
+                wrapped,
+                Some(remapper.clone()),
+                &LanceCache::no_cache(),
+                false,
+                ZoneMapIndexVersion::V1,
+            )
+            .await
+            .unwrap();
+            indices.push(idx);
+            filters.push(RoaringBitmap::from_iter([frag]));
+            _dirs.push(dir);
+        }
+
+        let dest_dir = TempObjDir::default();
+        let dest_inner = new_local_store(&dest_dir);
+        let dest_store = PreloadTrackingStore {
+            inner: dest_inner.clone(),
+            counters: Arc::new(PreloadConcurrencyCounters::default()),
+            io_parallelism: dest_parallelism,
+            delay_ms: 0,
+            error_message: None,
+        };
+
+        let sources: Vec<(&ZoneMapIndex, &RoaringBitmap)> = indices
+            .iter()
+            .zip(filters.iter())
+            .map(|(idx, filter)| (idx.as_ref(), filter))
+            .collect();
+        merge_zonemap_indices_with_filters(&sources, &dest_store)
+            .await
+            .unwrap();
+
+        let peak = counters.peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=expected_cap).contains(&peak),
+            "expected peak in-flight preload in 2..={expected_cap}, got {peak}"
+        );
+        assert_eq!(counters.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            counters.global_buffer_reads.load(Ordering::SeqCst),
+            src_parallelisms.len()
+        );
+
+        let merged = ZoneMapIndex::load(
+            dest_inner,
+            None,
+            &LanceCache::no_cache(),
+            false,
+            ZoneMapIndexVersion::V1,
+        )
+        .await
+        .unwrap();
+        let actual_nulls = merged.persisted_null_rows().await.unwrap().unwrap();
+        assert_eq!(actual_nulls.as_ref(), &expected_nulls);
+    }
+}
+
+#[tokio::test]
+async fn test_merge_zonemap_preload_preserves_first_error_order() {
+    let counters = Arc::new(PreloadConcurrencyCounters::default());
+    let remapper: Arc<dyn BatchRowIdRemapper> = Arc::new(IdentityBatchRemapper);
+    let mut _dirs = Vec::new();
+    let mut indices = Vec::new();
+    let mut filters = Vec::new();
+
+    for (frag_id, delay_ms, err_msg) in [
+        (0u32, 60u64, "source 0 preload failed"),
+        (1u32, 0u64, "source 1 preload failed"),
+    ] {
+        let dir = TempObjDir::default();
+        let inner = new_local_store(&dir);
+        train_int_zonemap(
+            inner.as_ref(),
+            ZoneMapIndexBuilderParams::new(4),
+            vec![(u64::from(frag_id), vec![None, Some(1), Some(2), Some(3)])],
+        )
+        .await;
+        let wrapped = Arc::new(PreloadTrackingStore {
+            inner,
+            counters: counters.clone(),
+            io_parallelism: 4,
+            delay_ms,
+            error_message: Some(err_msg.to_string()),
+        });
+        let idx = ZoneMapIndex::load_with_remapping(
+            wrapped,
+            Some(remapper.clone()),
+            &LanceCache::no_cache(),
+            false,
+            ZoneMapIndexVersion::V1,
+        )
+        .await
+        .unwrap();
+        indices.push(idx);
+        filters.push(RoaringBitmap::from_iter([frag_id]));
+        _dirs.push(dir);
+    }
+
+    let dest_dir = TempObjDir::default();
+    let dest_store = PreloadTrackingStore {
+        inner: new_local_store(&dest_dir),
+        counters: Arc::new(PreloadConcurrencyCounters::default()),
+        io_parallelism: 4,
+        delay_ms: 0,
+        error_message: None,
+    };
+
+    let sources: Vec<(&ZoneMapIndex, &RoaringBitmap)> = indices
+        .iter()
+        .zip(filters.iter())
+        .map(|(idx, filter)| (idx.as_ref(), filter))
+        .collect();
+    let Err(err) = merge_zonemap_indices_with_filters(&sources, &dest_store).await else {
+        panic!("expected preload error");
+    };
+    assert!(
+        err.to_string().contains("source 0 preload failed"),
+        "expected earliest qualifying source error, got: {err}"
+    );
+    assert_eq!(counters.in_flight.load(Ordering::SeqCst), 0);
+}

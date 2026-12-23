@@ -133,7 +133,7 @@ class BFloat16Type(pa.ExtensionType):
 
 
 if _PANDAS_AVAILABLE:
-    from pandas import isna
+    from pandas import NA, isna
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
@@ -141,7 +141,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer
+    from pandas.api.types import is_integer, is_iterator
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -178,7 +178,20 @@ if _PANDAS_AVAILABLE:
         def _from_sequence(
             cls, scalars, *, dtype: PandasBFloat16Type, copy: bool = False
         ):
-            return PandasBFloat16Array(bfloat16_array(scalars))
+            if is_iterator(scalars):
+                # The NA fallback below reads the values more than once.
+                scalars = list(scalars)
+            try:
+                data = bfloat16_array(scalars)
+            except TypeError:
+                # Nullable pandas columns use NA where the native constructor
+                # expects None. A floating NaN is a valid bfloat16 value.
+                if not any(value is NA for value in scalars):
+                    raise
+                data = bfloat16_array(
+                    [None if value is NA else value for value in scalars]
+                )
+            return PandasBFloat16Array(data)
 
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):

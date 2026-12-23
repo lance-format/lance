@@ -3,7 +3,7 @@
 
 use super::*;
 
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -260,7 +260,7 @@ fn pause_request(
     let (ready, paused) = tokio::sync::oneshot::channel();
     let (resume, wait) = mpsc::channel();
     let barrier = Mutex::new(Some((ready, wait)));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_before_policy(
         "pause_publication",
         Arc::new(move |method, path| {
@@ -274,10 +274,10 @@ fn pause_request(
         }),
     );
     let mut store = refs.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner,
-        Arc::new(Mutex::new(policy)),
-    ));
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     let peer = Refs::new(
         Arc::new(store),
         refs.commit_handler.clone(),

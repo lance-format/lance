@@ -23,7 +23,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::btree::{BTREE_INDEX_VERSION, BTREE_LOOKUP_NAME, BTreeIndex};
 use lance_index::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, ScalarIndex};
 use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::metadata::{CountFileMetadata, read_current};
 use super::page::{CountPageCache, read_projected_batch};

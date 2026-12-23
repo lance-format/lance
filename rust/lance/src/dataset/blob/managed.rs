@@ -11,7 +11,7 @@ use std::{
 use arrow_array::{ArrayRef, StructArray};
 use arrow_schema::Field as ArrowField;
 use lance_datafusion::utils::from_datafusion_stream;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
@@ -183,7 +183,7 @@ fn matches_store(
     store: &ObjectStore,
     retained: bool,
 ) -> bool {
-    Arc::ptr_eq(&owner.inner, &store.inner)
+    owner.same_backend(store)
         || (retained && may_be_same_store(registry, owner, store.scheme(), &store.store_prefix))
 }
 

@@ -71,7 +71,8 @@ const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
 /// initial probe policy. Filtered queries need it for every `k`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AutoProbePrefilterContext {
-    /// Physical indexed rows in this segment (`VectorIndex::num_rows()`).
+    /// Physical indexed rows in this segment (`VectorIndex::num_rows()`, unless
+    /// the index holds several vectors per row and counts each of them).
     pub index_rows: u64,
     /// Equivalent to `!prefilter.is_empty()`.
     pub filter_active: bool,
@@ -488,19 +489,26 @@ pub(super) struct FilteredProbeBudget {
 impl FilteredProbeBudget {
     /// Wait for the prefilter and return the budget it asks for, or `None` when
     /// the budget [`AutoProbePolicy`] selected without it stands.
+    ///
+    /// `index_rows` are the rows of the segment, which the prefilter counts too,
+    /// not the entries of its index. Without them the pass rate is unknown.
     pub(super) async fn from_prefilter(
         query: &Query,
         index: &dyn VectorIndex,
+        index_rows: Option<u64>,
         prefilter: &dyn PreFilter,
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Option<Self>> {
+        let Some(index_rows) = index_rows else {
+            return Ok(None);
+        };
         if prefilter.is_empty() || !Self::is_supported(query, index.metric_type()) {
             return Ok(None);
         }
         prefilter.wait_for_ready().await?;
         segment_prefilter.wait_for_ready().await?;
         let context = AutoProbePrefilterContext {
-            index_rows: index.num_rows(),
+            index_rows,
             filter_active: true,
             deletions_only: prefilter.deletions_only(),
             global_allowed: prefilter.mask().max_len(),
@@ -1732,10 +1740,44 @@ mod tests {
 
     use lance_core::deepsize::DeepSizeOf;
 
-    #[derive(Debug, DeepSizeOf)]
+    #[derive(Debug)]
     struct StubVectorIndex {
         metric: DistanceType,
         num_rows: u64,
+        certified_unit_norm_dot: bool,
+        norm_stats: Option<lance_index::vector::ivf::storage::VectorNormStats>,
+    }
+
+    impl StubVectorIndex {
+        fn new(metric: DistanceType, num_rows: u64) -> Self {
+            Self {
+                metric,
+                num_rows,
+                certified_unit_norm_dot: false,
+                norm_stats: None,
+            }
+        }
+
+        fn with_certified_unit_norm_dot(mut self, mean_centroid_sim: f64) -> Self {
+            self.certified_unit_norm_dot = true;
+            self.norm_stats = Some(lance_index::vector::ivf::storage::VectorNormStats {
+                version: lance_index::vector::ivf::storage::VECTOR_NORM_STATS_VERSION,
+                min_norm: 1.0,
+                max_norm: 1.0,
+                count: Some(self.num_rows),
+                mean_norm: Some(1.0),
+                m2_norm: Some(0.0),
+                cv_norm: Some(0.0),
+                mean_centroid_sim: Some(mean_centroid_sim),
+            });
+            self
+        }
+    }
+
+    impl DeepSizeOf for StubVectorIndex {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
     }
 
     #[lance_derive::async_trait]
@@ -1863,6 +1905,14 @@ mod tests {
         fn metric_type(&self) -> DistanceType {
             self.metric
         }
+
+        fn vector_norm_stats(&self) -> Option<&lance_index::vector::ivf::storage::VectorNormStats> {
+            self.norm_stats.as_ref()
+        }
+
+        fn is_certified_unit_norm_dot(&self) -> bool {
+            self.certified_unit_norm_dot
+        }
     }
 
     struct TrackingPreFilter {
@@ -1929,10 +1979,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_from_env_preserves_two_stage_lazy_wait_for_ready() {
-        let index = StubVectorIndex {
-            metric: DistanceType::L2,
-            num_rows: 1_000_000,
-        };
+        let index = StubVectorIndex::new(DistanceType::L2, 1_000_000);
         let block_mask =
             lance_select::RowAddrMask::from_block(lance_select::RowAddrTreeMap::from_iter([0_u64]));
         let allow_mask = |n: u64| {
@@ -1960,10 +2007,7 @@ mod tests {
         assert_eq!((g.wait_calls(), s.wait_calls()), (0, 0));
 
         // 3. Hamming at k > 10_000: neither prefilter may be awaited.
-        let hamming = StubVectorIndex {
-            metric: DistanceType::Hamming,
-            num_rows: 1_000_000,
-        };
+        let hamming = StubVectorIndex::new(DistanceType::Hamming, 1_000_000);
         let mut q_ham = query();
         q_ham.k = 50_000;
         let g = TrackingPreFilter::new(false, false, allow_mask(500_000), false);
@@ -2443,10 +2487,7 @@ mod tests {
         #[values(1, 10, 100, 10_000, 50_000, 100_000, 100_001, 250_000)] k: usize,
         #[values(0.0, 0.1, 0.25, 0.5, 0.75, 1.0)] effort: f64,
     ) {
-        let index = StubVectorIndex {
-            metric,
-            num_rows: 1_000_000,
-        };
+        let index = StubVectorIndex::new(metric, 1_000_000);
         let distances: Vec<f32> = if metric == DistanceType::Dot {
             (0..2048).map(|i| -2.5 + i as f32 * 0.01).collect()
         } else {
@@ -3025,5 +3066,73 @@ mod tests {
                 "batch filtered slice {qi} (||q||={norm}) must match Cosine filtered budget"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_filtered_probe_budget_from_prefilter_respects_physical_rows_and_unit_norm_dot() {
+        // Multivector certified unit-norm Dot segment: 16 vectors/row across 100k physical rows
+        // (index.num_rows() = 1.6M vectors), with 1,000 allowed rows (1% row pass rate).
+        let certified_index =
+            StubVectorIndex::new(DistanceType::Dot, 1_600_000).with_certified_unit_norm_dot(1.0);
+        let uncertified_index = StubVectorIndex::new(DistanceType::Dot, 1_600_000);
+        let allow_1k = lance_select::RowAddrMask::from_allowed(
+            lance_select::RowAddrTreeMap::from_iter(0..1_000_u64),
+        );
+        let mut q = query();
+        q.k = 10;
+        q.key = Arc::new(Float32Array::from(vec![1.0_f32, 0.0]));
+        let equal_dists = [1.0_f32; 4096];
+
+        // 1. Missing physical row count (`None`) fails closed without awaiting prefilters.
+        let g_none = TrackingPreFilter::new(false, false, allow_1k.clone(), false);
+        let s_none = TrackingPreFilter::new(false, false, allow_1k.clone(), false);
+        assert!(
+            FilteredProbeBudget::from_prefilter(&q, &certified_index, None, &g_none, &s_none)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!((g_none.wait_calls(), s_none.wait_calls()), (0, 0));
+
+        // 2. Physical row count (`Some(100_000)` -> 1% pass rate -> demand=1,000) composes
+        // with AutoProbeGeometry::from_index: certified Dot aligns to Cosine k=1,000 cap (248)
+        // instead of uncertified Dot (1,092) or miscounted 1.6M-vector demand (> 447).
+        let g = TrackingPreFilter::new(false, false, allow_1k.clone(), true);
+        let s = TrackingPreFilter::new(false, false, allow_1k.clone(), true);
+        let cert_budget =
+            FilteredProbeBudget::from_prefilter(&q, &certified_index, Some(100_000), &g, &s)
+                .await
+                .unwrap()
+                .expect("selective filter with physical row count must produce budget");
+        let mut q_cert = q.clone();
+        cert_budget.apply(&mut q_cert, &equal_dists, DistanceType::Dot);
+        assert_eq!(q_cert.minimum_nprobes, 248);
+
+        let uncert_budget =
+            FilteredProbeBudget::from_prefilter(&q, &uncertified_index, Some(100_000), &g, &s)
+                .await
+                .unwrap()
+                .expect("uncertified Dot must still produce filtered budget");
+        let mut q_uncert = q.clone();
+        uncert_budget.apply(&mut q_uncert, &equal_dists, DistanceType::Dot);
+        assert_eq!(q_uncert.minimum_nprobes, 1_092);
+
+        let vec_count_budget = FilteredProbeBudget::from_prefilter(
+            &q,
+            &certified_index,
+            Some(certified_index.num_rows()),
+            &g,
+            &s,
+        )
+        .await
+        .unwrap()
+        .expect("vector-count denominator produces larger demand");
+        let mut q_vec = q.clone();
+        vec_count_budget.apply(&mut q_vec, &equal_dists, DistanceType::Dot);
+        assert!(
+            q_vec.minimum_nprobes > 447 && q_vec.minimum_nprobes < 958,
+            "1.6M vector count gives demand=16,000 between k=10k (447) and k=100k (958), got {}",
+            q_vec.minimum_nprobes
+        );
     }
 }

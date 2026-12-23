@@ -2382,12 +2382,12 @@ mod tests {
         writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     };
     use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
     use lance_linalg::distance::DistanceType;
     use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
     use lance_table::format::SelfDescribingFileReader;
     use lance_table::io::manifest::ManifestDescribing;
     use lance_testing::datagen::{generate_random_array, generate_random_array_with_seed};
-    use object_store::path::Path;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
     use rstest::rstest;
 

@@ -697,7 +697,7 @@ impl AzureCredentialVendor {
         // The URL path is percent-encoded, while the SAS canonicalized resource
         // names URL-decoded blob paths. Decode it the same way lance-io maps a
         // URI to an object path.
-        let path = object_store::path::Path::from_url_path(url.path())
+        let path = lance_io::storage::Path::from_url_path(url.path())
             .map_err(|err| {
                 lance_core::Error::from(NamespaceError::InvalidInput {
                     message: format!(

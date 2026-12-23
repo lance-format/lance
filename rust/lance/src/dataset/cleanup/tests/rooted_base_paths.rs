@@ -12,12 +12,16 @@ struct RootedLocalProvider {
 
 #[lance_derive::async_trait]
 impl lance_io::object_store::ObjectStoreProvider for RootedLocalProvider {
-    async fn new_store(&self, uri: url::Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+    async fn new_backend(
+        &self,
+        uri: url::Url,
+        params: &ObjectStoreParams,
+    ) -> Result<lance_io::storage::BackendConfig> {
         let root = self
             .roots
             .get(uri.authority())
             .ok_or_else(|| Error::invalid_input(format!("Unknown test store {uri}")))?;
-        lance_io::object_store::providers::local::rooted_local_store_for_test(
+        lance_io::object_store::providers::local::rooted_local_backend_for_test(
             root,
             self.calculate_object_store_prefix(&uri, params.storage_options())?,
         )
