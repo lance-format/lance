@@ -448,9 +448,6 @@ fn check_field_conflict(
 // Unloading also replaces the logical Blob v2 extension metadata, so copying
 // a descriptor with SQL produces an ordinary struct.
 fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
-    if !dataset.schema().fields_pre_order().any(Field::is_blob_v2) {
-        return Arc::new(ArrowSchema::from(dataset.schema()));
-    }
     let mut schema = dataset.schema().clone();
     for field in &mut schema.fields {
         field.unload_blobs_recursive();
@@ -1024,13 +1021,24 @@ async fn add_columns_impl(
 ) -> Result<AddColumnFragments> {
     let read_columns_ref = read_columns.as_deref();
     let mapper_ref = mapper.as_ref();
-    // Keep the original inputs for casts (which supply schemas) and for
-    // legacy tables, where a blob is read as binary.
-    let blob_handling = (schemas.is_none()
-        && fragments
-            .first()
-            .is_some_and(|fragment| fragment.schema().fields_pre_order().any(Field::is_blob_v2)))
-    .then_some(BlobHandling::BlobsDescriptions);
+    // Casts supply their own schemas. For SQL and UDFs, match add_columns_input_schema:
+    // only Blob v2 fields become descriptors, even when both versions coexist.
+    let blob_handling = fragments
+        .first()
+        .map(FileFragment::schema)
+        .filter(|schema| schemas.is_none() && schema.fields_pre_order().any(Field::is_blob_v2))
+        .map(|schema| {
+            let legacy_blob_ids = schema
+                .fields_pre_order()
+                .filter(|field| field.is_blob() && !field.is_blob_v2())
+                .filter_map(|field| u32::try_from(field.id).ok())
+                .collect::<HashSet<_>>();
+            if legacy_blob_ids.is_empty() {
+                BlobHandling::BlobsDescriptions
+            } else {
+                BlobHandling::SomeBlobsBinary(legacy_blob_ids)
+            }
+        });
 
     let mut new_fragments = Vec::with_capacity(fragments.len());
     let mut fragments_to_cleanup = Vec::with_capacity(fragments.len());
@@ -3520,6 +3528,162 @@ mod test {
             result["bytes"].as_ref(),
             &arrow_array::UInt64Array::from(vec![Some(3), None, Some(0)])
         );
+        Ok(())
+    }
+
+    async fn mixed_blob_dataset(nested: bool) -> Result<Dataset> {
+        let legacy = |name: &str| {
+            ArrowField::new(name, DataType::LargeBinary, true)
+                .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())]))
+        };
+        let old = arrow_array::LargeBinaryArray::from(vec![b"first".as_slice(), b"second"]);
+        let modern: ArrayRef = Arc::new(arrow_array::LargeBinaryArray::from(vec![
+            b"abc".as_slice(),
+            b"longer",
+        ]));
+        let (field, modern) = if nested {
+            let meta = StructArray::from(vec![(Arc::new(legacy("modern")), modern)]);
+            (
+                ArrowField::new("meta", meta.data_type().clone(), false),
+                Arc::new(meta) as ArrayRef,
+            )
+        } else {
+            (legacy("modern"), modern)
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![legacy("old"), field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(old), modern])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                max_rows_per_file: 1,
+                max_rows_per_group: 1,
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+        // Only the rewritten column is promoted to Blob v2 in the manifest.
+        let modern = batch.project(&[1])?;
+        let schema = dataset
+            .schema()
+            .project(&[if nested { "meta" } else { "modern" }])?;
+        let mut replacements = Vec::new();
+        for (i, fragment) in dataset.get_fragments().iter().enumerate() {
+            replacements.push(
+                fragment
+                    .write_column_with_version(
+                        futures::stream::iter([Ok(modern.slice(i, 1))]),
+                        &schema,
+                        ConcreteFileVersion::V2_2,
+                    )
+                    .await?,
+            );
+        }
+        assert_eq!(replacements.len(), 2);
+        let transaction = Transaction::new(
+            dataset.version().version,
+            Operation::DataReplacement {
+                replacements,
+                data_change: true,
+            },
+            None,
+        );
+        let dataset = crate::dataset::CommitBuilder::new(Arc::new(dataset))
+            .execute(transaction)
+            .await?;
+        let old = dataset.schema().field("old").unwrap();
+        assert!(old.is_blob() && !old.is_blob_v2());
+        let path = if nested { "meta.modern" } else { "modern" };
+        assert!(dataset.schema().field(path).unwrap().is_blob_v2());
+        Ok(dataset)
+    }
+
+    fn assert_mixed_blob_values(result: &RecordBatch) {
+        assert_eq!(
+            result["old_copy"].as_ref(),
+            &arrow_array::LargeBinaryArray::from(vec![b"first".as_slice(), b"second"])
+        );
+        assert_eq!(
+            result["bytes"].as_ref(),
+            &arrow_array::UInt64Array::from(vec![3, 6])
+        );
+    }
+
+    #[rstest]
+    #[case::top_level(false)]
+    #[case::nested(true)]
+    #[tokio::test]
+    async fn test_add_columns_sql_mixed_blob_inputs(#[case] nested: bool) -> Result<()> {
+        let mut dataset = mixed_blob_dataset(nested).await?;
+        let path = if nested { "meta.modern" } else { "modern" };
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![
+                    ("old_copy".into(), "old".into()),
+                    ("bytes".into(), format!("{path}.size")),
+                    ("descriptor".into(), path.into()),
+                ]),
+                None,
+                None,
+            )
+            .await?;
+        dataset.validate().await?;
+        let result = dataset.scan().try_into_batch().await?;
+        assert_eq!(result["descriptor"].data_type(), &*BLOB_V2_DESC_TYPE);
+        let modern = if nested {
+            &result["meta"].as_struct()["modern"]
+        } else {
+            &result["modern"]
+        };
+        assert_eq!(&result["descriptor"], modern);
+        assert_mixed_blob_values(&result);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::all_columns(false)]
+    #[case::selected_columns(true)]
+    #[tokio::test]
+    async fn test_add_columns_udf_mixed_blob_inputs(
+        #[case] selected: bool,
+        #[values(false, true)] nested: bool,
+    ) -> Result<()> {
+        let mut dataset = mixed_blob_dataset(nested).await?;
+        let path = if nested { "meta.modern" } else { "modern" };
+        let read_columns = selected.then(|| vec!["old".into(), path.into()]);
+        let output_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("old_copy", DataType::LargeBinary, true),
+            ArrowField::new("bytes", DataType::UInt64, true),
+        ]));
+        let mapper_schema = output_schema.clone();
+        let mapper = move |batch: &RecordBatch| {
+            assert_eq!(batch["old"].data_type(), &DataType::LargeBinary);
+            let modern = if nested {
+                &batch["meta"].as_struct()["modern"]
+            } else {
+                &batch["modern"]
+            };
+            assert_eq!(modern.data_type(), &*BLOB_V2_DESC_TYPE);
+            Ok(RecordBatch::try_new(
+                mapper_schema.clone(),
+                vec![batch["old"].clone(), modern.as_struct()["size"].clone()],
+            )?)
+        };
+        dataset
+            .add_columns(
+                NewColumnTransform::BatchUDF(BatchUDF {
+                    mapper: Box::new(mapper),
+                    output_schema,
+                    result_checkpoint: None,
+                }),
+                read_columns,
+                None,
+            )
+            .await?;
+        let result = dataset.scan().try_into_batch().await?;
+        assert_mixed_blob_values(&result);
         Ok(())
     }
 
