@@ -18,6 +18,7 @@ use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
 use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
+use crate::udf::json::json_extract_udf;
 use arrow::compute::CastOptions;
 use arrow_array::ListArray;
 use arrow_buffer::{OffsetBuffer, i256};
@@ -57,10 +58,11 @@ use datafusion::{
     common::{Column, TableReference},
     logical_expr::{Between, BinaryExpr, Like, Operator, UNNAMED_TABLE},
     physical_plan::PhysicalExpr,
-    prelude::Expr,
+    prelude::{Expr, lit},
     scalar::ScalarValue,
 };
 use datafusion_functions::core::getfield::GetFieldFunc;
+use lance_arrow::json::is_json_field;
 use lance_core::datatypes::{Schema, parse_field_path};
 use lance_core::error::LanceOptionExt;
 
@@ -376,6 +378,17 @@ fn array_literal_element_type(values: &[ScalarValue]) -> ArrowDataType {
     }
 }
 
+/// Quote a JSONPath key unless it is a plain name, so `a.b` stays one key.
+/// JSON indices match paths as text, so plain names keep the usual spelling.
+fn json_path_key(key: &str) -> Cow<'_, str> {
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Cow::Borrowed(key)
+    } else {
+        let escaped = key.replace('\\', r"\\").replace('"', r#"\""#);
+        Cow::Owned(format!("\"{escaped}\""))
+    }
+}
+
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
@@ -602,21 +615,20 @@ impl Planner {
 
     /// The type of the column or nested field `expr` refers to.
     fn column_type(&self, expr: &Expr) -> Option<ArrowDataType> {
+        Some(self.field(expr)?.data_type().clone())
+    }
+
+    /// The schema field that a column or nested `get_field` expression reads.
+    fn field(&self, expr: &Expr) -> Option<&Field> {
         match expr {
-            Expr::Column(column) => Some(
-                self.schema
-                    .field_with_name(&column.name)
-                    .ok()?
-                    .data_type()
-                    .clone(),
-            ),
+            Expr::Column(column) => self.schema.field_with_name(&column.name).ok(),
             Expr::ScalarFunction(function) if function.name() == GetFieldFunc::default().name() => {
-                let ArrowDataType::Struct(fields) = self.column_type(function.args.first()?)?
+                let ArrowDataType::Struct(fields) = self.field(function.args.first()?)?.data_type()
                 else {
                     return None;
                 };
                 let name = get_as_string_scalar_opt(function.args.get(1)?)?;
-                Some(fields.find(name)?.1.data_type().clone())
+                Some(fields.find(name)?.1)
             }
             _ => None,
         }
@@ -662,6 +674,42 @@ impl Planner {
         };
         let wide = ScalarValue::Decimal256(Some(i256::from_i128(value)), precision, scale);
         self.compares_as_decimal(expr, &wide).then_some(wide)
+    }
+
+    /// Replace `get_field` on JSON columns, which are not structs, with
+    /// `json_extract`. Dots, brackets and function arguments are planned
+    /// separately, but all of them produce `get_field`.
+    fn rewrite_json_access(&self, expr: Expr) -> Result<Expr> {
+        let rewritten = expr.transform_down(|expr| {
+            Ok(match self.json_access(&expr) {
+                Some((json, path)) => {
+                    Transformed::yes(json_extract_udf().call(vec![json.clone(), lit(path)]))
+                }
+                None => Transformed::no(expr),
+            })
+        })?;
+        Ok(rewritten.data)
+    }
+
+    /// The JSON column that nested `get_field` calls read, and the JSONPath of
+    /// their keys. `None` if they do not read a JSON column.
+    fn json_access<'a>(&self, expr: &'a Expr) -> Option<(&'a Expr, String)> {
+        let Expr::ScalarFunction(function) = expr else {
+            return None;
+        };
+        if function.name() != GetFieldFunc::default().name() {
+            return None;
+        }
+        let [source, key] = function.args.as_slice() else {
+            return None;
+        };
+        let key = get_as_string_scalar_opt(key)?;
+        let (json, path) = if self.field(source).is_some_and(is_json_field) {
+            (source, "$".to_string())
+        } else {
+            self.json_access(source)?
+        };
+        Some((json, format!("{path}.{}", json_path_key(key))))
     }
 
     /// `operand` as an exact decimal literal when it is a fractional number
@@ -1428,7 +1476,7 @@ impl Planner {
         // Allow sqlparser to parse filter as part of ONE SQL statement.
         let mut ast_expr = parse_sql_filter(filter)?;
         self.rewrite_filter_lambdas(&mut ast_expr)?;
-        let expr = self.parse_sql_expr(&ast_expr)?;
+        let expr = self.rewrite_json_access(self.parse_sql_expr(&ast_expr)?)?;
         let resolved = resolve_expr(&expr, schema).map_err(|e| {
             Error::invalid_input(format!("Error resolving filter expression {filter}: {e}"))
         })?;
@@ -1486,7 +1534,7 @@ impl Planner {
 
         // Parse as SQL expression
         let ast_expr = parse_sql_expr(expr)?;
-        let expr = self.parse_sql_expr(&ast_expr)?;
+        let expr = self.rewrite_json_access(self.parse_sql_expr(&ast_expr)?)?;
         let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
         let resolved = resolve_expr(&expr, &schema)?;
         Ok(resolved)
@@ -1742,14 +1790,25 @@ const TYPED_STRING_MARK: &str = "\u{0}lance-typed-string\u{0}";
 /// `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`, so the mark is
 /// what tells the literal apart from an explicit cast of the same text in
 /// [`keep_timestamp_offsets`].
+///
+/// Text in any quote style, such as `$$...$$`, `N'...'` or `R'...'`, is rewritten
+/// as a single-quoted string first, as [`Planner::parse_sql_expr`] reads it
+/// outside of function calls. Byte and hex strings are left as they are.
 fn mark_typed_strings(expr: &mut SQLExpr) -> bool {
     let mut marked = false;
     let _ = visit_expressions_mut(expr, |expr| {
         if let SQLExpr::TypedString(TypedString { value, .. }) = expr
-            && let Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) =
-                &mut value.value
+            && !matches!(
+                value.value,
+                Value::SingleQuotedByteStringLiteral(_)
+                    | Value::DoubleQuotedByteStringLiteral(_)
+                    | Value::TripleSingleQuotedByteStringLiteral(_)
+                    | Value::TripleDoubleQuotedByteStringLiteral(_)
+                    | Value::HexStringLiteral(_)
+            )
+            && let Some(text) = value.value.clone().into_string()
         {
-            text.insert_str(0, TYPED_STRING_MARK);
+            value.value = Value::SingleQuotedString(format!("{TYPED_STRING_MARK}{text}"));
             marked = true;
         }
         ControlFlow::<()>::Continue(())
@@ -1803,6 +1862,7 @@ mod tests {
 
     use super::*;
 
+    use arrow::array::AsArray;
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int32Array, Int64Array,
@@ -1815,6 +1875,7 @@ mod tests {
         prelude::{array_element, get_field},
     };
     use datafusion_functions::core::expr_ext::FieldAccessor;
+    use lance_arrow::json::{JsonArray, json_field};
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use rstest::rstest;
 
@@ -3638,6 +3699,70 @@ mod tests {
         assert_column_eq(&planner, "st['st'][\"s2\"]", &expected);
     }
 
+    /// A JSON column `meta`, and a struct `st` with a JSON child `meta`.
+    fn json_batch() -> RecordBatch {
+        let json = [
+            r#"{"kind": {"tags": ["A"]}, "a.b": 1, "q\"\\": 2, "": 3}"#,
+            "{}",
+        ];
+        let json = JsonArray::try_from_iter(json.map(Some)).unwrap();
+        let json: ArrayRef = Arc::new(json.into_inner());
+        let meta = json_field("meta", true);
+        let st = StructArray::new(vec![meta.clone()].into(), vec![json.clone()], None);
+        let schema = Schema::new(vec![meta, Field::new("st", st.data_type().clone(), true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![json, Arc::new(st)]).unwrap()
+    }
+
+    /// Field access on a JSON column plans as the `json_extract` it stands for.
+    #[rstest]
+    #[case::column("meta.kind.tags", "json_extract(meta, '$.kind.tags')", r#"["A"]"#)]
+    #[case::column_case("META.kind", "json_extract(meta, '$.kind')", r#"{"tags":["A"]}"#)]
+    #[case::struct_child(
+        "st.meta.kind.tags",
+        "json_extract(st.meta, '$.kind.tags')",
+        r#"["A"]"#
+    )]
+    #[case::brackets(
+        "meta['kind']['tags']",
+        "json_extract(meta, '$.kind.tags')",
+        r#"["A"]"#
+    )]
+    #[case::argument(
+        "lower(meta.kind.tags)",
+        "lower(json_extract(meta, '$.kind.tags'))",
+        r#"["a"]"#
+    )]
+    #[case::dotted_key("meta.`a.b`", r#"json_extract(meta, '$."a.b"')"#, "1")]
+    #[case::escaped_key(r#"meta.`q"\`"#, r#"json_extract(meta, '$."q\"\\"')"#, "2")]
+    #[case::empty_key("meta['']", r#"json_extract(meta, '$.""')"#, "3")]
+    fn test_json_field_access(#[case] access: &str, #[case] extract: &str, #[case] value: &str) {
+        let batch = json_batch();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_expr(access).unwrap();
+        assert_eq!(expr, planner.parse_expr(extract).unwrap());
+
+        let expr = planner.optimize_expr(expr).unwrap();
+        let physical = planner.create_physical_expr(&expr).unwrap();
+        let actual = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
+        // The second row has none of the keys.
+        assert_eq!(
+            actual.as_string::<i32>(),
+            &StringArray::from(vec![Some(value), None])
+        );
+    }
+
+    #[rstest]
+    #[case::column("target.meta.kind = 'a'", "json_extract(target.meta, '$.kind') = 'a'")]
+    #[case::argument(
+        "lower(target.meta.kind) = 'a'",
+        "lower(json_extract(target.meta, '$.kind')) = 'a'"
+    )]
+    fn test_json_field_access_with_relations(#[case] access: &str, #[case] extract: &str) {
+        let planner = Planner::new(json_batch().schema()).with_enable_relations(true);
+        let expr = planner.parse_filter(access).unwrap();
+        assert_eq!(expr, planner.parse_filter(extract).unwrap());
+    }
+
     #[test]
     fn test_nested_list_refs() {
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -4807,6 +4932,50 @@ mod tests {
             format!("coalesce({cast}, ts > {precision} {text})"),
         ] {
             assert_eq!(evaluate(&sql).as_ref(), expected.as_ref(), "{sql}");
+        }
+    }
+
+    /// A timestamp literal inside a function call names the same instant whatever
+    /// quotes its text is written with. 12:00 and 17:00 UTC, so only the first row
+    /// is at `2024-01-01T12:00:00Z`.
+    #[rstest]
+    fn test_timestamp_literal_quote_styles_in_function(
+        #[values(
+            "$$2024-01-01T12:00:00Z$$",
+            "N'2024-01-01T12:00:00Z'",
+            "R'2024-01-01T12:00:00Z'"
+        )]
+        text: &str,
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let ts = TimestampMicrosecondArray::from(vec![
+            Some(1_704_110_400_000_000),
+            Some(1_704_128_400_000_000),
+        ])
+        .with_timezone_opt(column_tz);
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |sql: &str| {
+            let expr = planner.parse_expr(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+
+        let single_quoted = evaluate("coalesce(ts = TIMESTAMP '2024-01-01T12:00:00Z', false)");
+        let sql = format!("coalesce(ts = TIMESTAMP {text}, false)");
+        assert_eq!(evaluate(&sql).as_ref(), single_quoted.as_ref(), "{sql}");
+        if column_tz.is_some() {
+            assert_eq!(
+                evaluate(&sql).as_ref(),
+                &BooleanArray::from(vec![true, false]),
+                "{sql}"
+            );
         }
     }
 

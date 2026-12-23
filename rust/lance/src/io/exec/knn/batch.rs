@@ -212,8 +212,11 @@ impl ANNIvfBatchExec {
                 .metrics
                 .new_count("quantized_probe_cache_misses", partition),
         };
+        // Share one progress exception across all segments and query chunks.
+        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         Ok(stream::once(QuantizedBatchSearch::prepare(
             self.clone(),
+            memory,
             pre_filter,
             options,
             metrics,
