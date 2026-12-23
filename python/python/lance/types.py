@@ -135,7 +135,13 @@ def _rebase_array(array: pa.Array) -> pa.Array:
     return array
 
 
-def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
+def _nested_struct_indices(schema: pa.Schema) -> list[int]:
+    return [i for i, field in enumerate(schema) if _nests_struct(field.type)]
+
+
+def _rebase_nested_structs(
+    batch: pa.RecordBatch, indices: Optional[list[int]] = None
+) -> pa.RecordBatch:
     """Rebuild sliced nested structs without offsets, so that Rust can import them.
 
     Arrow Rust before version 60 applies the offset of a slice twice to the
@@ -143,12 +149,19 @@ def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
     (https://github.com/apache/arrow-rs/issues/7750). ``Table.slice``,
     ``to_batches(max_chunksize=...)`` and Parquet scans produce such slices.
     """
-    if not any(_nests_struct(field.type) for field in batch.schema):
+    if indices is None:
+        indices = _nested_struct_indices(batch.schema)
+    if not indices:
         return batch
-    columns = [
-        _rebase_array(column) if _nests_struct(column.type) else column
-        for column in batch.columns
-    ]
+    if len(indices) == 1 and hasattr(batch, "set_column"):
+        # Avoid wrapping every other column in Python on wide batches.
+        i = indices[0]
+        return batch.set_column(
+            i, batch.schema.field(i), _rebase_array(batch.column(i))
+        )
+    columns = batch.columns
+    for i in indices:
+        columns[i] = _rebase_array(columns[i])
     return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
 
 
@@ -203,9 +216,10 @@ class _WriteSource:
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
                 )
-            if any(_nests_struct(field.type) for field in schema):
+            indices = _nested_struct_indices(schema)
+            if indices:
                 return pa.RecordBatchReader.from_batches(
-                    schema, (_rebase_nested_structs(batch) for batch in reader)
+                    schema, (_rebase_nested_structs(batch, indices) for batch in reader)
                 )
             return reader
 
