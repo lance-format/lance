@@ -1693,12 +1693,32 @@ impl Planner {
     }
 
     /// Create a [`PhysicalExpr`] using the caller's DataFusion session.
+    ///
+    /// A session behind the DataFusion FFI receives the expression by function
+    /// name, so it cannot plan functions it has not registered, such as the
+    /// ones [`Self::optimize_expr`] adds to compare floats. Such expressions are
+    /// planned here with the session's execution properties.
     pub fn create_physical_expr_with_session(
         &self,
         expr: &Expr,
         session: &dyn Session,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let functions = session.scalar_functions();
+        let has_unregistered_function = expr.exists(|expr| {
+            Ok(matches!(
+                expr,
+                Expr::ScalarFunction(function) if !functions.contains_key(function.name())
+            ))
+        })?;
+        if has_unregistered_function {
+            return Ok(datafusion::physical_expr::create_physical_expr(
+                expr,
+                &df_schema,
+                session.execution_props(),
+                &PhysicalPlanningContext::default(),
+            )?);
+        }
         Ok(session.create_physical_expr(expr.clone(), &df_schema)?)
     }
 
