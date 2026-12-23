@@ -821,6 +821,14 @@ both include a non-null price even when `ts` is null. As in a single scan,
 Lance validates the sort keys but does not sort the inputs. Floating-point
 sums and means can still round differently across splits.
 
+For variability across workers, use `VAR_SAMP` or `STDDEV_SAMP` for a sample
+and `VAR_POP` or `STDDEV_POP` for a population. Workers exchange a count,
+mean and sum of squared deviations per group, not their input rows or
+final variances. Nulls do not count: all four return null for no values;
+one value gives zero for population measures and null for sample measures.
+These split measures do not accept `DISTINCT` or aggregate `ORDER BY`.
+Floating-point rounding can differ from a single scan.
+
 `FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
 For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
 returns the price at the earliest timestamp. A unique `id` breaks ties.

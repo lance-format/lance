@@ -686,17 +686,19 @@ impl MergeInsertJob {
         let session_ctx = merge_session_context(self, Some(1), true);
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
+        // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let join_cols = self
             .params
             .on // columns to join on
             .iter()
-            .map(|c| c.as_str())
-            .collect::<Vec<_>>(); // vector of strings of col names to join
+            .map(|c| format!("\"{}\"", c))
+            .collect::<Vec<_>>();
+        let join_cols = join_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let target_cols = self
             .params
             .on
             .iter()
-            .map(|c| format!("target_{}", c))
+            .map(|c| format!("\"target_{}\"", c))
             .collect::<Vec<_>>();
         let target_cols = target_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
