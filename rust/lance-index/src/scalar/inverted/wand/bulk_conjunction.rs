@@ -29,7 +29,7 @@ use super::posting::find_next_geq_avx2;
 use super::posting::find_next_geq_neon;
 use super::posting::{PackedDeltaSeek, PostingIterator, find_next_geq, find_next_geq_scalar};
 use super::posting_reuse::{PostingReuse, replay_logical_offsets};
-use super::wide_window::{WIDE_MAX_SPAN, WideState, wide_auto_gate, wide_gate_inputs};
+use super::wide_window::{WIDE_MAX_SPAN, WideHits, WideState, wide_auto_gate, wide_gate_inputs};
 use super::{TERMINATED_DOC_ID, Wand, intersection};
 
 mod group;
@@ -37,6 +37,21 @@ mod group_window;
 
 use group::{BulkGroup, GroupWindow};
 pub(super) use group_window::MAX_WINDOW_GROUP_MEMBERS;
+
+/// Per-window view of one clause's current block. Raw pointers into the
+/// clause's `CompressedState`; valid for the whole window because the
+/// block cursor does not move within a window (position decoding writes
+/// to separate fields of the same state).
+#[derive(Clone, Copy)]
+struct WindowList {
+    docs: *const u32,
+    freqs: *const u32,
+    /// Cursor and exclusive end, as offsets within the block.
+    pos: usize,
+    end: usize,
+    /// Absolute posting index of the block's first entry.
+    block_start: usize,
+}
 
 /// At most 16 logical clauses may share postings or open wide windows.
 ///
@@ -240,57 +255,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             (posting.position, posting.token_id)
         });
 
-        // Per-window view of one clause's current block. Raw pointers into the
-        // clause's `CompressedState`; valid for the whole window because the
-        // block cursor does not move within a window (position decoding writes
-        // to separate fields of the same state).
-        #[derive(Clone, Copy)]
-        struct WindowList {
-            docs: *const u32,
-            freqs: *const u32,
-            // Cursor and exclusive end, as offsets within the block.
-            pos: usize,
-            end: usize,
-            // Absolute posting index of the block's first entry.
-            block_start: usize,
-        }
-
-        /// Sum one bulk-AND candidate's per-clause BM25 contributions in score
-        /// order, a group's term (`group_term`: its slot and its score) at its
-        /// place. Nested so it can name the block-local `WindowList`; the
-        /// caller may run it before or after position confirmation.
-        // Run for every candidate; `#[inline]` no longer inlines it into the
-        // search without a group, which then costs a short AND about 1%.
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn window_bm25_score<S: Scorer + ?Sized>(
-            lead: &[Box<PostingIterator>],
-            wins: &[WindowList],
-            offs: &[u8],
-            score_order: &[usize],
-            scorer: &S,
-            norm_addend: Option<f32>,
-            doc_length: u32,
-            group_term: Option<(usize, f32)>,
-        ) -> f32 {
-            let mut score = 0.0_f32;
-            for &clause_index in score_order {
-                if let Some((group_clause, term)) = group_term
-                    && group_clause == clause_index
-                {
-                    score += term;
-                    continue;
-                }
-                let win = &wins[clause_index];
-                let off = offs[clause_index];
-                // SAFETY: merge kernels record each offset from the matching
-                // decoded block; its frequency vector remains live for the window.
-                let freq = unsafe { *win.freqs.add(off as usize) };
-                score += clause_score(&lead[clause_index], scorer, freq, norm_addend, doc_length);
-            }
-            score
-        }
-
         // Merge kernels: intersect the window's per-clause slices and record
         // each match as (doc, per-clause block offsets). Hand-specialized for
         // two and three clauses so cursors and bounds stay in registers; the
@@ -308,8 +272,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // the clause sup), so every skipped doc would also fail the exact
         // per-candidate prune: results are unchanged, the work never happens.
         // The kernels are safe fn, as `target_kernel!` requires, even
-        // though they read through `WindowList` pointers: that type is local
-        // to this method, which only builds it over live blocks.
+        // though they read through `WindowList` pointers: this method only
+        // builds those views over live blocks.
         macro_rules! merge_kernels {
             (
                 #[target_features($($feature:literal),*)]
@@ -910,19 +874,32 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     self.up_to = None;
                     let state = wide_state
                         .get_or_insert_with(|| WideState::new(num_lists, phrase_slop.is_some()));
-                    let (next_target, done) = self.run_wide_window(
-                        state,
-                        target,
-                        wide_end,
-                        lead_block,
-                        &score_order,
-                        &mut norm_k,
-                        &mut norm_k_initialized,
-                        &mut candidates,
-                        &mut num_comparisons,
-                        params,
-                        reuse,
-                    )?;
+                    let (n, hints, next_target, done) =
+                        self.run_wide_window(state, target, wide_end, lead_block, params, reuse)?;
+                    // `n == 0` returns leave `state.docs` empty, so scoring
+                    // never sees a previous window's leftover ids.
+                    if n > 0 {
+                        if !norm_k_initialized {
+                            norm_k = self.norm_k_cache();
+                            norm_k_initialized = true;
+                        }
+                        let norm_k_ref = norm_k
+                            .as_ref()
+                            .map(|(norms, cache)| (*norms, cache.as_ref()));
+                        self.collect_bulk_hits::<false, _>(
+                            &mut WideHits { state, hints },
+                            None,
+                            &mut batch_lens,
+                            &mut batch_norms,
+                            &score_order,
+                            phrase_slop,
+                            reuse,
+                            norm_k_ref,
+                            &mut candidates,
+                            &mut num_comparisons,
+                            params.wand_factor,
+                        )?;
+                    }
                     if done {
                         break 'window;
                     }
@@ -1236,292 +1213,32 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                 }
 
-                // Pass A: gather doc norms/lengths for the whole batch up
-                // front so the loads issue back-to-back and their cache
-                // misses overlap. With the norm cache, only the byte code is
-                // gathered; the exact length decodes from a tiny LUT.
-                batch_lens.clear();
-                batch_norms.clear();
                 let norm_k_ref = norm_k
                     .as_ref()
                     .map(|(norms, cache)| (*norms, cache.as_ref()));
-                match norm_k_ref {
-                    Some((norms, _)) => {
-                        for &doc in batch_docs.iter() {
-                            batch_norms.push(norms[doc as usize]);
-                        }
-                    }
-                    None => match self.documents.scoring_norms() {
-                        Some(norms) => {
-                            for &doc in batch_docs.iter() {
-                                batch_lens.push(dequantize_doc_length(norms[doc as usize]));
-                            }
-                        }
-                        None => {
-                            for &doc in batch_docs.iter() {
-                                batch_lens.push(self.documents.scoring_num_tokens(doc));
-                            }
-                        }
+                let group = group.as_ref().filter(|_| HAS_GROUP);
+                self.collect_bulk_hits::<HAS_GROUP, _>(
+                    &mut NarrowHits {
+                        docs: &batch_docs,
+                        wins: &wins,
+                        offs: &batch_offs,
+                        seeks: &mut phrase_seeks,
+                        others_block_max: &mut others_block_max,
+                        first_score_limit: &mut first_score_limit,
+                        first_score_limit_key: &mut first_score_limit_key,
+                        group,
                     },
-                }
-
-                // Pass B: prune / verify / score / insert, in doc order, with
-                // exactly the classic loop's semantics.
-                for (index, &doc) in batch_docs.iter().enumerate() {
-                    let (norm_addend, doc_length) = match norm_k_ref {
-                        Some((_, cache)) => {
-                            let code = batch_norms[index];
-                            (Some(cache[code as usize]), dequantize_doc_length(code))
-                        }
-                        None => (None, batch_lens[index]),
-                    };
-                    let offs = &batch_offs[index * num_lists..(index + 1) * num_lists];
-                    // With a group, the classic per-document rule in either
-                    // floor mode, the group at the bounds of its members on the
-                    // document, so the candidates are the classic loop's.
-                    let mut lead_group_term = None;
-                    if HAS_GROUP
-                        && let Some(group) = group.as_ref()
-                        && self.threshold > 0.0
-                    {
-                        let first_score = if group.clause == 0 {
-                            *lead_group_term.insert(group.term_score(
-                                &self.lead[0],
-                                index,
-                                &self.scorer,
-                                norm_addend,
-                                doc_length,
-                            ))
-                        } else {
-                            // SAFETY: frequency preparation filled the plain
-                            // lead's pointer, and offs[0] came from its merge.
-                            let first_freq = unsafe { *wins[0].freqs.add(offs[0] as usize) };
-                            clause_score(
-                                &self.lead[0],
-                                &self.scorer,
-                                first_freq,
-                                norm_addend,
-                                doc_length,
-                            )
-                        };
-                        if group.cannot_compete(index, first_score, self.threshold, self.floor_mode)
-                        {
-                            continue;
-                        }
-                    }
-                    if !HAS_GROUP
-                        && self.threshold > 0.0
-                        && num_lists >= 2
-                        && others_block_max.is_none()
-                    {
-                        others_block_max = Some(
-                            self.lead[1..]
-                                .iter()
-                                .map(|posting| f64::from(posting.block_max_score(&self.scorer)))
-                                .sum::<f64>(),
-                        );
-                    }
-                    if !HAS_GROUP
-                        && self.threshold > 0.0
-                        && num_lists >= 2
-                        && let Some(others_block_max) = others_block_max
-                    {
-                        // SAFETY: frequency preparation filled every WindowList
-                        // freq pointer, and offs[0] came from that lead block's merge.
-                        let first_freq = unsafe { *wins[0].freqs.add(offs[0] as usize) };
-                        let first_score = match norm_addend {
-                            Some(addend) => {
-                                self.lead[0].query_weight
-                                    * bm25_doc_weight_with_norm(first_freq, addend)
-                            }
-                            None => self.lead[0].score(&self.scorer, first_freq, doc_length),
-                        };
-                        let key = (
-                            self.threshold.to_bits(),
-                            others_block_max.to_bits(),
-                            self.floor_mode.is_inclusive(),
-                        );
-                        if first_score_limit_key != Some(key) {
-                            // Exclusive by construction; see the sibling-floor note above.
-                            first_score_limit = if self.floor_mode.is_inclusive() {
-                                None
-                            } else {
-                                exclusive_partial_score_limit(
-                                    others_block_max,
-                                    self.threshold,
-                                    score_sum_upper_bound_factor(num_lists),
-                                )
-                            };
-                            first_score_limit_key = Some(key);
-                        }
-                        if first_score_limit.is_some_and(|limit| first_score <= limit) {
-                            continue;
-                        }
-                    }
-                    #[cfg(test)]
-                    {
-                        self.and_window_stats.candidates_returned += 1;
-                    }
-                    num_comparisons += 1;
-
-                    let Some(document_key) = self.documents.document_key_for_doc_id(doc) else {
-                        continue;
-                    };
-                    let group_term = group.as_ref().filter(|_| HAS_GROUP).map(|group| {
-                        let term = lead_group_term.unwrap_or_else(|| {
-                            group.term_score(
-                                &self.lead[group.clause],
-                                index,
-                                &self.scorer,
-                                norm_addend,
-                                doc_length,
-                            )
-                        });
-                        (group.clause, term)
-                    });
-
-                    // Only front-load the BM25 total when a floor exists: the
-                    // skip below can only fire then, and scoring before
-                    // position confirmation would otherwise make every
-                    // position-failing candidate pay for a score it never uses.
-                    let early_score = (self.threshold > 0.0).then(|| {
-                        window_bm25_score(
-                            &self.lead,
-                            &wins,
-                            offs,
-                            &score_order,
-                            &self.scorer,
-                            norm_addend,
-                            doc_length,
-                            group_term,
-                        )
-                    });
-                    if let Some(slop) = phrase_slop {
-                        // Lance phrase score is term-frequency BM25, so this
-                        // total is exact. Skip position decode when it cannot
-                        // enter the exclusive top-k heap.
-                        if early_score
-                            .is_some_and(|score| self.exclusive_score_cannot_beat_floor(score))
-                        {
-                            continue;
-                        }
-                        // Park every clause's iterator on this doc so
-                        // `position_cursor` reads the right posting entry. The
-                        // window block is already decompressed; position blocks
-                        // decode lazily and are cached per block.
-                        for (j, ((win, posting), &off)) in wins
-                            .iter()
-                            .zip(self.lead.iter_mut())
-                            .zip(offs.iter())
-                            .enumerate()
-                        {
-                            if HAS_GROUP
-                                && let Some(group) = group.as_ref()
-                                && j == group.clause
-                            {
-                                group.park_members(posting, index, doc);
-                                continue;
-                            }
-                            park_logical_phrase_posting(
-                                posting,
-                                win.block_start,
-                                win.freqs,
-                                off,
-                                doc,
-                            );
-                        }
-                        // Window freqs may alias the representative block.
-                        // PackedDelta duplicates take a copied seek from the
-                        // representative's already decoded frequencies. Other
-                        // codecs keep the previous per-leaf prepare. Ordinary
-                        // phrases skip this buffer and use the original check.
-                        let matched = if let Some(reuse) = reuse.as_ref() {
-                            phrase_seeks.fill(None);
-                            for (j, seek) in phrase_seeks.iter_mut().enumerate() {
-                                if reuse.is_representative(j) {
-                                    continue;
-                                }
-                                let src = reuse.representative(j);
-                                debug_assert_eq!(self.lead[j].index, self.lead[src].index);
-                                if let Some(parked) = self.lead[src].packed_delta_parked_range()? {
-                                    *seek = Some(parked);
-                                } else {
-                                    prepare_logical_position_block(&self.lead[j]);
-                                }
-                            }
-                            if slop == 0 {
-                                self.check_exact_positions_bulk_with_seeks(Some(&phrase_seeks))?
-                            } else {
-                                self.check_positions_with_seeks(slop, Some(&phrase_seeks))?
-                            }
-                        } else if slop == 0 {
-                            self.check_exact_positions_bulk()?
-                        } else {
-                            self.check_positions(slop)?
-                        };
-                        if !matched {
-                            continue;
-                        }
-                    }
-                    let score = early_score.unwrap_or_else(|| {
-                        window_bm25_score(
-                            &self.lead,
-                            &wins,
-                            offs,
-                            &score_order,
-                            &self.scorer,
-                            norm_addend,
-                            doc_length,
-                            group_term,
-                        )
-                    });
-
-                    let is_inserted = if HAS_GROUP && let Some(group) = group.as_ref() {
-                        // One pair per clause in `lead` order, and the group's
-                        // one per member on the document (`current_term_freqs`).
-                        let mut pairs = SmallVec::<[(u32, u32); 4]>::new();
-                        for (j, ((win, posting), &off)) in wins
-                            .iter()
-                            .zip(self.lead.iter())
-                            .zip(offs.iter())
-                            .enumerate()
-                        {
-                            if j == group.clause {
-                                pairs.extend(group.member_pairs(posting, index));
-                            } else {
-                                // SAFETY: off is this candidate's offset in win's
-                                // decoded block, whose frequency buffer is live.
-                                pairs.push((posting.term_index(), unsafe {
-                                    *win.freqs.add(off as usize)
-                                }));
-                            }
-                        }
-                        candidates.insert(
-                            ScoredDoc::new(document_key, score),
-                            doc_length,
-                            u64::from(doc),
-                            pairs.into_iter(),
-                        )?
-                    } else {
-                        candidates.insert(
-                            ScoredDoc::new(document_key, score),
-                            doc_length,
-                            u64::from(doc),
-                            wins.iter().zip(self.lead.iter()).zip(offs.iter()).map(
-                                |((win, posting), &off)| {
-                                    // SAFETY: off is this candidate's offset in win's
-                                    // decoded block, whose frequency buffer is live.
-                                    (posting.term_index(), unsafe {
-                                        *win.freqs.add(off as usize)
-                                    })
-                                },
-                            ),
-                        )?
-                    };
-                    if is_inserted && let Some(kth) = candidates.kth_score_if_full() {
-                        self.update_threshold(kth, params.wand_factor);
-                    }
-                }
+                    group,
+                    &mut batch_lens,
+                    &mut batch_norms,
+                    &score_order,
+                    phrase_slop,
+                    reuse,
+                    norm_k_ref,
+                    &mut candidates,
+                    &mut num_comparisons,
+                    params.wand_factor,
+                )?;
             }
 
             if HAS_GROUP && let Some(group) = group.as_ref() {
@@ -1544,6 +1261,393 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         candidates.into_candidates(|key| self.documents.candidate_from_key(key))
     }
+}
+
+struct NarrowHits<'a> {
+    docs: &'a [u32],
+    wins: &'a [WindowList],
+    offs: &'a [u8],
+    seeks: &'a mut [Option<PackedDeltaSeek>],
+    others_block_max: &'a mut Option<f64>,
+    first_score_limit: &'a mut Option<f32>,
+    first_score_limit_key: &'a mut Option<(u32, u64, bool)>,
+    group: Option<&'a BulkGroup>,
+}
+
+/// Candidate batch already intersected for one window. Each implementation
+/// owns its frequency layout and phrase parking; the shared collector never
+/// branches on the source.
+pub(super) trait BatchHits {
+    /// Narrow windows count every candidate that survives prune. Wide windows
+    /// leave this false so `candidates_returned` stays a narrow-path statistic.
+    const COUNT_CANDIDATES: bool;
+
+    fn docs(&self) -> &[u32];
+    fn freq(&self, row: usize, clause: usize) -> u32;
+
+    #[inline(always)]
+    fn lead_prune<S: Scorer, D: WandDocuments>(
+        &mut self,
+        _: &Wand<'_, S, D>,
+        _: usize,
+        _: Option<f32>,
+        _: u32,
+    ) -> bool {
+        false
+    }
+
+    /// Park every clause on `doc`. `Some(seeks)` selects the PackedDelta seek
+    /// check; `None` keeps the original no-seek phrase path.
+    fn park_phrase(
+        &mut self,
+        lead: &mut [Box<PostingIterator>],
+        reuse: Option<&PostingReuse>,
+        row: usize,
+        doc: u32,
+    ) -> Result<Option<&[Option<PackedDeltaSeek>]>>;
+}
+
+impl BatchHits for NarrowHits<'_> {
+    const COUNT_CANDIDATES: bool = true;
+
+    #[inline(always)]
+    fn docs(&self) -> &[u32] {
+        self.docs
+    }
+
+    #[inline(always)]
+    fn freq(&self, row: usize, clause: usize) -> u32 {
+        let num_lists = self.wins.len();
+        let off = self.offs[row * num_lists + clause];
+        debug_assert!(!self.wins[clause].freqs.is_null());
+        // SAFETY: merge kernels record each offset from the matching decoded
+        // block; its frequency vector remains live for the window. A group's
+        // `freqs` pointer is empty and is never read here; group scores, parks,
+        // and pairs always go through the group interface.
+        unsafe { *self.wins[clause].freqs.add(off as usize) }
+    }
+
+    #[inline(always)]
+    fn lead_prune<S: Scorer, D: WandDocuments>(
+        &mut self,
+        wand: &Wand<'_, S, D>,
+        row: usize,
+        norm_addend: Option<f32>,
+        doc_length: u32,
+    ) -> bool {
+        let num_lists = wand.lead.len();
+        if wand.threshold <= 0.0 || num_lists < 2 {
+            return false;
+        }
+        if self.others_block_max.is_none() {
+            *self.others_block_max = Some(
+                wand.lead[1..]
+                    .iter()
+                    .map(|posting| f64::from(posting.block_max_score(&wand.scorer)))
+                    .sum::<f64>(),
+            );
+        }
+        let Some(others_block_max) = *self.others_block_max else {
+            return false;
+        };
+        let first_freq = self.freq(row, 0);
+        let first_score = match norm_addend {
+            Some(addend) => {
+                wand.lead[0].query_weight * bm25_doc_weight_with_norm(first_freq, addend)
+            }
+            None => wand.lead[0].score(&wand.scorer, first_freq, doc_length),
+        };
+        let key = (
+            wand.threshold.to_bits(),
+            others_block_max.to_bits(),
+            wand.floor_mode.is_inclusive(),
+        );
+        if *self.first_score_limit_key != Some(key) {
+            // `exclusive_partial_score_limit` inverts the *exclusive* predicate
+            // (`score <= limit` rejects), so it cannot express an inclusive
+            // floor. While a sibling partition holds the floor up, a tie at it
+            // may still win on partition ordinal in the merge, so disable this
+            // fast path rather than prune the candidate away.
+            *self.first_score_limit = if wand.floor_mode.is_inclusive() {
+                None
+            } else {
+                exclusive_partial_score_limit(
+                    others_block_max,
+                    wand.threshold,
+                    score_sum_upper_bound_factor(num_lists),
+                )
+            };
+            *self.first_score_limit_key = Some(key);
+        }
+        self.first_score_limit
+            .is_some_and(|limit| first_score <= limit)
+    }
+
+    #[inline(always)]
+    fn park_phrase(
+        &mut self,
+        lead: &mut [Box<PostingIterator>],
+        reuse: Option<&PostingReuse>,
+        row: usize,
+        doc: u32,
+    ) -> Result<Option<&[Option<PackedDeltaSeek>]>> {
+        let num_lists = lead.len();
+        for (clause, posting) in lead.iter_mut().enumerate() {
+            if let Some(group) = self.group
+                && clause == group.clause
+            {
+                group.park_members(posting, row, doc);
+                continue;
+            }
+            let win = &self.wins[clause];
+            park_logical_phrase_posting(
+                posting,
+                win.block_start,
+                win.freqs,
+                self.offs[row * num_lists + clause],
+                doc,
+            );
+        }
+        // Ordinary phrases skip this buffer and use the original check.
+        // PackedDelta duplicates take a copied seek from the representative's
+        // already decoded frequencies. Other codecs keep the previous per-leaf
+        // prepare.
+        let Some(reuse) = reuse else {
+            return Ok(None);
+        };
+        self.seeks.fill(None);
+        for clause in 0..lead.len() {
+            if reuse.is_representative(clause) {
+                continue;
+            }
+            let src = reuse.representative(clause);
+            debug_assert_eq!(lead[clause].index, lead[src].index);
+            if let Some(parked) = lead[src].packed_delta_parked_range()? {
+                self.seeks[clause] = Some(parked);
+            } else {
+                prepare_logical_position_block(&lead[clause]);
+            }
+        }
+        Ok(Some(self.seeks))
+    }
+}
+
+impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
+    /// Score an already-intersected candidate batch in document order.
+    ///
+    /// Narrow and wide windows share norm gather, query-order BM25, visibility,
+    /// phrase confirmation, Top-K insert, and threshold updates. Lead prune and
+    /// `candidates_returned` stay on the narrow source; grouped prune stays
+    /// behind `HAS_GROUP`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_bulk_hits<const HAS_GROUP: bool, H: BatchHits>(
+        &mut self,
+        hits: &mut H,
+        group: Option<&BulkGroup>,
+        lens: &mut Vec<u32>,
+        norms: &mut Vec<u8>,
+        score_order: &[usize],
+        phrase_slop: Option<u32>,
+        reuse: Option<&PostingReuse>,
+        norm_k: Option<(&[u8], &[f32; 256])>,
+        candidates: &mut TopKCollector,
+        num_comparisons: &mut usize,
+        wand_factor: f32,
+    ) -> Result<()> {
+        let num_lists = self.lead.len();
+        lens.clear();
+        norms.clear();
+        match norm_k {
+            Some((norm_bytes, _)) => {
+                norms.extend(hits.docs().iter().map(|&doc| norm_bytes[doc as usize]));
+            }
+            None => match self.documents.scoring_norms() {
+                Some(norm_bytes) => lens.extend(
+                    hits.docs()
+                        .iter()
+                        .map(|&doc| dequantize_doc_length(norm_bytes[doc as usize])),
+                ),
+                None => lens.extend(
+                    hits.docs()
+                        .iter()
+                        .map(|&doc| self.documents.scoring_num_tokens(doc)),
+                ),
+            },
+        }
+        let hit_count = hits.docs().len();
+        for index in 0..hit_count {
+            let doc = hits.docs()[index];
+            let (norm_addend, doc_length) = match norm_k {
+                Some((_, cache)) => {
+                    let code = norms[index];
+                    (Some(cache[code as usize]), dequantize_doc_length(code))
+                }
+                None => (None, lens[index]),
+            };
+            let mut lead_group_term = None;
+            if HAS_GROUP
+                && let Some(group) = group
+                && self.threshold > 0.0
+            {
+                let first_score = if group.clause == 0 {
+                    *lead_group_term.insert(group.term_score(
+                        &self.lead[0],
+                        index,
+                        &self.scorer,
+                        norm_addend,
+                        doc_length,
+                    ))
+                } else {
+                    clause_score(
+                        &self.lead[0],
+                        &self.scorer,
+                        hits.freq(index, 0),
+                        norm_addend,
+                        doc_length,
+                    )
+                };
+                if group.cannot_compete(index, first_score, self.threshold, self.floor_mode) {
+                    continue;
+                }
+            } else if hits.lead_prune(self, index, norm_addend, doc_length) {
+                continue;
+            }
+            if H::COUNT_CANDIDATES {
+                #[cfg(test)]
+                {
+                    self.and_window_stats.candidates_returned += 1;
+                }
+            }
+            *num_comparisons += 1;
+
+            let Some(document_key) = self.documents.document_key_for_doc_id(doc) else {
+                continue;
+            };
+            let group_term = if HAS_GROUP {
+                group.map(|group| {
+                    let term = lead_group_term.unwrap_or_else(|| {
+                        group.term_score(
+                            &self.lead[group.clause],
+                            index,
+                            &self.scorer,
+                            norm_addend,
+                            doc_length,
+                        )
+                    });
+                    (group.clause, term)
+                })
+            } else {
+                None
+            };
+
+            let early_score = if self.threshold > 0.0 {
+                Some(batch_bm25_score(
+                    self,
+                    hits,
+                    index,
+                    score_order,
+                    norm_addend,
+                    doc_length,
+                    group_term,
+                ))
+            } else {
+                None
+            };
+            if let Some(slop) = phrase_slop {
+                if let Some(score) = early_score
+                    && self.exclusive_score_cannot_beat_floor(score)
+                {
+                    continue;
+                }
+                let seeks = hits.park_phrase(&mut self.lead, reuse, index, doc)?;
+                let matched = if let Some(seeks) = seeks {
+                    if slop == 0 {
+                        self.check_exact_positions_bulk_with_seeks(Some(seeks))?
+                    } else {
+                        self.check_positions_with_seeks(slop, Some(seeks))?
+                    }
+                } else if slop == 0 {
+                    self.check_exact_positions_bulk()?
+                } else {
+                    self.check_positions(slop)?
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            let score = match early_score {
+                Some(score) => score,
+                None => batch_bm25_score(
+                    self,
+                    hits,
+                    index,
+                    score_order,
+                    norm_addend,
+                    doc_length,
+                    group_term,
+                ),
+            };
+
+            let is_inserted = if HAS_GROUP && let Some(group) = group {
+                let mut pairs = SmallVec::<[(u32, u32); 4]>::new();
+                for (clause, posting) in self.lead.iter().enumerate() {
+                    if clause == group.clause {
+                        pairs.extend(group.member_pairs(posting, index));
+                    } else {
+                        pairs.push((posting.term_index(), hits.freq(index, clause)));
+                    }
+                }
+                candidates.insert(
+                    ScoredDoc::new(document_key, score),
+                    doc_length,
+                    u64::from(doc),
+                    pairs.into_iter(),
+                )?
+            } else {
+                candidates.insert(
+                    ScoredDoc::new(document_key, score),
+                    doc_length,
+                    u64::from(doc),
+                    (0..num_lists)
+                        .map(|clause| (self.lead[clause].term_index(), hits.freq(index, clause))),
+                )?
+            };
+            if is_inserted && let Some(kth) = candidates.kth_score_if_full() {
+                self.update_threshold(kth, wand_factor);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn batch_bm25_score<S: Scorer, D: WandDocuments, H: BatchHits>(
+    wand: &Wand<'_, S, D>,
+    hits: &H,
+    row: usize,
+    score_order: &[usize],
+    norm_addend: Option<f32>,
+    doc_length: u32,
+    group_term: Option<(usize, f32)>,
+) -> f32 {
+    let mut score = 0.0_f32;
+    for &clause in score_order {
+        if let Some((group_clause, term)) = group_term
+            && group_clause == clause
+        {
+            score += term;
+            continue;
+        }
+        score += clause_score(
+            &wand.lead[clause],
+            &wand.scorer,
+            hits.freq(row, clause),
+            norm_addend,
+            doc_length,
+        );
+    }
+    score
 }
 
 /// One clause's BM25 term on a document; the norm-cache form has the same
@@ -1591,7 +1695,7 @@ fn park_logical_phrase_posting(
 /// Window views can alias that representative's frequency buffer, but
 /// `position_cursor` reads this iterator's `CompressedState` and must not
 /// observe an unprepared cell.
-fn prepare_logical_position_block(posting: &PostingIterator) {
+pub(super) fn prepare_logical_position_block(posting: &PostingIterator) {
     let PostingList::Compressed(ref list) = posting.list else {
         return;
     };
