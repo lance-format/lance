@@ -3730,6 +3730,134 @@ mod tests {
         assert!(res.is_none(), "Expected None, got {:?}", res);
     }
 
+    fn int_struct(names: &[&str]) -> DataType {
+        DataType::Struct(
+            names
+                .iter()
+                .map(|name| ArrowField::new(*name, DataType::Int64, true))
+                .collect(),
+        )
+    }
+
+    fn packed(field: ArrowField) -> ArrowField {
+        field.with_metadata(HashMap::from([(
+            "lance-encoding:packed".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn list_of(item: ArrowField) -> DataType {
+        DataType::List(Arc::new(item))
+    }
+
+    fn map_of(value: DataType) -> DataType {
+        let entries = DataType::Struct(ArrowFields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", value, true),
+        ]));
+        DataType::Map(Arc::new(ArrowField::new("entries", entries, false)), false)
+    }
+
+    /// A column `w` that holds `pair` in or under a packed struct or a map.
+    fn stored_whole(shape: &str, pair: DataType) -> ArrowField {
+        let w = |data_type| ArrowField::new("w", data_type, true);
+        let named = |name, data_type| ArrowField::new(name, data_type, true);
+        match shape {
+            "packed_struct" => packed(w(pair)),
+            "map_value" => w(map_of(pair)),
+            "packed_in_struct" => w(DataType::Struct(ArrowFields::from(vec![packed(named(
+                "p", pair,
+            ))]))),
+            "list_of_packed" => w(list_of(packed(named("item", pair)))),
+            "list_in_map_value" => w(map_of(list_of(named("item", pair)))),
+            _ => unreachable!("unknown shape {shape}"),
+        }
+    }
+
+    #[rstest]
+    #[case(
+        "packed_struct",
+        "`w` had mismatched children: fields did not match, missing=[w.y], unexpected=[]"
+    )]
+    #[case(
+        "map_value",
+        "`w` had mismatched children: `w.entries` had mismatched children: \
+         `w.entries.value` had mismatched children: fields did not match, \
+         missing=[w.entries.value.y], unexpected=[]"
+    )]
+    #[case(
+        "packed_in_struct",
+        "`w` had mismatched children: `w.p` had mismatched children: fields did not match, \
+         missing=[w.p.y], unexpected=[]"
+    )]
+    #[case(
+        "list_of_packed",
+        "`w` had mismatched children: `w.item` had mismatched children: fields did not match, \
+         missing=[w.item.y], unexpected=[]"
+    )]
+    #[case(
+        "list_in_map_value",
+        "`w` had mismatched children: `w.entries` had mismatched children: \
+         `w.entries.value` had mismatched children: `w.entries.value.item` had mismatched \
+         children: fields did not match, missing=[w.entries.value.item.y], unexpected=[]"
+    )]
+    fn test_packed_struct_and_map_fields_cannot_be_missing(
+        #[case] shape: &str,
+        #[case] difference: &str,
+        #[values(false, true)] allow_subschema: bool,
+    ) {
+        let schema = |pair: DataType| {
+            Schema::try_from(&ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int64, true),
+                stored_whole(shape, pair),
+            ]))
+            .unwrap()
+        };
+        let expected = schema(int_struct(&["x", "y"]));
+        // What an append and a merge insert allow: a missing nullable field or
+        // a subschema, in any field order.
+        let options = SchemaCompareOptions {
+            allow_missing_if_nullable: !allow_subschema,
+            allow_subschema,
+            ignore_field_order: true,
+            ..Default::default()
+        };
+
+        let partial = schema(int_struct(&["x"]));
+        assert!(!partial.compare_with_options(&expected, &options));
+        assert_eq!(
+            partial.explain_difference(&expected, &options).as_deref(),
+            Some(difference)
+        );
+
+        // The whole column can still be left out, and field order is not
+        // part of the rule.
+        let without_column = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            true,
+        )]))
+        .unwrap();
+        assert!(without_column.compare_with_options(&expected, &options));
+        assert_eq!(without_column.explain_difference(&expected, &options), None);
+        let reordered = schema(int_struct(&["y", "x"]));
+        assert!(reordered.compare_with_options(&expected, &options));
+        assert_eq!(reordered.explain_difference(&expected, &options), None);
+
+        // Legacy files store the fields of a packed struct one by one, so
+        // their writers ask for those to be compared as a plain struct's.
+        let options = SchemaCompareOptions {
+            allow_missing_packed_struct_fields: true,
+            ..options
+        };
+        let has_map = shape.contains("map");
+        assert_eq!(partial.compare_with_options(&expected, &options), !has_map);
+        assert_eq!(
+            partial.explain_difference(&expected, &options).as_deref(),
+            has_map.then_some(difference)
+        );
+    }
+
     #[test]
     fn test_schema_unenforced_primary_key() {
         let cases = vec![
