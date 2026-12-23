@@ -124,6 +124,12 @@ impl<'a> TransactionRebase<'a> {
             let pending = Footprint::of(&self.transaction, since);
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
+        if let Operation::Append { fragments } = &self.transaction.operation
+            && let Some((version, readded_by)) =
+                readded_written_field(fragments, since, latest, committed)
+        {
+            return Err(self.retryable_conflict_err(readded_by, version));
+        }
         let is_action_set = |index: usize| {
             matches!(
                 committed[index].1.operation,
