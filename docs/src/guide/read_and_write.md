@@ -715,10 +715,24 @@ filter and columns. Bind values such as `now()` as literals first.
     ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
     ```
 
-In Rust, `with_row_id_prefilter` accepts an allowlist or blocklist of
-`_rowid` values from the same dataset version. With stable row IDs enabled,
-these values can differ from physical addresses (`_rowaddr`). An empty
-allowlist selects no rows.
+Use `with_row_id_prefilter` in Rust or `rowIdAllowlist` and `rowIdBlocklist`
+in Java to filter by `_rowid` values from the same dataset version. With
+stable row IDs enabled, these values can differ from physical addresses
+(`_rowaddr`). An empty allowlist selects no rows. An empty blocklist excludes
+no rows. If a row appears in both lists, the blocklist wins.
+
+In Java, serialize the IDs once and reuse the bytes for ordinary reads,
+split scans and aggregates. This example keeps IDs 2 and 7 from a candidate
+set of 2, 5 and 7.
+
+```java
+byte[] allowed = LanceScanner.serializeRowIds(new long[] {2, 5, 7});
+byte[] blocked = LanceScanner.serializeRowIds(new long[] {5});
+ScanOptions masked = new ScanOptions.Builder(scan)
+    .rowIdAllowlist(allowed)
+    .rowIdBlocklist(blocked)
+    .build();
+```
 
 Give every worker the same mask, including for aggregate splits. The
 slices carry only physical ranges. Workers intersect those ranges with
@@ -1052,7 +1066,9 @@ in the Substrait plan. An embedded input filter causes
 `UnsupportedOperationException` when you call `dataset.newScan(scan)`.
 
 Pin the dataset version and send each worker its assignment, the dataset
-URI and version, and the same scan options.
+URI and version, and the same scan options, including any serialized row
+ID allowlist and blocklist. The worker applies both before computing partial
+aggregates.
 Keep the plan on the coordinator and use the same Lance build throughout.
 
 ```java

@@ -89,6 +89,129 @@ class LanceScannerPhysicalRowAddrTest {
   }
 
   @Test
+  void testOverriddenPhysicalRowSelection(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDataset(allocator, tempDir, stableStorageWriteParams(false), 3, 2)) {
+      Fragment fragment = dataset.getFragments().get(1);
+      ScanOptions options =
+          new ScanOptions(
+              Optional.empty(),
+              Optional.empty(),
+              Optional.of(List.of("id")),
+              Optional.empty(),
+              Optional.empty(),
+              Optional.empty(),
+              Optional.empty(),
+              Optional.empty(),
+              Optional.empty(),
+              false,
+              false,
+              false,
+              1,
+              Optional.empty(),
+              true,
+              Optional.empty(),
+              false) {
+            @Override
+            public Optional<byte[]> getPhysicalRowAddresses() {
+              return Optional.of(
+                  LanceScanner.serializeRowAddresses(new long[] {rowAddr(fragment.getId(), 1)}));
+            }
+          };
+      try (LanceScanner scanner = dataset.newScan(options);
+          LanceScanner copied = fragment.newScan(options);
+          AsyncScanner async = AsyncScanner.create(dataset, options, allocator);
+          ArrowReader reader = async.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        assertEquals(List.of(1), readIds(scanner));
+        assertEquals(List.of(1), readIds(copied));
+        assertEquals(List.of(1), readIds(reader));
+      }
+    }
+  }
+
+  @Test
+  void testLogicalRowIdMaskCopies() {
+    byte[] allow = LanceScanner.serializeRowIds(new long[] {1, 3});
+    byte[] block = LanceScanner.serializeRowIds(new long[] {3});
+    ScanOptions options =
+        new ScanOptions.Builder().rowIdAllowlist(allow).rowIdBlocklist(block).build();
+    allow[0] ^= 1;
+    block[0] ^= 1;
+    options.getRowIdAllowlist().orElseThrow()[0] ^= 2;
+    options.getRowIdBlocklist().orElseThrow()[0] ^= 2;
+
+    ScanOptions copy = new ScanOptions.Builder(options).build();
+    assertArrayEquals(
+        LanceScanner.serializeRowIds(new long[] {1, 3}), copy.getRowIdAllowlist().orElseThrow());
+    assertArrayEquals(
+        LanceScanner.serializeRowIds(new long[] {3}), copy.getRowIdBlocklist().orElseThrow());
+    assertThrows(NullPointerException.class, () -> new ScanOptions.Builder().rowIdAllowlist(null));
+    assertThrows(NullPointerException.class, () -> new ScanOptions.Builder().rowIdBlocklist(null));
+    assertThrows(NullPointerException.class, () -> LanceScanner.serializeRowIds(null));
+  }
+
+  @Test
+  void testEmptyAndMalformedRowIdMasks(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDataset(allocator, tempDir, stableStorageWriteParams(false), 3, 2)) {
+      byte[] empty = LanceScanner.serializeRowIds(new long[0]);
+      try (LanceScanner allow =
+              dataset.newScan(new ScanOptions.Builder().rowIdAllowlist(empty).build());
+          LanceScanner block =
+              dataset.newScan(new ScanOptions.Builder().rowIdBlocklist(empty).build())) {
+        assertEquals(0L, allow.countRows());
+        assertEquals(5L, block.countRows());
+        assertEquals(List.of(), readIds(allow));
+        assertEquals(List.of(0, 1, 2, 0, 1), readIds(block));
+      }
+
+      ScanOptions badAllow = new ScanOptions.Builder().rowIdAllowlist(new byte[0]).build();
+      ScanOptions badBlock =
+          new ScanOptions.Builder().rowIdAllowlist(empty).rowIdBlocklist(new byte[0]).build();
+      assertTrue(
+          assertThrows(IllegalArgumentException.class, () -> dataset.newScan(badAllow))
+              .getMessage()
+              .contains("allowlist"));
+      assertTrue(
+          assertThrows(IllegalArgumentException.class, () -> dataset.newScan(badBlock))
+              .getMessage()
+              .contains("blocklist"));
+    }
+  }
+
+  @Test
+  void testStableRowIdMaskIntersectsPhysicalAddresses(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(true), 5, 6)) {
+      int first = dataset.getFragments().get(0).getId();
+      int second = dataset.getFragments().get(1).getId();
+      // Stable IDs 7 and 8 refer to offsets 2 and 3 in the second fragment.
+      ScanOptions scan =
+          new ScanOptions.Builder()
+              .physicalRowAddresses(
+                  LanceScanner.serializeRowAddresses(
+                      new long[] {
+                        rowAddr(first, 4),
+                        rowAddr(second, 2),
+                        rowAddr(second, 3),
+                        rowAddr(second, 5)
+                      }))
+              .rowIdAllowlist(LanceScanner.serializeRowIds(new long[] {1, 4, 7, 8}))
+              .rowIdBlocklist(LanceScanner.serializeRowIds(new long[] {8}))
+              .columns(List.of("id"))
+              .build();
+      try (LanceScanner scanner = dataset.newScan(scan);
+          AsyncScanner async = AsyncScanner.create(dataset, scan, allocator);
+          ArrowReader reader = async.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        assertEquals(List.of(4, 2), readIds(scanner));
+        assertEquals(List.of(4, 2), readIds(reader));
+      }
+    }
+  }
+
+  @Test
   void testSparseAndDenseAddressSetsAcrossFragments(@TempDir Path tempDir) throws Exception {
     WriteParams writeParams = stableStorageWriteParams(true);
     try (BufferAllocator allocator = new RootAllocator();
@@ -342,15 +465,7 @@ class LanceScannerPhysicalRowAddrTest {
               .build();
       try (AsyncScanner scanner = AsyncScanner.create(dataset, options, allocator);
           ArrowReader reader = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
-        List<Integer> ids = new ArrayList<>();
-        VectorSchemaRoot root = reader.getVectorSchemaRoot();
-        while (reader.loadNextBatch()) {
-          IntVector vector = (IntVector) root.getVector("id");
-          for (int i = 0; i < root.getRowCount(); i++) {
-            ids.add(vector.get(i));
-          }
-        }
-        assertEquals(Arrays.asList(3, 2), ids);
+        assertEquals(Arrays.asList(3, 2), readIds(reader));
       }
     }
   }
@@ -379,14 +494,18 @@ class LanceScannerPhysicalRowAddrTest {
   }
 
   private static List<Integer> readIds(Scanner scanner) throws IOException {
-    List<Integer> ids = new ArrayList<>();
     try (ArrowReader reader = scanner.scanBatches()) {
-      VectorSchemaRoot root = reader.getVectorSchemaRoot();
-      while (reader.loadNextBatch()) {
-        IntVector vector = (IntVector) root.getVector("id");
-        for (int index = 0; index < root.getRowCount(); index++) {
-          ids.add(vector.get(index));
-        }
+      return readIds(reader);
+    }
+  }
+
+  private static List<Integer> readIds(ArrowReader reader) throws IOException {
+    List<Integer> ids = new ArrayList<>();
+    VectorSchemaRoot root = reader.getVectorSchemaRoot();
+    while (reader.loadNextBatch()) {
+      IntVector vector = (IntVector) root.getVector("id");
+      for (int index = 0; index < root.getRowCount(); index++) {
+        ids.add(vector.get(index));
       }
     }
     return ids;

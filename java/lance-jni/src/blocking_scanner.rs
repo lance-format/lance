@@ -32,7 +32,7 @@ use lance_index::scalar::inverted::{
 use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::DistanceType;
-use lance_select::RowAddrTreeMap;
+use lance_select::{RowAddrMask, RowAddrTreeMap};
 use uuid::Uuid;
 
 use crate::{
@@ -314,7 +314,7 @@ fn get_document_granularity(
 pub(crate) struct ScannerOptions<'a> {
     pub fragment_ids_obj: JObject<'a>,
     pub fragment_slices_obj: JObject<'a>,
-    pub physical_row_addresses_obj: JObject<'a>,
+    pub row_filters_obj: JObject<'a>,
     pub index_segments_obj: JObject<'a>,
     pub columns_obj: JObject<'a>,
     pub substrait_filter_obj: JObject<'a>,
@@ -378,16 +378,16 @@ fn parse_fragment_slices(
     })
 }
 
-fn parse_physical_row_addresses(
+fn read_row_filter(
     env: &mut JNIEnv<'_>,
-    physical_row_addresses_obj: &JObject<'_>,
-) -> Result<Option<RowAddrTreeMap>> {
-    env.get_optional(physical_row_addresses_obj, |env, byte_array_obj| {
-        let bytes = env.convert_byte_array(JByteArray::from(byte_array_obj))?;
-        RowAddrTreeMap::deserialize_from(bytes.as_slice()).map_err(|e| {
-            Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
-        })
-    })
+    filters: &JObject<'_>,
+    field: &str,
+) -> Result<Option<Vec<u8>>> {
+    let bytes = env.get_field(filters, field, "[B")?.l()?;
+    if bytes.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(env.convert_byte_array(JByteArray::from(bytes))?))
 }
 
 pub(crate) fn read_column_orderings(
@@ -439,8 +439,8 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     let fragment_slices = parse_fragment_slices(env, &options.fragment_slices_obj)?;
-    let physical_row_addresses =
-        parse_physical_row_addresses(env, &options.physical_row_addresses_obj)?;
+    let filters = &options.row_filters_obj;
+    let physical_row_addresses = read_row_filter(env, filters, "physicalRowAddresses")?;
     if fragment_slices.is_some() && physical_row_addresses.is_some() {
         return Err(Error::input_error(
             "Cannot set both fragmentSlices and physicalRowAddresses".to_string(),
@@ -449,8 +449,16 @@ pub(crate) fn build_scanner_with_options<'a>(
     if let Some(slices) = fragment_slices {
         block_on(scanner.with_fragment_slices(&slices))?;
     }
-    if let Some(rows) = physical_row_addresses {
+    if let Some(bytes) = physical_row_addresses {
+        let rows = RowAddrTreeMap::deserialize_from(bytes.as_slice()).map_err(|e| {
+            Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
+        })?;
         scanner.with_physical_row_addr_prefilter(rows);
+    }
+    let allow = read_row_filter(env, filters, "rowIdAllowlist")?;
+    let block = read_row_filter(env, filters, "rowIdBlocklist")?;
+    if let Some(mask) = RowAddrMask::from_serialized_parts(allow.as_deref(), block.as_deref())? {
+        scanner.with_row_id_prefilter(mask);
     }
 
     env.get_optional(&options.index_segments_obj, |env, java_segments| {
@@ -730,7 +738,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,    // Optional<List<Integer>>
     fragment_slices_obj: JObject<'local>, // Optional<List<FragmentSlice>>
-    physical_row_addresses_obj: JObject<'local>, // Optional<byte[]>
+    row_filters_obj: JObject<'local>,     // ScanOptions.RowFilters
     index_segments_obj: JObject<'local>,  // Optional<List<UUID>>
     columns_obj: JObject<'local>,         // Optional<List<String>>
     substrait_filter_obj: JObject<'local>, // Optional<ByteBuffer>
@@ -769,7 +777,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             jdataset,
             fragment_ids_obj,
             fragment_slices_obj,
-            physical_row_addresses_obj,
+            row_filters_obj,
             index_segments_obj,
             columns_obj,
             substrait_filter_obj,
@@ -810,7 +818,7 @@ fn inner_create_scanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
     fragment_slices_obj: JObject<'local>,
-    physical_row_addresses_obj: JObject<'local>,
+    row_filters_obj: JObject<'local>,
     index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
@@ -850,7 +858,7 @@ fn inner_create_scanner<'local>(
     let options = ScannerOptions {
         fragment_ids_obj,
         fragment_slices_obj,
-        physical_row_addresses_obj,
+        row_filters_obj,
         index_segments_obj,
         columns_obj,
         substrait_filter_obj,
@@ -1317,9 +1325,22 @@ fn inner_serialize_row_addresses<'local>(
         env.get_long_array_region(&jaddresses, 0, &mut addrs)?;
     }
     let rows = RowAddrTreeMap::from_iter(addrs.into_iter().map(|addr| addr as u64));
-    let mut buf = Vec::new();
+    let size = rows.serialized_size();
+    check_row_filter_size(size)?;
+    let mut buf = Vec::with_capacity(size);
     rows.serialize_into(&mut buf)?;
     Ok(env.byte_array_from_slice(&buf)?)
+}
+
+// A sparse set can expand beyond a Java array even when the input long[] fits.
+fn check_row_filter_size(size: usize) -> Result<()> {
+    if size > jint::MAX as usize {
+        return Err(Error::input_error(format!(
+            "Serialized row filter size {size} exceeds the Java byte array limit of {} bytes",
+            jint::MAX
+        )));
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -1344,4 +1365,11 @@ fn inner_get_stats<'local>(
         Some(stats) => (&stats).into_java(env),
         None => Ok(JObject::null()),
     }
+}
+
+#[test]
+fn row_filter_must_fit_in_a_java_byte_array() {
+    let limit = jint::MAX as usize;
+    assert!(check_row_filter_size(limit).is_ok());
+    assert!(check_row_filter_size(limit + 1).is_err());
 }
