@@ -560,7 +560,28 @@ def _checked_integer_values(value, dtype: pa.DataType, path: str):
     if not _contains_integer_storage(dtype):
         return value
     if isinstance(value, pa.Scalar):
-        value = value.as_py()
+        # Keep temporal precision in both leaves and compound Arrow scalars.
+        try:
+            value = value.cast(dtype, safe=True)
+        except (
+            pa.ArrowInvalid,
+            pa.ArrowTypeError,
+            pa.ArrowNotImplementedError,
+        ) as exc:
+            raise ValueError(
+                f"Serialized Pydantic value {value!r} at {path} cannot be stored "
+                f"as {dtype}: {exc}"
+            ) from exc
+        if not value.is_valid:
+            return None
+        # Arrow's Python sequence converter cannot consume null list scalars.
+        # Traverse containers as scalars so nested nulls become Python None.
+        if pa.types.is_struct(dtype):
+            value = dict(value.items())
+        elif isinstance(dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+            value = value.values
+        else:
+            return value
     if value is None:
         return None
     if pa.types.is_integer(dtype):

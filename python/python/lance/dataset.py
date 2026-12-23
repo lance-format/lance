@@ -332,6 +332,11 @@ class LanceDataset(pa.dataset.Dataset):
         types before casting to an explicit schema; fractional values serialized
         for integer fields raise ``ValueError`` before writing.
 
+        Treat this rejection as invalid input: correct the serializer or field
+        annotations before retrying. To preserve fractions with integer model
+        annotations, build a :class:`pyarrow.Table` from the serialized rows using
+        a floating-point schema and pass it to :func:`write_dataset`.
+
         Parameters
         ----------
         model_class : type
@@ -7677,6 +7682,13 @@ def write_dataset(
         - A dict of columns, or a non-empty list of row dicts
         - A non-empty list of instances of the same Pydantic model class
         - Huggingface dataset
+
+        Serialized Pydantic values must fit ``schema`` (or the model's field
+        annotations when no schema is supplied). Fractional values for integer
+        fields raise ``ValueError``. Correct the serializer or annotations before
+        retrying, or supply a compatible floating-point schema or typed Arrow
+        table to preserve fractions. The same validation applies to Pydantic lists
+        passed to merge-insert, fragment writes, and WAL ingestion.
     uri: str, Path, LanceDataset, or None
         Where to write the dataset to (directory). If a LanceDataset is passed,
         the session will be reused.

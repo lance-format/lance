@@ -252,7 +252,8 @@ def test_pydantic_explicit_schema_preserves_custom_key(tmp_path, custom_schema):
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 @pytest.mark.parametrize("schema_type", [None, pa.int64(), pa.float64()])
-def test_pydantic_fractional_serializer(tmp_path, entry_point, schema_type):
+@pytest.mark.parametrize("as_arrow", [False, True])
+def test_pydantic_fractional_serializer(tmp_path, entry_point, schema_type, as_arrow):
     import lance
     from pydantic import field_serializer
 
@@ -261,7 +262,8 @@ def test_pydantic_fractional_serializer(tmp_path, entry_point, schema_type):
 
         @field_serializer("amounts")
         def dollars(self, values):
-            return [value / 100 for value in values]
+            serialized = [value / 100 for value in values]
+            return pa.scalar(serialized) if as_arrow else serialized
 
     row = Payment(amounts=[175])
     schema = (
@@ -281,9 +283,49 @@ def test_pydantic_fractional_serializer(tmp_path, entry_point, schema_type):
     if entry_point == "write_dataset" and schema_type == pa.float64():
         assert write().to_table().to_pylist() == [{"amounts": [1.75]}]
     else:
-        with pytest.raises(ValueError, match=r"1.75.*row\[0\].amounts\[0\].*int64"):
+        path = r"row\[0\].amounts" + ("" if as_arrow else r"\[0\]")
+        with pytest.raises(ValueError, match=rf"1.75.*{path}.*int64"):
             write()
         assert not uri.exists()
+
+
+@pytest.mark.parametrize("as_model_scalar", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "serialized"),
+    [
+        (pa.time64("ns"), 1),
+        (pa.struct([("t", pa.time64("ns"))]), {"t": 1}),
+        (pa.list_(pa.time64("ns")), [1, None]),
+    ],
+    ids=["scalar", "struct", "list"],
+)
+def test_pydantic_arrow_scalar_temporal_precision(
+    tmp_path, as_model_scalar, dtype, serialized
+):
+    import lance
+    from pydantic import field_serializer, model_serializer
+
+    schema = pa.schema([("value", dtype)])
+
+    class Clock(BaseModel):
+        value: int | None
+
+        @field_serializer("value")
+        def serialize_value(self, value):
+            return pa.scalar(serialized, type=dtype) if value is not None else None
+
+        @model_serializer(mode="wrap")
+        def serialize_model(self, handler):
+            row = handler(self)
+            return pa.scalar(row, type=pa.struct(schema)) if as_model_scalar else row
+
+    rows = [Clock(value=1), Clock(value=None)]
+    expected = pa.Table.from_pylist(
+        [{"value": serialized}, {"value": None}], schema=schema
+    )
+    ds = lance.write_dataset(rows, tmp_path, schema=schema, max_rows_per_file=1)
+    assert len(ds.get_fragments()) == 2
+    assert lance.dataset(tmp_path).to_table() == expected
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
@@ -367,7 +409,8 @@ def test_pydantic_integer_serializer_append(
         (list[list[int]], [[], [None, 1.75]]),
     ],
 )
-def test_pydantic_nested_integer_serializer(tmp_path, annotation, serialized):
+@pytest.mark.parametrize("as_arrow", [False, True])
+def test_pydantic_nested_integer_serializer(tmp_path, annotation, serialized, as_arrow):
     import lance
     from pydantic import field_serializer
 
@@ -376,7 +419,7 @@ def test_pydantic_nested_integer_serializer(tmp_path, annotation, serialized):
 
         @field_serializer("amounts")
         def dollars(self, values):
-            return serialized
+            return pa.scalar(serialized) if as_arrow else serialized
 
     class Invoice(BaseModel):
         payment: Payment
