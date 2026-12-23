@@ -342,8 +342,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
