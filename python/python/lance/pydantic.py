@@ -699,7 +699,25 @@ def _has_custom_serialization(model) -> bool:
 
 def _serialized_value(value, annotation=None):
     if isinstance(value, pa.Scalar):
-        value = value.as_py()
+        if isinstance(value, pa.StructScalar) and value.is_valid:
+            fields = dict(value.items())
+            if len(fields) != len(value.type):
+                raise ValueError("Duplicate names in serialized Pydantic record")
+            value = fields
+        elif isinstance(value, pa.DictionaryScalar) and value.is_valid:
+            return _serialized_value(value.value, annotation)
+        elif isinstance(value, pa.MapScalar):
+            return value
+        elif isinstance(value, pa.ListScalar) and value.is_valid:
+            if pa.types.is_floating(value.type.value_type):
+                value = value.as_py()
+            else:
+                value = list(value.values)
+        elif pa.types.is_temporal(value.type):
+            # Python time has only microsecond precision, even inside containers.
+            return value
+        else:
+            value = value.as_py()
     if _check_for_numpy(value) and isinstance(value, (np.ndarray, np.generic)):
         value = value.tolist()
     if value is None:
@@ -741,18 +759,30 @@ def _serialized_value(value, annotation=None):
 
 
 def _matches_dump(value, stored):
+    if isinstance(value, pa.Scalar):
+        return value.equals(stored)
     if isinstance(value, np.ndarray):
         value = value.tolist()
-    if isinstance(value, float) and math.isnan(value):
-        return isinstance(stored, float) and math.isnan(stored)
-    if isinstance(value, list) and isinstance(stored, list):
+    if (
+        isinstance(value, list)
+        and isinstance(stored, pa.ListScalar)
+        and stored.is_valid
+    ):
+        stored = stored.values
         return len(value) == len(stored) and all(
             _matches_dump(x, y) for x, y in zip(value, stored)
         )
-    if isinstance(value, dict) and isinstance(stored, dict):
+    if (
+        isinstance(value, dict)
+        and stored.is_valid
+        and isinstance(stored, pa.StructScalar)
+    ):
         return all(
             k in stored and _matches_dump(v, stored[k]) for k, v in value.items()
         )
+    stored = stored.as_py()
+    if isinstance(value, float) and math.isnan(value):
+        return isinstance(stored, float) and math.isnan(stored)
     return value == stored
 
 
@@ -857,6 +887,38 @@ def _dense_source_type(values, dtype):
     return pa.list_(child, size)
 
 
+def _cast_temporal_scalars(value, dtype):
+    # Arrow builders require exact scalar types. Convert units with Arrow's
+    # safe cast and check the reverse cast for conversions such as date32.
+    if isinstance(value, pa.Scalar) and pa.types.is_temporal(dtype):
+        # A round trip can restore the same integer after dropping a timezone.
+        if pa.types.is_timestamp(dtype):
+            compatible = pa.types.is_timestamp(value.type) and value.type.tz == dtype.tz
+        else:
+            compatible = any(
+                kind(value.type) and kind(dtype)
+                for kind in (pa.types.is_time, pa.types.is_date, pa.types.is_duration)
+            )
+        if not compatible:
+            raise ValueError(f"Cannot preserve {value.type} as {dtype}")
+        converted = value.cast(dtype)
+        if not converted.cast(value.type).equals(value):
+            raise ValueError(f"Cannot preserve {value.type} as {dtype}")
+        return converted
+    if isinstance(value, dict) and pa.types.is_struct(dtype):
+        return {
+            key: _cast_temporal_scalars(item, dtype.field(key).type)
+            if key in dtype.names
+            else item
+            for key, item in value.items()
+        }
+    if isinstance(value, list) and isinstance(
+        dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+    ):
+        return [_cast_temporal_scalars(item, dtype.value_type) for item in value]
+    return value
+
+
 def _serialized_column(name, values, dtype, *, infer=False):
     # Arrow can truncate floats even when constructing a nested integer array.
     try:
@@ -878,13 +940,26 @@ def _serialized_column(name, values, dtype, *, infer=False):
             if infer:
                 return source
         else:
-            column = pa.array(values, type=dtype)
+            try:
+                column = pa.array(values, type=dtype)
+            except pa.ArrowInvalid:
+                if dtype is None:
+                    # Arrow cannot infer mixed Python and Arrow scalars when
+                    # the first non-null value is an Arrow scalar.
+                    first = next((v for v in values if v is not None), None)
+                    if not isinstance(first, pa.Scalar) or not pa.types.is_temporal(
+                        first.type
+                    ):
+                        raise
+                    dtype = first.type
+                values = [_cast_temporal_scalars(v, dtype) for v in values]
+                column = pa.array(values, type=dtype)
     except (TypeError, ValueError, OverflowError, NotImplementedError) as exc:
         raise ValueError(
             f"Cannot convert serialized Pydantic field {name!r}: {exc}"
         ) from exc
     for i, (value, scalar) in enumerate(zip(values, column, strict=True)):
-        if not _matches_dump(value, scalar.as_py()):
+        if not _matches_dump(value, scalar):
             raise ValueError(
                 f"Cannot preserve serialized Pydantic field {name!r} at row {i} "
                 f"as {column.type}"

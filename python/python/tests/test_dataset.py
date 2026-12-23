@@ -373,6 +373,87 @@ def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
 
 
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize(
+    "source, target, tick, expected",
+    [
+        ("ns", "ns", 1, 1),
+        ("us", "ns", 1, 1000),
+        ("ns", "us", 1000, 1),
+        ("ns", "us", 1, None),
+    ],
+)
+def test_pydantic_arrow_nanoseconds(
+    tmp_path, entry_point, source, target, tick, expected
+):
+    from pydantic import field_serializer
+
+    class Clock(BaseModel):
+        tick: int | None
+
+        @field_serializer("tick")
+        def serialize_tick(self, value):
+            tick = pa.scalar(value, pa.time64(source))
+            return {"direct": tick, "nested": pa.scalar({"times": [tick]})}
+
+    time_type = pa.time64(target)
+    nested = pa.struct([("times", pa.list_(time_type))])
+    schema = pa.schema(
+        [("tick", pa.struct([("direct", time_type), ("nested", nested)]))]
+    )
+    rows = [Clock(tick=tick), Clock(tick=None)]
+
+    def write():
+        kwargs = dict(schema=schema, max_rows_per_file=1)
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, tmp_path, **kwargs)
+        return lance.LanceDataset.from_pydantic_model(Clock, rows, tmp_path, **kwargs)
+
+    if expected is None:
+        with pytest.raises(ValueError, match="tick.*lose data"):
+            write()
+        return
+    write()
+    ticks = lance.dataset(tmp_path).to_table()["tick"].combine_chunks()
+    assert ticks.field("direct").cast(pa.int64()).to_pylist() == [expected, None]
+    times = ticks.field("nested").field("times").values
+    assert times.cast(pa.int64()).to_pylist() == [expected, None]
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_arrow_timezone(tmp_path, entry_point):
+    from zoneinfo import ZoneInfo
+
+    from pydantic import field_serializer
+
+    timestamp = pa.timestamp("us", "America/New_York")
+
+    class Event(BaseModel):
+        ts: datetime
+
+        @field_serializer("ts")
+        def serialize_ts(self, value):
+            return pa.scalar(value, timestamp) if value.day == 1 else value
+
+    rows = [
+        Event(ts=datetime(2025, 1, day, 7, tzinfo=ZoneInfo(timestamp.tz)))
+        for day in (1, 2)
+    ]
+
+    def write(path, schema=None):
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, path, schema=schema)
+        return lance.LanceDataset.from_pydantic_model(Event, rows, path, schema=schema)
+
+    for path in (tmp_path / "arrow_first", tmp_path / "python_first"):
+        write(path)
+        stored = lance.dataset(path).to_table()["ts"].combine_chunks()
+        assert stored.equals(pa.array([row.ts for row in rows], type=timestamp))
+        rows.reverse()
+    with pytest.raises(ValueError, match="ts.*timestamp"):
+        write(tmp_path / "naive", pa.schema([("ts", pa.timestamp("us"))]))
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 @pytest.mark.parametrize("as_iterator", [False, True])
 def test_pydantic_integer_serializer_append(tmp_path, entry_point, as_iterator):
     from pydantic import field_serializer
