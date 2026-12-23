@@ -322,7 +322,9 @@ def dataset(
         # applied by the lower-level dataset open path after namespace resolution.
         from .namespace import DescribeTableRequest
 
-        request = DescribeTableRequest(id=table_id, version=None)
+        # Some servers vend credentials only when asked, and the dataset needs
+        # them to reach the table's storage.
+        request = DescribeTableRequest(id=table_id, version=None, vend_credentials=True)
         response = namespace_client.describe_table(request)
 
         uri = response.location

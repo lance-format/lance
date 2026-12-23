@@ -243,6 +243,13 @@ fn resolve_segment_target(
             ))
         })?
     };
+    if let Some(params) = params.as_any().downcast_ref::<VectorIndexParams>() {
+        super::vector::utils::validate_vector_index(
+            params.index_type(),
+            params.metric_type,
+            &field.data_type(),
+        )?;
+    }
     // Reconstruct the column path with correct case from schema
     // Use quoted format for SQL parsing (special chars are quoted)
     let names: Vec<&str> = field_path.iter().map(|f| f.name.as_str()).collect();
@@ -1534,6 +1541,7 @@ mod tests {
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
+    use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
     use crate::utils::test::{
         DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
@@ -1572,7 +1580,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
-    use tracing_subscriber::{Layer, layer::SubscriberExt};
+    use tracing_subscriber::layer::SubscriberExt;
     use uuid::Uuid;
 
     /// Names of the immediate children of `_indices`, i.e. one entry per
@@ -5419,43 +5427,6 @@ mod tests {
             "losing the group to a straddle must be reported, got {:?}",
             warnings.messages()
         );
-    }
-
-    /// Collects warning messages emitted while it is the default subscriber.
-    #[derive(Clone, Default)]
-    struct CapturedWarnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl CapturedWarnings {
-        fn messages(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-
-        fn contains(&self, needle: &str) -> bool {
-            self.messages()
-                .iter()
-                .any(|message| message.contains(needle))
-        }
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for CapturedWarnings {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() != tracing::Level::WARN {
-                return;
-            }
-            let mut message = String::new();
-            event.record(
-                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    if field.name() == "message" {
-                        message = format!("{value:?}");
-                    }
-                },
-            );
-            self.0.lock().unwrap().push(message);
-        }
     }
 
     #[rstest]

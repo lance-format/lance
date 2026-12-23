@@ -1220,6 +1220,24 @@ def test_versions_pagination(tmp_path: Path, uri: str):
     with pytest.raises(ValueError, match="limit"):
         dataset.versions(limit=-1)
 
+    # A new head moves the offset page, but not the exclusive version bound.
+    first = dataset.versions(limit=2, descending=True)
+    latest = lance.write_dataset(table, dataset, mode="append")
+    assert ids(dataset.versions(offset=2, limit=2, descending=True)) == [4, 3]
+    assert (
+        dataset.versions_before(first[-1]["version"], limit=2) == all_versions[2:0:-1]
+    )
+    assert dataset.versions_before(1) == []
+    assert dataset.versions_before(4, limit=0) == []
+    with pytest.raises(ValueError, match="before_version"):
+        dataset.versions_before(-1)
+    with pytest.raises(ValueError, match="limit"):
+        dataset.versions_before(4, limit=-1)
+
+    latest.tags.create("keep", 1)
+    latest.expire_versions(before_version=5, error_if_tagged_old_versions=False)
+    assert dataset.versions_before(4) == all_versions[:1]
+
 
 def test_version_id(tmp_path: Path):
     table1 = pa.Table.from_pylist([{"a": 1, "b": 2}, {"a": 10, "b": 20}])
@@ -11498,6 +11516,23 @@ def test_dictionaries(tmp_path: Path):
     ]
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1"])
+def test_categorical_nulls_to_pandas(tmp_path: Path, data_storage_version: str):
+    values = ["a", "b", None, "a", "c", None]
+    df = pd.DataFrame({"c": pd.Categorical(values, categories=["a", "b", "c"])})
+    ds = lance.write_dataset(
+        df, tmp_path, data_storage_version=data_storage_version, max_rows_per_file=4
+    )
+
+    table = ds.to_table()
+    for chunk in table.column("c").chunks:
+        assert chunk.dictionary.null_count == 0
+    tm.assert_frame_equal(ds.to_pandas(), df)
+    taken = ds.take([1, 2, 4]).to_pandas()["c"]
+    assert taken.isna().tolist() == [False, True, False]
+    assert taken.astype(object).tolist()[::2] == ["b", "c"]
+
+
 @pytest.mark.slow
 def test_io_buffer_size(tmp_path: Path):
     # These cases regress deadlock issues that happen when the
@@ -16978,6 +17013,31 @@ def test_branches(tmp_path: Path):
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
 
 
+def test_branch_deletion_blockers(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    dev = ds.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [3]}), dev, mode="append")
+    child = dev.create_branch("audit")
+    child = lance.write_dataset(pa.table({"id": [4]}), child, mode="append")
+    child.create_branch("review")
+    ds.tags.create("baseline", 1)
+    ds.tags.create("other", ("audit", 3))
+    ds.tags.create("release", ("dev", 2))
+    ds.tags.create("first", ("dev", 1))
+
+    assert ds.branches.deletion_blockers("dev") == {
+        "branches": [("review", 2), ("audit", 2)],
+        "tags": [("first", 1), ("release", 2)],
+    }
+    assert ds.checkout_version("release").count_rows() == 3
+    assert child.branches.get("review")["parent_version"] == 3
+
+    with pytest.raises(ValueError, match="branch missing does not exist"):
+        ds.branches.deletion_blockers("missing")
+    with pytest.raises(ValueError, match="Ref is invalid"):
+        ds.branches.deletion_blockers("main")
+
+
 def test_branch_get_reads_only_requested_ref(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
     ds.create_branch("feature/dev")
@@ -17609,6 +17669,8 @@ class TestLanceScannerTake:
 
         with pytest.raises(ValueError):
             scanner.take([-1])
+        with pytest.raises(ValueError, match="non-negative"):
+            scanner.take(np.array([1, -1], dtype=np.int32))
 
     def test_take_respects_scanner_projection(self, tmp_path):
         table = pa.table(
@@ -17638,8 +17700,9 @@ class TestLanceScannerTake:
         [
             [8, 0, 5, 2, 8, 1, 0, 7],
             np.array([7, 0, 1, 8, 2, 5, 0, 8], dtype=np.int64)[::-1],
+            pa.chunked_array([[8, 0, 5], [2, 8, 1, 0, 7]], type=pa.uint64()),
         ],
-        ids=["list", "strided-numpy"],
+        ids=["list", "strided-numpy", "chunked-arrow"],
     )
     def test_take_duplicates_and_unsorted(self, tmp_path, positions):
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
@@ -17671,6 +17734,7 @@ class TestLanceScannerTake:
         ds = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=4)
         scanner = ds.scanner(columns=[], filter="id % 2 = 0", limit=5)
         result = scanner.take([4, 0, 4])
+        assert scanner.take(np.array([4, 0, 4])).shape == (3, 0)
         assert result.shape == (3, 0)
         assert result.schema.equals(scanner.projected_schema, check_metadata=True)
         with pytest.raises(IndexError):
@@ -17703,6 +17767,12 @@ class TestLanceScannerTake:
         ds = self._make_dataset(tmp_path, max_rows_per_file=5)
         scanner = ds.scanner(filter="id >= 4")
         assert scanner.take(positions)["id"].to_pylist() == [4, 6]
+
+    @pytest.mark.parametrize("positions", [pa.array([-1, 2]), pa.array([0, None])])
+    def test_take_rejects_invalid_arrow_positions(self, tmp_path, positions):
+        scanner = self._make_dataset(tmp_path).scanner()
+        with pytest.raises(ValueError, match="non-negative integers"):
+            scanner.take(positions)
 
 
 @pytest.mark.parametrize(

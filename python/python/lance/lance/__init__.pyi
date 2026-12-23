@@ -37,7 +37,7 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
 from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
@@ -815,6 +815,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def versions_before(
+        self, before_version: int, limit: Optional[int] = None
+    ) -> List[Version]: ...
     def _version_as_of(
         self, matches_timestamp: Callable[[int], bool]
     ) -> int | None: ...
@@ -900,6 +903,7 @@ class _Dataset:
     ) -> None: ...
     # Branch operations
     def get_branch(self, branch: str) -> Branch: ...
+    def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
     def branches(self) -> Dict[str, Branch]: ...
     def branches_ordered(self, order: Optional[str]) -> List[Tuple[str, Branch]]: ...
     def create_branch(
@@ -920,6 +924,9 @@ class _Dataset:
     def start_tracking_index_minor_versions(self) -> None: ...
     def cleanup_frag_reuse_index(
         self, *, commit_message: Optional[str] = None
+    ) -> None: ...
+    def validate_vector_index(
+        self, column: str, index_type: str, metric: str
     ) -> None: ...
     def create_index(
         self,

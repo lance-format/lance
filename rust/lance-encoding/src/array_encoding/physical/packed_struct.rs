@@ -16,7 +16,7 @@ use crate::format::ProtobufUtils;
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
-    data::{DataBlock, FixedWidthDataBlock, StructDataBlock},
+    data::{AllNullDataBlock, DataBlock, FixedWidthDataBlock, StructDataBlock},
     decoder::{PageScheduler, PrimitivePageDecoder},
     encoder::{ArrayEncoder, EncodedArray},
 };
@@ -158,6 +158,17 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
     }
 }
 
+/// Bits one value takes in a packed row, or `None` if a child is not fixed-width.
+fn packed_bits_per_value(data_type: &DataType) -> Option<u64> {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| packed_bits_per_value(field.data_type()))
+            .sum(),
+        _ => Some(data_type.byte_width_opt()? as u64 * 8),
+    }
+}
+
 #[derive(Debug)]
 pub struct PackedStructEncoder {
     inner_encoders: Vec<Box<dyn ArrayEncoder>>,
@@ -176,11 +187,37 @@ impl ArrayEncoder for PackedStructEncoder {
         data_type: &DataType,
         buffer_index: &mut u32,
     ) -> Result<EncodedArray> {
-        let struct_data = data.as_struct().unwrap();
-
         let DataType::Struct(child_types) = data_type else {
             panic!("Struct datatype expected");
         };
+
+        // A page of a list of packed structs holds no structs when every list in it
+        // is empty or null. Write an empty packed page, so that the column still
+        // reads back as a packed struct.
+        if let DataBlock::AllNull(AllNullDataBlock { num_values: 0 }) = data {
+            let bits_per_value = packed_bits_per_value(data_type).ok_or_else(|| {
+                Error::invalid_input(
+                    "Packed struct encoder currently only implemented for fixed-width data blocks",
+                )
+            })?;
+            let index = *buffer_index;
+            *buffer_index += 1;
+            let child_encodings = child_types
+                .iter()
+                .map(|_| ProtobufUtils::basic_all_null_encoding())
+                .collect();
+            return Ok(EncodedArray {
+                data: DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::empty(),
+                    bits_per_value,
+                    num_values: 0,
+                    block_info: BlockInfo::new(),
+                }),
+                encoding: ProtobufUtils::packed_struct(child_encodings, index),
+            });
+        }
+
+        let struct_data = data.as_struct().unwrap();
 
         // Encode individual fields
         let mut encoded_fields = Vec::with_capacity(struct_data.children.len());
