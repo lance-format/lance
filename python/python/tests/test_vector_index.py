@@ -151,9 +151,18 @@ def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
 def test_query_supported_int8_index(
     tmp_path, index_type, metric, refine_factor, index_mode
 ):
-    vectors = np.random.default_rng(13509).integers(
-        -64, 64, size=(66, 8), dtype=np.int8
-    )
+    # Thirteen groups of near-identical vectors around well-separated centers of
+    # equal norm. The five nearest rows of a query are then its own group for L2
+    # and for dot, however the unseeded index training turns out. Every query has
+    # values of both signs, so a query read with the wrong sign lands in another
+    # group. Rows 60 to 65 share the last center: 60 to 63 are indexed, the null
+    # row takes the place of 64, and 65 is the appended row.
+    sign = np.array([[1, 1], [1, -1]])
+    hadamard = np.kron(np.kron(sign, sign), sign)
+    centers = np.concatenate([hadamard[1:], -hadamard[:6]]) * 48
+    vectors = np.repeat(centers, [5] * 12 + [6], axis=0)
+    noise = np.random.default_rng(13509).integers(-3, 4, size=vectors.shape)
+    vectors = (vectors + noise).astype(np.int8)
     table = pa.table(
         {
             "id": np.arange(65),
@@ -184,7 +193,7 @@ def test_query_supported_int8_index(
         query_ids[1] = 65
     queries = vectors[query_ids]
     nearest = {"metric": metric, "nprobes": 2, "refine_factor": refine_factor}
-    for query in queries:
+    for query_id, query in zip(query_ids, queries):
         scanner = dataset.scanner(
             columns=["id"],
             nearest={"column": "vector", "q": query, "k": 5, **nearest},
@@ -202,6 +211,10 @@ def test_query_supported_int8_index(
             },
         )
         assert len(set(actual["id"].to_pylist()) & set(expected["id"].to_pylist())) >= 3
+        if query_id == 65:
+            # The appended row is not in the index, so only the scan of the
+            # unindexed fragment can return it.
+            assert 65 in actual["id"].to_pylist()
     _assert_batch_matches_single_queries(dataset, queries, k=5, nearest_kwargs=nearest)
 
 
