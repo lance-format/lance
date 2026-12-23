@@ -177,39 +177,22 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
         let chunk_tokens = inputs.posting_rows.min(chunk_tok);
         let chunk_token_overhead =
             chunk_tokens.saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES);
-        let read_window = {
-            let raw_payload = chunk_b.saturating_mul(2);
-            let payload = match inputs.known_posting_file_bytes {
-                Some(sz) => raw_payload.min(sz.saturating_mul(2).max(128 << 10)),
-                None => raw_payload,
-            };
-            payload.saturating_add(chunk_token_overhead)
-        };
+        // Stage 1 (`plan_posting_chunks`) bounds decoded posting payload to
+        // `<= chunk_b`, and Stage 2 bounds materialized position payload to
+        // `<= chunk_b`, independent of on-disk compression (including Lance
+        // V2.2 constant / RLE encodings).
+        let read_window = chunk_b
+            .saturating_mul(2)
+            .saturating_add(chunk_token_overhead);
+        // Every normal emitted `RecordBatch` is preflight-flushed before
+        // exceeding `batch_b` payload bytes or `batch_r` rows, independent of
+        // source file encoding. Charge 2x for Arrow 59.3.3 Vec retained
+        // capacity across all `q_sz + 2` live batches (active builder, queued
+        // channel batches, and active writer batch).
         let max_batch_footprint = batch_b
             .saturating_add(batch_r.saturating_mul(64))
             .saturating_mul(2);
-        let pipeline = {
-            let raw = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
-            match inputs.known_posting_file_bytes {
-                Some(sz) => {
-                    // A partition whose compressed source posting file is `sz`
-                    // bytes emits <= ~1x `sz` compressed payload bytes across
-                    // all batches (times 2x for Arrow 59.3.3 Vec retained
-                    // capacity), plus up to `(q_sz + 2) * batch_r` (capped at
-                    // `posting_rows`) live row-structural entries across the
-                    // active builder, queued batches, and writer batch.
-                    let live_pipeline_rows = inputs
-                        .posting_rows
-                        .min(batch_r.saturating_mul(q_sz.saturating_add(2)));
-                    let partition_output_cap = sz
-                        .saturating_mul(2)
-                        .saturating_add(live_pipeline_rows.saturating_mul(128))
-                        .max(128 << 10);
-                    raw.min(partition_output_cap)
-                }
-                None => raw,
-            }
-        };
+        let pipeline = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
         let needed = if inputs.can_stream {
             let stream_phase = read_window
                 .saturating_add(pipeline)
@@ -239,6 +222,52 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
         max_chunk_tokens,
         posting_batch_rows,
     );
+
+    // For concurrent multi-partition remaps, fit each partition within its
+    // fair share of `partition_pool_bytes` by shrinking output batching first
+    // (zero extra object-store PUTs because `IndexWriter` buffers until
+    // `finish()`), then gently shrinking read chunks down to an S3-friendly
+    // 4 MiB floor.
+    if inputs.can_stream && !inputs.exclusive_mode && inputs.max_concurrency > 1 {
+        let fair_share = inputs.partition_pool_bytes / inputs.max_concurrency.max(1);
+        if needed_bytes > fair_share {
+            write_queue_size = 1;
+            (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                target_chunk_bytes,
+                posting_batch_bytes,
+                write_queue_size,
+                max_chunk_tokens,
+                posting_batch_rows,
+            );
+            while needed_bytes > fair_share
+                && (posting_batch_bytes > (1 << 20) || posting_batch_rows > 4_096)
+            {
+                if posting_batch_bytes > (1 << 20) {
+                    posting_batch_bytes = (posting_batch_bytes / 2).max(1 << 20);
+                }
+                if posting_batch_rows > 4_096 {
+                    posting_batch_rows = (posting_batch_rows / 2).max(4_096);
+                }
+                (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                    target_chunk_bytes,
+                    posting_batch_bytes,
+                    write_queue_size,
+                    max_chunk_tokens,
+                    posting_batch_rows,
+                );
+            }
+            while needed_bytes > fair_share && target_chunk_bytes > (4 << 20) {
+                target_chunk_bytes = (target_chunk_bytes / 2).max(4 << 20);
+                (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                    target_chunk_bytes,
+                    posting_batch_bytes,
+                    write_queue_size,
+                    max_chunk_tokens,
+                    posting_batch_rows,
+                );
+            }
+        }
+    }
 
     // Deterministically shrink streaming knobs against the active pool
     // (`available_budget_bytes` when exclusive, `partition_pool_bytes` when concurrent).
@@ -1399,17 +1428,33 @@ impl InvertedIndexBuilder {
         } else {
             policy.covering_read_bytes
         };
+        let raw_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+            1 << 20
+        } else {
+            usize::try_from(finalize_budget_bytes(
+                &self.params,
+                policy.worker_memory_limit_bytes,
+            ))
+            .unwrap_or(usize::MAX)
+        };
         let (write_store, applied_write_buffer_bytes) = {
             let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
                 let limit = (mb << 20).max(1 << 20);
                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
             });
-            let requested_write_buffer = match (policy.write_buffer_bytes, explicit_write_buffer) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let multi_partition_write_buffer = (self.partitions.len() > 1).then(|| {
+                let per_part = (raw_budget_bytes / self.partitions.len().saturating_mul(8).max(1))
+                    .clamp(256 << 10, 8 << 20);
+                u64::try_from(per_part).unwrap_or(8 << 20)
+            });
+            let requested_write_buffer = [
+                policy.write_buffer_bytes,
+                explicit_write_buffer,
+                multi_partition_write_buffer,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let mut applied = None;
             let store = if let Some(bytes) = requested_write_buffer {
                 match dest_store.with_write_buffer_size(bytes.max(1)) {
@@ -1444,15 +1489,6 @@ impl InvertedIndexBuilder {
             .map(|tokens| tokens.deep_size_of())
             .sum();
         let pre_open_overhead_bytes = self.partitions.len().saturating_mul(64 * 1024);
-        let raw_budget_bytes = if self.params.memory_limit_mb == Some(0) {
-            1 << 20
-        } else {
-            usize::try_from(finalize_budget_bytes(
-                &self.params,
-                policy.worker_memory_limit_bytes,
-            ))
-            .unwrap_or(usize::MAX)
-        };
         let available_budget_bytes = raw_budget_bytes
             .saturating_sub(resident_tokens_bytes.saturating_add(pre_open_overhead_bytes));
         let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
@@ -1608,22 +1644,13 @@ impl InvertedIndexBuilder {
                     + usize::from(target_posting_schema.field_with_name(IMPACT_COL).is_ok()) * 2
                     + usize::from(part_with_position) * 3;
                 // Lance structural writer retains encoder buffers (`data_cache_bytes`,
-                // defaulting to 8 MiB per physical column when uncapped) until `finish()`.
-                // `drain_writer(&tx)` frees ONLY queued RecordBatches (`output_pipeline_bytes`),
-                // never `writer_retained_bytes`, so they are tracked separately.
-                // When the source posting file size is known and smaller than the
-                // uncapped multi-column ceiling, bound the estimate at 2x stored
-                // posting size (floor 2 MiB) so normal multi-MiB partitions do not
-                // over-reserve semaphore permits and serialize inside ~2.5 GiB pods.
+                // defaulting to 8 MiB per physical column when uncapped, or an
+                // aggregate `capped` budget when `with_write_buffer_size` succeeds).
+                // `drain_writer(&tx)` frees ONLY queued RecordBatches
+                // (`output_pipeline_bytes`), never `writer_retained_bytes`.
                 let writer_retained_bytes = match applied_write_buffer_bytes {
                     Some(capped) => capped,
-                    None => {
-                        let uncapped = physical_posting_cols.saturating_mul(8 << 20);
-                        match known_posting_file_bytes {
-                            Some(sz) => uncapped.min(sz.saturating_mul(2).max(2 << 20)),
-                            None => uncapped,
-                        }
-                    }
+                    None => physical_posting_cols.saturating_mul(8 << 20),
                 };
                 let token_writer_retained_bytes = match applied_write_buffer_bytes {
                     Some(capped) => capped,
@@ -1662,12 +1689,7 @@ impl InvertedIndexBuilder {
                     token_phase_bytes.saturating_add(doc_write_phase_bytes)
                 };
                 let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
-                let base_scratch_overhead_bytes =
-                    (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
-                let scratch_overhead_bytes = known_posting_file_bytes
-                    .map_or(base_scratch_overhead_bytes, |sz| {
-                        base_scratch_overhead_bytes.min((sz / 2).max(512 << 10))
-                    });
+                let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 2 << 20);
 
                 let base_chunk_bytes =
                     usize::try_from(constrained_posting_read_chunk_target_bytes(

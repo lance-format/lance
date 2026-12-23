@@ -1640,10 +1640,10 @@ fn test_stream_remap_knob_plan_bounds_high_cardinality_tokens_and_shrinks_strict
         doc_resident_bytes: 66_667 * 12,
         removed_docs_bytes: 66_667 * 4,
         removed_tokens_bytes: 25_000 * 4,
-        writer_retained_bytes: 8_800_000,
+        writer_retained_bytes: 5_592_405,
         post_stream_phase_bytes: 8 << 20,
         covering_bytes: 0,
-        scratch_overhead_bytes: 2_200_000,
+        scratch_overhead_bytes: 2 << 20,
         base_chunk_bytes: REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES,
         base_posting_batch_bytes: 8 << 20,
         base_write_queue_size: 2,
@@ -1919,6 +1919,243 @@ async fn test_remap_high_cardinality_low_df_multi_partition_strict_budget() -> R
                 "surviving singleton token {tok} must map to remapped row address"
             );
         }
+    }
+    Ok(())
+}
+
+/// Lance V2.2 constant encoding can compress identical positional streams by
+/// >10x on disk, whereas streaming remap materializes each surviving token's
+/// position payload into Arrow `RecordBatch`es. Verify that the planner's
+/// encoding-independent `output_pipeline_bytes` reservation strictly bounds
+/// measured emitted Arrow batch memory across a saturated writer pipeline
+/// (`max_batch_bytes * (write_queue_size + 2)`), even when total materialized
+/// output far exceeds the compressed source `invert.lance` size.
+#[tokio::test]
+async fn test_remap_v2_2_constant_encoded_positions_reservation_bounds_emitted_arrow_memory()
+-> Result<()> {
+    let src_dir = TempDir::default();
+    let stream_dest_dir = TempDir::default();
+    let remap_dest_dir = TempDir::default();
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::local()),
+        src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let stream_dest_store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::local()),
+        stream_dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let remap_dest_store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::local()),
+        remap_dest_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+
+    let num_tokens = 1_100u32;
+    let positions_per_token = 3_072u32;
+    let build_params = InvertedIndexParams::default()
+        .with_position(true)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format = build_params.resolved_format_version();
+    let block_size = build_params.posting_block_size();
+
+    let mut partition = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::Fst,
+        format,
+        block_size,
+    );
+    let mut mapping = HashMap::new();
+    // 1,101 singleton tokens (including doc 0, which is deleted) all carrying
+    // the identical 3,072-position stride-2 PackedDelta payload (~792 bytes
+    // materialized per token -> ~871 KiB total, collapsing into a tiny V2.2
+    // constant-encoded page on disk).
+    let stride_two_positions: Vec<u32> = (0..positions_per_token).map(|i| i * 2).collect();
+    let deleted_addr = u64::from(RowAddress::new_from_parts(0, 0));
+    let deleted_doc_id = partition.docs.append(deleted_addr, positions_per_token);
+    mapping.insert(deleted_addr, None);
+    partition.tokens.get_or_add("deleted_doc_only");
+    let mut del_posting = PostingListBuilder::new_with_block_size(true, block_size);
+    del_posting.add(
+        deleted_doc_id,
+        PositionRecorder::Position(stride_two_positions.clone().into()),
+    );
+    partition.posting_lists.push(del_posting);
+
+    for i in 0..num_tokens {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, i + 1));
+        let new_addr = u64::from(RowAddress::new_from_parts(5, i + 1));
+        mapping.insert(old_addr, Some(new_addr));
+        let doc_id = partition.docs.append(old_addr, positions_per_token);
+        partition.tokens.get_or_add(&format!("constpos_{i:04}"));
+        let mut posting = PostingListBuilder::new_with_block_size(true, block_size);
+        posting.add(
+            doc_id,
+            PositionRecorder::Position(stride_two_positions.clone().into()),
+        );
+        partition.posting_lists.push(posting);
+    }
+    partition.write(src_store.as_ref()).await?;
+    InvertedIndexBuilder::new(build_params)
+        .write_metadata(src_store.as_ref(), &[0])
+        .await?;
+
+    let posting_path = posting_file_path(0);
+    let doc_path = doc_file_path(0);
+    let src_files = src_store.list_files_with_sizes().await?;
+    let on_disk_posting_bytes = src_files
+        .iter()
+        .find(|f| f.path == posting_path)
+        .map(|f| f.size_bytes as usize)
+        .expect("part_0_invert.lance must exist");
+
+    let doc_reader = src_store.open_index_file(&doc_path).await?;
+    let posting_reader_raw = src_store.open_index_file(&posting_path).await?;
+    let posting_rows = posting_reader_raw.num_rows();
+    let doc_rows = doc_reader.num_rows();
+    let posting_list_reader =
+        PostingListReader::try_new(posting_reader_raw, &LanceCache::no_cache()).await?;
+    let mut docs = DocSet::load_for_remap(doc_reader).await?;
+    let orig_num_docs = docs.len() as u32;
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping.clone());
+    let (removed, _) = docs
+        .remap_streaming_with_changed((&remap_map).into())
+        .await?;
+    assert_eq!(removed.len(), 1);
+
+    // Plan under a tight 4 MiB strict budget using the real compressed on-disk
+    // `invert.lance` size, then execute `stream_remap_posting_file` with those
+    // exact knobs and measure every emitted `RecordBatch`'s Arrow memory size.
+    let strict_budget_bytes = 4 << 20;
+    let plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+        can_stream: true,
+        exclusive_mode: true,
+        max_concurrency: 1,
+        posting_rows,
+        known_posting_file_bytes: Some(on_disk_posting_bytes),
+        stored_bytes: on_disk_posting_bytes as u64,
+        doc_load_peak_bytes: doc_rows * 24,
+        doc_resident_bytes: doc_rows * 12,
+        removed_docs_bytes: doc_rows * 4,
+        removed_tokens_bytes: posting_rows * 4,
+        writer_retained_bytes: 512 << 10,
+        post_stream_phase_bytes: 512 << 10,
+        covering_bytes: 0,
+        scratch_overhead_bytes: 256 << 10,
+        base_chunk_bytes: REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES,
+        base_posting_batch_bytes: 8 << 20,
+        base_write_queue_size: 2,
+        base_posting_batch_rows: 65_536,
+        available_budget_bytes: strict_budget_bytes,
+        partition_pool_bytes: strict_budget_bytes,
+    });
+    assert!(
+        plan.needed_bytes <= strict_budget_bytes,
+        "plan must fit within 4 MiB strict budget: {:?}",
+        plan
+    );
+
+    let total_emitted_arrow_bytes = Arc::new(AtomicUsize::new(0));
+    let max_emitted_batch_bytes = Arc::new(AtomicUsize::new(0));
+    let batch_count = Arc::new(AtomicUsize::new(0));
+    let total_cb = total_emitted_arrow_bytes.clone();
+    let max_cb = max_emitted_batch_bytes.clone();
+    let count_cb = batch_count.clone();
+
+    let stream_cfg = posting_remap::StreamRemapConfig {
+        format_version: format,
+        posting_batch_bytes: plan.posting_batch_bytes,
+        posting_batch_rows: plan.posting_batch_rows,
+        write_queue_size: plan.write_queue_size,
+        target_chunk_bytes: plan.target_chunk_bytes,
+        max_chunk_tokens: plan.max_chunk_tokens,
+        oversized_gate: Arc::new(tokio::sync::Mutex::new(())),
+        oversized_headroom_bytes: 0,
+        own_pipeline_bytes: plan.output_pipeline_bytes,
+        available_budget_bytes: strict_budget_bytes.saturating_sub(plan.read_window_bytes),
+        exclusive_mode: true,
+        strict_memory_limit: true,
+        on_oversized_entered: None,
+        on_batch_emitted: Some(Arc::new(move |bytes| {
+            total_cb.fetch_add(bytes, Ordering::SeqCst);
+            max_cb.fetch_max(bytes, Ordering::SeqCst);
+            count_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    };
+    let outcome = posting_remap::stream_remap_posting_file(
+        &posting_list_reader,
+        stream_dest_store.as_ref(),
+        &posting_path,
+        Arc::new(docs),
+        orig_num_docs,
+        Arc::new(removed),
+        stream_cfg,
+    )
+    .await?;
+    assert!(matches!(
+        outcome,
+        posting_remap::StreamRemapOutcome::Completed(_)
+    ));
+
+    let measured_total = total_emitted_arrow_bytes.load(Ordering::SeqCst);
+    let measured_max_batch = max_emitted_batch_bytes.load(Ordering::SeqCst);
+    let measured_batches = batch_count.load(Ordering::SeqCst);
+    assert!(
+        measured_total > on_disk_posting_bytes.saturating_mul(4),
+        "expected V2.2 constant-encoded positions to expand >4x when materialized: \
+         on_disk_posting_bytes={on_disk_posting_bytes}, measured_total={measured_total}"
+    );
+    let saturated_pipeline_bytes =
+        measured_max_batch.saturating_mul(plan.write_queue_size.saturating_add(2));
+    assert!(
+        saturated_pipeline_bytes <= plan.output_pipeline_bytes,
+        "reserved output_pipeline_bytes ({}) must bound saturated emitted Arrow memory \
+         ({measured_max_batch} * {} = {saturated_pipeline_bytes}, batches={measured_batches}, \
+         on_disk={on_disk_posting_bytes}, total_emitted={measured_total})",
+        plan.output_pipeline_bytes,
+        plan.write_queue_size + 2
+    );
+
+    // End-to-end strict 4 MiB remap through `InvertedIndexBuilder` must succeed
+    // and preserve exact remapped positional postings.
+    let remap_params = InvertedIndexParams::default()
+        .with_position(true)
+        .stem(false)
+        .memory_limit_mb(4)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        remap_params,
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper
+        .remap(&remap_map, src_store, remap_dest_store.as_ref())
+        .await?;
+
+    let remapped = InvertedIndex::load(remap_dest_store, None, &LanceCache::no_cache()).await?;
+    assert!(
+        run_fts_query(&remapped, &["deleted_doc_only"], Operator::Or, false)
+            .await
+            .is_empty()
+    );
+    for &idx in &[0u32, num_tokens / 2, num_tokens - 1] {
+        let tok = format!("constpos_{idx:04}");
+        let expected_addr = u64::from(RowAddress::new_from_parts(5, idx + 1));
+        let hits = run_fts_query(&remapped, &[tok.as_str()], Operator::Or, false).await;
+        assert_eq!(
+            hits.iter().map(|(addr, _)| *addr).collect::<Vec<_>>(),
+            vec![expected_addr],
+            "token {tok} must map to remapped row address"
+        );
     }
     Ok(())
 }
