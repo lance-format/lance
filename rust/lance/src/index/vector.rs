@@ -3465,7 +3465,7 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
-        Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
+        Array, FixedSizeListArray, Float16Array, Float32Array, Int8Array, Int32Array, RecordBatch,
         RecordBatchIterator,
     };
     use arrow_buffer::NullBuffer;
@@ -3475,10 +3475,8 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
-    use lance_index::prefilter::NoFilter;
     use lance_index::vector::ivf::builder::IvfBuildParams;
     use lance_index::vector::kmeans::KMeansAlgorithm;
-    use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
 
@@ -3499,7 +3497,7 @@ mod tests {
             .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(32))
             .await
             .unwrap();
-        let ivf = IvfBuildParams::new(1);
+        let ivf = IvfBuildParams::new(2);
         let pq = PQBuildParams {
             num_bits: 4,
             num_sub_vectors: 4,
@@ -3525,12 +3523,8 @@ mod tests {
                 RQBuildParams::default(),
             ),
         };
-        let metadata = dataset
+        dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, true)
-            .await
-            .unwrap();
-        let index = dataset
-            .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
         let batch = dataset.scan().with_row_id().try_into_batch().await.unwrap();
@@ -3561,32 +3555,23 @@ mod tests {
                 .collect();
             expected.sort_by(|a, b| a.1.total_cmp(&b.1));
             let expected: Vec<_> = expected[..K].iter().map(|(id, _)| *id).collect();
-            // Int8 builds store Float32 centroids and quantizers. Exercise the
-            // partition API with its native query type, independently of the
-            // dataset scanner's Int8 query-type restriction.
-            let query = Query {
-                column: "vector".to_owned(),
-                key: Arc::new(Float32Array::from(key.to_vec())),
-                k: K,
-                lower_bound: None,
-                upper_bound: None,
-                minimum_nprobes: 1,
-                maximum_nprobes: Some(1),
-                search_effort: 0.5,
-                ef: Some(64),
-                refine_factor: None,
-                metric_type: Some(metric),
-                use_index: true,
-                query_parallelism: DEFAULT_QUERY_PARALLELISM,
-                dist_q_c: 0.0,
-                approx_mode: Default::default(),
-                segment_ef: Default::default(),
-                rq_graph_scoring: Default::default(),
-            };
-            let result = index
-                .search_in_partition(0, &query, Arc::new(NoFilter), &NoOpMetricsCollector)
-                .await
-                .unwrap();
+            let query = Int8Array::from(key.iter().map(|&value| value as i8).collect::<Vec<_>>());
+            let mut scanner = dataset.scan();
+            scanner
+                .nearest("vector", &query, K)
+                .unwrap()
+                .distance_metric(metric)
+                .nprobes(2)
+                .ef(64)
+                .with_row_id();
+            assert!(
+                scanner
+                    .explain_plan(false)
+                    .await
+                    .unwrap()
+                    .contains("ANNSubIndex")
+            );
+            let result = scanner.try_into_batch().await.unwrap();
             hits += result["_rowid"]
                 .as_primitive::<arrow_array::types::UInt64Type>()
                 .values()

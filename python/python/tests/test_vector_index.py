@@ -135,6 +135,76 @@ def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
     assert dataset.stats.index_stats("v_idx")["num_indexed_rows"] == 0
 
 
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_PQ", "l2"),
+        ("IVF_RQ", "l2"),
+        ("IVF_RQ", "dot"),
+        ("IVF_HNSW_PQ", "l2"),
+        ("IVF_HNSW_RQ", "l2"),
+        ("IVF_HNSW_RQ", "dot"),
+    ],
+)
+@pytest.mark.parametrize("refine_factor", [None, 2])
+@pytest.mark.parametrize("index_mode", ["complete", "appended"])
+def test_query_supported_int8_index(
+    tmp_path, index_type, metric, refine_factor, index_mode
+):
+    vectors = np.random.default_rng(13509).integers(
+        -64, 64, size=(66, 8), dtype=np.int8
+    )
+    table = pa.table(
+        {
+            "id": np.arange(65),
+            "vector": pa.array(vectors[:64].tolist() + [None], pa.list_(pa.int8(), 8)),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=33)
+    dataset.create_index(
+        "vector",
+        index_type,
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=4,
+        num_bits=4,
+    )
+    query_ids = [0, 1]
+    if index_mode == "appended":
+        dataset = lance.write_dataset(
+            pa.table(
+                {
+                    "id": [65],
+                    "vector": pa.array([vectors[65].tolist()], pa.list_(pa.int8(), 8)),
+                }
+            ),
+            dataset.uri,
+            mode="append",
+        )
+        query_ids[1] = 65
+    queries = vectors[query_ids]
+    nearest = {"metric": metric, "nprobes": 2, "refine_factor": refine_factor}
+    for query in queries:
+        scanner = dataset.scanner(
+            columns=["id"],
+            nearest={"column": "vector", "q": query, "k": 5, **nearest},
+        )
+        assert "ANNSubIndex" in scanner.explain_plan()
+        actual = scanner.to_table()
+        expected = dataset.to_table(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": query,
+                "k": 5,
+                "metric": metric,
+                "use_index": False,
+            },
+        )
+        assert len(set(actual["id"].to_pylist()) & set(expected["id"].to_pylist())) >= 3
+    _assert_batch_matches_single_queries(dataset, queries, k=5, nearest_kwargs=nearest)
+
+
 @pytest.mark.parametrize("query_scale", [0.25, 4.0])
 def test_dot_auto_probe_overrides(tmp_path, monkeypatch, query_scale):
     centroids = np.eye(16, dtype=np.float32)

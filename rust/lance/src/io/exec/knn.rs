@@ -18,6 +18,7 @@ use arrow_array::{
     builder::{ListBuilder, UInt32Builder},
     cast::AsArray,
 };
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
@@ -236,14 +237,23 @@ pub fn check_segment_contract(
     }
 }
 
-/// Normalize a single query vector for a cosine index, returning `query` unchanged
-/// for other metrics.
+/// Widen Int8 queries for Float32 index models and normalize cosine queries.
 pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+    let mut query = query;
+    if query.key.data_type() == &DataType::Int8
+        && index
+            .ivf_model()
+            .centroids_array()
+            .is_some_and(|centroids| centroids.value_type() == DataType::Float32)
+    {
+        // Int8 builds train Float32 centroids and quantizers. Widen only the ANN
+        // query; exact refinement and unindexed rows still use the Int8 column.
+        query.key = cast(query.key.as_ref(), &DataType::Float32)?;
+    }
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
 
-    let mut query = query;
     let key = normalize_arrow(&query.key)
         .map_err(|e| DataFusionError::Execution(format!("Failed to normalize query: {e}")))?
         .0;
@@ -283,8 +293,9 @@ pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<d
 /// `query.key` holds `query_count` vectors of length `dim` concatenated, so each
 /// vector must be normalized **independently** — normalizing the whole buffer
 /// would divide every vector by a single global norm that depends on the other
-/// queries in the batch, corrupting per-query cosine distances. Returns the
-/// query unchanged for non-cosine metrics.
+/// queries in the batch, corrupting per-query cosine distances. The
+/// same element-type conversion as [`normalize_query_for_index`] applies to
+/// non-cosine queries.
 pub fn normalize_batch_query_for_index(
     index: &dyn VectorIndex,
     mut query: Query,
@@ -292,7 +303,7 @@ pub fn normalize_batch_query_for_index(
     dim: usize,
 ) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
-        return Ok(query);
+        return normalize_query_for_index(index, query);
     }
 
     let normalized: Vec<ArrayRef> = (0..query_count)
