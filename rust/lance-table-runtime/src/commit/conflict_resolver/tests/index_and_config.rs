@@ -1557,6 +1557,179 @@ async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
     .await;
 }
 
+/// A cleaned-up version hides its transaction from `check_create_index_txn`,
+/// so an index commit compares the segments of the indices it touches at its
+/// read version and at the latest one. Each list is `(index name, segment)`.
+#[rstest::rstest]
+#[case::create(&[], &[], &[("a", 9)], &[], false)]
+#[case::create_after_same_name_create(&[], &[("a", 2)], &[("a", 9)], &[], true)]
+#[case::append_segment(&[("a", 1)], &[("a", 1)], &[("a", 9)], &[], false)]
+// A remap and a replacement look the same: one segment gone, another added.
+#[case::append_segment_after_remap(&[("a", 1)], &[("a", 2)], &[("a", 9)], &[], true)]
+#[case::append_segment_after_drop(&[("a", 1)], &[], &[("a", 9)], &[], true)]
+#[case::replace_after_replace(&[("a", 1)], &[("a", 2)], &[("a", 9)], &[("a", 1)], true)]
+#[case::replace_after_drop(&[("a", 1)], &[], &[("a", 9)], &[("a", 1)], true)]
+// Stricter than the same pair seen as transactions; see
+// `test_index_replacement_compatible_with_removing_disjoint_segment`.
+#[case::replace_after_disjoint_removal(
+    &[("a", 1), ("a", 2)],
+    &[("a", 1)],
+    &[("a", 9)],
+    &[("a", 1)],
+    true
+)]
+#[case::replace_after_other_index_changed(
+    &[("a", 1), ("b", 1)],
+    &[("a", 1), ("b", 2)],
+    &[("a", 9)],
+    &[("a", 1)],
+    false
+)]
+#[case::drop(&[("a", 1)], &[("a", 1)], &[], &[("a", 1)], false)]
+#[case::drop_after_drop(&[("a", 1)], &[], &[], &[("a", 1)], false)]
+#[case::drop_after_remap(&[("a", 1)], &[("a", 2)], &[], &[("a", 1)], true)]
+#[case::drop_after_append_segment(&[("a", 1)], &[("a", 1), ("a", 2)], &[], &[("a", 1)], true)]
+// Every change to the MemWAL index replaces its one segment.
+#[case::mem_wal_rewrite(
+    &[(MEM_WAL_INDEX_NAME, 1)],
+    &[(MEM_WAL_INDEX_NAME, 1)],
+    &[(MEM_WAL_INDEX_NAME, 9)],
+    &[(MEM_WAL_INDEX_NAME, 1)],
+    false
+)]
+#[case::mem_wal_rewrite_after_progress(
+    &[(MEM_WAL_INDEX_NAME, 1)],
+    &[(MEM_WAL_INDEX_NAME, 2)],
+    &[(MEM_WAL_INDEX_NAME, 9)],
+    &[(MEM_WAL_INDEX_NAME, 1)],
+    true
+)]
+// The finish checks the fragment reuse index against the latest manifest.
+#[case::frag_reuse(&[], &[(FRAG_REUSE_INDEX_NAME, 2)], &[(FRAG_REUSE_INDEX_NAME, 9)], &[], false)]
+fn test_index_segments_changed_in_cleaned_up_history(
+    #[case] read: &[(&str, u128)],
+    #[case] latest: &[(&str, u128)],
+    #[case] created: &[(&str, u128)],
+    #[case] removed: &[(&str, u128)],
+    #[case] expected: bool,
+) {
+    let Operation::CreateIndex {
+        new_indices: template,
+        ..
+    } = create_index_txn([0]).operation
+    else {
+        unreachable!()
+    };
+    let segments = |list: &[(&str, u128)]| {
+        list.iter()
+            .map(|(name, segment)| IndexMetadata {
+                uuid: Uuid::from_u128(*segment),
+                name: (*name).to_string(),
+                ..template[0].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let operation = Operation::CreateIndex {
+        new_indices: segments(created),
+        removed_indices: segments(removed),
+    };
+
+    assert_eq!(
+        super::super::init::index_segments_changed(&operation, &segments(read), &segments(latest)),
+        expected
+    );
+}
+
+/// A cleaned-up version can also hide a change to a column a new index is
+/// built on, which would leave the index attached to a field that is gone or
+/// holds another type. `create_index_txn` indexes field 0, `a: Int32`.
+#[rstest::rstest]
+#[case::renamed(&[(0, "renamed", DataType::Int32), (1, "b", DataType::Int32)], false)]
+#[case::other_field_dropped(&[(0, "a", DataType::Int32)], false)]
+#[case::dropped(&[(1, "b", DataType::Int32)], true)]
+#[case::retyped(&[(0, "a", DataType::Int64), (1, "b", DataType::Int32)], true)]
+#[tokio::test]
+async fn test_create_index_over_missing_versions_checks_indexed_fields(
+    #[case] latest_fields: &[(i32, &str, DataType)],
+    #[case] expected_conflict: bool,
+) {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut latest_schema = dataset.schema().clone();
+    latest_schema.fields = latest_fields
+        .iter()
+        .map(|(id, name, data_type)| {
+            let mut field =
+                lance_core::datatypes::Field::new_arrow(name, data_type.clone(), true).unwrap();
+            field.id = *id;
+            field
+        })
+        .collect();
+
+    let mut rebase = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    let result = rebase.check_missing_versions(
+        &[version + 1],
+        version + 2,
+        dataset.schema(),
+        &latest_schema,
+    );
+
+    if expected_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("schema changes"), "{error}");
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A MemWAL index commit conflicts with every `Merge` it can see, so one that
+/// crosses a gap is refused when the schema is no longer the one it read. An
+/// index on `a` would still commit after `b` is dropped.
+#[rstest::rstest]
+#[case::schema_unchanged(false)]
+#[case::other_field_dropped(true)]
+#[tokio::test]
+async fn test_mem_wal_index_over_missing_versions_checks_the_schema(#[case] drop_b: bool) {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut latest_schema = dataset.schema().clone();
+    if drop_b {
+        latest_schema.fields.truncate(1);
+    }
+    let mut transaction = create_index_txn([0, 1]);
+    let Operation::CreateIndex { new_indices, .. } = &mut transaction.operation else {
+        unreachable!()
+    };
+    new_indices[0].name = MEM_WAL_INDEX_NAME.to_string();
+
+    let mut rebase = TransactionRebase::try_new(&dataset, transaction, None)
+        .await
+        .unwrap();
+    let result = rebase.check_missing_versions(
+        &[version + 1],
+        version + 2,
+        dataset.schema(),
+        &latest_schema,
+    );
+
+    if drop_b {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("schema changes"), "{error}");
+    } else {
+        result.unwrap();
+    }
+}
+
 /// Commit each transaction in turn on top of `dataset`, each read at the
 /// version before it. Returns the latest dataset.
 async fn commit_each(dataset: &Table, transactions: Vec<fn(u64) -> Transaction>) -> Table {

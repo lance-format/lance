@@ -909,6 +909,9 @@ async fn check_commit_window<'a>(
         read_version_dataset.schema(),
         dataset.schema(),
     )?;
+    rebase
+        .check_missing_index_changes(&missing, read_version_dataset, &dataset)
+        .await?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
     if checked_since.version == read_version && missing.is_empty() {
