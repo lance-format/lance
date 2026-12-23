@@ -729,6 +729,9 @@ def _serialized_value(value, annotation=None):
             )
             for key, item in value.items()
         }
+    if isinstance(value, list) and value and all(type(x) is float for x in value):
+        # Keep the dump's precision for bulk validation of dense embeddings.
+        return np.asarray(value)
     if isinstance(value, (list, tuple, Iterator)):
         return [
             _serialized_value(item, _sequence_item_type(annotation, i))
@@ -738,6 +741,8 @@ def _serialized_value(value, annotation=None):
 
 
 def _matches_dump(value, stored):
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
     if isinstance(value, float) and math.isnan(value):
         return isinstance(stored, float) and math.isnan(stored)
     if isinstance(value, list) and isinstance(stored, list):
@@ -751,10 +756,107 @@ def _matches_dump(value, stored):
     return value == stored
 
 
-def _serialized_column(name, values, dtype):
+def _declared_dump_type(annotation, field):
+    annotation = _unwrap_optional_annotation(annotation) or annotation
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
+        fields = []
+        for name, child in annotation.model_fields.items():
+            dtype = _declared_dump_type(child.annotation, child)
+            fields.append(
+                pa.field(name, dtype, pa.types.is_null(dtype) or is_nullable(child))
+            )
+        return pa.struct(fields)
+    if getattr(annotation, "__origin__", None) is list and getattr(
+        annotation, "__args__", ()
+    ):
+        return pa.list_(_declared_dump_type(annotation.__args__[0], field))
+    try:
+        return _pydantic_type_to_arrow_type(annotation, field)
+    except (TypeError, ValueError, NotImplementedError):
+        # Only this leaf needs inference. Its siblings may still carry vector
+        # dimensions, dictionary encodings or a type for an all-null field.
+        return pa.null()
+
+
+def _inferred_column(name, values, dtype):
+    try:
+        return _serialized_column(name, values, dtype, infer=True)
+    except ValueError:
+        if dtype is None:
+            raise
+
+    # A changed leaf must not erase sibling types or fixed vector dimensions.
+    present = [v for v in values if v is not None]
+    if pa.types.is_struct(dtype) and all(isinstance(v, dict) for v in present):
+        fields = []
+        for field in dtype:
+            children = [v.get(field.name) for v in present]
+            child = _inferred_column(field.name, children, field.type)
+            fields.append(
+                field.with_type(child.type).with_nullable(
+                    field.nullable or child.null_count > 0
+                )
+            )
+        names = set(dtype.names)
+        for key in dict.fromkeys(k for v in present for k in v if k not in names):
+            child = _serialized_column(key, [v.get(key) for v in present], None)
+            fields.append(pa.field(key, child.type))
+        dtype = pa.struct(fields)
+    elif isinstance(dtype, (pa.ListType, pa.FixedSizeListType)) and all(
+        isinstance(v, (list, np.ndarray)) for v in present
+    ):
+        children = [item for v in present for item in v]
+        child = _inferred_column(name, children, dtype.value_type)
+        size = dtype.list_size if pa.types.is_fixed_size_list(dtype) else -1
+        dtype = pa.list_(child.type, size)
+    else:
+        dtype = None
+    return _serialized_column(name, values, dtype)
+
+
+def _dense_source_type(values, dtype):
+    if not isinstance(dtype, (pa.ListType, pa.FixedSizeListType)):
+        return None
+    if pa.types.is_floating(dtype.value_type):
+        if not all(v is None or isinstance(v, np.ndarray) for v in values):
+            return None
+        child = pa.float64()
+    elif isinstance(dtype.value_type, (pa.ListType, pa.FixedSizeListType)):
+        if not all(v is None or isinstance(v, list) for v in values):
+            return None
+        child = _dense_source_type(
+            [item for v in values if v is not None for item in v], dtype.value_type
+        )
+        if child is None:
+            return None
+    else:
+        return None
+    size = dtype.list_size if pa.types.is_fixed_size_list(dtype) else -1
+    return pa.list_(child, size)
+
+
+def _serialized_column(name, values, dtype, *, infer=False):
     # Arrow can truncate floats even when constructing a nested integer array.
     try:
-        column = pa.array(values, type=dtype)
+        source_type = _dense_source_type(values, dtype)
+        if source_type is not None:
+            source = pa.array(values, type=source_type)
+            column = source.cast(dtype)
+            # Casting changes only the floating leaves. Arrow's equals treats
+            # two NaNs as unequal, even if both are exactly representable.
+            before, after = source, column
+            while not pa.types.is_floating(before.type):
+                before, after = before.values, after.values
+            if np.array_equal(
+                before.to_numpy(zero_copy_only=False),
+                after.to_numpy(zero_copy_only=False),
+                equal_nan=True,
+            ):
+                return column
+            if infer:
+                return source
+        else:
+            column = pa.array(values, type=dtype)
     except (TypeError, ValueError, OverflowError, NotImplementedError) as exc:
         raise ValueError(
             f"Cannot convert serialized Pydantic field {name!r}: {exc}"
@@ -806,23 +908,13 @@ def _serialized_table(model, data, schema):
     for name in dict.fromkeys(key for row in rows for key in row):
         values = [row.get(name) for row in rows]
         field = model.model_fields.get(name) or fields.get(name)
-        dtype = None
-        column = None
+        dtype = (
+            _declared_dump_type(field.annotation, field) if field is not None else None
+        )
         nullable = True
-        if field is not None:
-            try:
-                dtype = _pydantic_to_arrow_type(field)
-                column = _serialized_column(name, values, dtype)
-            except (TypeError, ValueError, NotImplementedError):
-                pass
-            else:
-                nullable = is_nullable(field) or column.null_count > 0
-        if column is None:
-            column = _serialized_column(name, values, None)
-            if isinstance(dtype, pa.FixedSizeListType) and pa.types.is_list(
-                column.type
-            ):
-                column = column.cast(pa.list_(column.type.value_type, dtype.list_size))
+        column = _inferred_column(name, values, dtype)
+        if field is not None and column.type == dtype:
+            nullable = is_nullable(field) or column.null_count > 0
         columns.append(column)
         inferred_fields.append(pa.field(name, column.type, nullable=nullable))
     return pa.Table.from_arrays(columns, schema=pa.schema(inferred_fields))

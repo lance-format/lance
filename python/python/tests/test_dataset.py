@@ -412,9 +412,7 @@ def test_pydantic_integer_serializer_append(tmp_path, entry_point, as_iterator):
     assert reopened.to_table() == before
 
 
-@pytest.mark.parametrize(
-    "serialized", [[float(2**63)], [float("inf")], [float("nan")], {7: 1.75}]
-)
+@pytest.mark.parametrize("serialized", [[float(2**63)], [float("inf")], [float("nan")]])
 def test_pydantic_rejects_invalid_integer_list(tmp_path, serialized):
     from pydantic import field_serializer
 
@@ -429,6 +427,33 @@ def test_pydantic_rejects_invalid_integer_list(tmp_path, serialized):
     uri = tmp_path / "payments"
     with pytest.raises(ValueError, match="amounts"):
         lance.write_dataset([Payment(amounts=[])], uri, schema=schema)
+    assert not uri.exists()
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType])
+@pytest.mark.parametrize(
+    "dtype",
+    [None, pa.list_(pa.int64()), pa.large_list(pa.int64()), pa.list_(pa.int64(), 1)],
+)
+def test_pydantic_mapping_is_not_a_sequence(tmp_path, entry_point, wrap, dtype):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return wrap({7: 1.75})
+
+    schema = pa.schema([("amounts", dtype)]) if dtype else None
+    rows = [Payment(amounts=[175])]
+    uri = tmp_path / "payments"
+    with pytest.raises(ValueError, match="amounts"):
+        if entry_point == "write_dataset":
+            lance.write_dataset(rows, uri, schema=schema)
+        else:
+            lance.LanceDataset.from_pydantic_model(Payment, rows, uri, schema=schema)
     assert not uri.exists()
 
 
@@ -487,6 +512,7 @@ def test_pydantic_overridden_dump(tmp_path):
     ("annotation", "value", "serialized"),
     [
         (int, 175, 1.75),
+        (object, 175, "1.75"),
         (tuple[int, ...], (), (1.75,)),
         (list[list[int]], [], [[], [None, 1.75]]),
     ],
@@ -497,6 +523,7 @@ def test_pydantic_nested_custom_dump(tmp_path, annotation, value, serialized):
 
     class Child(BaseModel):
         amount: annotation
+        label: str | None = None
 
         @field_serializer("amount")
         def dollars(self, value):
@@ -508,8 +535,40 @@ def test_pydantic_nested_custom_dump(tmp_path, annotation, value, serialized):
     row = Row(children=[Child(amount=value)])
     ds = lance.write_dataset([row], tmp_path / "inferred")
     assert ds.to_table().to_pylist() == [row.model_dump(mode="json")]
-    with pytest.raises(ValueError, match="children"):
-        lance.write_dataset([row], tmp_path / "integer", schema=pydantic_to_schema(Row))
+    paid = Row(children=[Child(amount=value, label="paid")])
+    ds = lance.write_dataset(
+        [paid], tmp_path / "inferred", mode="append", schema=ds.schema
+    )
+    assert (
+        ds.to_table()["children"][1].as_py() == paid.model_dump(mode="json")["children"]
+    )
+    if annotation is not object:
+        with pytest.raises(ValueError, match="children"):
+            lance.write_dataset(
+                [row], tmp_path / "integer", schema=pydantic_to_schema(Row)
+            )
+
+
+@pytest.mark.parametrize("value, dtype", [(0.5, pa.float32()), (0.1, pa.float64())])
+def test_pydantic_serialized_embeddings(tmp_path, value, dtype):
+    from lance.pydantic import MultiVector, Vector
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        id: int
+        vector: Vector(2)
+        embeddings: MultiVector(2)
+
+        @field_serializer("id")
+        def serialize_id(self, value):
+            return str(value)
+
+    vector = [value, 1.0]
+    row = Row(id=1, vector=vector, embeddings=[vector])
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.schema.field("vector").type == pa.list_(dtype, 2)
+    assert ds.schema.field("embeddings").type == pa.list_(pa.list_(dtype, 2))
+    assert ds.to_table().to_pylist() == [row.model_dump()]
 
 
 def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
