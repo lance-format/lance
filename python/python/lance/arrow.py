@@ -543,6 +543,10 @@ class FixedShapeImageTensorArray(ImageArray):
         encoder : Callable[np.ndarray], optional
             A function that takes a numpy.ndarray of images and returns an Arrow array
             with one encoded image each. It receives only the images that are not null.
+            The default encoder writes PNG with Pillow and raises ``ValueError``
+            for pixel types other than uint8 and uint16, which PNG cannot store
+            losslessly. uint16 images must be 2-D; uint8 images can be 2-D or have
+            2, 3 or 4 channels. Pass an encoder for other pixel types.
         storage_type : pa.DataType, optional
             The storage type to use for the encoded images. Default is pa.binary().
             To support arrays with more than 2GiB of data, use pa.large_binary().
@@ -570,6 +574,15 @@ class FixedShapeImageTensorArray(ImageArray):
             import io
 
             from PIL import Image
+
+            # Pillow before 13 saved int8, int16, int32 and uint32 images as
+            # 16-bit PNG and silently rewrote pixels outside [0, 65535].
+            if x.dtype not in (np.uint8, np.uint16):
+                raise ValueError(
+                    f"The default PNG encoder only supports uint8 and uint16 "
+                    f"pixels, got {x.dtype}. Pass an encoder argument to encode "
+                    f"other pixel types."
+                )
 
             encoded_images = []
             for y in x:

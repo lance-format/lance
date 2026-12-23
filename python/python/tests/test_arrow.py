@@ -689,6 +689,33 @@ def test_image_to_encoded_keeps_null_images(
                 np.testing.assert_array_equal(decoded, expected)
 
 
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.uint32, np.int64, np.float32]
+)
+def test_image_to_encoded_rejects_dtypes_png_cannot_hold(dtype):
+    pytest.importorskip("PIL.Image")
+    pixels = np.array([[[-1, 0, 70000], [2**31 - 1, 255, 1]]]).astype(dtype)
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    with pytest.raises(ValueError, match=rf"got {np.dtype(dtype).name}\."):
+        tensors.to_encoded()
+
+
+@pytest.mark.parametrize(
+    "pixels",
+    [
+        np.array([[[0, 1, 255], [7, 128, 254]]], dtype=np.uint8),
+        np.array([[[0, 1, 65535], [256, 32768, 65534]]], dtype=np.uint16),
+    ],
+    ids=["uint8", "uint16"],
+)
+def test_image_to_encoded_round_trips_png_dtypes(pixels):
+    pytest.importorskip("PIL.Image")
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    decoded = tensors.to_encoded().to_tensor()
+    assert decoded.type == tensors.type
+    np.testing.assert_array_equal(decoded.to_numpy(), pixels)
+
+
 def test_roundtrip_image_tensor(tmp_path: Path):
     import os
 
