@@ -1453,6 +1453,38 @@ def test_validate_vector_index_null_vectors(tmp_path):
     validate_vector_index(dataset, "vector")
 
 
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+def test_torch_cpu_index_preserves_matmul_precision(tmp_path, precision):
+    import subprocess
+
+    pytest.importorskip("torch")
+    path = tmp_path / "data"
+    vectors = np.random.default_rng(42).standard_normal((320, 16), dtype=np.float32)
+    lance.write_dataset(vec_to_table(vectors), path)
+    # The precision policy is process-wide, including settings inherited by backends.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+import torch
+
+torch.set_float32_matmul_precision(sys.argv[2])
+lance.dataset(sys.argv[1]).create_index(
+    "vector", index_type="IVF_PQ", num_partitions=1, num_sub_vectors=2,
+    accelerator=torch.device("cpu"), one_pass_ivfpq=True,
+)
+assert torch.get_float32_matmul_precision() == sys.argv[2]
+""",
+            str(path),
+            precision,
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize(
     "index_file_version", [IndexFileVersion.V3, IndexFileVersion.LEGACY]
 )
