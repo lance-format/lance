@@ -39,7 +39,7 @@ mod test_util;
 
 pub use base::TableStorage;
 pub use builder::TableBuilder;
-pub use commit::{CommitBuilder, CommitIndexHook};
+pub use commit::{CommitBuilder, CommitIndexHook, ReadSnapshot};
 pub use fragment::{
     BaseSchedulers, FileFragment, FragReadConfig, FragmentReadContext, FragmentReader,
     FragmentSession, ScanOptions, scan_fragments,

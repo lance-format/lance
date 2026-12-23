@@ -5020,6 +5020,137 @@ def test_commit_rejects_mismatched_read_version(tmp_path: Path, property_name):
         )
 
 
+def _branch_with_rows(main, ids):
+    branch = main.create_branch("x")
+    return lance.write_dataset(pa.table({"id": ids}), branch, mode="append")
+
+
+@pytest.mark.parametrize("as_transaction", [False, True])
+def test_commit_read_snapshot_rejects_recreated_branch(tmp_path: Path, as_transaction):
+    # https://github.com/lance-format/lance/issues/12957
+    main = lance.write_dataset(pa.table({"id": [0, 1, 2]}), tmp_path)
+    old_x = _branch_with_rows(main, [100, 101])
+    snapshot = old_x.read_snapshot()
+    operation = lance.LanceOperation.Delete(
+        updated_fragments=[],
+        deleted_fragment_ids=[old_x.get_fragments()[-1].fragment_id],
+        predicate="id >= 100",
+    )
+    if as_transaction:
+        operation = lance.Transaction(snapshot.version, operation)
+
+    main = lance.dataset(tmp_path)
+    main.branches.delete("x")
+    new_x = _branch_with_rows(main, [200, 201])
+    assert new_x.version == snapshot.version
+
+    fresh_x = lance.dataset(tmp_path).checkout_version(("x", None))
+    with pytest.raises(OSError, match="branch x was deleted and recreated"):
+        lance.LanceDataset.commit(fresh_x, operation, read_version=snapshot)
+
+    latest = lance.dataset(tmp_path).checkout_version(("x", None))
+    assert latest.version == new_x.version
+    assert sorted(latest.to_table()["id"].to_pylist()) == [0, 1, 2, 200, 201]
+
+
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_commit_read_snapshot_rejects_recreated_main(tmp_path: Path, enable_table_uuid):
+    uri = tmp_path / "data.lance"
+    table = pa.table({"id": [0]})
+    old = lance.write_dataset(table, uri, enable_table_uuid=enable_table_uuid)
+    snapshot = old.read_snapshot()
+    shutil.rmtree(uri)
+    new = lance.write_dataset(table, uri, enable_table_uuid=enable_table_uuid)
+    append = lance.LanceOperation.Append(lance.fragment.write_fragments(table, new))
+    with pytest.raises(OSError, match="recreated|table identity"):
+        lance.LanceDataset.commit(uri, append, read_version=snapshot)
+    assert lance.dataset(uri).version == 1
+
+
+def test_read_snapshot_of_unpickled_dataset(tmp_path: Path):
+    # A pickled dataset carries its manifest, but looks up its branch again.
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    old_x = _branch_with_rows(main, [1])
+    pickled = pickle.dumps(old_x)
+    assert pickle.loads(pickled).read_snapshot() == old_x.read_snapshot()
+
+    main.branches.delete("x")
+    _branch_with_rows(main, [2])
+    with pytest.raises(ValueError, match="branch x was deleted and recreated"):
+        pickle.loads(pickled).read_snapshot()
+
+
+def test_read_snapshot_commits_from_another_process(tmp_path: Path):
+    uri = tmp_path / "data.lance"
+    main = lance.write_dataset(pa.table({"id": [0, 1, 2]}), uri, enable_table_uuid=True)
+    branch = _branch_with_rows(main, [100, 101])
+    snapshot = branch.read_snapshot()
+    assert (snapshot.version, snapshot.branch) == (2, "x")
+    assert repr(snapshot) == "ReadSnapshot(version=2, branch='x')"
+    assert snapshot == branch.read_snapshot()
+    assert snapshot != main.read_snapshot()
+    assert pickle.loads(pickle.dumps(snapshot)) == snapshot
+
+    delete = lance.LanceOperation.Delete(
+        updated_fragments=[],
+        deleted_fragment_ids=[branch.get_fragments()[-1].fragment_id],
+        predicate="id >= 100",
+    )
+    job = tmp_path / "job.pickle"
+    job.write_bytes(pickle.dumps((delete, snapshot)))
+    # The worker imports nothing from lance before it loads the snapshot.
+    script = textwrap.dedent(
+        """
+        import pickle, sys
+
+        uri, job = sys.argv[1:]
+        with open(job, "rb") as f:
+            operation, snapshot = pickle.load(f)
+
+        import lance
+
+        ds = lance.dataset(uri).checkout_version((snapshot.branch, None))
+        lance.LanceDataset.commit(ds, operation, read_version=snapshot)
+        """
+    )
+    subprocess.run(
+        [sys.executable, "-c", script, str(uri), str(job)], check=True, timeout=60
+    )
+
+    latest = lance.dataset(uri).checkout_version(("x", None))
+    assert latest.version == 3
+    assert sorted(latest.to_table()["id"].to_pylist()) == [0, 1, 2]
+
+
+def test_commit_read_snapshot_with_arrow_schema(tmp_path: Path):
+    # An Arrow schema is resolved against the read version before the commit.
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    old_x = _branch_with_rows(main, [1])
+    snapshot = old_x.read_snapshot()
+    main.branches.delete("x")
+    new_x = main.create_branch("x")
+    assert new_x.version < snapshot.version
+
+    overwrite = lance.LanceOperation.Overwrite(pa.schema({"id": pa.int64()}), [])
+    with pytest.raises(OSError, match="branch x was deleted and recreated"):
+        lance.LanceDataset.commit(new_x, overwrite, read_version=snapshot)
+
+
+def test_commit_rejects_incompatible_read_snapshot(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    ds = lance.write_dataset(pa.table({"id": [1]}), ds, mode="append")
+    append = lance.LanceOperation.Append([])
+    with pytest.raises(ValueError, match=r"read_version \(2\) does not match"):
+        lance.LanceDataset.commit(
+            ds, lance.Transaction(1, append), read_version=ds.read_snapshot()
+        )
+    with pytest.raises(OSError, match="does not support a read snapshot"):
+        lance.LanceDataset.commit(
+            ds, append, read_version=ds.read_snapshot(), detached=True
+        )
+    assert lance.dataset(tmp_path).version == 2
+
+
 def _stage_append_id(dataset, row_id, **properties):
     fragments = lance.fragment.write_fragments(pa.table({"id": [row_id]}), dataset)
     return lance.Transaction(
