@@ -714,7 +714,7 @@ impl TokenSet {
                         entries.len()
                     )));
                 }
-                entries.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+                entries.sort_unstable_by_key(|(lhs, _)| *lhs);
                 match format {
                     TokenSetFormat::Fst => {
                         let mut builder = fst::MapBuilder::memory();

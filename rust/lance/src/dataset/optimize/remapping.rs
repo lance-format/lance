@@ -5816,8 +5816,7 @@ mod tests {
 
             let err = remap_column_index(&mut dataset, &["text"], None)
                 .await
-                .err()
-                .expect("partial-coverage rewrite group must return Error::InvalidInput");
+                .expect_err("partial-coverage rewrite group must return Error::InvalidInput");
             assert!(
                 matches!(err, Error::InvalidInput { .. })
                     && err

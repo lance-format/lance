@@ -8436,8 +8436,9 @@ mod tests {
                 &[],
             )
             .await
-            .err()
-            .expect("irreducible partition exceeding strict 1 MiB limit must return Backpressure");
+            .expect_err(
+                "irreducible partition exceeding strict 1 MiB limit must return Backpressure",
+            );
         assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
         assert_eq!(
             doc_reads.load(Ordering::SeqCst),

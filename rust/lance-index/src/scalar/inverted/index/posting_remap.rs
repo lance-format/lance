@@ -4106,21 +4106,23 @@ mod tests {
         let num_docs = block_size * 5 + 17;
         let mut docs = DocSet::default();
         for i in 0..num_docs {
-            docs.append(i as u64, 500).unwrap();
+            docs.append(i as u64, 500);
         }
         let mut builder = PostingListBuilder::new(true);
         for doc_id in 0..num_docs as u32 {
             // ~120 positions/doc yields a large non-power-of-two compressed
             // position payload across 6 blocks where geometric Vec growth
             // without `shrink_to_fit()` retains >25% slack.
-            let positions: Vec<u32> = (0..120u32).map(|p| p * 3).collect();
-            builder.add(doc_id, positions.into());
+            let positions: Vec<u32> = (0..180u32)
+                .map(|p| p * 1024 + ((p * 131 + doc_id * 17) % 1023))
+                .collect();
+            builder.add(doc_id, PositionRecorder::Position(positions.into()));
         }
-        let format_version = InvertedIndexVersion::V2;
+        let format_version = InvertedListFormatVersion::V2;
         let schema =
             inverted_list_schema_for_version_with_block_size(true, format_version, block_size);
         let mut batch_builder =
-            PostingBatchBuilder::new(schema.clone(), true, format_version, block_size);
+            PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
         builder
             .append_to_batch_with_docs(&docs, &mut batch_builder, format_version)
             .unwrap();
@@ -4130,10 +4132,10 @@ mod tests {
         let posting_blocks = posting_col.value(0);
         let posting_blocks = posting_blocks.as_binary::<i64>();
         let pos_bytes_arr = src_batch[COMPRESSED_POSITION_COL].as_binary::<i64>();
-        let pos_offsets_col = src_batch[POSITION_BLOCK_OFFSETS_COL].as_list::<i32>();
+        let pos_offsets_col = src_batch[POSITION_BLOCK_OFFSET_COL].as_list::<i32>();
         let pos_offsets_arr = pos_offsets_col.value(0);
         let pos_offsets = pos_offsets_arr
-            .as_primitive::<datatypes::UInt32Type>()
+            .as_primitive::<arrow_array::types::UInt32Type>()
             .values();
         let src_pos_bytes = bytes::Bytes::copy_from_slice(pos_bytes_arr.value(0));
 
@@ -4150,8 +4152,8 @@ mod tests {
             num_docs,
             OversizedPosSource::InMemory(src_pos_bytes),
             Some(pos_offsets),
-            Some(format_version.position_stream_codec()),
-            Some(format_version.position_stream_codec()),
+            format_version.position_codec(),
+            format_version.position_codec(),
             format_version.posting_tail_codec(),
             block_size,
             &surviving_docs,
@@ -4164,7 +4166,7 @@ mod tests {
 
         let out_batch = batch_opt.expect("surviving postings must emit a batch");
         let out_len = out_batch[LENGTH_COL]
-            .as_primitive::<datatypes::UInt32Type>()
+            .as_primitive::<arrow_array::types::UInt32Type>()
             .value(0);
         assert_eq!(out_len as usize, num_docs - 1);
 

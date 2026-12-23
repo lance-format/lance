@@ -1106,6 +1106,7 @@ impl DocSet {
         self.invalidate_row_ids_ascending();
         self.inv.clear();
         self.inv.shrink_to_fit();
+        const DOC_LOAD_WINDOW_ROWS: usize = 65_536;
         let len = self.row_ids.len();
         for chunk_start in (0..len).step_by(DOC_LOAD_WINDOW_ROWS) {
             let chunk_end = (chunk_start + DOC_LOAD_WINDOW_ROWS).min(len);
