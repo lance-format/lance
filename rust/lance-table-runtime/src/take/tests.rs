@@ -524,14 +524,16 @@ async fn run_cloud_take_concurrency_test(
     use bytes::Bytes;
     use futures::stream::BoxStream;
     use lance_io::object_store::{
-        DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreRegistry,
+        DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreProvider,
+        providers::local::FileStoreProvider,
     };
     use lance_io::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        BackendConfig, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
         PutResult, RenameOptions, Result as StorageResult, StorageBackend,
     };
-    use lance_io::utils::testing::TestBackendWrapper;
+    use lance_io::utils::testing::TestObjectStoreProvider;
+    use url::Url;
 
     #[derive(Debug, Default)]
     struct FileReadStats {
@@ -546,7 +548,6 @@ async fn run_cloud_take_concurrency_test(
         delay: Duration,
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
-        total: Arc<AtomicUsize>,
         per_file: Arc<Mutex<HashMap<Path, FileReadStats>>>,
     }
 
@@ -554,7 +555,6 @@ async fn run_cloud_take_concurrency_test(
         fn enter_read(&self, location: &Path) {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(cur, Ordering::SeqCst);
-            self.total.fetch_add(1, Ordering::SeqCst);
             let mut map = self.per_file.lock().unwrap();
             let entry = map.entry(location.clone()).or_default();
             entry.active += 1;
@@ -734,42 +734,35 @@ async fn run_cloud_take_concurrency_test(
     publish_manifest(&write_store, &base, &mut manifest).await;
     let local_table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
 
-    // Wrap the underlying store as a delayed `s3://` cloud ObjectStore whose
-    // provider default is `DEFAULT_CLOUD_IO_PARALLELISM` (64). Explicit
-    // `block_size = Some(4096)` keeps strided 4 KiB rows as independent GETs
-    // without requiring huge temp files.
+    // Use local files for the bytes, but keep the cloud default distinct from an
+    // explicit limit of 64. The file-object-store provider defaults to 8.
+    let local = FileStoreProvider
+        .new_backend(
+            Url::from_directory_path(dir.path()).unwrap(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
     let active_reads = Arc::new(AtomicUsize::new(0));
     let peak_reads = Arc::new(AtomicUsize::new(0));
-    let total_reads = Arc::new(AtomicUsize::new(0));
     let per_file = Arc::new(Mutex::new(HashMap::<Path, FileReadStats>::new()));
-    let delay = Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 });
-    let active_for_wrapper = active_reads.clone();
-    let peak_for_wrapper = peak_reads.clone();
-    let total_for_wrapper = total_reads.clone();
-    let per_file_for_wrapper = per_file.clone();
-    let wrapper = Arc::new(TestBackendWrapper::new(move |backend| {
-        Arc::new(DelayedCountingStore {
-            inner: backend,
-            delay,
-            active: active_for_wrapper.clone(),
-            peak: peak_for_wrapper.clone(),
-            total: total_for_wrapper.clone(),
-            per_file: per_file_for_wrapper.clone(),
-        })
-    }));
-    let cloud_uri = format!("file-object-store://{}", dir.path().display());
-    let (tracked_store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &cloud_uri,
+    let delayed = Arc::new(DelayedCountingStore {
+        inner: local.backend,
+        delay: Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 }),
+        active: active_reads.clone(),
+        peak: peak_reads.clone(),
+        per_file: per_file.clone(),
+    });
+    let provider = TestObjectStoreProvider(BackendConfig::new(delayed, "s3"));
+    let tracked_store = Arc::new(provider.build(
+        Url::parse("s3://bucket/").unwrap(),
         &ObjectStoreParams {
+            // Keep strided 4 KiB rows as independent GETs.
             block_size: Some(4096),
             io_parallelism: explicit_io_limit,
-            backend_wrappers: vec![wrapper],
             ..Default::default()
         },
-    )
-    .await
-    .unwrap();
+    ));
     let expected_store_io = explicit_io_limit.unwrap_or(DEFAULT_CLOUD_IO_PARALLELISM);
     let expected_per_file_cap = take_io_parallelism
         .map(|cap| cap.get() as usize)

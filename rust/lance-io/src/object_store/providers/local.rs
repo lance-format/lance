@@ -116,6 +116,7 @@ pub fn rooted_local_backend_for_test(
         "file",
     );
     config.store_prefix = Some(store_prefix);
+    config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
     config.local_dir_operations = Some(Arc::new(FileSystemDirOperations { local_file_system }));
     config.local_io = LocalIo::Backend;
     config.is_local = true;
@@ -639,6 +640,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file.local_io, LocalIo::Direct);
+        assert_eq!(file.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
         assert!(file.is_local);
         assert!(!file.is_remote);
         assert!(!file.prefers_lite_scheduler);
@@ -668,5 +670,13 @@ mod tests {
         assert_eq!(object_store_scheme.local_io, LocalIo::Backend);
         assert!(!object_store_scheme.is_local);
         assert!(object_store_scheme.is_remote);
+        assert_eq!(
+            object_store_scheme.io_parallelism,
+            DEFAULT_LOCAL_IO_PARALLELISM
+        );
+
+        let root = tempdir().unwrap();
+        let rooted = rooted_local_backend_for_test(root.path(), "file$rooted-test".into()).unwrap();
+        assert_eq!(rooted.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
     }
 }
