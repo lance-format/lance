@@ -218,6 +218,7 @@ pub async fn apply_auto_probe_policy(
     raise_budget_for_prefilter(
         query,
         index,
+        Some(index.num_rows()),
         prefilter,
         segment_prefilter,
         centroid_distances,
@@ -230,12 +231,14 @@ pub async fn apply_auto_probe_policy(
 async fn raise_budget_for_prefilter(
     query: &mut Query,
     index: &dyn VectorIndex,
+    index_rows: Option<u64>,
     prefilter: &dyn PreFilter,
     segment_prefilter: &dyn PreFilter,
     centroid_distances: &[f32],
 ) -> DataFusionResult<()> {
     if let Some(budget) =
-        FilteredProbeBudget::from_prefilter(query, index, prefilter, segment_prefilter).await?
+        FilteredProbeBudget::from_prefilter(query, index, index_rows, prefilter, segment_prefilter)
+            .await?
     {
         budget.apply(query, centroid_distances, index.metric_type());
     }
@@ -2457,6 +2460,19 @@ fn delta_segment_efs(
         .collect())
 }
 
+/// The rows of the fragments that `index` covers, deleted or not, or `None` when
+/// the manifest does not record them.
+fn covered_rows(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {
+    let covered = index.fragment_bitmap.as_ref()?;
+    dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|fragment| covered.contains(fragment.id as u32))
+        .map(|fragment| fragment.physical_rows.map(|rows| rows as u64))
+        .sum()
+}
+
 async fn prefilter_for_segment(
     dataset: Arc<Dataset>,
     index: &IndexMetadata,
@@ -3621,9 +3637,12 @@ impl ANNIvfSubIndexExec {
     /// prefilter is still being evaluated, so it covers the budget of an
     /// unfiltered query. Searching the rest before the late search keeps it ahead
     /// of the barrier where the deltas add up the rows they found.
+    ///
+    /// `index_rows` are the rows of the segment, `None` if unknown.
     #[allow(clippy::too_many_arguments)]
     fn filtered_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
+        index_rows: Option<u64>,
         mut query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
@@ -3645,6 +3664,7 @@ impl ANNIvfSubIndexExec {
             raise_budget_for_prefilter(
                 &mut query,
                 index.as_ref(),
+                index_rows,
                 global_prefilter.as_ref(),
                 prefilter.as_ref(),
                 q_c_dists.values(),
@@ -4871,6 +4891,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             );
                             let late_search = Self::filtered_search_with_rq_context(
                                 raw_index.clone(),
+                                Some(raw_index.num_rows()),
                                 query,
                                 part_ids,
                                 q_c_dists,
@@ -5051,8 +5072,15 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             rq_query_context.clone(),
                             memory.clone(),
                         );
+                        // The index of a multivector column has an entry per vector.
+                        let index_rows = if state.distinct_rows.is_some() {
+                            covered_rows(&ds, index_metadata)
+                        } else {
+                            Some(raw_index.num_rows())
+                        };
                         let late_search = Self::filtered_search_with_rq_context(
                             raw_index.clone(),
+                            index_rows,
                             query,
                             part_ids,
                             q_c_dists,
@@ -7603,6 +7631,7 @@ mod tests {
         );
         ANNIvfSubIndexExec::filtered_search_with_rq_context(
             index,
+            Some(64),
             query,
             Arc::new(UInt32Array::from_iter_values(0..64)),
             Arc::new(Float32Array::from(vec![0.1; 64])),
@@ -8978,6 +9007,12 @@ mod tests {
         // Half of this fragment is deleted.
         let half_dead = segment_over(&dataset, Some(RoaringBitmap::from_iter([9])));
         let indices = [small.clone(), base.clone(), half_dead.clone()];
+        assert_eq!(
+            indices
+                .each_ref()
+                .map(|index| covered_rows(&dataset, index)),
+            [Some(100), Some(800), Some(100)]
+        );
 
         let mut query = base_query();
         query.ef = Some(128);
@@ -9013,6 +9048,7 @@ mod tests {
 
         // Without a fragment bitmap the segment's rows are unknown.
         let unknown = segment_over(&dataset, None);
+        assert_eq!(covered_rows(&dataset, &unknown), None);
         assert!(
             delta_segment_efs(&dataset, &[base, unknown], &query)
                 .unwrap()
@@ -9021,6 +9057,7 @@ mod tests {
         let mut uncounted = dataset.clone();
         Arc::make_mut(&mut Arc::make_mut(&mut uncounted.manifest).fragments)[8].physical_rows =
             None;
+        assert_eq!(covered_rows(&uncounted, &small), None);
         assert!(
             delta_segment_efs(&uncounted, &indices, &query)
                 .unwrap()
