@@ -34,7 +34,7 @@ use lance_arrow::{
 };
 use lance_core::ROW_ID;
 use lance_core::datatypes::{
-    Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
+    BlobHandling, Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
     format_field_path_minimal,
 };
@@ -350,8 +350,8 @@ pub trait UDFCheckpointStore: Send + Sync {
 }
 
 pub struct BatchUDF {
-    /// Computes the new columns for a batch of existing data. JSON columns are
-    /// Arrow JSON text in that batch, as they are in a scan.
+    /// Computes the new columns for a batch of existing data. As in a scan,
+    /// JSON columns are Arrow JSON text and Blob v2 columns are descriptors.
     #[allow(clippy::type_complexity)]
     pub mapper: Box<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>,
     /// The schema of the returned RecordBatch
@@ -444,6 +444,20 @@ fn check_field_conflict(
     super::versions::check_field_conflict(*version, left, right)
 }
 
+// All SQL planning passes must see the same descriptor fields as the updater.
+// Unloading also replaces the logical Blob v2 extension metadata, so copying
+// a descriptor with SQL produces an ordinary struct.
+fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
+    if !dataset.schema().fields_pre_order().any(Field::is_blob_v2) {
+        return Arc::new(ArrowSchema::from(dataset.schema()));
+    }
+    let mut schema = dataset.schema().clone();
+    for field in &mut schema.fields {
+        field.unload_blobs_recursive();
+    }
+    Arc::new(ArrowSchema::from(&schema))
+}
+
 pub(super) async fn add_columns_to_fragments(
     dataset: &Dataset,
     transforms: NewColumnTransform,
@@ -499,8 +513,8 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::SqlExpressions(expressions) => {
             // We just transform the SQL expression into a UDF backed by DataFusion
             // physical expressions.
-            let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
-            let planner = Planner::new(arrow_schema);
+            let arrow_schema = add_columns_input_schema(dataset);
+            let planner = Planner::new(arrow_schema.clone());
             let exprs = expressions
                 .into_iter()
                 .map(|(name, expr)| {
@@ -510,14 +524,22 @@ pub(super) async fn add_columns_to_fragments(
                 })
                 .collect::<Result<Vec<_>>>()?;
 
+            // The updater reads whole top-level columns. In particular, a
+            // descriptor child like blob.kind has no stored field ID of its own.
             let needed_columns = exprs
                 .iter()
-                .flat_map(|(_, expr)| Planner::column_names_in_expr(expr))
-                .collect::<HashSet<_>>()
-                .into_iter()
+                .flat_map(|(_, expr)| expr.column_refs())
+                .map(|column| column.name.as_str())
+                .collect::<HashSet<_>>();
+            let indices = arrow_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, field)| {
+                    needed_columns.contains(field.name().as_str()).then_some(i)
+                })
                 .collect::<Vec<_>>();
-            let read_schema = dataset.schema().project(&needed_columns)?;
-            let read_schema = Arc::new(ArrowSchema::from(&read_schema));
+            let read_schema = Arc::new(arrow_schema.project(&indices)?);
             // Need to re-create the planner with the read schema because physical
             // expressions use positional column references.
             let planner = Planner::new(read_schema.clone());
@@ -818,7 +840,7 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
     match transforms {
         NewColumnTransform::AllNulls(_) => Ok(true),
         NewColumnTransform::SqlExpressions(expressions) => {
-            let planner = Planner::new(Arc::new(ArrowSchema::from(dataset.schema())));
+            let planner = Planner::new(add_columns_input_schema(dataset));
             for (_, expression) in expressions {
                 let expr = planner.optimize_expr(planner.parse_expr(expression)?)?;
                 if !matches!(&expr, Expr::Literal(value, _) if value.is_null()) {
@@ -1002,6 +1024,13 @@ async fn add_columns_impl(
 ) -> Result<AddColumnFragments> {
     let read_columns_ref = read_columns.as_deref();
     let mapper_ref = mapper.as_ref();
+    // Keep the original inputs for casts (which supply schemas) and for
+    // legacy tables, where a blob is read as binary.
+    let blob_handling = (schemas.is_none()
+        && fragments
+            .first()
+            .is_some_and(|fragment| fragment.schema().fields_pre_order().any(Field::is_blob_v2)))
+    .then_some(BlobHandling::BlobsDescriptions);
 
     let mut new_fragments = Vec::with_capacity(fragments.len());
     let mut fragments_to_cleanup = Vec::with_capacity(fragments.len());
@@ -1048,7 +1077,12 @@ async fn add_columns_impl(
         }
 
         let mut updater = match fragment
-            .updater(read_columns_ref, schemas.clone(), batch_size, None)
+            .updater(
+                read_columns_ref,
+                schemas.clone(),
+                batch_size,
+                blob_handling.clone(),
+            )
             .await
         {
             Ok(updater) => updater,
@@ -2227,6 +2261,7 @@ mod test {
 
     use super::*;
     use arrow_schema::Fields as ArrowFields;
+    use lance_core::datatypes::BLOB_V2_DESC_TYPE;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
@@ -3371,6 +3406,120 @@ mod test {
             sizes.push(blob.size() as usize);
         }
         assert_eq!(sizes, SIZES.to_vec());
+        Ok(())
+    }
+
+    async fn add_columns_blob_dataset() -> Result<Dataset> {
+        let mut blobs = crate::BlobArrayBuilder::new(3);
+        blobs.push_bytes(b"abc")?;
+        blobs.push_null()?;
+        blobs.push_empty()?;
+        let blobs = blobs.finish()?;
+        let meta = StructArray::from(vec![(
+            Arc::new(crate::blob_field("video", true)),
+            blobs.clone(),
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            crate::blob_field("blob", true),
+            ArrowField::new("meta", meta.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                blobs,
+                Arc::new(meta),
+            ],
+        )?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+        Ok(dataset)
+    }
+
+    #[rstest]
+    #[case::selected_columns(Some(vec!["blob", "meta.video", "_rowid", "_rowaddr"]))]
+    #[case::all_columns(None)]
+    #[tokio::test]
+    async fn test_add_columns_udf_reads_blob_v2_descriptors(
+        #[case] read_columns: Option<Vec<&str>>,
+    ) -> Result<()> {
+        let mut dataset = add_columns_blob_dataset().await?;
+        let selected = read_columns.is_some();
+        let output_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "missing",
+            DataType::Boolean,
+            false,
+        )]));
+        let mapper_schema = output_schema.clone();
+        let mapper = move |batch: &RecordBatch| {
+            assert_eq!(batch.column_by_name("id").is_some(), !selected);
+            for name in ["_rowid", "_rowaddr"] {
+                assert_eq!(batch.column_by_name(name).is_some(), selected);
+            }
+            let blob = &batch["blob"];
+            let video = &batch["meta"].as_struct()["video"];
+            assert_eq!(blob.data_type(), &*BLOB_V2_DESC_TYPE);
+            assert_eq!(video.data_type(), &*BLOB_V2_DESC_TYPE);
+            assert_eq!(blob.nulls(), video.nulls());
+            assert_eq!(&blob.as_struct()["size"], &video.as_struct()["size"]);
+            Ok(RecordBatch::try_new(
+                mapper_schema.clone(),
+                vec![Arc::new(arrow::compute::is_null(blob)?)],
+            )?)
+        };
+        dataset
+            .add_columns(
+                NewColumnTransform::BatchUDF(BatchUDF {
+                    mapper: Box::new(mapper),
+                    output_schema,
+                    result_checkpoint: None,
+                }),
+                read_columns.map(|columns| columns.into_iter().map(str::to_owned).collect()),
+                None,
+            )
+            .await?;
+        let result = dataset.scan().try_into_batch().await?;
+        assert_eq!(
+            result["missing"].as_boolean(),
+            &arrow_array::BooleanArray::from(vec![false, true, false])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_columns_sql_reads_blob_v2_descriptors() -> Result<()> {
+        let mut dataset = add_columns_blob_dataset().await?;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![
+                    ("bytes".into(), "meta.video.size".into()),
+                    ("descriptor".into(), "blob".into()),
+                ]),
+                None,
+                None,
+            )
+            .await?;
+        dataset.validate().await?;
+        let copy = dataset.schema().field("descriptor").unwrap();
+        assert!(!copy.is_blob());
+        assert_eq!(copy.data_type(), *BLOB_V2_DESC_TYPE);
+        let result = dataset.scan().try_into_batch().await?;
+        assert_eq!(&result["descriptor"], &result["blob"]);
+        assert_eq!(
+            result["bytes"].as_ref(),
+            &arrow_array::UInt64Array::from(vec![Some(3), None, Some(0)])
+        );
         Ok(())
     }
 

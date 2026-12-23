@@ -23,6 +23,7 @@ import lance
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from lance import Blob, BlobColumn, BlobFile, DatasetBasePath
 from lance.blob import BlobType
@@ -2359,6 +2360,111 @@ def test_blob_extension_write_external_ingest_rejects_reference_only_options(tmp
             external_blob_mode="ingest",
             allow_external_blob_outside_bases=True,
         )
+
+
+@pytest.fixture
+def add_columns_blob_dataset(tmp_path):
+    values, payloads, initial_bases = _add_columns_blob_v2_values(tmp_path)
+    # Exercise packed and dedicated descriptors instead of managed sidecars.
+    table = pa.table(
+        {"id": range(6), "blob": lance.blob_array([*values, None, b""])},
+        metadata={"lance.blob.managed": "false"},
+    )
+    ds = lance.write_dataset(
+        table,
+        tmp_path / "dataset",
+        data_storage_version="2.2",
+        initial_bases=initial_bases,
+        max_rows_per_file=2,
+        max_rows_per_group=2,
+    )
+    assert len(ds.get_fragments()) == 3
+    return ds, payloads
+
+
+@pytest.mark.parametrize("read_columns", [["blob"], None], ids=["selected", "all"])
+def test_add_columns_reads_blob_v2_descriptors(add_columns_blob_dataset, read_columns):
+    ds, payloads = add_columns_blob_dataset
+    descriptor = ds.to_table(columns=["blob"]).schema.field("blob")
+
+    @lance.batch_udf()
+    def blob_kind(batch):
+        assert batch.schema.names == (read_columns or ["id", "blob"])
+        assert batch["blob"].type == descriptor.type
+        return pa.record_batch([pc.struct_field(batch["blob"], "kind")], ["blob_kind"])
+
+    ds.add_columns(blob_kind, read_columns=read_columns)
+    assert ds.to_table()["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+    blobs = ds.take_blobs("blob", indices=range(6))
+    assert [b.readall() if b is not None else None for b in blobs] == [
+        *payloads,
+        None,
+        b"",
+    ]
+
+
+def test_add_columns_sql_reads_blob_v2_descriptors(add_columns_blob_dataset):
+    ds, _ = add_columns_blob_dataset
+    before = ds.to_table()["blob"]
+    ds.add_columns({"blob_kind": "blob.kind", "blob_size": "blob.size"})
+    ds.add_columns({"descriptor": "blob"})
+    ds.add_columns({"id2": "id + 1"})
+    ds = lance.dataset(ds.uri)
+    table = ds.to_table()
+    assert table["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+    assert table["blob_size"].to_pylist() == [
+        row["size"] if row is not None else None for row in before.to_pylist()
+    ]
+    assert table["id2"].to_pylist() == list(range(1, 7))
+    assert table["blob"] == table["descriptor"] == before
+    field = ds.schema.field("descriptor")
+    assert field.type == before.type
+    assert b"ARROW:extension:name" not in (field.metadata or {})
+    assert b"lance-encoding:blob" not in (field.metadata or {})
+
+
+def test_add_columns_blob_v2_checkpoint_resume(tmp_path, add_columns_blob_dataset):
+    ds, _ = add_columns_blob_dataset
+    checkpoint = tmp_path / "checkpoint.sqlite"
+    output = pa.schema([("blob_kind", pa.uint8())])
+    calls = []
+
+    @lance.batch_udf(output_schema=output, checkpoint_file=checkpoint)
+    def blob_kind(batch):
+        row = batch["id"][0].as_py()
+        calls.append(row)
+        if calls == [0, 1, 2, 3]:
+            # One completed fragment and one cached batch in the next fragment.
+            raise RuntimeError("interrupted blob UDF")
+        return pa.record_batch([pc.struct_field(batch["blob"], "kind")], schema=output)
+
+    with pytest.raises(OSError, match="interrupted blob UDF"):
+        ds.add_columns(blob_kind, batch_size=1)
+    ds.add_columns(blob_kind, batch_size=1)
+    assert calls == [0, 1, 2, 3, 3, 4, 5]
+    assert ds.to_table()["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+
+
+@pytest.mark.parametrize("version", ["2.0", "2.1"])
+def test_add_columns_legacy_blob_stays_binary(tmp_path, version):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1]}), tmp_path / "dataset", data_storage_version=version
+    )
+    field = pa.field(
+        "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+    )
+    payloads = [b"one", b"two"]
+    ds.add_columns(
+        pa.table([pa.array(payloads, pa.large_binary())], schema=pa.schema([field]))
+    )
+
+    @lance.batch_udf(output_schema=pa.schema([("copy", pa.large_binary())]))
+    def copy_blob(batch):
+        assert batch["blob"].type == pa.large_binary()
+        return pa.record_batch([batch["blob"]], ["copy"])
+
+    ds.add_columns(copy_blob, read_columns=["blob"])
+    assert ds.to_table()["copy"].to_pylist() == payloads
 
 
 def test_blob_extension_add_columns_record_batch_reader_all_kinds(tmp_path):
