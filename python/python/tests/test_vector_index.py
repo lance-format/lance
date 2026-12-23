@@ -41,6 +41,100 @@ from lance.util import (  # noqa: E402
 from lance.vector import vec_to_table  # noqa: E402
 
 
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_FLAT", "l2"),
+        ("IVF_PQ", "cosine"),
+        ("IVF_PQ", "dot"),
+        ("IVF_SQ", "l2"),
+        ("IVF_RQ", "cosine"),
+        ("IVF_HNSW_FLAT", "l2"),
+        ("IVF_HNSW_PQ", "cosine"),
+        ("IVF_HNSW_PQ", "dot"),
+        ("IVF_HNSW_SQ", "l2"),
+        ("IVF_HNSW_RQ", "cosine"),
+    ],
+)
+@pytest.mark.parametrize("raw_rust", [False, True])
+@pytest.mark.parametrize("train", [False, True])
+def test_create_index_rejects_unsupported_int8(
+    tmp_path, monkeypatch, index_type, metric, raw_rust, train
+):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array([[1] * 8, None], pa.list_(pa.int8(), 8))}),
+        tmp_path / "data.lance",
+        max_rows_per_file=1,
+    )
+    trainer = Mock(side_effect=AssertionError("preflight must run before training"))
+    monkeypatch.setattr("lance.vector.one_pass_train_ivf_pq_on_accelerator", trainer)
+    with pytest.raises(ValueError, match=f"{index_type}.*{metric}.*Int8"):
+        if raw_rust:
+            dataset._ds.create_index(
+                ["v"],
+                index_type,
+                None,
+                False,
+                train,
+                None,
+                {"metric_type": metric, "num_partitions": 1, "num_sub_vectors": 2},
+            )
+        else:
+            dataset.create_index(
+                "v",
+                index_type,
+                metric=metric,
+                train=train,
+                num_partitions=1,
+                num_sub_vectors=2,
+                accelerator="cuda",
+            )
+    trainer.assert_not_called()
+    assert dataset.describe_indices() == []
+
+
+@pytest.mark.parametrize("vectors", [[], [None], [None, []], [[[None]]]])
+def test_create_index_rejects_int8_multivectors(tmp_path, vectors):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array(vectors, pa.list_(pa.list_(pa.int8(), 1)))}),
+        tmp_path / "data.lance",
+    )
+    with pytest.raises(ValueError, match="IVF_FLAT.*cosine.*Int8"):
+        dataset.create_index("v", "IVF_FLAT", metric="cosine", num_partitions=1)
+
+
+@pytest.mark.parametrize(
+    "index_type,metric",
+    [
+        ("IVF_PQ", "l2"),
+        ("IVF_RQ", "l2"),
+        ("IVF_RQ", "dot"),
+        ("IVF_HNSW_PQ", "l2"),
+        ("IVF_HNSW_RQ", "l2"),
+        ("IVF_HNSW_RQ", "dot"),
+    ],
+)
+def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
+    dataset = lance.write_dataset(
+        pa.table({"v": pa.array([[1] * 8, None], pa.list_(pa.int8(), 8))}),
+        tmp_path / "data.lance",
+        max_rows_per_file=1,
+    )
+    dataset.create_index(
+        "v",
+        index_type,
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=2,
+        num_bits=4,
+        train=False,
+    )
+    indices = dataset.describe_indices()
+    assert len(indices) == 1
+    assert indices[0].field_names == ["v"]
+    assert dataset.stats.index_stats("v_idx")["num_indexed_rows"] == 0
+
+
 @pytest.mark.parametrize("query_scale", [0.25, 4.0])
 def test_dot_auto_probe_overrides(tmp_path, monkeypatch, query_scale):
     centroids = np.eye(16, dtype=np.float32)
