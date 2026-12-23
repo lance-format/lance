@@ -4,7 +4,7 @@
 use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::dataset::scanner::validate_batch_size;
-use crate::dataset::udtf::{HybridQueryUDTF, hybrid::HybridTableProvider};
+use crate::dataset::udtf::{HybridQueryUDTF, VectorQueryUDTF, search::SearchTableProvider};
 use crate::dataset::utils::to_logical_stream;
 use arrow_array::RecordBatch;
 use datafusion::common::{
@@ -316,6 +316,13 @@ impl SqlQueryBuilder {
                     provider.clone(),
                 )),
             );
+            ctx.register_udtf(
+                "vector_search",
+                Arc::new(VectorQueryUDTF::for_dataset_sql(
+                    dataset_table.clone(),
+                    provider.clone(),
+                )),
+            );
             Ok::<_, DataFusionError>(())
         };
         let data_provider = make_provider(false, false);
@@ -468,7 +475,7 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
 /// Add metadata along a proven row-preserving spine of the data-only plan.
 /// Reuse its expressions verbatim so scalar subqueries keep their original
 /// datasets, wildcard arity, grouping keys, and results. Reuse the resolved
-/// source from the enriched plan, including any already configured Hybrid query.
+/// source from the enriched plan, including any already configured search query.
 fn graft_outer_system_columns(
     plan: &LogicalPlan,
     data_provider: &Arc<LanceTableProvider>,
@@ -483,9 +490,9 @@ fn graft_outer_system_columns(
             let same_source = if let Some(table) = base.downcast_ref::<LanceTableProvider>() {
                 std::ptr::eq(table, data_provider.as_ref())
                     && enriched.downcast_ref::<LanceTableProvider>().is_some()
-            } else if let Some(hybrid) = base.downcast_ref::<HybridTableProvider>() {
-                hybrid.reads_from(data_provider)
-                    && enriched.downcast_ref::<HybridTableProvider>().is_some()
+            } else if let Some(search) = base.downcast_ref::<SearchTableProvider>() {
+                search.reads_from(data_provider)
+                    && enriched.downcast_ref::<SearchTableProvider>().is_some()
             } else {
                 false
             };
@@ -995,7 +1002,7 @@ fn protect_implicit_wildcards(
 ///    column name (e.g. `SELECT (_rowid + 1) AS _rowid` in a subquery), so
 ///    the injected identifiers can only bind to the real scan columns.
 /// 3. Table identity: the scan reads the selected dataset directly or through
-///    its hybrid function. Other registered tables may use system-like names.
+///    its search functions. Other registered tables may use system-like names.
 fn system_column_scan<'a>(
     plan: &'a LogicalPlan,
     columns: &[(bool, &str)],
@@ -1008,8 +1015,8 @@ fn system_column_scan<'a>(
                 .downcast_ref::<LanceTableProvider>()
                 .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
                 || source
-                    .downcast_ref::<HybridTableProvider>()
-                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table)))
+                    .downcast_ref::<SearchTableProvider>()
+                    .is_some_and(|search| search.reads_from(dataset_table)))
             .then_some(scan)
         }
         LogicalPlan::Projection(projection) => {
