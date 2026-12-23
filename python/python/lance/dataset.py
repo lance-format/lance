@@ -209,6 +209,12 @@ def _snapshot_scan_scope_defaults(
     return options
 
 
+def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
+    # Existing scanner overrides may supply their own masks or aggregate when
+    # these keywords are absent. An empty byte string still needs validation.
+    return {key: value for key, value in options.items() if value is not None}
+
+
 class LanceDataset(pa.dataset.Dataset):
     """A Lance Dataset in Lance format where the data is stored at the given uri."""
 
@@ -1149,13 +1155,13 @@ class LanceDataset(pa.dataset.Dataset):
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
         row_addr_allowlist: bytes, default None
-            Restrict the scan to these row addresses. A serialized roaring treemap
-            over ``_rowid`` (``RowAddrTreeMap::serialize_into`` output). Applied
+            Restrict the scan to logical ``_rowid`` values encoded with
+            :func:`lance.serialize_row_addrs` (``RowAddrTreeMap`` format). Applied
             before KNN / BM25 ranking, so top-k is computed over the surviving rows
             rather than filtered afterwards.
         row_addr_blocklist: bytes, default None
-            Exclude these row addresses, same encoding as ``row_addr_allowlist``.
-            Combined with it when both are given.
+            Exclude these logical row IDs, even if they also appear in
+            ``row_addr_allowlist``. Both lists use the same encoding.
         substrait_aggregate: bytes, default None
             Serialized Substrait plan rooted at an aggregate. Omit its input
             or use a table read that preserves the dataset's field positions.
@@ -1707,7 +1713,10 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
     ) -> pa.Table:
         """Read the data into memory as a :py:class:`pyarrow.Table`
 
@@ -1834,9 +1843,19 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
+        row_addr_allowlist: bytes, default None
+            Keep only the logical ``_rowid`` values encoded by
+            :func:`lance.serialize_row_addrs`. An empty set selects no rows.
+        row_addr_blocklist: bytes, default None
+            Exclude these encoded row IDs, including IDs in the allowlist.
+            An empty set excludes no rows.
         fragment_slices: iterable of FragmentSlice, default None
-            Restrict the scan to physical row ranges. See :meth:`scanner` for
-            details.
+            Restrict the scan to physical row ranges. For split reads, pass
+            the same row ID lists to every worker as to the planner.
+        substrait_aggregate: bytes, default None
+            Serialized Substrait aggregate to compute after applying the masks
+            and filter. For distributed aggregation use :meth:`scanner` and
+            :meth:`LanceScanner.plan_aggregate_splits`.
 
         Notes
         -----
@@ -1874,6 +1893,11 @@ class LanceDataset(pa.dataset.Dataset):
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
             fragment_slices=fragment_slices,
+            **_explicit_scan_options(
+                row_addr_allowlist=row_addr_allowlist,
+                row_addr_blocklist=row_addr_blocklist,
+                substrait_aggregate=substrait_aggregate,
+            ),
         ).to_table()
 
     def to_pandas(
@@ -1906,7 +1930,10 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
         **kwargs,
     ) -> "pd.DataFrame":
         """Read the data into a :py:class:`pandas.DataFrame`.
@@ -1918,9 +1945,15 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         batch_size_bytes: int, optional
             Approximate byte target per scan batch.
+        row_addr_allowlist, row_addr_blocklist: bytes, optional
+            Include or exclude logical row IDs encoded with
+            :func:`lance.serialize_row_addrs`. See :meth:`to_table` for details.
         fragment_slices: iterable of FragmentSlice, default None
             Restrict the scan to physical row ranges. See :meth:`scanner` for
             details.
+        substrait_aggregate: bytes, optional
+            Serialized Substrait aggregate to compute after applying the masks
+            and filter.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1958,6 +1991,11 @@ class LanceDataset(pa.dataset.Dataset):
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
             fragment_slices=fragment_slices,
+            **_explicit_scan_options(
+                row_addr_allowlist=row_addr_allowlist,
+                row_addr_blocklist=row_addr_blocklist,
+                substrait_aggregate=substrait_aggregate,
+            ),
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     @property
