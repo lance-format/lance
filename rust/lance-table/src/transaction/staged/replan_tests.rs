@@ -491,8 +491,8 @@ enum Outcome {
     Lands,
     TrueConflict,
 
-    // EXCLUDED until settled: wrong landings that look like production bugs.
-    // Each matches one shape, so any other wrong landing fails the test.
+    // FIXME(#12643): known bugs. These land, but must conflict. Each matches one
+    // shape, so any other wrong landing fails the test. Remove each with its fix.
     /// An update whose WHERE or SET names an unpacked struct, or a field in
     /// one, lands over a drop of it. The guards leave unpacked structs out.
     UpdateNamesDroppedStruct,
@@ -660,7 +660,7 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
             assert_eq!(&contents(landed), expected, "wrong landing");
             Outcome::Lands
         }
-        Err(error) => suspected_bug(&steps, latest, landed)
+        Err(error) => known_bug(&steps, latest, landed)
             .unwrap_or_else(|| panic!("wrong landing, planning again fails: {error}")),
     };
     // Only a landing of the retry is judged. It may conflict where one attempt
@@ -678,7 +678,7 @@ fn judge(pending: &Script, window: &[Script]) -> Outcome {
     }
 }
 
-fn suspected_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<Outcome> {
+fn known_bug(pending: &[Step], latest: &Manifest, landed: &Manifest) -> Option<Outcome> {
     if landed.schema.fields.is_empty() {
         return Some(Outcome::NoColumnsLeft);
     }
